@@ -1,5 +1,11 @@
 # Image URL to use all building/pushing image targets
-IMG ?= controller:latest
+# Image repository of this repository's operator image. The image workflow publishes to
+# ghcr.io/<owner>/<repo> (lower-cased), so a fork overrides IMAGE_REPO, e.g.
+# make build-installer IMAGE_REPO=ghcr.io/squiderp/mssql-operator.
+# For a deployment pin the digest printed in the image workflow's job summary:
+# make build-installer IMG=ghcr.io/<owner>/mssql-operator@sha256:<digest>
+IMAGE_REPO ?= ghcr.io/dijarvrella/mssql-operator
+IMG ?= $(IMAGE_REPO):main
 
 # Get the currently used golang install path (in GOPATH/bin, unless GOBIN is set)
 ifeq (,$(shell go env GOBIN))

@@ -7,7 +7,9 @@ availability group per database, built to run the OMS SQL tier.
   v0.46 (Apache License 2.0). See [NOTICE](NOTICE) and [LICENSE](LICENSE). No upstream code after v0.46 is
   included.
 - **Names.** Go module `github.com/dijarvrella/mssql-operator`, API group `sqlop.squiderp.net`, operator
-  namespace `sqlop-system`, image `ghcr.io/dijarvrella/mssql-operator`. The API group is deliberately
+  namespace `sqlop-system`, image `ghcr.io/<owner>/<repo>` of the repository that builds it (for
+  example `ghcr.io/dijarvrella/mssql-operator`), deployed by digest
+  (`make build-installer IMG=ghcr.io/<owner>/mssql-operator@sha256:<digest>`). The API group is deliberately
   different from upstream's `sql.mssql.microsoft.com`, so this operator never touches objects of an
   upstream installation.
 - **Design.** The target design (instance set, per-database groups, fencing, migration, code plan) lives in
@@ -48,8 +50,8 @@ The operator provides two custom resources:
 
 | Kind | API | Purpose |
 |------|-----|---------|
-| `SQLServerInstance` | `sql.mssql.microsoft.com/v1alpha1` | Standalone SQL Server — one pod, one PVC, one Service |
-| `SQLServerAvailabilityGroup` | `sql.mssql.microsoft.com/v1alpha1` | Multi-replica AG with automatic T-SQL bootstrap, certificate-based endpoint auth, and read-write / read-only listener Services |
+| `SQLServerInstance` | `sqlop.squiderp.net/v1alpha1` | Standalone SQL Server — one pod, one PVC, one Service |
+| `SQLServerAvailabilityGroup` | `sqlop.squiderp.net/v1alpha1` | Multi-replica AG with automatic T-SQL bootstrap, certificate-based endpoint auth, and read-write / read-only listener Services |
 
 ### What the operator manages:
 
@@ -484,16 +486,16 @@ Additional helpers under `testing/`:
 
 ```sh
 # Stream operator logs
-kubectl logs -n sql-on-k8s-operator-system \
-  deployment/sql-on-k8s-operator-controller-manager -f
+kubectl logs -n sqlop-system \
+  deployment/mssql-operator-controller-manager -f
 
 # Filter for errors and reconcile decisions
-kubectl logs -n sql-on-k8s-operator-system \
-  deployment/sql-on-k8s-operator-controller-manager --since=10m \
+kubectl logs -n sqlop-system \
+  deployment/mssql-operator-controller-manager --since=10m \
   | grep -E "ERROR|error|Failover|NotReady|threshold|bootstrap|InitializationComplete"
 
 # Check the operator pod itself (ImagePullBackOff, CrashLoopBackOff, etc.)
-kubectl describe pod -n sql-on-k8s-operator-system \
+kubectl describe pod -n sqlop-system \
   -l control-plane=controller-manager
 ```
 
@@ -589,8 +591,8 @@ kubectl annotate sqlag mssql-ag reconcile-trigger="$(date +%s)" --overwrite
 
 ```sh
 # Re-apply CRDs after editing *_types.go
-kubectl apply -f config/crd/bases/sql.mssql.microsoft.com_sqlserveravailabilitygroups.yaml
-kubectl apply -f config/crd/bases/sql.mssql.microsoft.com_sqlserverinstances.yaml
+kubectl apply -f config/crd/bases/sqlop.squiderp.net_sqlserveravailabilitygroups.yaml
+kubectl apply -f config/crd/bases/sqlop.squiderp.net_sqlserverinstances.yaml
 ```
 
 ## Development

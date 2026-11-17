@@ -1,5 +1,7 @@
 # Build the operator image and push it to GHCR on push to main and on version tags.
 # Never runs on pull requests. Uses only GITHUB_TOKEN.
+# The image name is ghcr.io/<owner>/<repo> of the repository that runs the workflow (lower-cased),
+# so a fork publishes into its own namespace.
 name: image
 
 on:
@@ -26,6 +28,9 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Image name from the repository
+        run: echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -37,7 +42,7 @@ jobs:
       - id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
-          images: ghcr.io/dijarvrella/mssql-operator
+          images: ${{ env.IMAGE }}
           tags: |
             type=ref,event=branch
             type=sha,format=long
@@ -62,7 +67,7 @@ jobs:
           {
             echo "### Operator image"
             echo
-            echo "Digest: \`ghcr.io/dijarvrella/mssql-operator@${DIGEST}\`"
+            echo "Digest: \`${IMAGE}@${DIGEST}\`"
             echo
             echo "Tags:"
             echo '```'
