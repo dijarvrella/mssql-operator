@@ -78,9 +78,10 @@ Sequence for one database (planned or unplanned), with expected timings [estimat
 | Target promoted, database recovered | Not visible to clients (no endpoint yet). |
 | EndpointSlice set to the new primary | New connections succeed after kube-proxy on the client's node syncs, about 1 s [estimate]. |
 
-Expected write outage per affected database: planned 5-15 s; unplanned 25-60 s on Standard, 40-75 s on
-Enterprise (fence wait) [estimate; section 5.5]. Databases not on the affected member see nothing (Enterprise)
-or, on Standard, a write pause of about 15-30 s if their standby was on the dead member (section 4.3).
+Expected write outage per affected database: planned 5-15 s; unplanned 40-75 s in the default Enterprise
+three-replica mode (includes the fence wait), 25-60 s in Standard mode [estimate; section 5.5]. Databases whose
+primary was not on the affected member see nothing in the default mode; in Standard mode those whose standby
+was there pause writes about 15-30 s (section 4.1).
 
 DNS: the Service name and ClusterIP never change, so no DNS TTL is involved.
 

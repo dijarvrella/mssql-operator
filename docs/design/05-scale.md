@@ -7,16 +7,18 @@ average** across all databases. Planning number below: 85 groups.
 
 ## 5.1 Replicas per instance
 
-| | Standard (2 replicas) | Enterprise, 3 replicas | Enterprise, 2 replicas |
-|---|---|---|---|
-| Groups with a replica on each instance | ~57 | 85 | ~57 |
-| Primaries per instance (normal) | ~28 | ~28 | ~28 |
-| Secondary databases per instance | ~29 | ~57 | ~29 |
-| After one member is lost: primaries per survivor | ~42 | ~42 | ~42 |
+| | **Enterprise, 3 replicas (default)** | Standard mode (2 replicas) |
+|---|---|---|
+| Groups with a replica on each instance | 85 | ~57 |
+| Primaries per instance (normal) | ~28 | ~28 |
+| Secondary databases per instance | ~57 | ~29 |
+| Replicas in the tier | 255 | 170 |
+| After one member is lost: primaries per survivor | ~42 | ~42 |
+| After one member is lost: secondaries per survivor | ~43 (every group keeps one) | ~15 (the rest Exposed) |
 
 Microsoft has tested up to 10 availability groups and 100 databases per machine; it is "not a binding
 limit"; overload shows as worker thread exhaustion, slow HADR DMVs, stalled dispatcher dumps
-[verified: prerequisites doc]. ~57-85 groups per instance is **beyond the tested group count**, below the
+[verified: prerequisites doc]. 85 groups per instance (default mode) is **beyond the tested group count**, below the
 tested database count. Test T27 runs the full count with load before any tenant moves.
 
 ## 5.2 Worker threads
@@ -26,17 +28,17 @@ each primary database has 1 log capture thread and 1 log send thread per seconda
 2022 and later use an instance-level parallel redo pool; idle HADR threads are released after ~15 s. Default
 `max worker threads` at 32 logical CPUs is 960 [verified: max worker threads doc].
 
-| | Today (one primary, 83 dbs, 1 secondary) | Standard, per instance | Enterprise 3 replicas, per instance |
+| | Today (one primary, 83 dbs, 1 secondary) | **Enterprise 3 replicas, per instance (default)** | Standard mode, per instance |
 |---|---|---|---|
 | Log capture threads (busy databases only) | 83 | ~28 | ~28 |
-| Log send threads | 83 | ~28 | ~56 |
-| Redo | 83 secondary dbs on the other instance | ~29 dbs, shared redo pool | ~57 dbs, shared redo pool |
-| After member loss, per survivor | n/a (all fail over) | ~42 capture + ~42 send (Exposed groups send nothing) | ~42 capture + ~84 send |
+| Log send threads | 83 | ~56 | ~28 |
+| Redo | 83 secondary dbs on the other instance | ~57 dbs, shared redo pool | ~29 dbs, shared redo pool |
+| After member loss, per survivor | n/a (all fail over) | ~42 capture + ~42 send (one secondary left per group) | ~42 capture + ~15 send (Exposed groups send nothing) |
 
 So per instance the HADR thread demand is at or below today's single primary, which runs with 242 running
 requests and a secondary with 404 current tasks and empty work queues (`pressure.txt`,
 `pressure-secondary.txt`). The unknown is the fixed cost per availability group (state machine, HADR
-DMVs, mirroring session bookkeeping) at 57-85 groups [unverified]. T27 measures: `sys.dm_os_schedulers`
+DMVs, mirroring session bookkeeping) at 85 groups per instance [unverified]. T27 measures: `sys.dm_os_schedulers`
 `work_queue_count`, total workers in `sys.dm_os_workers`, latency of a `sys.dm_hadr_*` sweep (target < 1 s),
 idle CPU of the instance with 85 groups and no load, and HADR waits.
 
@@ -57,8 +59,9 @@ cannot be truncated for that database until seeding completes [verified: automat
 |---|---|---|
 | Average database | ~9 GB | ~45 s |
 | Largest (Shell-Headquarters) | 66.5 GB | ~5 min |
-| Standard re-protection after losing a member (~57 groups, ~2/3 of data) | ~410 GB data | ~31 min one stream; ~20-45 min with 2 streams [estimate] |
-| Fresh standby layer for all groups (initial build without pre-seeding) | ~616 GB | ~47 min one stream |
+| Default mode: rebuild a member lost with its disk (85 secondaries) | ~616 GB data | ~47 min one stream; ~30-60 min with 2 streams [estimate]; not urgent, every group keeps two copies |
+| Default mode: both secondaries for all groups without pre-seeding | ~1.23 TB | ~93 min one stream (migration avoids this by restoring from backups, section 8) |
+| Standard mode: re-protection after losing a member (~57 groups, ~2/3 of data) | ~410 GB data | ~31 min one stream; ~20-45 min with 2 streams; urgent (groups Exposed) |
 
 Trace flag 9567 (seeding compression) is off by default and trades CPU for bandwidth [verified]; T27
 decides whether to set it.
@@ -90,16 +93,21 @@ former primary rejoins [verified: HA doc]. It was not redo time.
 
 New tier, one member dies [all estimates; measured in T03, T06, T27]:
 
-| Phase | Standard | Enterprise (3 replicas) |
+| Phase | **Enterprise, 3 replicas (default)** | Standard mode |
 |---|---|---|
 | Detection (3 probes x 2 s + peer session timeout 10 s, overlapping) | ~10-12 s | ~10-12 s |
-| Fence wait (lease 15 s + margin 5 s after the last renewal; overlaps detection) | not required (P4c) | ~10-15 s beyond detection |
+| Fence wait (lease 15 s + margin 5 s after the last renewal; overlaps detection) | ~10-15 s beyond detection | not required (P4c) |
+| LSN comparison on both secondaries | <1 s | n/a |
 | Promotions: ~28 groups, 8 in parallel per target, ~2-5 s each | ~8-20 s | ~8-20 s |
 | Database recovery on a synchronized target (small redo queue) | ~1-10 s | ~1-10 s |
 | EndpointSlice + kube-proxy | ~1-2 s | ~1-2 s |
-| **Write outage, databases whose primary was on the dead member (~28)** | **~25-60 s** | **~40-75 s** |
-| Write pause, databases whose standby was on the dead member | ~28 groups, ~15-30 s | none |
-| Other databases | none | none |
+| **Write outage, databases whose primary was on the dead member (~28)** | **~40-75 s** | **~25-60 s** |
+| Write pause, databases with a secondary on the dead member | none (~57 groups, one secondary left) | ~28 groups, ~15-30 s, then Exposed |
+| Other databases | none (all groups have a replica on every member) | none |
+
+The fence wait is the price of the third replica: with two remaining secondaries the old primary could keep
+committing with one of them, so it must be proven stopped first. Shortening the lease (e.g. 10 s) cuts the
+wait at the cost of more false self-fences on API-server hiccups; T12 and T23 tune it.
 
 This assumes the forced-failover variant chosen in T03 makes the new primary writable without waiting for the
 old one (section 3.6). If T03 shows the 2-minute wait also happens after FORCE_FAILOVER with REQUIRED 1, the
@@ -107,14 +115,18 @@ U2 variant (remove the dead replica first) applies and adds ~2-5 s per group [es
 
 ## 5.6 Memory, CPU, disk per member
 
-- Memory: today's primary holds ~179 GB of buffer pages for all 83 databases (`q11.out`); the secondary
-  also grew to ~202 GB total server memory doing redo (`pressure-secondary.txt`). Per member in normal
-  operation: ~60 GB of hot primary pages plus redo pages of its secondaries; after a member loss ~90 GB of
-  primary pages plus redo [estimate]. Max server memory 221,184 MB on today's flavour leaves headroom. SQL
-  Server 2025 Standard caps the buffer pool at 256 GB per instance (pricing doc section 5.1), above that figure.
+- Memory: today's primary holds ~179 GB of buffer pages for all 83 databases (`q11.out`); the secondary,
+  which only redoes log, also grew to ~202 GB total server memory (`pressure-secondary.txt`). In the default
+  mode each member is primary for ~28 databases (~60 GB of hot pages) and redoes log for ~57; redo pages of
+  write-heavy databases accumulate the same way, so a member may fill most of its 221,184 MB max server memory
+  over days [estimate]. That is fine as long as primary pages win; the risk is primary page life expectancy
+  dropping after a member loss (~42 primaries + ~43 secondaries per survivor). T27 measures page life
+  expectancy and lazy writes per member at full count; if it is short, raise memory (next flavour) rather
+  than reduce replicas. Standard mode needs less (fewer secondaries) and is capped at 256 GB buffer pool per
+  instance (pricing doc section 5.1).
 - CPU: today p95 15, max 22.6 cores for everything. Per member ~5-8 cores p95 normally, ~8-12 after a
   member loss, plus redo [estimate; the per-tenant skew is low: no tenant above 7 %].
-- Disk: Standard keeps 2 copies (~1.6 TB total, ~525 GB per member normally, up to ~790 GB per survivor after
-  a loss); Enterprise 3 replicas keeps ~790 GB per member. Today's 3 TiB volumes are 42-47 % used, including
+- Disk: the default mode keeps 3 copies, ~790 GB per member (~2.4 TB in the tier); Standard mode keeps 2
+  (~525 GB per member, up to ~790 GB per survivor after re-protection). Today's 3 TiB volumes are 42-47 % used, including
   test databases and leftovers (`df.txt`). Recommendation: 3 TiB per member (cost is space only; the storage
   class caps IOPS at 1 TiB already, `availability-group.yaml:79-80`).

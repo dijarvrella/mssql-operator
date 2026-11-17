@@ -10,11 +10,11 @@ Node death, instance crash, pod deletion, or a frozen instance (probe failures w
 on member X:
 1. Member X becomes Suspect (section 3.6, detection 6-9 s), confirmed by peers (session timeout 10 s).
 2. Only groups with a replica on X are touched:
-   - primary on X: unplanned failover to their standby (Standard) or best secondary (Enterprise);
-   - standby on X (Standard): mark not promotable, REQUIRED 0 (Exposed);
-   - standby on X (Enterprise, 3 replicas): status only (`connected: false`); REQUIRED 1 still satisfied.
-3. Groups with no replica on X are not touched. In Standard that is about a third of the groups; in
-   Enterprise with 3 replicas every group has a replica on X, but only those with the primary there
+   - primary on X (~28 groups): unplanned failover to the better of the two secondaries;
+   - secondary on X (~57 groups, default 3 replicas): status only (`connected: false`, `promotable: false`);
+     REQUIRED 1 stays satisfied by the other secondary, writes are not affected;
+   - Standard mode, standby on X: mark not promotable, REQUIRED 0 (Exposed).
+3. In the default mode every group has a replica on X, but only those with the primary there
    change role.
 4. Gray failure (`sp_server_diagnostics` reports error, or the database is SUSPECT/RECOVERY_PENDING on the
    primary): per-group failover of that database only, through the planned path if the old primary still
@@ -38,8 +38,8 @@ human-initiated move is allowed (the human chose the time); automatic moves are 
 Trigger: `spec.members[].drain: true` or the preStop path (below).
 1. Planned failover of every primary on the member, one group at a time per target member, up to the
    throttle.
-2. Standard: for each group whose standby is on the member, write `promotable: false` for that replica,
-   then REQUIRED 0 on the primary. Enterprise 3-replica: nothing.
+2. Default (3 replicas): mark the member's replicas `promotable: false` (they will miss log while the pod is
+   down); no SQL change. Standard mode: the same, then REQUIRED 0 on each such primary (Exposed).
 3. `status.members[].draining = true`, `primaries = 0`. The pod may now stop.
 4. Undrain (`drain: false` or the pod returns): every group's replica on the member must be SECONDARY and
    SYNCHRONIZED; then REQUIRED 1 on the primary, then `promotable: true`. Primaries do not move back until
@@ -58,12 +58,14 @@ wait for or override PDBs is [unverified]; T21 checks with a scratch node pool u
 
 ## 4.4 Losing a member for good, and restoring protection
 
-### Enterprise (3 replicas per group)
-Every group still has two copies and REQUIRED 1 is satisfied. Nothing is urgent. When a replacement node
+### Default: Enterprise, 3 replicas per group
+Every group still has two copies (primary + one synchronous secondary) and REQUIRED 1 is satisfied.
+Nothing is urgent and there is no third node to re-seed onto anyway: the third copy comes back with the
+member. If a second member is lost before that, the affected groups go Exposed (section 3.2). When a replacement node
 is labelled `sqlop.squiderp.net/member=X`, the pod starts with either its old PVC (catch-up from the log)
 or an empty PVC (each group: `REMOVE REPLICA` then `ADD REPLICA` and automatic seeding, two at a time).
 
-### Standard (2 replicas per group)
+### Standard mode (2 replicas per group)
 After member X is lost, about a third of the groups had their primary on X and now run on their former
 standby, Exposed; another third had their standby on X and are Exposed too. The third member is free for
 both kinds.
@@ -122,7 +124,8 @@ CREATE AVAILABILITY GROUP [AG_OMS_X]
     N'sqlop-tier1-b-0' WITH (ENDPOINT_URL = N'TCP://sqlop-tier1-b-0.sqlop-tier1-hadr.sqlop.svc.cluster.local:5022',
         AVAILABILITY_MODE = SYNCHRONOUS_COMMIT, FAILOVER_MODE = EXTERNAL, SEEDING_MODE = AUTOMATIC,
         SESSION_TIMEOUT = 10, SECONDARY_ROLE (ALLOW_CONNECTIONS = NO)),
-    N'sqlop-tier1-c-0' WITH (... same ...);
+    N'sqlop-tier1-c-0' WITH (... same ...),
+    N'sqlop-tier1-a-0' WITH (... same ...);      -- third replica: default mode only
 -- on each secondary
 EXEC sp_set_session_context @key = N'external_cluster', @value = N'yes';
 ALTER AVAILABILITY GROUP [AG_OMS_X] JOIN WITH (CLUSTER_TYPE = EXTERNAL);
@@ -130,9 +133,11 @@ ALTER AVAILABILITY GROUP [AG_OMS_X] GRANT CREATE ANY DATABASE;
 -- if RESOLVING
 ALTER AVAILABILITY GROUP [AG_OMS_X] SET (ROLE = SECONDARY);
 ```
-Seeding runs with REQUIRED 0 (the group starts Exposed: it was a single copy anyway). After SYNCHRONIZED:
+Seeding runs with REQUIRED 0 (the group starts Exposed: it was a single copy anyway). After the first
+secondary is SYNCHRONIZED:
 `ALTER AVAILABILITY GROUP [AG_OMS_X] SET (REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT = 1);` then
-`promotable: true`. Then logins (section 6), Service + EndpointSlice, NetworkPolicy client entries.
+`promotable: true` for it; the second secondary becomes promotable when it is SYNCHRONIZED too. Seeding of
+the two secondaries counts against `maxConcurrentPerInstance` separately. Then logins (section 6), Service + EndpointSlice, NetworkPolicy client entries.
 
 Placement is chosen as in section 1.3 if not given. The group creation does not wait for a window.
 
@@ -166,7 +171,7 @@ Never automatically during business hours. After re-protection (4.4) the operato
 ## 4.8 Image upgrade
 
 Edit `SQLInstanceSet.spec.image` (digest). The staged rollout of section 1.2 runs inside the maintenance
-window: per member, drain primaries, protect standbys (Standard), delete pod, wait for SYNCHRONIZED,
+window: per member, drain primaries, mark its replicas not promotable (Standard mode: also REQUIRED 0), delete pod, wait for SYNCHRONIZED,
 restore REQUIRED 1, next member. Version rule from section 1.2. After the last member: rebalance in the same
 window if time remains. Rollback = set the old digest; the same procedure runs (a database that was already
 upgraded internally by the newer build cannot be opened by an older one [unverified for a CU-to-CU

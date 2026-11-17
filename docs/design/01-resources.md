@@ -40,7 +40,8 @@ metadata:
   name: tier1
   namespace: sqlop
 spec:
-  edition: Standard                # Standard | EnterpriseCore | StandardDeveloper | EnterpriseDeveloper
+  edition: EnterpriseCore          # default and production mode (owner 2026-11-17).
+                                   # Also: EnterpriseDeveloper (tests), Standard / StandardDeveloper (secondary mode)
   productKeySecretRef: null        # optional {name, key}; MSSQL_PID takes the key when set
   acceptEula: true
   image: ghcr.io/squiderp/mssql-server-fts@sha256:c154470bef1d5cda091ac0eccb37cc50494a17e65d8d0127369f18ce42d6d9cb
@@ -95,7 +96,7 @@ spec:
     probeFailureThreshold: 3
     sessionTimeoutSeconds: 10       # ALTER AVAILABILITY GROUP ... MODIFY REPLICA ... SESSION_TIMEOUT
     maxParallelRoleChanges: 8       # per instance
-    reprotectAfter: 30m             # Standard: wait this long for a lost member before re-seeding elsewhere
+    reprotectAfter: 30m             # Standard mode only: wait this long for a lost member before re-seeding elsewhere
     fence:
       leaseDurationSeconds: 15
       renewIntervalSeconds: 3
@@ -118,7 +119,7 @@ spec:
 status:
   observedGeneration: 7
   phase: Ready                      # Pending | Bootstrapping | Ready | Degraded | RollingOut
-  edition: StandardDeveloper        # what SERVERPROPERTY('Edition') reports
+  edition: Enterprise Edition: Core-based Licensing (64-bit)   # what SERVERPROPERTY('Edition') reports
   productVersion: 17.0.5005.3
   members:
   - name: a
@@ -162,8 +163,9 @@ decides when a pod restarts. For each member in order (fewest primaries first):
    primaries need no window).
 2. Drain the member: planned failover of every primary on it (section 4.2), one group at a time, at
    most `maxParallelRoleChanges`.
-3. Standard: for each group whose standby is on this member, record the member as not promotable and set
-   REQUIRED to 0 on the primary (section 4.3). Enterprise: nothing to do.
+3. Enterprise (3 replicas): nothing to do; every group keeps one synchronous secondary while the member
+   restarts. Standard mode: for each group whose standby is on this member, record the member as not
+   promotable and set REQUIRED to 0 on the primary (section 4.3).
 4. Delete the pod. Wait until it is Ready, the instance is reachable, and every group on it is back to
    SECONDARY and SYNCHRONIZED; then set REQUIRED back to 1 and mark promotable.
 5. Next member. After the last member, rebalance to the preferred layout in the next window.
@@ -175,7 +177,8 @@ mixed-version window is covered by test T21].
 
 ## 1.3 SQLDatabaseGroup
 
-One per database (per tenant, plus ECP databases). It owns the availability group, the database's
+One per database (per tenant, plus ECP databases; why per tenant on Enterprise: README, "Why one group per
+tenant on Enterprise"). It owns the availability group, the database's
 membership in it, the client Service and EndpointSlice, the tenant login(s), and the per-group part of
 the NetworkPolicy client list.
 
@@ -190,12 +193,12 @@ spec:
   instanceSet: tier1
   databaseName: OMS_SkoolKraft          # immutable
   availabilityGroupName: AG_OMS_SkoolKraft   # defaulted, immutable
-  replicas: 2                            # Standard: must be 2. Enterprise: 2 or 3
+  replicas: 3                            # Enterprise default 3 (2 allowed). Standard mode: must be 2
   placement:
-    members: [b, c]                      # Standard: exactly 2. Enterprise with 3 replicas: [a, b, c]
+    members: [a, b, c]                   # one replica per member. Standard mode: exactly 2 members
     preferredPrimary: b
   requiredSynchronizedSecondaries: 1     # steady-state value; 0 only with annotation sqlop.squiderp.net/allow-unprotected
-  readableSecondary: false               # Enterprise only; rejected on Standard
+  readableSecondary: false               # available on Enterprise, off by default (nothing reads the standby); rejected on Standard
   seeding:
     mode: Automatic                      # Automatic | Manual (pre-restored copies, used by moves)
     timeout: 2h
@@ -237,7 +240,14 @@ status:
     role: SECONDARY
     connected: true
     synchronizationState: SYNCHRONIZED
-    promotable: true                     # false while it may miss commits (exposed periods, seeding)
+    promotable: true                     # false while it may miss commits (disconnected, seeding, exposed periods)
+    lastHardenedLSN: "123456000000123400001"
+    sequenceNumber: "68719484997"
+  - member: a
+    role: SECONDARY
+    connected: true
+    synchronizationState: SYNCHRONIZED
+    promotable: true
     lastHardenedLSN: "123456000000123400001"
     sequenceNumber: "68719484997"
   transition: null                       # set during a role change, see 03-correctness.md
@@ -258,15 +268,16 @@ status:
 
 Validation:
 - `replicas == len(placement.members)`; `preferredPrimary` in `placement.members`.
-- Standard (`edition` Standard or StandardDeveloper): `replicas == 2`, `readableSecondary == false`.
+- Enterprise (default): `replicas` 3 (or 2 by explicit choice), members distinct.
+- Standard mode (`edition` Standard or StandardDeveloper): `replicas == 2`, `readableSecondary == false`.
 - `databaseName`, `availabilityGroupName`, `instanceSet` immutable.
 - `placement.members` may change only through the operator's own re-protection and rebalance paths or
   through a human edit; an edit triggers a membership change (section 4.4), never an immediate role change.
 
-Default placement (when `placement` is omitted): the operator assigns members to keep, for Standard, the
-six ordered (primary, standby) pairs a->b, a->c, b->a, b->c, c->a, c->b balanced by summed `weight`, and,
-for Enterprise, primaries balanced by weight. Heavy writers (ZubiiKids, Shell-Headquarters, SkoolKraft,
-`weight: 3`) land on three different primaries and three different standby members. The balance is then
+Default placement (when `placement` is omitted): Enterprise with 3 replicas puts a replica on every member
+and chooses `preferredPrimary` so that the summed `weight` of primaries is balanced across a, b and c.
+Heavy writers (ZubiiKids, Shell-Headquarters, SkoolKraft, `weight: 3`) get three different primaries.
+Standard mode instead balances the six ordered (primary, standby) pairs a->b, a->c, b->a, b->c, c->a, c->b. The balance is then
 written into `spec.placement` so the layout is explicit and reviewable in git.
 
 ## 1.4 SQLDatabaseMove (migration only, SQLOP-9)

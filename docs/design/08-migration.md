@@ -15,13 +15,15 @@ flowchart LR
   subgraph new[sqlop namespace]
     NB[(member b: OMS_X RESTORING<br/>follows the log chain)]
     NC[(member c: OMS_X RESTORING<br/>follows the log chain)]
+    NA[(member a: OMS_X RESTORING<br/>follows the log chain)]
   end
   S3 -- restore WITH NORECOVERY --> NB
   S3 -- restore WITH NORECOVERY --> NC
+  S3 -- restore WITH NORECOVERY --> NA
 ```
 
 At cutover the old copy takes a tail-log backup WITH NORECOVERY (becomes RESTORING, cannot be written),
-the new copies apply it, b recovers, the group is created with c joined, and the tenant switches address and
+the three new copies apply it, b (the preferred primary) recovers, the group is created with a and c joined, and the tenant switches address and
 login. After cutover the new primary's log backups continue the same log chain, so they can be restored onto
 the old copy: reverse log shipping is the rollback path.
 
@@ -56,12 +58,12 @@ with the existing cutover scripts (`k8s/scripts/cutover/run-window.sh`, `parity-
 
 1. Create the `SQLDatabaseGroup` (`bootstrap.mode: Adopt`, `seeding.mode: Manual`) and the move. The
    operator creates logins (6.2) and the Service with an empty EndpointSlice.
-2. On both target members: `RESTORE DATABASE [OMS_X] FROM URL = N'<latest full>' WITH NORECOVERY, CHECKSUM, MOVE ...`
+2. On all three members (default mode; the two placement members in Standard mode): `RESTORE DATABASE [OMS_X] FROM URL = N'<latest full>' WITH NORECOVERY, CHECKSUM, MOVE ...`
    (file list from `RESTORE FILELISTONLY`), then the latest differential WITH NORECOVERY, then every log backup
    after it WITH NORECOVERY, in LSN order (`RESTORE HEADERONLY` checks `FirstLSN`/`LastLSN` continuity).
-3. Following: every new 15-minute log backup is applied on both members within a few minutes (the move
+3. Following: every new 15-minute log backup is applied on every pre-seeded member within a few minutes (the move
    controller lists the S3 prefix every minute). `lagSeconds` is the age of the last applied log backup.
-4. ReadyForCutover when both copies are within one log backup of the source and no chain break was seen.
+4. ReadyForCutover when all copies are within one log backup of the source and no chain break was seen.
 
 ## 8.4 The stop (cutover), per tenant
 
@@ -70,11 +72,11 @@ with the existing cutover scripts (`k8s/scripts/cutover/run-window.sh`, `parity-
 | 1 | Announce; suspend the tenant's vault-refresh and refresh CronJobs | person | before |
 | 2 | Scale tenant workloads to 0 (api, web, worker, globalapi, android, quickbooks, CronJobs); ECP channels for that tenant paused | person / script | 30-60 s |
 | 3 | On the old primary: KILL remaining sessions in OMS_X (shared `sa` login, so per-session) | move controller | seconds |
-| 4 | Apply the latest scheduled log backup on both new copies | move controller | seconds |
+| 4 | Apply the latest scheduled log backup on all new copies | move controller | seconds |
 | 5 | On the old primary: `ALTER AVAILABILITY GROUP [OMS_AG] REMOVE DATABASE [OMS_X];` (old secondary copy becomes RESTORING) | move controller | seconds |
 | 6 | On the old primary: `BACKUP LOG [OMS_X] TO URL = N'.../tail_<ts>.trn' WITH NORECOVERY, CHECKSUM, COMPRESSION;` (old copy becomes RESTORING: no writes possible) | move controller | seconds (15 min of log at most, ~0.1-1 GB) |
-| 7 | On member c: `RESTORE LOG ... tail WITH NORECOVERY`; on member b: `RESTORE LOG ... tail WITH RECOVERY` | move controller | seconds |
-| 8 | Group creation with c joined manually (`CREATE AVAILABILITY GROUP ... SEEDING_MODE = MANUAL`; on c `JOIN`, then `ALTER DATABASE [OMS_X] SET HADR AVAILABILITY GROUP = [AG_OMS_X]`), wait SYNCHRONIZED, REQUIRED 1. If the join fails, automatic seeding instead (Shell-HQ 66 GB ~5 min; the group is Exposed meanwhile, writes allowed). | operator | seconds to minutes |
+| 7 | On members a and c: `RESTORE LOG ... tail WITH NORECOVERY`; on member b: `RESTORE LOG ... tail WITH RECOVERY` | move controller | seconds |
+| 8 | Group creation with a and c joined manually (`CREATE AVAILABILITY GROUP ... SEEDING_MODE = MANUAL`; on each `JOIN`, then `ALTER DATABASE [OMS_X] SET HADR AVAILABILITY GROUP = [AG_OMS_X]`), wait SYNCHRONIZED, REQUIRED 1. If one join fails, automatic seeding for that replica (Shell-HQ 66 GB ~5 min); the group is protected as soon as one secondary is SYNCHRONIZED, and Exposed (writes allowed) only if both joins fail. | operator | seconds to minutes |
 | 9 | Full-text check: a `CONTAINS` query per catalog; `ALTER FULLTEXT CATALOG [c] REBUILD` if it fails. Same engine version on both sides, so no rebuild is expected (the rebuild was needed for 2022 backups on 2025) [unverified]. | move controller | seconds |
 | 10 | EndpointSlice set; operator writes `oms-sql-login` Secret | operator | seconds |
 | 11 | Tenant values: `sql.secretName: oms-sql-login` (host + login); Argo sync; scale up | person | 1-3 min |

@@ -147,7 +147,7 @@ deletion; no automatic failover yet (planned moves only through SQLOP-6).
    resourceVersion precondition; returns error on conflict); actions are idempotent and resumable from
    `transition.step`.
 3. Bootstrap modes New / RestoreFromURL / Adopt (section 4.5), CREATE AVAILABILITY GROUP with `BASIC` on
-   Standard editions, JOIN, GRANT CREATE ANY DATABASE, SET ROLE = SECONDARY from RESOLVING, seeding with the
+   Standard editions (default Enterprise: no BASIC, 3 replicas), JOIN, GRANT CREATE ANY DATABASE, SET ROLE = SECONDARY from RESOLVING, seeding with the
    `sqlop-seed-<group>` Lease and the `sqlop-backup-<group>` check, `maxConcurrentPerInstance`, then REQUIRED 1
    and `promotable: true`.
 4. Pre-join stale-name check on the target member (section 4.4 rule); refuse to join over an existing database
@@ -156,12 +156,13 @@ deletion; no automatic failover yet (planned moves only through SQLOP-6).
 6. Membership change (`placement.members` edit or re-protection): REMOVE REPLICA / ADD REPLICA / JOIN as in
    4.4.
 7. Deletion with finalizer and confirm annotation (4.6).
-8. Default placement planner (`internal/placement`): weights, six ordered pairs for Standard, writes the
+8. Default placement planner (`internal/placement`): Enterprise default: balance primaries by weight
+   over a, b, c with a replica on every member; Standard mode: six ordered pairs; writes the
    result into spec.
 9. Status: all fields of section 1.3; conditions Ready, Protected, Seeding, AtPreferredPrimary, Blocked.
 10. Metrics: `sqlop_group_phase`, `sqlop_group_exposed_seconds`, `sqlop_group_generation`,
     `sqlop_seeding_bytes`, `sqlop_role_change_duration_seconds{kind}`.
-Acceptance: in kind with StandardDeveloper and EnterpriseDeveloper: create 20 groups, all reach Healthy with
+Acceptance: in kind with EnterpriseDeveloper (and StandardDeveloper for the secondary mode): create 20 groups, all reach Healthy with
 REQUIRED 1; Service resolves to the primary; deleting a group without the annotation does nothing; with it,
 the database is backed up then dropped per policy.
 
@@ -186,7 +187,8 @@ Scope: everything in section 3 and 4.1-4.3, 4.7, rollout integration.
 8. Fence agent self-fence logic (3.4) and operator-side lease expiry check (P4b), plus `force-promote`
    annotation handling with an Event recording the loss window.
 9. Operator Deployment with 2 replicas, anti-affinity, not on SQL nodes.
-Acceptance: T01-T15 pass in both edition modes on the scratch cluster (section 10).
+Acceptance: T01-T15 and T29 pass in mode E (production) on the scratch cluster, and the E/S cases also in
+mode S (section 10).
 
 ## 9.7 SQLOP-7: logins
 

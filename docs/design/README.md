@@ -6,10 +6,12 @@ Status: draft for owner review (SQLOP-2, issue #2). Date: 2026-11-17.
 
 **What changes.** Today every customer database lives in one big replication group (OMS_AG) on two SQL
 Server machines. When that group moves from one machine to the other, every customer is down at the same
-time, about 2 to 2.5 minutes. We will build a new SQL tier of three machines. Each customer database gets
-its own small replication group. Each machine is the "live" copy for about a third of the customers and
-holds standby copies for others. A problem with one database or one machine then affects only the
-customers on it, not everyone.
+time, about 2 to 2.5 minutes. We will build a new SQL tier of three machines running SQL Server
+Enterprise edition (owner decision 2026-11-17). Each customer database gets its own small replication
+group with a copy on each of the three machines: one live copy and two standby copies. Each machine holds
+the live copy for about a third of the customers. A problem with one database or one machine then affects
+only the customers whose live copy was there, and every database still has a standby copy after a machine
+is lost.
 
 **Who runs it.** Our own operator (this repository), a program inside the cluster that creates the SQL
 machines, the groups, the logins and the network rules, and moves a customer's live copy when a machine
@@ -18,32 +20,55 @@ fails. The existing operator and OMS_AG stay untouched and remain the way back u
 **What a customer notices.**
 - During the move to the new tier: one short planned stop per customer, expected 5 to 10 minutes
   (estimate), announced in advance, a few customers at a time, heavy customers alone.
-- After the move: if a machine dies, only the customers whose live copy was on it lose service, for an
-  expected 30 to 75 seconds (estimate, to be measured), instead of every customer for over 2 minutes.
-  With Standard edition, customers whose standby copy was on the dead machine also see writes pause for
-  about 15 to 30 seconds (estimate).
+- After the move: if a machine dies, only the customers whose live copy was on it (about a third) lose
+  service, for an expected 40 to 75 seconds (estimate, to be measured), instead of every customer for over
+  2 minutes. The other customers notice nothing. Every database keeps a standby copy throughout.
 - Each customer connects with its own SQL login instead of the shared administrator login.
 - The SQL machines answer only to the programs that are allowed to reach them, and reach out only to
   what SQL needs (backups to S3, name lookups, each other).
 
 **What can go wrong, and how the design guards against it.**
-- Two live copies of one database at once (split brain). We hit this on 2026-10-01. The design makes it
-  impossible by construction for committed writes: a live copy can only commit when its standby has
-  the data, and the operator only ever promotes a copy that provably has everything. Details in
-  [03-correctness.md](03-correctness.md).
+- Two live copies of one database at once (split brain). We hit this on 2026-10-01. The design rules it
+  out for committed writes: a live copy can only commit when a standby has the data, a failed live copy is
+  fenced (stopped or proven cut off) before another copy is promoted, and the operator only ever promotes
+  a copy that provably has everything. Details in [03-correctness.md](03-correctness.md).
 - Lost data after a failover. Same rule: nothing a customer was told is saved can be lost by an
   automatic failover. Losing data needs an explicit human decision.
-- Running ~85 groups on one SQL Server is more than Microsoft has tested (10 groups, 100 databases per
-  machine). It is not a hard limit. We test it at full scale before any customer moves.
+- Writes stop for a database only if two of its three machines are out at the same time; the operator
+  then lets the last copy continue alone and says so.
+- Running ~85 groups with 3 copies each (255 copies, 85 groups per SQL Server) is more groups than
+  Microsoft has tested (10 groups, 100 databases per machine). It is not a hard limit. We test it at full
+  scale before any customer moves.
 - A wrong network rule can stop replication and therefore stop writes. The operator checks after
   every rule change and puts the old rule back if replication breaks.
 - Bugs in our own operator. Mitigated by a failure-test suite on a scratch cluster that must pass before
   production, and by moving customers in waves with a way back for each.
 
-**What is still open (owner decisions).** Standard or Enterprise edition (the design works on both and
-the difference is spelled out), machine size, the weekly maintenance window, how much each customer
-login may do, and a few smaller points. All are listed with a recommendation in
-[11-open-questions.md](11-open-questions.md).
+**What is still open (owner decisions).** Machine size, the weekly maintenance window, how much each
+customer login may do, and a few smaller points. All are listed with a recommendation in
+[11-open-questions.md](11-open-questions.md). Edition is decided: Enterprise. Standard remains a supported
+secondary mode of the operator ([07-editions.md](07-editions.md)).
+
+## Owner decisions this design implements
+
+- Own operator (this fork), own API group, namespace and names; never the same objects as v0.46.
+- One availability group per tenant database on a new three-node tier; one SQL Server pod per node
+  (shared instances); each node primary for about a third of the databases.
+- Side-by-side migration in waves; OMS_AG, its two nodes and the v0.46 operator untouched until empty.
+- Per-tenant SQL logins replace `sa`.
+- **Enterprise edition (2026-11-17):** three replicas per group, one on each node; readable standby
+  available but off by default. Standard (basic groups, two replicas) stays a supported secondary mode.
+- Network isolation built into the instance set (2026-11-17).
+
+**Why one group per tenant on Enterprise.** Enterprise would allow many databases per group, so per-tenant
+groups are a choice, not a licence limit. They buy isolation of movement and failure: one tenant's database
+fails over, is moved, drained, upgraded, restored or rolled back alone, a stuck database blocks only its own
+group (today one unhealthy database blocked every tenant's refresh, incident 2026-10-12), and primaries can
+be spread across the three nodes database by database. They cost scale: about 85 groups x 3 replicas, so 85
+availability groups on every instance instead of a handful, ~170 secondary databases redoing log across the
+tier, per-group seeding and bookkeeping, more HADR threads and DMV rows, and about 85 Services,
+EndpointSlices and custom resources. Section 5 sizes this; test T27 must pass at full count before any
+tenant moves.
 
 ## Decisions taken in this document (engineering)
 
@@ -53,18 +78,20 @@ login may do, and a few smaller points. All are listed with a recommendation in
    from custom resources to StatefulSets, PVCs or client Services.
 3. `CLUSTER_TYPE = EXTERNAL` for every group. A restarted replica comes back RESOLVING and never
    makes itself primary. This is the property we rely on for fencing.
-4. `REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT = 1` is the steady state of every group. It is lowered
-   to 0 only on the single surviving copy, after the other copy has been recorded as not promotable.
+4. Default group: 3 synchronous replicas (a, b, c), `REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT = 1`,
+   readable standby off. REQUIRED is lowered to 0 only on a primary left without any promotable
+   secondary, after the lost copies have been recorded as not promotable.
 5. Promotion is always `FORCE_FAILOVER_ALLOW_DATA_LOSS` on a target that the operator has proven
-   complete. The non-forced `FAILOVER` is never used (it does not demote on EXTERNAL groups). Planned
-   moves take the old primary's group `OFFLINE` first.
+   complete (highest hardened LSN among all promotable secondaries, all of which must answer), after the
+   old primary is demoted or fenced. The non-forced `FAILOVER` is never used (it does not demote on
+   EXTERNAL groups). Planned moves take the old primary's group `OFFLINE` first.
 6. One selector-less Service per database plus an operator-managed EndpointSlice that points only at
    that database's primary.
 7. The operator talks to SQL Server over TDS directly to pod IPs, not through `kubectl exec`.
 8. Every role change is preceded by a generation bump written to the group's status with optimistic
    concurrency. No SQL role change happens without a successful write.
 9. A fence-agent sidecar in each SQL pod holds a per-instance Lease and self-fences only when it is
-   isolated and the API server is reachable from its peers.
+   isolated and the API server is reachable from its peers. Required before any unplanned promotion.
 10. The HADR endpoint is never restarted while the instance holds a primary. (v0.46 does this; on a
     shared instance it stalls every group on it.)
 11. The instance set owns default-deny NetworkPolicies with generated allows.

@@ -8,9 +8,9 @@
 It rests on four mechanisms, each of which is checkable:
 
 1. **Commit needs a partner (SQL Server enforces it).** Steady state `REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT = 1`.
-   A commit on the primary succeeds only after a synchronous secondary hardened the log. "If the minimum
-   number of replicas isn't available, then commits on the primary fail."
-   [verified: ALTER AVAILABILITY GROUP reference]
+   In synchronous-commit mode the primary waits for every SYNCHRONIZED synchronous secondary to harden the
+   log; REQUIRED sets the minimum below which commits are refused: "If the minimum number of replicas
+   isn't available, then commits on the primary fail." [verified: ALTER AVAILABILITY GROUP reference]
 2. **Promotable set (operator records it).** `status.replicas[].promotable` is true only for a replica that
    has been SYNCHRONIZED under REQUIRED >= 1 continuously since the last generation change. Anything
    that could make it miss a commit (disconnect, seeding, REQUIRED lowered to 0, suspend) sets it false
@@ -32,36 +32,59 @@ state: its conditional status write fails first.
 
 ## 3.2 REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT
 
-### Two replicas (Standard always; Enterprise when `replicas: 2`)
+### Main case: three synchronous replicas (Enterprise, default)
+
+One primary and two synchronous secondaries, one replica per member. A commit is acknowledged when every
+secondary that is currently SYNCHRONIZED has hardened it; a secondary that stops responding is marked
+NOT SYNCHRONIZING after the session timeout (10 s) and is no longer waited for [verified: ALTER AVAILABILITY
+GROUP reference]. REQUIRED decides how few synchronized secondaries are still enough.
+
+| Value | All 3 up | One secondary out (e.g. a node lost) | Both secondaries out | Primary lost: can automatic failover lose committed data? |
+|---|---|---|---|---|
+| 0 | writes OK | writes OK | **writes continue on the primary alone** (one copy) | **Yes**, if the primary was committing alone and then dies, or is cut off while still serving some clients |
+| **1 (recommended)** | writes OK | **writes OK** (the other secondary carries every commit) | writes fail until a secondary returns or the operator lowers the value (it does, after marking both lost copies not promotable: ~15-30 s pause [estimate], then one copy) | **No**, provided the promoted secondary has the highest hardened LSN of all promotable secondaries (rule below) |
+| 2 | writes OK | **writes fail** on every group whose secondary was on the lost node, about 2/3 of all groups after one node loss, until the value is lowered | writes fail | No; any synchronized secondary is complete |
+
+Microsoft's table for three synchronous replicas on EXTERNAL groups gives the same picture: value 1 is the
+default, "primary outage: automatic failover, new primary is R/W"; value 2 makes the primary unavailable
+while any secondary is out [verified: HA and data protection doc].
+
+**Recommendation: 1.** Cost in write availability:
+- With three members up: none beyond synchronous commit itself. Commit latency is that of the slower of the
+  two synchronized secondaries [estimate; T18 measures it against today's two-replica latency].
+- One member lost or restarting (node death, drain, image upgrade): no write impact on any group; every
+  group still has a promotable synchronous secondary. This is the property the owner asked for.
+- Two members lost at the same time: groups whose primary is on the last member pause writes about
+  15-30 s, then run on one copy (Exposed) until a member returns; groups whose primary was on a lost member
+  wait for a human (no complete copy is reachable to promote), see P3.
+- Value 2 would turn every single-node event into a write pause for about two thirds of the tenants, and
+  value 0 gives up the no-loss guarantee; neither is used.
+
+Promotion rule with value 1: a secondary that dropped out a few seconds before the primary died may still
+believe it is SYNCHRONIZED while the primary went on committing with the other secondary. So the operator
+reads `last_hardened_lsn` on **every** promotable secondary and promotes the highest. If a promotable
+secondary does not answer, no automatic promotion (Pacemaker's rule: `total - required` replicas must answer
+the pre-promote check [verified: HA doc]). A secondary already marked `promotable: false` (observed out
+earlier, generation bumped) does not need to answer, because every commit since then was hardened by the
+remaining one.
+
+Lowering to 0 (both secondaries lost): the operator (a) marks both lost secondaries `promotable: false`
+(generation +1), and only after that write succeeds (b) sets the value to 0 on the primary. The group is
+then **Exposed** (one copy). When a secondary is SYNCHRONIZED again: value back to 1, then mark it promotable
+(in that order).
+
+### Secondary mode: two replicas (Standard basic groups; Enterprise with `replicas: 2`)
 
 | Value | Primary keeps writing when the standby is lost? | Automatic failover can lose committed data? | Split brain with committed writes on both sides possible? |
 |---|---|---|---|
-| 0 (today's live value) | Yes, alone, after the session timeout (10 s) | **Yes.** The primary commits alone once it marks the standby NOT SYNCHRONIZED; the standby does not know and still looks failover-ready. Promoting it loses those commits. | **Yes**, if the primary is cut off from the standby and the operator but alive for some clients: it keeps committing while the standby is promoted. |
-| 1 (this design, steady state) | No. Commits fail until the standby returns or the operator lowers the value. | **No.** Every acknowledged commit is on the standby. | **No.** Once the standby is promoted it no longer hardens log for the old primary, so the old primary cannot commit. |
+| 0 (today's live value on OMS_AG) | Yes, alone, after the session timeout (10 s) | **Yes.** The primary commits alone once it marks the standby NOT SYNCHRONIZED; the standby does not know and still looks failover-ready. | **Yes**, if the primary is cut off from the standby and the operator but alive for some clients. |
+| 1 | No. Commits fail until the standby returns or the operator lowers the value. | **No.** Every acknowledged commit is on the standby. | **No.** Once the standby is promoted it no longer hardens log for the old primary, so the old primary cannot commit. |
 
-Microsoft's tables for EXTERNAL groups say the same: two synchronous replicas with value 1 give
-"no data loss", and the price is that a secondary outage makes the primary reject writes
-[verified: HA and data protection doc]. Pacemaker uses 1 by default for two replicas.
-
-Consequence handled by the operator: with value 1 a lost standby blocks writes. The operator then
-(a) marks the lost standby `promotable: false` (generation +1), and only after that write succeeds
-(b) sets the value to 0 on the primary. The group is then **Exposed** (one copy). This keeps safety:
-the only replica that could ever be promoted instead (the lost standby) is excluded before the primary
-starts committing alone. When a standby is SYNCHRONIZED again, the operator sets the value back to 1 and
-then marks the standby promotable (in that order).
-
-### Three replicas (Enterprise, `replicas: 3`)
-
-Value 1: a commit is on the primary and at least one of the two secondaries. Losing one secondary does not
-block writes. On primary loss, a single secondary may miss commits that only the other one hardened.
-Rules:
-- Promote only after reading `last_hardened_lsn` of the database on **both** surviving secondaries and
-  picking the higher. If only one secondary answers, do not promote automatically (Pacemaker's rule:
-  `total - required` replicas must answer the pre-promote check [verified: HA doc]).
-- The old primary must be fenced (3.4) before promotion, because with value 1 it can keep committing with
-  the other secondary if only the operator's path to it is broken.
-
-Value 2: every secondary must harden; any secondary loss blocks writes. Not used.
+Microsoft: two synchronous replicas with value 1 give "no data loss", and a secondary outage makes the primary
+reject writes [verified: HA doc]. The operator uses 1 and handles a lost standby exactly as the
+"both secondaries out" case above (mark not promotable, then 0, Exposed). With two replicas the write fence is
+complete without the instance fence (P4c below); with three it is not, because the old primary can keep
+committing with the other secondary.
 
 ## 3.3 Promotion preconditions (all must hold)
 
@@ -70,12 +93,12 @@ P1 leader:      this process holds the operator leader Lease
 P2 generation:  conditional status write of generation g+1 with transition{to: T} succeeded
 P3 candidate:   T.promotable == true in generation g
                 AND T.sequence_number == status.sequenceNumber (equal; higher => Blocked, human)
-                AND (3 replicas) T has the max last_hardened_lsn of all surviving secondaries, all of which answered
+                AND T has the max last_hardened_lsn of all promotable secondaries, all of which answered
 P4 old primary: one of
    (a) demoted: old primary reachable and its group role is RESOLVING or SECONDARY (after OFFLINE), or
    (b) stopped: pod deleted and its container reported terminated by the kubelet; or Node object deleted;
        or the fence Lease of that member expired >= leaseDuration + safetyMargin ago and is not renewed, or
-   (c) Standard only (2 replicas): the old primary had REQUIRED >= 1 in generation g and T is its only
+   (c) two-replica groups only (Standard mode): the old primary had REQUIRED >= 1 in generation g and T is its only
        data partner. (Write fence by construction, 3.2. Stale reads on old sessions remain possible until (a) or (b).)
 P5 not blocked: status condition Blocked is False
 ```
@@ -88,9 +111,7 @@ then records the loss window (LSN difference) in an Event.
 
 Two layers, independent of each other:
 
-1. **SQL-level write fence (both editions, 2 replicas).** REQUIRED = 1 plus promotion of the partner
-   (3.2). Needs no extra component.
-2. **Instance fence (all cases, required for 3 replicas).** A `fence-agent` sidecar in each SQL pod:
+1. **Instance fence (required for every unplanned promotion in the default three-replica mode).** A `fence-agent` sidecar in each SQL pod:
    - Renews Lease `sqlop-fence-<pod>` in `sqlop` every 3 s (duration 15 s).
    - Serves `GET /peer` on port 8090 to other members: "can you renew your lease?".
    - If it cannot renew for 10 s, it asks its peers. If any peer answers "I can renew" (API is up, I am
@@ -103,6 +124,11 @@ Two layers, independent of each other:
    - The operator treats a member as stopped (P4b) only when its Lease `renewTime` is older than
      `leaseDuration + safetyMargin` = 20 s by the API server's clock (no cross-node clock comparison:
      the operator measures elapsed time since it last saw `renewTime` change, with its own monotonic clock).
+2. **SQL-level write fence (two-replica groups, Standard mode).** REQUIRED = 1 plus promotion of the only
+   partner (3.2). Needs no extra component; the instance fence then only bounds stale reads.
+3. **Also for three replicas:** after the promotion the remaining secondary is resumed against the new
+   primary, so the old primary has no synchronized partner left and REQUIRED = 1 refuses its commits even if
+   the fence acted late. This is a second line, not a replacement for P4.
 
 v0.46 has no fencing; its single operator pod is the only arbiter and nothing stops a deposed primary
 (`reference_sql_operator_facts.md`). Microsoft's Pacemaker setup uses STONITH and the sequence-number
@@ -119,6 +145,7 @@ sequenceDiagram
   participant API as API server
   participant Old as old primary (b)
   participant New as target (c)
+  participant Third as third replica (a)
   Op->>API: status gen g+1, transition Planned b->c (conditional on resourceVersion)
   Op->>New: check SYNCHRONIZED, REQUIRED=1, sequence_number equal
   Op->>API: EndpointSlice endpoints = []
@@ -127,12 +154,15 @@ sequenceDiagram
   Op->>New: ALTER AVAILABILITY GROUP [ag] FORCE_FAILOVER_ALLOW_DATA_LOSS
   Op->>Old: ALTER AVAILABILITY GROUP [ag] SET (ROLE = SECONDARY)
   Op->>Old: ALTER DATABASE [db] SET HADR RESUME
+  Op->>Third: (3 replicas) SET (ROLE = SECONDARY) if RESOLVING, then SET HADR RESUME
   Op->>New: wait ONLINE + READ_WRITE, record sequence_number
   Op->>API: EndpointSlice endpoints = [c]
   Op->>API: status primary=c, transition=null, sequenceNumber
 ```
 
 Notes:
+- Target choice with three replicas: the preferred or requested member, provided it is SYNCHRONIZED; the
+  third replica must also be SYNCHRONIZED or already marked not promotable, so no complete copy is left behind.
 - This is Microsoft's documented manual failover without data loss for groups without a cluster manager
   (REQUIRED 1, OFFLINE on the primary, FORCE_FAILOVER on the target, SET ROLE = SECONDARY on the old
   primary, RESUME) [verified: planned manual failover doc]. For EXTERNAL groups the same statements with the
@@ -153,37 +183,45 @@ Notes:
 
 Detection, per member, by the operator's instance poller (one TDS connection per member, every 2 s):
 1. 3 consecutive failed probes (connect + one batch, 3 s timeout) => member **Suspect** (6-9 s).
-2. Cross-check through the peers: for each group whose primary is on the suspect member, the standby's
-   `sys.dm_hadr_availability_replica_states.connected_state_desc` for the suspect member. If the peers
-   still see it CONNECTED, the problem is the operator's path, not the instance: no failover, condition
-   `OperatorReachability=False`, alert. If the peers see DISCONNECTED (after the 10 s session timeout) or
-   the peers are unreachable too, continue.
+2. Cross-check through the peers: for each group whose primary is on the suspect member, every secondary's
+   `sys.dm_hadr_availability_replica_states.connected_state_desc` for the suspect member. If any secondary
+   still sees it CONNECTED, the primary can still commit and the problem is a path, not the instance: no
+   failover, condition `OperatorReachability=False` or `PeerLinks=False`, alert. If all reachable
+   secondaries see DISCONNECTED (after the 10 s session timeout), continue. If the operator reaches no
+   member at all, it does nothing (it is the isolated one).
 3. For each affected group, in parallel up to `maxParallelRoleChanges` per target member:
-   1. Status write gen g+1, `transition{kind: Unplanned, from, to}`; on conflict skip the group.
+   1. Status write gen g+1, `transition{kind: Unplanned, from, to}`, old primary `promotable: false`; on
+      conflict skip the group.
    2. EndpointSlice emptied.
-   3. Check P3 and P4. Standard: P4c holds. Enterprise: wait for P4a/P4b (fence lease expiry, ~20 s after
-      the last renewal) and require both secondaries to answer.
+   3. Check P3 and P4. Default (3 replicas): wait for P4a/P4b (fence lease expired, ~20 s after the last
+      renewal; usually overlapping detection) and read `last_hardened_lsn` on both secondaries; the target is
+      the higher one. Standard mode (2 replicas): P4c holds.
    4. On target: `FORCE_FAILOVER_ALLOW_DATA_LOSS`.
-   5. Standard: status write marking the old primary `promotable: false`, then on the new primary
+   5. Default (3 replicas): on the other secondary `ALTER DATABASE [db] SET HADR RESUME` (data movement is
+      suspended after a forced failover) and, if it shows RESOLVING, `SET (ROLE = SECONDARY)`; REQUIRED stays 1
+      and is satisfied by it. Standard mode: on the new primary
       `SET (REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT = 0)`; phase Exposed.
-      Enterprise: on the remaining secondary `ALTER DATABASE [db] SET HADR RESUME` if suspended; REQUIRED stays 1.
    6. Wait ONLINE + READ_WRITE (timeout 120 s). EndpointSlice -> target. Status primary, transition null.
-4. Groups whose **standby** was on the dead member (Standard only): status write `promotable: false` for
-   that replica, then REQUIRED 0 on the primary. Writes resume. Enterprise: nothing to do.
+4. Groups whose **secondary** was on the dead member: default (3 replicas): status write `promotable: false`
+   and `connected: false` for that replica; no SQL change, writes continue with the other secondary.
+   Standard mode: the same status write, then REQUIRED 0 on the primary (Exposed).
 
-[unverified] Whether a target promoted with FORCE_FAILOVER while REQUIRED was 1 accepts writes right away
-or waits for the old primary to return. On 2026-11-10 a non-forced FAILOVER with REQUIRED 1 left the new
+[unverified] Whether a target promoted with FORCE_FAILOVER accepts writes right away or waits for the old
+primary to return. On 2026-11-10 a non-forced FAILOVER on the two-replica OMS_AG with REQUIRED 1 left the new
 primary unusable until the old one reconnected (~123 s), and lowering REQUIRED to 0 during the wait did not
-end it (`project_oms_ag_fts_and_failover_lessons_oct2026.md`). Microsoft's table for two replicas with
-REQUIRED 1 says "new primary rejects all connections until former primary recovers" (Pacemaker's automatic
-FAILOVER) [verified: HA doc]. Test T03 measures three variants and the implementation uses the fastest
-correct one:
+end it (`project_oms_ag_fts_and_failover_lessons_oct2026.md`). For three synchronous replicas with REQUIRED 1
+Microsoft states "automatic failover, new primary is R/W" (one secondary remains), while for two replicas it
+says the new primary "rejects all connections until former primary recovers" [verified: HA doc]. So the
+three-replica default is expected to be writable at once once the remaining secondary is resumed
+[estimate]. Test T03 measures it in both modes; for two-replica groups it compares:
 - U1: FORCE_FAILOVER, then REQUIRED 0 on the new primary.
 - U2: FORCE_FAILOVER, then `REMOVE REPLICA ON N'<old>'`, then REQUIRED 0 (Microsoft's documented
   forced-failover follow-up for groups without a cluster manager [verified]). The old replica then needs a
   re-add and catch-up or re-seed when it returns (section 4.4).
 - U3 (fallback if both leave the database unavailable): U2 followed by an immediate re-add of a replica on
-  the third member with automatic seeding (Standard re-protection, section 4.4).
+  the third member with automatic seeding.
+If the three-replica case also waits for the old primary, U2 applies there too (remove the dead replica, keep
+REQUIRED 1 with the remaining secondary).
 
 ## 3.7 The epoch trap and the non-demoting FAILOVER, avoided by construction
 
@@ -210,7 +248,8 @@ correct one:
 
 | Split | What SQL does | What the operator does | Outcome |
 |---|---|---|---|
-| Member a cut off from b and c, still reaches API and operator | a's primaries: commits fail after 10 s (REQUIRED 1). b, c see a DISCONNECTED. | Probes to a succeed, peers report a DISCONNECTED. Fails over a's primaries (peers' view decides; a is reachable, so P4a: OFFLINE on a first). Standard: groups with standby on a go Exposed. | Writes back on b/c in ~30-60 s [estimate]. a's fence agent reaches the API, so no self-kill. |
+| Member a cut off from b and c, still reaches API and operator | a's primaries: commits fail after 10 s (REQUIRED 1). b, c see a DISCONNECTED. | Probes to a succeed, peers report a DISCONNECTED. Fails over a's primaries (peers' view decides; a is reachable, so P4a: OFFLINE on a first). Groups with a secondary on a keep writing with their other secondary (Standard mode: Exposed). | Writes back on b/c in ~30-60 s [estimate]. a's fence agent reaches the API, so no self-kill. |
+| Member a cut off from b only (a-c and b-c fine) | a's primaries keep committing with c. b's copies of those groups stop receiving log. | Peers disagree (c sees a CONNECTED): no failover. b's replicas of a-primary groups marked not promotable; a's replicas of b-primary groups likewise. Condition `PeerLinks=False`. | No customer impact; each affected group runs with one synchronous secondary until the link returns. |
 | Member a cut off from the API server only | Replication fine. | a's Lease stops renewing. a's agent asks peers; they can renew; a self-fences (SIGKILL sqlservr). Operator then sees a dead and fails over. | A false failover of a's primaries, but no split brain. Accepted cost; alternative (no self-fence) would allow a stale-reads window in 3-replica mode. |
 | Operator cut off from a only | Replication fine. | Probes fail; peers report CONNECTED -> no failover, `OperatorReachability=False`, alert. | No customer impact. |
 | a fully isolated (no API, no peers, no operator) | a's commits fail after 10 s. | Peers report DISCONNECTED -> failover. a's agent cannot renew, cannot reach peers -> self-fence. | Same as node death. |
@@ -221,11 +260,11 @@ correct one:
 ## 3.9 Residual risks (honest list)
 
 1. **Stale reads.** Sessions already connected to a cut-off old primary may read data that is seconds old
-   until the fence acts or the instance dies. Writes are safe. Two-replica groups rely only on the SQL
-   write fence; the instance fence bounds this to ~20 s.
-2. **Exposed periods.** While REQUIRED is 0 (seeding, standby lost, standby being upgraded) the group has
-   one copy. Losing that copy loses everything since the last log backup (at most 15 min). Standard has
-   more of these periods than Enterprise with 3 replicas (section 7).
+   until the fence acts or the instance dies (~20 s). Writes are safe.
+2. **Exposed periods.** While REQUIRED is 0 the group has one copy; losing it loses everything since the last
+   log backup (at most 15 min). In the default three-replica mode this happens only when two members are out
+   at once, or while a new group seeds its first secondary. Standard mode has such periods after every
+   single member loss, drain or upgrade (section 7).
 3. **[unverified] SQL behaviour this design depends on**: OFFLINE + FORCE_FAILOVER + SET ROLE on EXTERNAL
    groups (T01), write availability after a forced failover with REQUIRED 1 (T03), 57-85 groups on one
    instance (T27), basic groups on EXTERNAL with Standard edition on Linux (T28). If any fails, the design
