@@ -1,0 +1,91 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+// Package setup registers the operator's controllers with a manager. It is shared by cmd/main.go
+// and the tests that prove what a default installation runs and watches.
+package setup
+
+import (
+	"fmt"
+	"net"
+
+	"k8s.io/client-go/kubernetes"
+	ctrl "sigs.k8s.io/controller-runtime"
+
+	"github.com/dijarvrella/mssql-operator/internal/controller"
+	"github.com/dijarvrella/mssql-operator/internal/instanceset"
+	webhookv1alpha1 "github.com/dijarvrella/mssql-operator/internal/webhook/v1alpha1"
+)
+
+// Options selects what to register.
+type Options struct {
+	// OperatorNamespace is where the operator runs (allowed to reach the SQL pods on 1433).
+	OperatorNamespace string
+	// EnableLegacyControllers registers the two controllers inherited from v0.46
+	// (SQLServerInstance, SQLServerAvailabilityGroup). Off by default: nothing in our deployment
+	// uses them, their CRDs, webhooks and RBAC are not installed by default (config/legacy), and
+	// their pod watch would make the manager cache every pod in the cluster.
+	EnableLegacyControllers bool
+	// EnableLegacyWebhooks registers the legacy kinds' validating webhooks (only with the legacy
+	// controllers; needs the webhook certificates of config/legacy).
+	EnableLegacyWebhooks bool
+	// InstanceSet lets tests replace the SQL client and resolver; nil uses the production ones.
+	InstanceSet *instanceset.Reconciler
+}
+
+// Controllers registers the controllers selected by opts.
+func Controllers(mgr ctrl.Manager, opts Options) error {
+	r := opts.InstanceSet
+	if r == nil {
+		r = &instanceset.Reconciler{SQL: instanceset.TDSClient{}, Resolver: net.DefaultResolver}
+	}
+	r.Scheme = mgr.GetScheme()
+	if r.Coordinator == nil {
+		r.Coordinator = instanceset.RefuseWithPrimaries{}
+	}
+	r.OperatorNamespace = opts.OperatorNamespace
+	if r.Recorder == nil {
+		r.Recorder = mgr.GetEventRecorder("sqlinstanceset-controller")
+	}
+	if err := r.SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("SQLInstanceSet controller: %w", err)
+	}
+
+	if !opts.EnableLegacyControllers {
+		return nil
+	}
+	kubeClient, err := kubernetes.NewForConfig(mgr.GetConfig())
+	if err != nil {
+		return fmt.Errorf("kubernetes client for the legacy controllers: %w", err)
+	}
+	if err := (&controller.SQLServerInstanceReconciler{Client: mgr.GetClient(), Scheme: mgr.GetScheme()}).SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("legacy SQLServerInstance controller: %w", err)
+	}
+	if err := (&controller.SQLServerAvailabilityGroupReconciler{
+		Client: mgr.GetClient(), Scheme: mgr.GetScheme(), KubeClient: kubeClient, RestConfig: mgr.GetConfig(),
+	}).SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("legacy SQLServerAvailabilityGroup controller: %w", err)
+	}
+	if opts.EnableLegacyWebhooks {
+		if err := webhookv1alpha1.SetupSQLServerInstanceWebhookWithManager(mgr); err != nil {
+			return fmt.Errorf("legacy SQLServerInstance webhook: %w", err)
+		}
+		if err := webhookv1alpha1.SetupSQLServerAvailabilityGroupWebhookWithManager(mgr); err != nil {
+			return fmt.Errorf("legacy SQLServerAvailabilityGroup webhook: %w", err)
+		}
+	}
+	return nil
+}

@@ -71,6 +71,8 @@ type reconcileState struct {
 	orig, set *sqlv1alpha1.SQLInstanceSet
 	// adoption lists same-named objects that exist without this set's label; never adopted.
 	adoption []string
+	// blocked is set when this reconcile reported RolloutBlocked/MemberUnhealthy.
+	blocked bool
 }
 
 func (st *reconcileState) adopt(kind, name string) {
@@ -192,6 +194,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			return ctrl.Result{RequeueAfter: r.conflictBackoff(client.ObjectKeyFromObject(set))}, nil
 		}
 		return ctrl.Result{}, err
+	}
+	if stuck := r.reportStuck(set); !stuck && !st.blocked {
+		r.setCondition(set, CondRolloutBlocked, metav1.ConditionFalse, "None", "")
 	}
 	r.summarize(set, views)
 	if len(st.adoption) > 0 {

@@ -1,4 +1,5 @@
-# permissions to do leader election.
+# Permissions to do leader election. controller-runtime uses a Lease lock; the scaffold's ConfigMap
+# rule (old ConfigMap lock) is removed so the operator holds no delete on ConfigMaps anywhere.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -7,18 +8,6 @@ metadata:
     app.kubernetes.io/managed-by: kustomize
   name: leader-election-role
 rules:
-- apiGroups:
-  - ""
-  resources:
-  - configmaps
-  verbs:
-  - get
-  - list
-  - watch
-  - create
-  - update
-  - patch
-  - delete
 - apiGroups:
   - coordination.k8s.io
   resources:

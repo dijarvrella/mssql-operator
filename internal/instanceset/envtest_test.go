@@ -1100,6 +1100,17 @@ func TestEnvBadImageThenRevertBlocksUntilManualDelete(t *testing.T) {
 	for range 6 {
 		h.reconcile()
 	}
+	// H1: not sustained yet: no RolloutBlocked, no event.
+	if c := apimeta.FindStatusCondition(h.fresh().Status.Conditions, CondRolloutBlocked); c != nil && c.Status == metav1.ConditionTrue {
+		t.Fatalf("RolloutBlocked before the sustain window: %+v", c)
+	}
+	if rec.reasons["RolloutBlocked"] != 0 {
+		t.Fatalf("no event before the sustain window")
+	}
+	h.now = h.now.Add(3 * time.Minute)
+	for range 3 {
+		h.reconcile()
+	}
 	if err := h.get(PodName(h.set, "b"), &corev1.Pod{}); err != nil {
 		t.Fatalf("the operator must not delete the unhealthy pod by itself: %v", err)
 	}
@@ -1417,5 +1428,56 @@ func TestEnvFencedEndpointIsLeftAlone(t *testing.T) {
 		if strings.Contains(b, "ALTER ENDPOINT") {
 			t.Fatalf("a member holding primaries must not get ALTER ENDPOINT: %s", b)
 		}
+	}
+}
+
+// H1: a single failed probe on the only unhealthy, outdated member does not set RolloutBlocked.
+func TestEnvSingleBlipDoesNotReportBlocked(t *testing.T) {
+	h := newHarness(t)
+	rec := &countingRecorder{reasons: map[string]int{}}
+	h.r.Recorder = rec
+	h.startAllMembers()
+	h.setUpdateRevision("c", "rev2")
+	h.sql.down["10.2.0.13"] = true
+	h.reconcile()
+	h.sql.down["10.2.0.13"] = false
+	h.reconcile()
+	if c := apimeta.FindStatusCondition(h.fresh().Status.Conditions, CondRolloutBlocked); c != nil && c.Status == metav1.ConditionTrue {
+		t.Fatalf("one failed probe must not set RolloutBlocked: %+v", c)
+	}
+	if rec.reasons["RolloutBlocked"] != 0 {
+		t.Fatalf("one failed probe must not emit RolloutBlocked")
+	}
+}
+
+// H2: a member stuck in Preparing (restart refused) for longer than stuckAfter is reported as
+// RolloutBlocked with the manual step, once.
+func TestEnvStuckPreparingIsReported(t *testing.T) {
+	h := newHarness(t)
+	rec := &countingRecorder{reasons: map[string]int{}}
+	h.r.Recorder = rec
+	h.startAllMembers()
+	h.setUpdateRevision("b", "rev2")
+	h.sql.primaries["10.2.0.12"] = 4
+	for range 3 {
+		h.reconcile()
+	}
+	if c := apimeta.FindStatusCondition(h.fresh().Status.Conditions, CondRolloutBlocked); c != nil && c.Status == metav1.ConditionTrue {
+		t.Fatalf("not stuck yet: %+v", c)
+	}
+	h.now = h.now.Add(16 * time.Minute)
+	for range 3 {
+		h.reconcile()
+	}
+	c := apimeta.FindStatusCondition(h.fresh().Status.Conditions, CondRolloutBlocked)
+	if c == nil || c.Status != metav1.ConditionTrue || c.Reason != "StuckPreparing" ||
+		!strings.Contains(c.Message, "member b") || !strings.Contains(c.Message, "Manual step") {
+		t.Fatalf("StuckPreparing expected: %+v", c)
+	}
+	if rec.reasons["RolloutBlocked"] != 1 {
+		t.Fatalf("one event per new stuck state, got %d", rec.reasons["RolloutBlocked"])
+	}
+	if err := h.get(PodName(h.set, "b"), &corev1.Pod{}); err != nil {
+		t.Fatalf("nothing may be deleted: %v", err)
 	}
 }

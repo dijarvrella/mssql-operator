@@ -63,9 +63,6 @@ func (r *Reconciler) reconcileRollout(ctx context.Context, st *reconcileState,
 		}
 		return ""
 	}
-	if d.Action != ActionBlocked {
-		r.setCondition(set, CondRolloutBlocked, metav1.ConditionFalse, "None", "")
-	}
 	switch d.Action {
 	case ActionNone:
 		r.setCondition(set, CondRolloutInProgress, metav1.ConditionFalse, "UpToDate", "every member runs the current revision")
@@ -114,7 +111,16 @@ func (r *Reconciler) reconcileRollout(ctx context.Context, st *reconcileState,
 		return r.prepareAndRestart(ctx, st, viewOf(d.Member))
 
 	case ActionBlocked:
+		// H1: one failed probe is not a blocked rollout. Report it only once the member has been
+		// unhealthy for blockedAfter; until then it is an ordinary wait.
+		if since := r.unhealthyFor(set, d.Member); since < blockedAfter {
+			reason := fmt.Sprintf("member %s is unhealthy (%s); the rollout waits and reports RolloutBlocked after %s",
+				d.Member, since.Round(time.Second), blockedAfter)
+			r.setCondition(set, CondRolloutInProgress, metav1.ConditionTrue, "Waiting", reason)
+			return 10 * time.Second, nil
+		}
 		r.reportBlocked(set, viewOf(d.Member), revisionOf(d.Member))
+		st.blocked = true
 		return time.Minute, nil
 
 	case ActionVerify:
@@ -168,6 +174,56 @@ func (r *Reconciler) prepareAndRestart(ctx context.Context, st *reconcileState, 
 		return 0, err
 	}
 	return 5 * time.Second, r.deleteMemberPod(ctx, set, v.Name, v.PodUID)
+}
+
+// blockedAfter is how long the only unhealthy, outdated member must stay unhealthy before the
+// rollout reports RolloutBlocked (H1: no condition or event on a single failed probe).
+const blockedAfter = 2 * time.Minute
+
+// stuckAfter is how long a member may stay in Preparing, Restarting or Verifying before the rollout
+// reports RolloutBlocked with the manual step for that phase (H2).
+const stuckAfter = 15 * time.Minute
+
+// unhealthyFor is how long the member has been unhealthy (0 when healthy or unknown).
+func (r *Reconciler) unhealthyFor(set *sqlv1alpha1.SQLInstanceSet, member string) time.Duration {
+	for _, m := range set.Status.Members {
+		if m.Name == member && m.UnhealthySince != nil {
+			return r.now().Sub(m.UnhealthySince.Time)
+		}
+	}
+	return 0
+}
+
+// reportStuck turns a rollout step that has not progressed for stuckAfter into RolloutBlocked with
+// the manual step for its phase (H2). It deletes nothing.
+func (r *Reconciler) reportStuck(set *sqlv1alpha1.SQLInstanceSet) bool {
+	ro := set.Status.Rollout
+	if ro == nil || ro.StartedAt == nil || r.now().Sub(ro.StartedAt.Time) < stuckAfter {
+		return false
+	}
+	pod := PodName(set, ro.Member)
+	var step string
+	switch ro.Phase {
+	case PhasePreparing:
+		step = fmt.Sprintf("the restart is not allowed yet (%s). Manual step: remove the cause (for example move the "+
+			"primaries off member %s) or revert the change that started the rollout", ro.Message, ro.Member)
+	case PhaseRestarting:
+		step = fmt.Sprintf("the replacement pod is not healthy yet (%s). Manual step: check the pod's events and logs "+
+			"(kubectl -n %s describe pod %s): image pull, scheduling on the member's node, or SQL Server start-up", ro.Message, set.Namespace, pod)
+	case PhaseVerifying:
+		step = fmt.Sprintf("the restarted member has not caught up (%s). Manual step: check the member's availability "+
+			"groups on %s", ro.Message, pod)
+	default:
+		step = ro.Message
+	}
+	key := fmt.Sprintf("member %s stuck in %s since %s", ro.Member, ro.Phase, ro.StartedAt.UTC().Format(time.RFC3339))
+	msg := key + ": " + step
+	prev := apimeta.FindStatusCondition(set.Status.Conditions, CondRolloutBlocked)
+	if prev == nil || prev.Status != metav1.ConditionTrue || !strings.HasPrefix(prev.Message, key+":") {
+		r.event(set, corev1.EventTypeWarning, "RolloutBlocked", msg)
+	}
+	r.setCondition(set, CondRolloutBlocked, metav1.ConditionTrue, "Stuck"+ro.Phase, msg)
+	return true
 }
 
 // reportBlocked sets RolloutBlocked/MemberUnhealthy with what an operator needs to act, and emits a

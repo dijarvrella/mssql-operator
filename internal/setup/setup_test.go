@@ -1,0 +1,360 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package setup
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	utilyaml "k8s.io/apimachinery/pkg/util/yaml"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/config"
+	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	"sigs.k8s.io/yaml"
+
+	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
+	"github.com/dijarvrella/mssql-operator/internal/instanceset"
+)
+
+type doc struct {
+	Kind     string `json:"kind"`
+	Metadata struct {
+		Name string `json:"name"`
+	} `json:"metadata"`
+}
+
+func readDocs(t *testing.T, path string) [][]byte {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out [][]byte
+	r := utilyaml.NewYAMLReader(bufio.NewReader(bytes.NewReader(raw)))
+	for {
+		b, err := r.Read()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(bytes.TrimSpace(b)) > 0 {
+			out = append(out, b)
+		}
+	}
+	return out
+}
+
+// destructive lists what the default ClusterRole must never grant.
+var destructive = map[string][]string{
+	"statefulsets":           {"delete", "deletecollection", "*"},
+	"persistentvolumeclaims": {"delete", "deletecollection", "*"},
+	"services":               {"delete", "deletecollection", "*"},
+	"configmaps":             {"delete", "deletecollection", "*"},
+	"pods/exec":              {"create", "get", "*"},
+}
+
+func checkRole(t *testing.T, role *rbacv1.ClusterRole) {
+	t.Helper()
+	for _, rule := range role.Rules {
+		for _, res := range rule.Resources {
+			if res == "*" {
+				t.Errorf("%s grants all resources", role.Name)
+			}
+			for _, bad := range destructive[res] {
+				for _, v := range rule.Verbs {
+					if v == bad {
+						t.Errorf("%s grants %s on %s", role.Name, v, res)
+					}
+				}
+			}
+			if strings.HasPrefix(res, "sqlserver") {
+				t.Errorf("%s grants access to legacy resource %s", role.Name, res)
+			}
+		}
+	}
+}
+
+// The generated default role and the installer carry only the SQLInstanceSet controller.
+func TestDefaultInstallationHasNoLegacyPieces(t *testing.T) {
+	role := &rbacv1.ClusterRole{}
+	raw, err := os.ReadFile(filepath.Join("..", "..", "config", "rbac", "role.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := yaml.Unmarshal(raw, role); err != nil {
+		t.Fatal(err)
+	}
+	checkRole(t, role)
+
+	var crds, roles []string
+	for _, b := range readDocs(t, filepath.Join("..", "..", "dist", "install.yaml")) {
+		var d doc
+		if err := yaml.Unmarshal(b, &d); err != nil {
+			t.Fatal(err)
+		}
+		switch d.Kind {
+		case "CustomResourceDefinition":
+			crds = append(crds, d.Metadata.Name)
+		case "ValidatingWebhookConfiguration", "MutatingWebhookConfiguration", "Certificate", "Issuer":
+			t.Errorf("default installer contains %s/%s", d.Kind, d.Metadata.Name)
+		case "ClusterRole", "Role":
+			r := &rbacv1.ClusterRole{}
+			if err := yaml.Unmarshal(b, r); err != nil {
+				t.Fatal(err)
+			}
+			roles = append(roles, r.Name)
+			checkRole(t, r)
+		}
+	}
+	if len(crds) != 1 || crds[0] != "sqlinstancesets.sqlop.squiderp.net" {
+		t.Errorf("default installer CRDs: %v", crds)
+	}
+	for _, r := range roles {
+		if strings.Contains(r, "legacy") || strings.Contains(r, "sqlserver") {
+			t.Errorf("default installer contains legacy role %s", r)
+		}
+	}
+}
+
+// The legacy role exists separately, so the split is real (and keeps its old permissions).
+func TestLegacyRoleIsSeparate(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "config", "legacy", "rbac", "role.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	role := &rbacv1.ClusterRole{}
+	if err := yaml.Unmarshal(raw, role); err != nil {
+		t.Fatal(err)
+	}
+	if role.Name != "legacy-manager-role" {
+		t.Fatalf("legacy role name %q", role.Name)
+	}
+	execFound := false
+	for _, r := range role.Rules {
+		for _, res := range r.Resources {
+			if res == "pods/exec" {
+				execFound = true
+			}
+		}
+	}
+	if !execFound {
+		t.Fatalf("expected the legacy role to hold pods/exec (sanity check of the split)")
+	}
+}
+
+// ---- envtest: what the default manager actually lists and watches ----
+
+type recorder struct {
+	mu   sync.Mutex
+	reqs []string
+}
+
+type recordingRT struct {
+	next http.RoundTripper
+	rec  *recorder
+}
+
+func (r recordingRT) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Method == http.MethodGet {
+		r.rec.mu.Lock()
+		r.rec.reqs = append(r.rec.reqs, req.URL.Path+"?"+req.URL.RawQuery)
+		r.rec.mu.Unlock()
+	}
+	return r.next.RoundTrip(req)
+}
+
+// podCollectionReads returns list/watch requests on pod collections and whether each was filtered.
+func (r *recorder) podCollectionReads() (unfiltered, filtered []string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, q := range r.reqs {
+		path, query, _ := strings.Cut(q, "?")
+		if !strings.HasSuffix(path, "/pods") {
+			continue
+		}
+		if strings.Contains(query, "labelSelector=") && strings.Contains(query, "instance-set") {
+			filtered = append(filtered, q)
+		} else {
+			unfiltered = append(unfiltered, q)
+		}
+	}
+	return unfiltered, filtered
+}
+
+type noSQL struct{}
+
+func (noSQL) Probe(context.Context, instanceset.Target) (instanceset.InstanceInfo, error) {
+	return instanceset.InstanceInfo{}, errors.New("no SQL in this test")
+}
+func (noSQL) Exec(context.Context, instanceset.Target, string) error { return errors.New("no SQL") }
+func (noSQL) Certificate(context.Context, instanceset.Target, string) (*instanceset.CertificateInfo, error) {
+	return nil, errors.New("no SQL")
+}
+func (noSQL) MirroringEndpoints(context.Context, instanceset.Target) ([]instanceset.EndpointInfo, error) {
+	return nil, errors.New("no SQL")
+}
+func (noSQL) Configurations(context.Context, instanceset.Target, []string) (map[string]int64, error) {
+	return nil, errors.New("no SQL")
+}
+func (noSQL) CredentialExists(context.Context, instanceset.Target, string) (bool, error) {
+	return false, errors.New("no SQL")
+}
+
+type noDNS struct{}
+
+func (noDNS) LookupIPAddr(context.Context, string) ([]net.IPAddr, error) {
+	return nil, errors.New("no DNS")
+}
+
+func startManager(t *testing.T, legacy bool) (*recorder, client.Client) {
+	t.Helper()
+	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
+		t.Skip("KUBEBUILDER_ASSETS not set; run via make test")
+	}
+	env := &envtest.Environment{CRDDirectoryPaths: []string{filepath.Join("..", "..", "config", "crd", "bases")}, ErrorIfCRDPathMissing: true}
+	cfg, err := env.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = env.Stop() })
+	scheme := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(scheme)
+	_ = sqlv1alpha1.AddToScheme(scheme)
+
+	rec := &recorder{}
+	mgrCfg := *cfg
+	mgrCfg.Wrap(func(rt http.RoundTripper) http.RoundTripper { return recordingRT{next: rt, rec: rec} })
+	skip := true // two managers in one test binary register the same controller names
+	mgr, err := ctrl.NewManager(&mgrCfg, ctrl.Options{Scheme: scheme, Metrics: metricsserver.Options{BindAddress: "0"},
+		Controller: config.Controller{SkipNameValidation: &skip}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Controllers(mgr, Options{OperatorNamespace: "sqlop-system", EnableLegacyControllers: legacy,
+		InstanceSet: &instanceset.Reconciler{SQL: noSQL{}, Resolver: noDNS{}}}); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context()
+	go func() { _ = mgr.Start(ctx) }()
+	c, err := client.New(cfg, client.Options{Scheme: scheme})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return rec, c
+}
+
+func createSetAndWait(t *testing.T, c client.Client) {
+	t.Helper()
+	ctx := t.Context()
+	ns := "sqlop"
+	if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
+		t.Fatal(err)
+	}
+	res := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2"), corev1.ResourceMemory: resource.MustParse("32Gi")}
+	set := &sqlv1alpha1.SQLInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "tier1", Namespace: ns},
+		Spec: sqlv1alpha1.SQLInstanceSetSpec{
+			AcceptEULA:          true,
+			Image:               "ghcr.io/x/mssql@sha256:" + strings.Repeat("a", 64),
+			SAPasswordSecretRef: corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "sa"}, Key: "password"},
+			Members: []sqlv1alpha1.InstanceSetMember{
+				{Name: "a", NodeSelector: map[string]string{"m": "a"}},
+				{Name: "b", NodeSelector: map[string]string{"m": "b"}},
+				{Name: "c", NodeSelector: map[string]string{"m": "c"}},
+			},
+			Resources: corev1.ResourceRequirements{Requests: res, Limits: res.DeepCopy()},
+			Memory:    sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 20000, MaxServerMemoryMB: 10000},
+			Storage:   sqlv1alpha1.InstanceStorageSpec{Size: resource.MustParse("1Gi")},
+		},
+	}
+	if err := c.Create(ctx, set); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		sts := &appsv1.StatefulSet{}
+		if err := c.Get(ctx, types.NamespacedName{Name: "sqlop-tier1-c", Namespace: ns}, sts); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("manager did not reconcile the set")
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// The default manager never lists or watches pods cluster-wide: every pod read carries the
+// instance-set label selector.
+func TestDefaultManagerHasNoClusterWidePodWatch(t *testing.T) {
+	rec, c := startManager(t, false)
+	createSetAndWait(t, c)
+	time.Sleep(time.Second)
+	unfiltered, filtered := rec.podCollectionReads()
+	if len(unfiltered) != 0 {
+		t.Fatalf("unfiltered pod list/watch requests: %v", unfiltered)
+	}
+	if len(filtered) == 0 {
+		t.Fatalf("expected the label-scoped pod watch to be present")
+	}
+	rec.mu.Lock()
+	defer rec.mu.Unlock()
+	for _, q := range rec.reqs {
+		if strings.Contains(q, "sqlserverinstances") || strings.Contains(q, "sqlserveravailabilitygroups") {
+			t.Fatalf("default manager reads a legacy resource: %s", q)
+		}
+	}
+}
+
+// Control: with the legacy controllers enabled the unfiltered pod watch appears, so the test above
+// would catch a regression.
+func TestLegacyControllersBringTheClusterWidePodWatch(t *testing.T) {
+	rec, c := startManager(t, true)
+	createSetAndWait(t, c)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if unfiltered, _ := rec.podCollectionReads(); len(unfiltered) > 0 {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected an unfiltered pod watch from the legacy controllers")
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}

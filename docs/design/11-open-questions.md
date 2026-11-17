@@ -3,7 +3,7 @@
 | # | Question | Recommendation | Cost of deciding later |
 |---|---|---|---|
 | Q1 | Standard or Enterprise? | **Decided 2026-11-17: Enterprise**, 3 replicas per group, readable standby off. Standard stays a supported secondary mode, tested but not gating. | n/a |
-| Q2 | Node flavour and count for the new tier | 3 x the current r3-256 flavour (32 vCPU / 256 GB), 3 TiB volume each. Memory after a member loss (~90 GB hot primary pages + redo) rules out 128 GB nodes. | Medium: resizing later is a staged rollout per member (section 1.2), no customer outage beyond planned moves. Licence cost scales with node vCPUs (pricing doc 5.5). |
+| Q2 | Node flavour and count for the new tier | **Decided (owner, 2026-11-18): three r3-256 nodes (32 vCPU / 256 GB), Enterprise edition, three synchronous copies per database (one on each member), each member primary for about a third of the databases.** Volume size stays as recommended (3 TiB per member). | n/a |
 | Q3 | Weekly maintenance window for rebalance and upgrades | Saturday 06:00-10:00 UTC (01:00-05:00 US Eastern). | Low: a spec field. |
 | Q4 | What may a tenant login do? | `db_owner` in its own database only, nothing at server level, other database names hidden. Split app/migrator later if wanted. | Low: role membership change per group. |
 | Q5 | The three GOV-19 test databases (standalone today) | Give each its own group on the new tier like any tenant (cheap, removes the standalone-copy trap). | Low; they block retirement of the old tier until moved or dropped. |
@@ -18,3 +18,5 @@
 | Q14 | Backups: keep CronJobs (adapted) or have the operator run them? | Keep CronJobs, add the seed/backup Lease handshake (section 5.4). | Low. |
 | Q15 | Enterprise licensing model: Azure Arc PAYG vs volume licence with SA | Owner's existing question (pricing doc 5.6). With 3 replicas every node runs an active-looking instance; under PAYG on Linux all three bill (no passive detection, pricing doc 5.4), and the meter counts the node's vCPUs (pricing doc 5.5). A licence quote for 3 x 32 vCores is needed. | High for cost, none for the design. |
 | Q16 | Unplanned failover speed vs false fencing | Fence lease 15 s + 5 s margin (write outage ~40-75 s for the ~28 databases on a lost member). A 10 s lease saves ~5 s per event but makes self-fencing on short API-server hiccups more likely; decide after T12/T23. | Low: a spec field. |
+
+Per-tenant resource limits with Resource Governor are backlog item SQLOP-14 (issue #10). The group design keeps one SQL login per tenant (section 6), which is what an instance-level Resource Governor classifier keyed on the login needs.

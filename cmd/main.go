@@ -19,7 +19,6 @@ package main
 import (
 	"crypto/tls"
 	"flag"
-	"net"
 	"os"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
@@ -28,7 +27,6 @@ import (
 
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
-	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
@@ -38,9 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
-	"github.com/dijarvrella/mssql-operator/internal/controller"
-	"github.com/dijarvrella/mssql-operator/internal/instanceset"
-	webhookv1alpha1 "github.com/dijarvrella/mssql-operator/internal/webhook/v1alpha1"
+	"github.com/dijarvrella/mssql-operator/internal/setup"
 	// +kubebuilder:scaffold:imports
 )
 
@@ -65,6 +61,7 @@ func main() {
 	var probeAddr string
 	var secureMetrics bool
 	var enableHTTP2 bool
+	var enableLegacy bool
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -82,6 +79,9 @@ func main() {
 		"The directory that contains the metrics server certificate.")
 	flag.StringVar(&metricsCertName, "metrics-cert-name", "tls.crt", "The name of the metrics server certificate file.")
 	flag.StringVar(&metricsCertKey, "metrics-cert-key", "tls.key", "The name of the metrics server key file.")
+	flag.BoolVar(&enableLegacy, "enable-legacy-controllers", false,
+		"Register the two controllers inherited from v0.46 (SQLServerInstance, SQLServerAvailabilityGroup) and, "+
+			"unless ENABLE_WEBHOOKS=false, their webhooks. Off by default; their CRDs and RBAC are in config/legacy.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
 	// Zap logger defaults to production (structured JSON). Pass --zap-devel=true on
@@ -184,59 +184,17 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Build a native Kubernetes client for exec-based SQL operations (AG bootstrap)
-	restConfig := ctrl.GetConfigOrDie()
-	kubeClient, err := kubernetes.NewForConfig(restConfig)
-	if err != nil {
-		setupLog.Error(err, "Failed to create kubernetes client")
-		os.Exit(1)
-	}
-
-	if err := (&controller.SQLServerInstanceReconciler{
-		Client: mgr.GetClient(),
-		Scheme: mgr.GetScheme(),
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "Failed to create controller", "controller", "SQLServerInstance")
-		os.Exit(1)
-	}
-	if err := (&controller.SQLServerAvailabilityGroupReconciler{
-		Client:     mgr.GetClient(),
-		Scheme:     mgr.GetScheme(),
-		KubeClient: kubeClient,
-		RestConfig: restConfig,
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "Failed to create controller", "controller", "SQLServerAvailabilityGroup")
-		os.Exit(1)
-	}
 	operatorNamespace := os.Getenv("POD_NAMESPACE")
 	if operatorNamespace == "" {
 		operatorNamespace = "sqlop-system"
 	}
-	if err := (&instanceset.Reconciler{
-		Client:            mgr.GetClient(),
-		Scheme:            mgr.GetScheme(),
-		SQL:               instanceset.TDSClient{},
-		Coordinator:       instanceset.RefuseWithPrimaries{},
-		Resolver:          net.DefaultResolver,
-		OperatorNamespace: operatorNamespace,
-		Recorder:          mgr.GetEventRecorder("sqlinstanceset-controller"),
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "Failed to create controller", "controller", "SQLInstanceSet")
+	if err := setup.Controllers(mgr, setup.Options{
+		OperatorNamespace:       operatorNamespace,
+		EnableLegacyControllers: enableLegacy,
+		EnableLegacyWebhooks:    enableLegacy && os.Getenv("ENABLE_WEBHOOKS") != "false",
+	}); err != nil {
+		setupLog.Error(err, "Failed to set up controllers")
 		os.Exit(1)
-	}
-	// nolint:goconst
-	if os.Getenv("ENABLE_WEBHOOKS") != "false" {
-		if err := webhookv1alpha1.SetupSQLServerInstanceWebhookWithManager(mgr); err != nil {
-			setupLog.Error(err, "Failed to create webhook", "webhook", "SQLServerInstance")
-			os.Exit(1)
-		}
-	}
-	// nolint:goconst
-	if os.Getenv("ENABLE_WEBHOOKS") != "false" {
-		if err := webhookv1alpha1.SetupSQLServerAvailabilityGroupWebhookWithManager(mgr); err != nil {
-			setupLog.Error(err, "Failed to create webhook", "webhook", "SQLServerAvailabilityGroup")
-			os.Exit(1)
-		}
 	}
 	// +kubebuilder:scaffold:builder
 
