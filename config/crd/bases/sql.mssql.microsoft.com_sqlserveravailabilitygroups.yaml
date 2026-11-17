@@ -1,0 +1,618 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+  name: sqlserveravailabilitygroups.sql.mssql.microsoft.com
+spec:
+  group: sql.mssql.microsoft.com
+  names:
+    kind: SQLServerAvailabilityGroup
+    listKind: SQLServerAvailabilityGroupList
+    plural: sqlserveravailabilitygroups
+    shortNames:
+    - sqlag
+    singular: sqlserveravailabilitygroup
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.primaryReplica
+      name: Primary
+      type: string
+    - jsonPath: .status.initializationComplete
+      name: Init
+      type: boolean
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          SQLServerAvailabilityGroup is the Schema for the sqlserveravailabilitygroups API.
+          It manages an Always On Availability Group across multiple SQL Server replicas.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: |-
+              SQLServerAvailabilityGroupSpec defines the desired state of an Always On AG.
+
+              Cross-field validation rules:
+                - automaticFailover requires clusterType EXTERNAL (the operator can only issue
+                  ALTER AVAILABILITY GROUP FAILOVER when acting as the external cluster manager).
+                - failoverMode Automatic on any replica requires clusterType EXTERNAL (SQL Server
+                  only honours Automatic failover mode when an external cluster manager is present).
+            properties:
+              acceptEula:
+                default: "Y"
+                description: AcceptEULA must be "Y" to accept the SQL Server EULA.
+                enum:
+                - "Y"
+                - "y"
+                type: string
+              agName:
+                description: |-
+                  AGName is the name of the SQL Server Availability Group (T-SQL).
+                  Must start with a letter or underscore and contain only letters, digits, and underscores.
+                  This restriction prevents SQL injection via bracket-escaped identifiers in generated T-SQL.
+                maxLength: 128
+                pattern: ^[A-Za-z_][A-Za-z0-9_]*$
+                type: string
+              automaticFailover:
+                description: |-
+                  AutomaticFailover configures the operator's automatic unplanned-failover behaviour.
+                  Only effective when ClusterType is EXTERNAL.
+                properties:
+                  enabled:
+                    default: true
+                    description: |-
+                      Enabled controls whether the operator will automatically promote a synchronous
+                      secondary when the primary pod is continuously NotReady for FailoverThresholdSeconds.
+                    type: boolean
+                  failoverThresholdSeconds:
+                    default: 30
+                    description: |-
+                      FailoverThresholdSeconds is how long (in seconds) the primary pod must be
+                      continuously NotReady before the operator triggers an automatic failover.
+                      Minimum 10 seconds. Defaults to 30 seconds.
+                    format: int32
+                    minimum: 10
+                    type: integer
+                  healthThreshold:
+                    default: system
+                    description: |-
+                      HealthThreshold controls how sensitive the automatic failover is to SQL Server
+                      internal health degradation detected by sp_server_diagnostics, independently of
+                      whether the pod itself is Kubernetes-Ready. Matches Microsoft's mssql-server-ha
+                      health level constants:
+
+                        system           — trigger only on OS/scheduler-level errors (default; equivalent
+                                           to Microsoft's ServerCriticalError threshold)
+                        resource         — also trigger on buffer-pool/memory-pressure errors
+                        query_processing — also trigger on worker-deadlock/long-running-query errors
+                                           (most sensitive; equivalent to ServerAnyQualifiedError)
+
+                      When the primary pod is K8s-Ready but sp_server_diagnostics reports a failure at
+                      or beyond this threshold, the operator treats the pod as degraded and starts the
+                      failover timer just as if the pod had become NotReady.
+                    enum:
+                    - system
+                    - resource
+                    - query_processing
+                    type: string
+                required:
+                - enabled
+                type: object
+              clusterType:
+                allOf:
+                - enum:
+                  - NONE
+                  - EXTERNAL
+                - enum:
+                  - NONE
+                  - EXTERNAL
+                default: NONE
+                description: |-
+                  ClusterType sets the SQL Server cluster type for the Availability Group.
+                  NONE means read-scale only with fully manual failover.
+                  EXTERNAL means the operator acts as the external cluster manager, enabling
+                  clean planned failover and automatic unplanned failover to synchronous replicas.
+                type: string
+              edition:
+                default: Developer
+                description: Edition is the SQL Server edition.
+                enum:
+                - Developer
+                - Express
+                - Standard
+                - Enterprise
+                - EnterpriseCore
+                type: string
+              endpointPort:
+                default: 5022
+                description: EndpointPort is the TCP port for the AG mirroring endpoint.
+                  Defaults to 5022.
+                format: int32
+                type: integer
+              image:
+                default: mcr.microsoft.com/mssql/server:2022-latest
+                description: Image is the SQL Server container image for all replicas.
+                type: string
+              listener:
+                description: |-
+                  Listener configures the read-write AG listener Service.
+                  The service selector is automatically updated to point only at the current primary replica.
+                properties:
+                  name:
+                    description: Name is the DNS name for the listener (used as the
+                      Kubernetes Service name).
+                    type: string
+                  port:
+                    default: 1433
+                    description: Port is the TCP port the listener serves on. Defaults
+                      to 1433.
+                    format: int32
+                    type: integer
+                  serviceType:
+                    default: ClusterIP
+                    description: |-
+                      ServiceType controls how the listener is exposed.
+                      ClusterIP exposes the listener inside the cluster only.
+                      NodePort exposes the listener on each node's IP at a static port.
+                      LoadBalancer provisions an external load balancer (cloud providers).
+                    enum:
+                    - ClusterIP
+                    - NodePort
+                    - LoadBalancer
+                    type: string
+                required:
+                - name
+                type: object
+              mssqlConf:
+                additionalProperties:
+                  type: string
+                description: |-
+                  MSSQLConf contains mssql.conf settings applied to all replicas.
+                  hadr.hadrenabled is automatically set to 1.
+                type: object
+              nodeSelector:
+                additionalProperties:
+                  type: string
+                description: NodeSelector constrains all replica pods to nodes matching
+                  these labels.
+                type: object
+              readOnlyListener:
+                description: |-
+                  ReadOnlyListener configures a separate read-only Service for readable secondary replicas.
+                  The selector targets only pods that are currently in the SECONDARY role and have
+                  readableSecondary: true in their replica spec.
+                  ClientIP session affinity keeps each client connection pinned to the same replica
+                  for the lifetime of the connection.
+                properties:
+                  name:
+                    description: Name is the DNS name for the listener (used as the
+                      Kubernetes Service name).
+                    type: string
+                  port:
+                    default: 1433
+                    description: Port is the TCP port the listener serves on. Defaults
+                      to 1433.
+                    format: int32
+                    type: integer
+                  serviceType:
+                    default: ClusterIP
+                    description: |-
+                      ServiceType controls how the listener is exposed.
+                      ClusterIP exposes the listener inside the cluster only.
+                      NodePort exposes the listener on each node's IP at a static port.
+                      LoadBalancer provisions an external load balancer (cloud providers).
+                    enum:
+                    - ClusterIP
+                    - NodePort
+                    - LoadBalancer
+                    type: string
+                required:
+                - name
+                type: object
+              replicas:
+                description: Replicas defines the set of AG replicas (primary + secondaries).
+                items:
+                  description: AGReplicaSpec defines the desired state of one AG replica.
+                  properties:
+                    availabilityMode:
+                      default: SynchronousCommit
+                      description: AvailabilityMode controls synchronous or asynchronous
+                        commit.
+                      enum:
+                      - SynchronousCommit
+                      - AsynchronousCommit
+                      type: string
+                    failoverMode:
+                      default: Automatic
+                      description: FailoverMode controls automatic or manual failover.
+                      enum:
+                      - Automatic
+                      - Manual
+                      type: string
+                    name:
+                      description: Name is the hostname / pod name suffix for this
+                        replica (e.g. primary, secondary-1).
+                      type: string
+                    readableSecondary:
+                      description: ReadableSecondary enables secondary replicas to
+                        serve read queries.
+                      type: boolean
+                  required:
+                  - name
+                  type: object
+                maxItems: 9
+                minItems: 1
+                type: array
+              requiredSynchronizedSecondariesToCommit:
+                description: |-
+                  RequiredSynchronizedSecondariesToCommit sets the AG's
+                  REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT option, the mechanism Pacemaker
+                  uses on Linux to guarantee a zero-data-loss failover target always exists.
+
+                  When set to N, the primary will not acknowledge a commit until N synchronous
+                  secondaries have hardened the log. This guarantees that when the primary
+                  fails, at least N secondaries are SYNCHRONIZED and ALTER AG FAILOVER will
+                  succeed instead of being rejected with error 41142.
+
+                  Trade-off: if fewer than N synchronous secondaries are available (e.g. they
+                  are down or still seeding), the primary blocks writes until they recover.
+                  For a 2-replica AG this means the surviving primary is read-only while its
+                  partner is offline. With 3 synchronous replicas, N=1 is the recommended
+                  setting. Must be <= (number of SynchronousCommit replicas - 1).
+
+                  Unset (default) leaves SQL Server's default of 0: writes never block, but
+                  an unplanned failover can be blocked by 41142 if no secondary was fully
+                  synchronized at the moment the primary failed. The operator enforces the
+                  configured value on every reconcile once the AG is initialized.
+                format: int32
+                minimum: 0
+                type: integer
+              resources:
+                description: Resources defines CPU and memory requests/limits for
+                  each replica.
+                properties:
+                  claims:
+                    description: |-
+                      Claims lists the names of resources, defined in spec.resourceClaims,
+                      that are used by this container.
+
+                      This field depends on the
+                      DynamicResourceAllocation feature gate.
+
+                      This field is immutable. It can only be set for containers.
+                    items:
+                      description: ResourceClaim references one entry in PodSpec.ResourceClaims.
+                      properties:
+                        name:
+                          description: |-
+                            Name must match the name of one entry in pod.spec.resourceClaims of
+                            the Pod where this field is used. It makes that resource available
+                            inside a container.
+                          type: string
+                        request:
+                          description: |-
+                            Request is the name chosen for a request in the referenced claim.
+                            If empty, everything from the claim is made available, otherwise
+                            only the result of this request.
+                          type: string
+                      required:
+                      - name
+                      type: object
+                    type: array
+                    x-kubernetes-list-map-keys:
+                    - name
+                    x-kubernetes-list-type: map
+                  limits:
+                    additionalProperties:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    description: |-
+                      Limits describes the maximum amount of compute resources allowed.
+                      More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                    type: object
+                  requests:
+                    additionalProperties:
+                      anyOf:
+                      - type: integer
+                      - type: string
+                      pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                      x-kubernetes-int-or-string: true
+                    description: |-
+                      Requests describes the minimum amount of compute resources required.
+                      If Requests is omitted for a container, it defaults to Limits if that is explicitly specified,
+                      otherwise to an implementation-defined value. Requests cannot exceed Limits.
+                      More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                    type: object
+                type: object
+              saPasswordSecretRef:
+                description: SAPasswordSecretRef references the Secret containing
+                  the SA_PASSWORD key.
+                properties:
+                  key:
+                    description: The key of the secret to select from.  Must be a
+                      valid secret key.
+                    type: string
+                  name:
+                    default: ""
+                    description: |-
+                      Name of the referent.
+                      This field is effectively required, but due to backwards compatibility is
+                      allowed to be empty. Instances of this type with an empty value here are
+                      almost certainly wrong.
+                      More info: https://kubernetes.io/docs/concepts/overview/working-with-objects/names/#names
+                    type: string
+                  optional:
+                    description: Specify whether the Secret or its key must be defined
+                    type: boolean
+                required:
+                - key
+                type: object
+                x-kubernetes-map-type: atomic
+              storage:
+                description: Storage defines PVC settings shared by all replica pods.
+                properties:
+                  accessModes:
+                    default:
+                    - ReadWriteOnce
+                    description: AccessModes defines the access mode for the PVC.
+                    items:
+                      type: string
+                    type: array
+                  dataVolumeSize:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    default: 10Gi
+                    description: DataVolumeSize is the size of the PVC for SQL Server
+                      data and log files.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                  reclaimPolicy:
+                    default: Retain
+                    description: |-
+                      ReclaimPolicy controls what happens to the underlying PersistentVolume when the
+                      PVC is deleted. The operator patches the bound PV's reclaimPolicy to match this
+                      field on every reconcile, overriding the StorageClass default.
+                        Retain  — PV is kept after the PVC is deleted; data is preserved for manual recovery.
+                        Delete  — PV and its backing storage are deleted together with the PVC.
+                      Defaults to Retain to protect SQL Server data from accidental loss.
+                    enum:
+                    - Retain
+                    - Delete
+                    type: string
+                  storageClassName:
+                    description: StorageClassName is the name of the StorageClass
+                      to use (e.g. standard, managed-csi).
+                    type: string
+                type: object
+              tolerations:
+                description: Tolerations for all replica pods.
+                items:
+                  description: |-
+                    The pod this Toleration is attached to tolerates any taint that matches
+                    the triple <key,value,effect> using the matching operator <operator>.
+                  properties:
+                    effect:
+                      description: |-
+                        Effect indicates the taint effect to match. Empty means match all taint effects.
+                        When specified, allowed values are NoSchedule, PreferNoSchedule and NoExecute.
+                      type: string
+                    key:
+                      description: |-
+                        Key is the taint key that the toleration applies to. Empty means match all taint keys.
+                        If the key is empty, operator must be Exists; this combination means to match all values and all keys.
+                      type: string
+                    operator:
+                      description: |-
+                        Operator represents a key's relationship to the value.
+                        Valid operators are Exists, Equal, Lt, and Gt. Defaults to Equal.
+                        Exists is equivalent to wildcard for value, so that a pod can
+                        tolerate all taints of a particular category.
+                        Lt and Gt perform numeric comparisons (requires feature gate TaintTolerationComparisonOperators).
+                      type: string
+                    tolerationSeconds:
+                      description: |-
+                        TolerationSeconds represents the period of time the toleration (which must be
+                        of effect NoExecute, otherwise this field is ignored) tolerates the taint. By default,
+                        it is not set, which means tolerate the taint forever (do not evict). Zero and
+                        negative values will be treated as 0 (evict immediately) by the system.
+                      format: int64
+                      type: integer
+                    value:
+                      description: |-
+                        Value is the taint value the toleration matches to.
+                        If the operator is Exists, the value should be empty, otherwise just a regular string.
+                      type: string
+                  type: object
+                type: array
+            required:
+            - agName
+            - image
+            - replicas
+            - saPasswordSecretRef
+            - storage
+            type: object
+            x-kubernetes-validations:
+            - message: 'automaticFailover requires clusterType: EXTERNAL'
+              rule: '!has(self.automaticFailover) || !self.automaticFailover.enabled
+                || self.clusterType == ''EXTERNAL'''
+            - message: 'failoverMode Automatic on any replica requires clusterType:
+                EXTERNAL'
+              rule: '!self.replicas.exists(r, r.failoverMode == ''Automatic'') ||
+                self.clusterType == ''EXTERNAL'''
+          status:
+            description: SQLServerAvailabilityGroupStatus defines the observed state
+              of the AG.
+            properties:
+              bootstrapAttempts:
+                description: |-
+                  BootstrapAttempts counts how many times the operator has dropped and
+                  retried the AG bootstrap because secondaries failed to converge. After
+                  maxBootstrapAttempts the operator stops retrying and surfaces a
+                  BootstrapFailed condition so the loop cannot indefinitely drop and
+                  recreate the AG. Reset to 0 when bootstrap succeeds.
+                format: int32
+                type: integer
+              conditions:
+                description: Conditions represent the current state of the AG.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              initializationComplete:
+                description: InitializationComplete indicates whether the AG T-SQL
+                  bootstrap has completed.
+                type: boolean
+              phase:
+                description: Phase summarizes the overall lifecycle phase.
+                type: string
+              primaryDiagsFailures:
+                description: |-
+                  PrimaryDiagsFailures counts consecutive sp_server_diagnostics probes
+                  against the primary that failed (timeout, exec error). After
+                  maxPrimaryDiagsFailures consecutive failures the operator treats the
+                  primary as unhealthy even though the Kubernetes pod is still Ready --
+                  catching "frozen primary" gray failures (SIGSTOP, kernel hang, scheduler
+                  deadlock) where the TCP listener stays open but SQL Server cannot respond.
+                  Reset to 0 on a successful probe.
+                format: int32
+                type: integer
+              primaryNotReadySince:
+                description: |-
+                  PrimaryNotReadySince records when the current primary pod first became NotReady.
+                  The operator uses this timestamp together with AutomaticFailover.FailoverThresholdSeconds
+                  to decide when to trigger an automatic unplanned failover.
+                  Cleared when the primary recovers or after a successful failover.
+                format: date-time
+                type: string
+              primaryReplica:
+                description: PrimaryReplica is the name of the current primary replica
+                  pod.
+                type: string
+              replicaStatuses:
+                description: ReplicaStatuses holds per-replica observed state.
+                items:
+                  description: AGReplicaStatus captures the observed state of a single
+                    replica.
+                  properties:
+                    connected:
+                      description: Connected indicates whether this replica is connected
+                        to the primary.
+                      type: boolean
+                    lastSeenPrimary:
+                      description: LastSeenPrimary is the timestamp when this replica
+                        last saw a healthy primary.
+                      format: date-time
+                      type: string
+                    name:
+                      description: Name is the replica pod name.
+                      type: string
+                    role:
+                      description: Role is the current AG role (PRIMARY, SECONDARY,
+                        RESOLVING).
+                      type: string
+                    synchronizationState:
+                      description: SynchronizationState reflects the current data
+                        synchronization state.
+                      type: string
+                  required:
+                  - name
+                  type: object
+                type: array
+              requiredSynchronizedSecondariesToCommit:
+                description: |-
+                  RequiredSynchronizedSecondariesToCommit is the value of
+                  REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT last observed on the primary.
+                  Populated only when spec.requiredSynchronizedSecondariesToCommit is set.
+                format: int32
+                type: integer
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

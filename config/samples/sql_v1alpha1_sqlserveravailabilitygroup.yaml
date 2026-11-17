@@ -1,0 +1,62 @@
+# SQLServerAvailabilityGroup sample — 3-replica AG with synchronous commit (SQL Server 2025)
+# Prerequisites:
+#   kubectl create secret generic mssql-ag-secret \
+#     --from-literal=SA_PASSWORD='YourStrong!Passw0rd'
+apiVersion: sql.mssql.microsoft.com/v1alpha1
+kind: SQLServerAvailabilityGroup
+metadata:
+  name: mssql-ag
+  namespace: default
+spec:
+  agName: "AG1"
+  image: mcr.microsoft.com/mssql/server:2025-latest
+  edition: Developer
+  acceptEula: "Y"
+  saPasswordSecretRef:
+    name: mssql-ag-secret
+    key: SA_PASSWORD
+  endpointPort: 5022
+  # EXTERNAL designates the operator as the external cluster manager, enabling
+  # planned failover (ALTER AG FAILOVER) and automatic unplanned failover.
+  # Required when any replica has failoverMode: Automatic or automaticFailover is configured.
+  clusterType: EXTERNAL
+  automaticFailover:
+    enabled: true
+    failoverThresholdSeconds: 30
+    healthThreshold: system
+  replicas:
+    - name: primary
+      availabilityMode: SynchronousCommit
+      failoverMode: Automatic
+    - name: secondary-1
+      availabilityMode: SynchronousCommit
+      failoverMode: Automatic
+      readableSecondary: true
+    - name: secondary-2
+      availabilityMode: AsynchronousCommit
+      failoverMode: Manual
+      readableSecondary: true
+  storage:
+    dataVolumeSize: "20Gi"
+    reclaimPolicy: Retain
+  mssqlConf:
+    "sqlagent.enabled": "true"
+  # Read-write listener: always points at the current PRIMARY replica.
+  # The service selector targets the pod labelled sql.mssql.microsoft.com/ag-role=primary.
+  listener:
+    name: mssql-ag-listener
+    port: 1433
+    serviceType: LoadBalancer
+  # Read-only listener: targets readable SECONDARY replicas with ClientIP session affinity.
+  # Connections are pinned to the same replica for the duration of the session (5 min timeout).
+  readOnlyListener:
+    name: mssql-ag-listener-ro
+    port: 1433
+    serviceType: LoadBalancer
+  resources:
+    requests:
+      memory: "2Gi"
+      cpu: "500m"
+    limits:
+      memory: "4Gi"
+      cpu: "2"

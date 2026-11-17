@@ -1,0 +1,19 @@
+mssql-operator
+Copyright 2026 Dijar Vrella
+
+This product is derived from sql-on-k8s-operator
+(https://github.com/nocentino/sql-on-k8s-operator),
+Copyright 2026 Anthony E. Nocentino, at tag v0.46
+(commit 5ed7909af7bd9851f2f4eeff839675a2f3812007, 2026-09-04),
+which was published under the Apache License, Version 2.0.
+
+The upstream project was relicensed to the GNU Affero General Public
+License v3 on 2026-11-06 (commit ebaca8f). No code from that commit or
+any later upstream commit is included here.
+
+Changes from the upstream v0.46 tree in the initial import:
+- .github/workflows/ was left out (continuous integration is set up
+  separately for this repository).
+- LICENSE (the Apache License 2.0 text) and this NOTICE file were added.
+
+The original copyright and licence headers in the source files are kept.
