@@ -34,9 +34,15 @@ import (
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 )
 
-// probeScript checks that the local SQL Server answers. It runs as an exec probe, so it needs no
-// network rule. The sentinel and pipefail make a hung or failing sqlcmd fail the probe.
-const probeScript = `set -o pipefail; SQLCMDPASSWORD="${MSSQL_SA_PASSWORD}" /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -b -l 5 -t 5 -Q "SET NOCOUNT ON; SELECT 'PROBEOK'" 2>/dev/null | grep -q '^PROBEOK$'`
+// probeScript checks that SQL Server accepts TCP connections on 1433 inside the pod. It uses no
+// credentials on purpose: a changed or disabled sa password, or slow logins under load, must not
+// make members NotReady. It is an exec probe, so no network rule is needed. Real health (a login
+// and a query) is the operator's TDS probe, which feeds the rollout health gate and status.
+//
+// There is no liveness probe: the kubelet must never restart SQL Server on its own. Restarts are
+// decided by the operator (staged rollout, health gate, group coordinator) and, from SQLOP-6, by the
+// fence agent. Liveness restarts on slow cold starts kept ~35 pods crash-looping on 2026-10-29.
+const probeScript = `exec 3<>/dev/tcp/127.0.0.1/1433`
 
 // fsGroup 10001 is the mssql group, needed to write the data volume.
 const mssqlFSGroup int64 = 10001
@@ -50,6 +56,10 @@ const terminationGracePeriod int64 = 600
 func MSSQLConf(set *sqlv1alpha1.SQLInstanceSet) string {
 	conf := map[string]string{}
 	maps.Copy(conf, set.Spec.MSSQLConf)
+	if _, ok := conf["telemetry.customerfeedback"]; !ok {
+		// Design 12.5. Developer editions may ignore it; the egress policy blocks the traffic anyway.
+		conf["telemetry.customerfeedback"] = "false"
+	}
 	conf["hadr.hadrenabled"] = "1"
 	conf["memory.memorylimitmb"] = fmt.Sprintf("%d", set.Spec.Memory.MemoryLimitMB)
 
@@ -230,10 +240,9 @@ func BuildStatefulSet(set *sqlv1alpha1.SQLInstanceSet, member sqlv1alpha1.Instan
 					{Name: DataVolumeName, MountPath: "/var/opt/mssql"},
 					{Name: "mssql-conf", MountPath: "/var/opt/mssql/mssql.conf", SubPath: "mssql.conf"},
 				},
-				// Crash recovery of many databases can take minutes: allow up to 20 minutes to start.
-				StartupProbe:   execProbe(10, 8, 120),
-				ReadinessProbe: execProbe(10, 8, 3),
-				LivenessProbe:  execProbe(30, 15, 6),
+				// The listener can take minutes to open after a crash: allow up to 20 minutes.
+				StartupProbe:   execProbe(10, 5, 120),
+				ReadinessProbe: execProbe(10, 5, 3),
 			}},
 			Volumes: []corev1.Volume{{
 				Name: "mssql-conf",

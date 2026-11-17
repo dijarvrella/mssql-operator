@@ -18,6 +18,7 @@ package instanceset
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strings"
 	"testing"
@@ -90,8 +91,17 @@ func TestBuildStatefulSetPinnedOnDeleteNoOwner(t *testing.T) {
 		if c.Resources.Limits.Memory().String() != "238Gi" {
 			t.Fatalf("resources %v", c.Resources)
 		}
-		if c.ReadinessProbe.Exec == nil || c.LivenessProbe.Exec == nil || c.StartupProbe.Exec == nil {
+		if c.LivenessProbe != nil {
+			t.Fatalf("no liveness probe: the kubelet must never restart SQL Server on its own")
+		}
+		if c.ReadinessProbe.Exec == nil || c.StartupProbe.Exec == nil {
 			t.Fatalf("probes must be exec probes (no network rule needed)")
+		}
+		for _, pr := range []*corev1.Probe{c.ReadinessProbe, c.StartupProbe} {
+			cmd := strings.Join(pr.Exec.Command, " ")
+			if strings.Contains(cmd, "SA_PASSWORD") || strings.Contains(cmd, "sqlcmd") || strings.Contains(cmd, "-U sa") {
+				t.Fatalf("probes must not depend on the sa password: %s", cmd)
+			}
 		}
 		if sts.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests.Storage().String() != "3Ti" {
 			t.Fatalf("storage")
@@ -139,6 +149,12 @@ func TestMSSQLConf(t *testing.T) {
 			t.Fatalf("mssql.conf missing %q:\n%s", want, conf)
 		}
 	}
+	// telemetry is off by default even when spec.mssqlConf does not mention it (design 12.5).
+	set := newTestSet("sqlop")
+	set.Spec.MSSQLConf = nil
+	if !strings.Contains(MSSQLConf(set), "[telemetry]\ncustomerfeedback = false") {
+		t.Fatalf("telemetry.customerfeedback must default to false")
+	}
 }
 
 func TestHeadlessServicePDBConfigMap(t *testing.T) {
@@ -183,6 +199,17 @@ func TestValidate(t *testing.T) {
 		"no memory limit": func(s *sqlv1alpha1.SQLInstanceSet) {
 			delete(s.Spec.Resources.Limits, corev1.ResourceMemory)
 		},
+		"empty namespace selector": func(s *sqlv1alpha1.SQLInstanceSet) {
+			s.Spec.Network.Clients[0].NamespaceSelector = &metav1.LabelSelector{}
+		},
+		"empty pod selector": func(s *sqlv1alpha1.SQLInstanceSet) {
+			s.Spec.Network.Clients[1].PodSelector = &metav1.LabelSelector{}
+		},
+		"0.0.0.0/0":         func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Network.BackupEgress.CIDRs = []string{"0.0.0.0/0"} },
+		"wider than /16":    func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Network.BackupEgress.CIDRs = []string{"51.80.0.0/15"} },
+		"cluster pod range": func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Network.BackupEgress.CIDRs = []string{"10.2.0.0/16"} },
+		"private /24":       func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Network.BackupEgress.CIDRs = []string{"192.168.1.0/24"} },
+		"ipv6":              func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Network.BackupEgress.CIDRs = []string{"2604:2dc0::/32"} },
 	}
 	for name, mutate := range cases {
 		s := newTestSet("sqlop")
@@ -209,9 +236,9 @@ func TestNetworkPolicies(t *testing.T) {
 	set := newTestSet("sqlop")
 	now := time.Now()
 	addrs := ResolveBackupAddresses(context.Background(),
-		fakeResolver{"s3.us-east-va.io.cloud.ovh.us": {"51.81.92.24", "2604:2dc0:101:500::1"}}, set.Spec.Network.BackupEgress.Hostnames, nil, now)
+		fakeResolver{"s3.us-east-va.io.cloud.ovh.us": {"51.81.92.24", "2604:2dc0:101:500::1", "10.3.0.10"}}, set.Spec.Network.BackupEgress.Hostnames, nil, now)
 	if len(addrs) != 1 || addrs[0].Address != "51.81.92.24" {
-		t.Fatalf("IPv4 only expected: %+v", addrs)
+		t.Fatalf("public IPv4 only expected (no IPv6, no cluster address): %+v", addrs)
 	}
 	in, eg := BuildNetworkPolicies(set, "sqlop-system", addrs)
 	for _, np := range []*networkingv1.NetworkPolicy{in, eg} {
@@ -299,8 +326,8 @@ func TestResolveBackupAddressesKeepsAndExpires(t *testing.T) {
 }
 
 func healthyView(name string, primaries int32, upToDate bool) MemberView {
-	return MemberView{Name: name, PodExists: true, PodUID: "uid-" + name, Ready: true, Reachable: true,
-		Configured: true, UpToDate: upToDate, Primaries: primaries}
+	return MemberView{Name: name, StatefulSetExists: true, PodExists: true, PodUID: "uid-" + name, Ready: true, Reachable: true,
+		Configured: true, RevisionKnown: true, UpToDate: upToDate, Primaries: primaries}
 }
 
 func TestPlanRolloutOrderingAndGate(t *testing.T) {
@@ -335,7 +362,8 @@ func TestPlanRolloutOrderingAndGate(t *testing.T) {
 	if d := PlanRollout(gated, cur); d.Action != ActionDeletePod {
 		t.Fatalf("delete old pod: %+v", d)
 	}
-	newPod := []MemberView{{Name: "a", PodExists: true, PodUID: "new", UpToDate: true}, healthyView("b", 0, true), healthyView("c", 0, true)}
+	newPod := []MemberView{{Name: "a", StatefulSetExists: true, PodExists: true, PodUID: "new", RevisionKnown: true, UpToDate: true},
+		healthyView("b", 0, true), healthyView("c", 0, true)}
 	if d := PlanRollout(newPod, cur); d.Action != ActionWait {
 		t.Fatalf("wait for new pod health: %+v", d)
 	}
@@ -348,6 +376,105 @@ func TestPlanRolloutOrderingAndGate(t *testing.T) {
 	if d := PlanRollout([]MemberView{healthyView("a", 0, false), healthyView("b", 0, false), healthyView("c", 0, true)},
 		&sqlv1alpha1.RolloutStatus{Member: "a", Phase: PhaseVerifying}); d.Member != "a" {
 		t.Fatalf("only the member in progress: %+v", d)
+	}
+}
+
+// Adapted from the review of PR #8 (F2): Preparing must not proceed for a replaced or current pod.
+func TestPlanRolloutPreparingAborts(t *testing.T) {
+	views := []MemberView{healthyView("a", 0, true), healthyView("b", 0, true), healthyView("c", 0, true)}
+	views[1].PodUID = "b2-new"
+	if d := PlanRollout(views, &sqlv1alpha1.RolloutStatus{Member: "b", Phase: PhasePreparing, PodUID: "b1-old"}); d.Action != ActionAbort {
+		t.Fatalf("replaced pod: expected Abort, got %+v", d)
+	}
+	views[1].PodUID = "uid-b"
+	if d := PlanRollout(views, &sqlv1alpha1.RolloutStatus{Member: "b", Phase: PhasePreparing, PodUID: "uid-b"}); d.Action != ActionAbort {
+		t.Fatalf("member no longer outdated: expected Abort, got %+v", d)
+	}
+	views[1].UpToDate = false
+	if d := PlanRollout(views, &sqlv1alpha1.RolloutStatus{Member: "b", Phase: PhasePreparing, PodUID: "uid-b"}); d.Action != ActionPrepare {
+		t.Fatalf("still outdated, same pod: expected Prepare, got %+v", d)
+	}
+	// Unknown revision (StatefulSet status lagging) never counts as outdated.
+	views[1].RevisionKnown = false
+	if d := PlanRollout(views, nil); d.Action != ActionNone {
+		t.Fatalf("unknown revision must not start a rollout: %+v", d)
+	}
+}
+
+func TestPlanRolloutTerminatingAndRevisionChange(t *testing.T) {
+	views := []MemberView{healthyView("a", 0, false), healthyView("b", 0, true), healthyView("c", 0, true)}
+	views[2].Terminating = true // still Ready and answering, but going away
+	if d := PlanRollout(views, nil); d.Action != ActionWait {
+		t.Fatalf("a terminating pod must fail the health gate: %+v", d)
+	}
+	// Restarting: the old pod is terminating -> wait, do not delete again.
+	views[2].Terminating = false
+	views[0].Terminating = true
+	cur := &sqlv1alpha1.RolloutStatus{Member: "a", Phase: PhaseRestarting, PodUID: "uid-a"}
+	if d := PlanRollout(views, cur); d.Action != ActionWait {
+		t.Fatalf("terminating old pod: expected Wait, got %+v", d)
+	}
+	// New pod at an older revision (spec changed again mid-restart): re-plan.
+	views[0] = healthyView("a", 0, false)
+	views[0].PodUID = "new"
+	if d := PlanRollout(views, cur); d.Action != ActionAbort {
+		t.Fatalf("revision changed mid-restart: expected Abort, got %+v", d)
+	}
+	// A member whose StatefulSet does not exist is never healthy.
+	views[0] = healthyView("a", 0, true)
+	views[1].StatefulSetExists = false
+	views[2].UpToDate = false
+	if d := PlanRollout(views, nil); d.Action != ActionWait {
+		t.Fatalf("missing StatefulSet must fail the gate: %+v", d)
+	}
+}
+
+// RBAC: render the rules declared by THIS controller's markers only and check the deletion surface.
+func TestControllerRBACMarkersHaveNoDestructiveVerbs(t *testing.T) {
+	src, err := os.ReadFile("controller.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	verbs := map[string]map[string]bool{} // resource -> verbs
+	for line := range strings.SplitSeq(string(src), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "// +kubebuilder:rbac:") {
+			continue
+		}
+		var resources, vs []string
+		for kv := range strings.SplitSeq(strings.TrimPrefix(line, "// +kubebuilder:rbac:"), ",") {
+			k, v, _ := strings.Cut(kv, "=")
+			switch k {
+			case "resources":
+				resources = strings.Split(v, ";")
+			case "verbs":
+				vs = strings.Split(v, ";")
+			}
+		}
+		for _, r := range resources {
+			if verbs[r] == nil {
+				verbs[r] = map[string]bool{}
+			}
+			for _, v := range vs {
+				verbs[r][v] = true
+			}
+		}
+	}
+	for _, r := range []string{"statefulsets", "persistentvolumeclaims", "persistentvolumes", "services", "configmaps", "secrets", "sqlinstancesets"} {
+		if verbs[r] == nil {
+			t.Fatalf("no marker for %s", r)
+		}
+		for _, bad := range []string{"delete", "deletecollection", "*"} {
+			if verbs[r][bad] {
+				t.Errorf("%s must not have verb %s", r, bad)
+			}
+		}
+	}
+	if !verbs["pods"]["delete"] || !verbs["networkpolicies"]["delete"] {
+		t.Errorf("pods (rollout) and networkpolicies (network.disabled) need delete")
+	}
+	if verbs["secrets"]["list"] || verbs["secrets"]["watch"] {
+		t.Errorf("secrets are read directly by name; no list/watch")
 	}
 }
 
@@ -378,10 +505,19 @@ func TestSQLBuilders(t *testing.T) {
 	if !strings.Contains(mk, "N'p''w'") || !strings.Contains(mk, "IF NOT EXISTS") {
 		t.Fatalf("master key %s", mk)
 	}
-	ep := EndpointSQL("sqlop_ep_a", 5022)
-	for _, want := range []string{"LISTENER_PORT = 5022", "AUTHENTICATION = CERTIFICATE [sqlop_ep_a]", "ENCRYPTION = REQUIRED ALGORITHM AES", "IF NOT EXISTS"} {
+	ep := CreateEndpointSQL("sqlop_ep_a", 5022)
+	for _, want := range []string{"CREATE ENDPOINT [sqlop_hadr]", "LISTENER_PORT = 5022", "AUTHENTICATION = CERTIFICATE [sqlop_ep_a]", "ENCRYPTION = REQUIRED ALGORITHM AES"} {
 		if !strings.Contains(ep, want) {
 			t.Fatalf("endpoint missing %q", want)
+		}
+	}
+	if fix := EndpointRepairSQL(EndpointInfo{Name: EndpointName, Port: 5022, State: "STARTED", CertName: "sqlop_ep_a"}, "sqlop_ep_a", 5022); fix != "" {
+		t.Fatalf("no repair expected: %s", fix)
+	}
+	fix := EndpointRepairSQL(EndpointInfo{Name: EndpointName, Port: 6022, State: "STOPPED", CertName: "old"}, "sqlop_ep_a", 5022)
+	for _, want := range []string{"LISTENER_PORT = 5022", "AUTHENTICATION = CERTIFICATE [sqlop_ep_a]", "STATE = STARTED"} {
+		if !strings.Contains(fix, want) {
+			t.Fatalf("repair missing %q:\n%s", want, fix)
 		}
 	}
 	peer := PeerSQL("b", []byte{0x30, 0x82})
@@ -405,19 +541,21 @@ func TestSQLBuilders(t *testing.T) {
 	}
 }
 
-func TestConfigureMemberOrderAndPeers(t *testing.T) {
+func TestConfigureMemberOrderDiffsAndSteadyState(t *testing.T) {
 	f := newFakeSQL()
 	tg := Target{Host: "10.0.0.1", Port: 1433, User: "sa", Password: "x"}
-	res, err := ConfigureMember(context.Background(), f, tg, MemberConfig{
+	cred := &Credential{URL: "s3://h/b", AccessKey: "a", SecretKey: "s"}
+	cfg := MemberConfig{
 		Member: "a", SetName: "tier1", MasterKeyPassword: "pw", EndpointPort: 5022, CertValidity: time.Hour,
-		SPConfigure: map[string]int64{"max server memory (MB)": 1},
+		SPConfigure: map[string]int64{"max server memory (MB)": 1, "max degree of parallelism": 2},
 		PeerCerts:   map[string][]byte{"b": {1}, "c": nil},
-		Credential:  &Credential{URL: "s3://h/b", AccessKey: "a", SecretKey: "s"},
-	}, time.Now())
+		Credential:  cred,
+	}
+	res, err := ConfigureMember(context.Background(), f, tg, cfg, time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.PeersConfigured != 1 || res.Certificate == nil {
+	if res.PeersConfigured != 1 || res.Certificate == nil || res.CredentialHash != cred.Hash() || res.Statements != 3 {
 		t.Fatalf("result %+v", res)
 	}
 	all := f.all(tg.Host)
@@ -434,11 +572,67 @@ func TestConfigureMemberOrderAndPeers(t *testing.T) {
 		t.Fatalf("a peer without a known certificate must be skipped")
 	}
 
+	// Steady state: nothing changes, so no sp_configure, no RECONFIGURE, no ALTER CREDENTIAL, no endpoint DDL.
+	cfg.AppliedCredentialHash = res.CredentialHash
+	before := f.count(tg.Host)
+	res, err = ConfigureMember(context.Background(), f, tg, cfg, time.Now())
+	if err != nil || res.Statements != 0 {
+		t.Fatalf("steady state must change nothing: %+v %v", res, err)
+	}
+	for _, b := range f.batches[tg.Host][before:] {
+		if strings.Contains(b, "sp_configure") || strings.Contains(b, "CREDENTIAL") || strings.Contains(b, "ENDPOINT [") && !strings.Contains(b, "GRANT CONNECT") {
+			t.Fatalf("unexpected change in steady state:\n%s", b)
+		}
+	}
+
+	// One sp_configure value drifts: only that option is set.
+	f.configs[tg.Host]["max degree of parallelism"] = 8
+	before = f.count(tg.Host)
+	if _, err := ConfigureMember(context.Background(), f, tg, cfg, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	changed := strings.Join(f.batches[tg.Host][before:], "\n")
+	if !strings.Contains(changed, "N'max degree of parallelism', 2") || strings.Contains(changed, "max server memory") {
+		t.Fatalf("only the drifted option must be set:\n%s", changed)
+	}
+
+	// Rotated credential (hash differs): ALTER/CREATE runs again.
+	cfg.Credential = &Credential{URL: "s3://h/b", AccessKey: "a", SecretKey: "s2"}
+	before = f.count(tg.Host)
+	res, _ = ConfigureMember(context.Background(), f, tg, cfg, time.Now())
+	if !strings.Contains(strings.Join(f.batches[tg.Host][before:], "\n"), "CREDENTIAL") || res.CredentialHash != cfg.Credential.Hash() {
+		t.Fatalf("a changed credential must be applied")
+	}
+
+	// Endpoint drift (port and state) is repaired, not ignored.
+	f.endpoints[tg.Host][0].Port, f.endpoints[tg.Host][0].State = 6022, "STOPPED"
+	if _, err := ConfigureMember(context.Background(), f, tg, cfg, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if ep := f.endpoints[tg.Host][0]; ep.Port != 5022 || ep.State != "STARTED" {
+		t.Fatalf("endpoint not repaired: %+v", ep)
+	}
+
 	// A credential failure must not leak the secret into the error.
 	f.failExec = "CREDENTIAL"
-	_, err = ConfigureMember(context.Background(), f, tg, MemberConfig{Member: "a", Credential: &Credential{URL: "s3://h/b", AccessKey: "a", SecretKey: "TOPSECRET"}}, time.Now())
+	cfg.Credential = &Credential{URL: "s3://h/b", AccessKey: "a", SecretKey: "TOPSECRET"}
+	_, err = ConfigureMember(context.Background(), f, tg, cfg, time.Now())
 	if err == nil || strings.Contains(err.Error(), "TOPSECRET") {
 		t.Fatalf("credential error must be generic: %v", err)
+	}
+}
+
+func TestConfigureMemberForeignEndpoint(t *testing.T) {
+	f := newFakeSQL()
+	tg := Target{Host: "10.0.0.9"}
+	f.endpoints[tg.Host] = []EndpointInfo{{Name: "Hadr_endpoint", Port: 5022, State: "STARTED", CertName: "x"}}
+	_, err := ConfigureMember(context.Background(), f, tg, MemberConfig{Member: "a", EndpointPort: 5022}, time.Now())
+	var fe *ForeignEndpointError
+	if !errors.As(err, &fe) || fe.Name != "Hadr_endpoint" {
+		t.Fatalf("foreign endpoint must be reported, got %v", err)
+	}
+	if strings.Contains(f.all(tg.Host), "ENDPOINT [") {
+		t.Fatalf("a foreign endpoint must not be altered or replaced")
 	}
 }
 

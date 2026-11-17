@@ -24,13 +24,18 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 )
@@ -59,6 +64,12 @@ func (r *Reconciler) reconcileRollout(ctx context.Context, set *sqlv1alpha1.SQLI
 		r.setCondition(set, CondRolloutInProgress, metav1.ConditionTrue, "Waiting", d.Reason)
 		return 10 * time.Second, nil
 
+	case ActionAbort:
+		r.event(set, corev1.EventTypeNormal, "RolloutStepAborted", fmt.Sprintf("member %s: %s; planning again", d.Member, d.Reason))
+		set.Status.Rollout = nil
+		r.setCondition(set, CondRolloutInProgress, metav1.ConditionTrue, "Replanning", d.Reason)
+		return time.Second, nil
+
 	case ActionStart:
 		v := viewOf(d.Member)
 		now := metav1.NewTime(r.now())
@@ -80,15 +91,23 @@ func (r *Reconciler) reconcileRollout(ctx context.Context, set *sqlv1alpha1.SQLI
 			return 0, fmt.Errorf("prepare restart of %s: %w", d.Member, err)
 		}
 		if !ready {
+			if set.Status.Rollout.Message != reason {
+				// Emit once per new reason, not on every requeue.
+				r.event(set, corev1.EventTypeWarning, "RestartRefused", reason)
+			}
 			set.Status.Rollout.Message = reason
 			r.setCondition(set, CondRolloutInProgress, metav1.ConditionTrue, "RestartRefused", reason)
-			r.event(set, corev1.EventTypeWarning, "RestartRefused", reason)
 			return 30 * time.Second, nil
 		}
-		set.Status.Rollout.Phase = PhaseRestarting
-		set.Status.Rollout.PodUID = v.PodUID
-		set.Status.Rollout.Message = ""
-		return time.Second, r.deleteMemberPod(ctx, set, d.Member, v.PodUID)
+		// Persist Phase=Restarting with the target pod UID BEFORE deleting the pod. If this write
+		// fails (conflict, API error), nothing is deleted. After a crash the recorded UID makes
+		// sure only that pod is ever deleted.
+		next := *set.Status.Rollout
+		next.Phase, next.PodUID, next.Message = PhaseRestarting, v.PodUID, ""
+		if err := r.persistRollout(ctx, set, &next); err != nil {
+			return 0, fmt.Errorf("record restart of %s before deleting its pod: %w", d.Member, err)
+		}
+		return 5 * time.Second, r.deleteMemberPod(ctx, set, d.Member, v.PodUID)
 
 	case ActionDeletePod:
 		return 5 * time.Second, r.deleteMemberPod(ctx, set, d.Member, set.Status.Rollout.PodUID)
@@ -111,17 +130,24 @@ func (r *Reconciler) reconcileRollout(ctx context.Context, set *sqlv1alpha1.SQLI
 	return 0, nil
 }
 
+// persistRollout writes status.rollout immediately, with an optimistic lock on the object's
+// resourceVersion, and updates set to the stored state.
+func (r *Reconciler) persistRollout(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet, rollout *sqlv1alpha1.RolloutStatus) error {
+	base := set.DeepCopy()
+	set.Status.Rollout = rollout
+	return r.Status().Patch(ctx, set, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{}))
+}
+
 // deleteMemberPod deletes the member pod only if it is still the pod recorded in the rollout
-// (UID precondition), so a pod that was already replaced is never deleted again.
+// (UID precondition), so a pod that was already replaced is never deleted.
 func (r *Reconciler) deleteMemberPod(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet, member, uid string) error {
+	if uid == "" {
+		return fmt.Errorf("refusing to delete pod of member %s without a recorded UID", member)
+	}
 	pod := &corev1.Pod{}
 	pod.Name, pod.Namespace = PodName(set, member), set.Namespace
-	opts := []client.DeleteOption{}
-	if uid != "" {
-		u := types.UID(uid)
-		opts = append(opts, client.Preconditions{UID: &u})
-	}
-	err := r.Delete(ctx, pod, opts...)
+	u := types.UID(uid)
+	err := r.Delete(ctx, pod, client.Preconditions{UID: &u})
 	if err == nil {
 		r.event(set, corev1.EventTypeNormal, "MemberRestart", "deleted pod "+pod.Name+" for the rollout")
 		return nil
@@ -177,7 +203,10 @@ func mapByLabel(_ context.Context, obj client.Object) []reconcile.Request {
 	return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: name, Namespace: obj.GetNamespace()}}}
 }
 
-// SetupWithManager registers the controller. Children are watched by label, not by owner
+// SetupWithManager registers the controller with its own cache that holds only objects carrying
+// the instance-set label (StatefulSets, Pods, PVCs, ConfigMaps, Services, NetworkPolicies, PDBs),
+// so this controller adds no cluster-wide informer. Secrets and PersistentVolumes are read
+// directly from the API server and never cached. Children are watched by label, not owner
 // reference, because the set owns nothing in the garbage-collection sense.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Coordinator == nil {
@@ -186,12 +215,36 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.SQL == nil {
 		r.SQL = TDSClient{}
 	}
-	h := handler.EnqueueRequestsFromMapFunc(mapByLabel)
-	return ctrl.NewControllerManagedBy(mgr).
-		For(&sqlv1alpha1.SQLInstanceSet{}).
-		Watches(&appsv1.StatefulSet{}, h).
-		Watches(&corev1.Pod{}, h).
-		Watches(&networkingv1.NetworkPolicy{}, h).
-		Named("sqlinstanceset").
-		Complete(r)
+	req, err := labels.NewRequirement(LabelInstanceSet, selection.Exists, nil)
+	if err != nil {
+		return err
+	}
+	sel := labels.NewSelector().Add(*req)
+	scoped := map[client.Object]cache.ByObject{}
+	for _, obj := range []client.Object{&appsv1.StatefulSet{}, &corev1.Pod{}, &corev1.PersistentVolumeClaim{},
+		&corev1.ConfigMap{}, &corev1.Service{}, &networkingv1.NetworkPolicy{}, &policyv1.PodDisruptionBudget{}} {
+		scoped[obj] = cache.ByObject{Label: sel}
+	}
+	c, err := cache.New(mgr.GetConfig(), cache.Options{Scheme: mgr.GetScheme(), Mapper: mgr.GetRESTMapper(), ByObject: scoped})
+	if err != nil {
+		return err
+	}
+	if err := mgr.Add(c); err != nil {
+		return err
+	}
+	cl, err := client.New(mgr.GetConfig(), client.Options{
+		Scheme: mgr.GetScheme(), Mapper: mgr.GetRESTMapper(),
+		Cache: &client.CacheOptions{Reader: c, DisableFor: []client.Object{&corev1.Secret{}, &corev1.PersistentVolume{}}},
+	})
+	if err != nil {
+		return err
+	}
+	r.Client = cl
+	r.APIReader = mgr.GetAPIReader()
+
+	b := ctrl.NewControllerManagedBy(mgr).For(&sqlv1alpha1.SQLInstanceSet{}).Named("sqlinstanceset")
+	for _, obj := range []client.Object{&appsv1.StatefulSet{}, &corev1.Pod{}, &networkingv1.NetworkPolicy{}} {
+		b = b.WatchesRawSource(source.Kind(c, obj, handler.EnqueueRequestsFromMapFunc(mapByLabel)))
+	}
+	return b.Complete(r)
 }

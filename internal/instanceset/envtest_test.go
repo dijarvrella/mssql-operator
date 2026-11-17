@@ -18,6 +18,7 @@ package instanceset
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -35,20 +36,27 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 )
 
 var (
 	k8sClient client.Client
-	testEnv   *envtest.Environment
-	nsCounter atomic.Int32
+	// k8sWatchClient is the same API server as a WithWatch client, for the interceptor tests.
+	k8sWatchClient client.WithWatch
+	testEnv        *envtest.Environment
+	nsCounter      atomic.Int32
+	restCfg        *rest.Config
 )
 
 // TestMain starts an envtest API server when KUBEBUILDER_ASSETS is set (make test does that).
@@ -69,11 +77,13 @@ func TestMain(m *testing.M) {
 	scheme := runtime.NewScheme()
 	_ = clientgoscheme.AddToScheme(scheme)
 	_ = sqlv1alpha1.AddToScheme(scheme)
-	k8sClient, err = client.New(cfg, client.Options{Scheme: scheme})
+	k8sWatchClient, err = client.NewWithWatch(cfg, client.Options{Scheme: scheme})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "client:", err)
 		os.Exit(1)
 	}
+	k8sClient = k8sWatchClient
+	restCfg = cfg
 	code := m.Run()
 	_ = testEnv.Stop()
 	os.Exit(code)
@@ -201,6 +211,7 @@ func (h *harness) setUpdateRevision(member, rev string) {
 	sts.Status.UpdateRevision = rev
 	sts.Status.CurrentRevision = rev
 	sts.Status.Replicas = 1
+	sts.Status.ObservedGeneration = sts.Generation
 	if err := k8sClient.Status().Update(context.Background(), sts); err != nil {
 		h.t.Fatal(err)
 	}
@@ -340,6 +351,9 @@ func TestEnvSchemaValidation(t *testing.T) {
 		"duplicate members":  func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Members[1].Name = "a" },
 		"unknown edition":    func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Edition = "Developer" },
 		"member without pin": func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Members[0].NodeSelector = nil },
+		"reclaim Delete": func(s *sqlv1alpha1.SQLInstanceSet) {
+			s.Spec.Storage.ReclaimPolicy = corev1.PersistentVolumeReclaimDelete
+		},
 	}
 	for name, mutate := range bad {
 		s := newTestSet(h.ns)
@@ -438,8 +452,17 @@ func TestEnvConfiguresMembersAndExchangesCertificates(t *testing.T) {
 	}
 }
 
+// countingRecorder counts events by reason.
+type countingRecorder struct{ reasons map[string]int }
+
+func (c *countingRecorder) Eventf(_ runtime.Object, _ runtime.Object, _, reason, _, _ string, _ ...any) {
+	c.reasons[reason]++
+}
+
 func TestEnvRolloutRefusesMemberHoldingPrimaryThenRestarts(t *testing.T) {
 	h := newHarness(t)
+	rec := &countingRecorder{reasons: map[string]int{}}
+	h.r.Recorder = rec
 	h.startAllMembers()
 	// New revision: member b is outdated and holds 2 primaries; a and c are up to date.
 	for _, m := range []string{"a", "c"} {
@@ -461,6 +484,12 @@ func TestEnvRolloutRefusesMemberHoldingPrimaryThenRestarts(t *testing.T) {
 	}
 	if !strings.Contains(set.Status.Rollout.Message, "holds 2 primary") {
 		t.Fatalf("refusal reason %q", set.Status.Rollout.Message)
+	}
+	for range 5 {
+		h.reconcile()
+	}
+	if rec.reasons["RestartRefused"] != 1 {
+		t.Fatalf("RestartRefused must be emitted once per reason, got %d", rec.reasons["RestartRefused"])
 	}
 	if err := h.get(PodName(h.set, "b"), &corev1.Pod{}); err != nil {
 		t.Fatalf("pod b must not be deleted while it holds a primary: %v", err)
@@ -489,6 +518,9 @@ func TestEnvRolloutRefusesMemberHoldingPrimaryThenRestarts(t *testing.T) {
 	set = h.fresh()
 	if set.Status.Rollout != nil {
 		t.Fatalf("rollout should be finished: %+v", set.Status.Rollout)
+	}
+	if rec.reasons["MemberRestart"] != 1 {
+		t.Fatalf("MemberRestart must be emitted once, got %d", rec.reasons["MemberRestart"])
 	}
 	if set.Status.Phase != PhaseSetReady {
 		t.Fatalf("phase %s: %+v", set.Status.Phase, set.Status.Members)
@@ -556,5 +588,392 @@ func TestEnvNetworkPolicyFollowsSpec(t *testing.T) {
 	}
 	if got := len(np.Spec.Ingress[0].From); got != 5 {
 		t.Fatalf("expected 5 peers on 1433 after adding ecp, got %d", got)
+	}
+}
+
+func (h *harness) childVersions() map[string]string {
+	out := map[string]string{}
+	for k, o := range h.childObjects() {
+		out[k] = o.GetResourceVersion()
+	}
+	cm := &corev1.ConfigMap{}
+	if err := h.get(CertConfigMapName(h.set), cm); err == nil {
+		out["cm/certs"] = cm.ResourceVersion
+	}
+	for _, m := range []string{"a", "b", "c"} {
+		p := &corev1.Pod{}
+		if err := h.get(PodName(h.set, m), p); err == nil {
+			out["pod/"+m] = p.ResourceVersion
+		}
+	}
+	return out
+}
+
+func TestEnvIdempotentWithPods(t *testing.T) {
+	h := newHarness(t)
+	h.startAllMembers()
+	h.reconcile()
+	before := h.childVersions()
+	batches := map[string]int{}
+	for _, ip := range []string{"10.2.0.11", "10.2.0.12", "10.2.0.13"} {
+		batches[ip] = h.sql.count(ip)
+	}
+	statusBefore := h.fresh().ResourceVersion
+	for range 3 {
+		h.reconcile()
+	}
+	after := h.childVersions()
+	for k, v := range before {
+		if after[k] != v {
+			t.Fatalf("%s rewritten by a no-op reconcile (%s -> %s)", k, v, after[k])
+		}
+	}
+	for ip, n := range batches {
+		if h.sql.count(ip) != n {
+			t.Fatalf("SQL statements sent to %s in steady state:\n%s", ip, h.sql.all(ip))
+		}
+	}
+	if h.fresh().ResourceVersion != statusBefore {
+		t.Fatalf("the set's status was rewritten by a no-op reconcile")
+	}
+}
+
+// Adapted from the review (F2): a pod replaced out of band while Preparing must not be deleted.
+func TestEnvPreparingDoesNotDeleteReplacedPod(t *testing.T) {
+	h := newHarness(t)
+	h.startAllMembers()
+	h.setUpdateRevision("b", "rev2")
+	h.sql.primaries["10.2.0.12"] = 2
+	for range 3 {
+		h.reconcile()
+	}
+	if s := h.fresh(); s.Status.Rollout == nil || s.Status.Rollout.Phase != PhasePreparing {
+		t.Fatalf("expected Preparing: %+v", s.Status.Rollout)
+	}
+	old := &corev1.Pod{}
+	_ = h.get(PodName(h.set, "b"), old)
+	if err := k8sClient.Delete(context.Background(), old); err != nil {
+		t.Fatal(err)
+	}
+	h.makePod("b", "10.2.0.22", "rev2") // replaced out of band, already at rev2, no primaries
+	for range 4 {
+		h.reconcile()
+	}
+	p := &corev1.Pod{}
+	if err := h.get(PodName(h.set, "b"), p); err != nil {
+		t.Fatalf("the up-to-date replacement pod was deleted by the rollout: %v", err)
+	}
+	if p.UID == old.UID {
+		t.Fatalf("unexpected pod")
+	}
+	if s := h.fresh(); s.Status.Rollout != nil {
+		t.Fatalf("the stale step must be aborted: %+v", s.Status.Rollout)
+	}
+}
+
+// Adapted from the review (F3): a terminating member (still Ready, still answering) fails the gate.
+func TestEnvTerminatingPodFailsHealthGate(t *testing.T) {
+	h := newHarness(t)
+	h.startAllMembers()
+	ctx := context.Background()
+	pc := &corev1.Pod{}
+	_ = h.get(PodName(h.set, "c"), pc)
+	pc.Finalizers = []string{"review/hold"}
+	if err := k8sClient.Update(ctx, pc); err != nil {
+		t.Fatal(err)
+	}
+	if err := k8sClient.Delete(ctx, pc); err != nil {
+		t.Fatal(err)
+	}
+	h.setUpdateRevision("a", "rev2")
+	for range 4 {
+		h.reconcile()
+	}
+	if err := h.get(PodName(h.set, "a"), &corev1.Pod{}); err != nil {
+		t.Fatalf("pod a was deleted while pod c was terminating: two members down: %v", err)
+	}
+	if s := h.fresh(); s.Status.Rollout != nil {
+		t.Fatalf("no rollout may start: %+v", s.Status.Rollout)
+	}
+	pc = &corev1.Pod{}
+	_ = h.get(PodName(h.set, "c"), pc)
+	pc.Finalizers = nil
+	_ = k8sClient.Update(ctx, pc)
+}
+
+// The rollout records Phase=Restarting with the pod UID before it deletes the pod; if that write
+// fails, the pod is not deleted.
+func TestEnvRestartIsPersistedBeforeDelete(t *testing.T) {
+	h := newHarness(t)
+	h.startAllMembers()
+	h.setUpdateRevision("b", "rev2")
+	var order []string
+	failStatus := true
+	h.r.Client = interceptor.NewClient(k8sWatchClient, interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if s, ok := obj.(*sqlv1alpha1.SQLInstanceSet); ok && s.Status.Rollout != nil && s.Status.Rollout.Phase == PhaseRestarting {
+				if failStatus {
+					return apierrors.NewConflict(sqlv1alpha1.GroupVersion.WithResource("sqlinstancesets").GroupResource(), s.Name, errors.New("injected"))
+				}
+				order = append(order, "status:Restarting")
+			}
+			return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+		},
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if _, ok := obj.(*corev1.Pod); ok {
+				order = append(order, "delete:"+obj.GetName())
+			}
+			return c.Delete(ctx, obj, opts...)
+		},
+	})
+	// Start -> Preparing; then Prepare with a failing status write: no delete may happen.
+	ctx := context.Background()
+	for range 3 {
+		_, _ = h.r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "tier1", Namespace: h.ns}})
+	}
+	if len(order) != 0 {
+		t.Fatalf("nothing may be deleted when Restarting cannot be recorded: %v", order)
+	}
+	if err := h.get(PodName(h.set, "b"), &corev1.Pod{}); err != nil {
+		t.Fatalf("pod b must still exist: %v", err)
+	}
+	failStatus = false
+	for range 2 {
+		_, _ = h.r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "tier1", Namespace: h.ns}})
+	}
+	if len(order) < 2 || order[0] != "status:Restarting" || order[1] != "delete:"+PodName(h.set, "b") {
+		t.Fatalf("Restarting must be recorded before the delete: %v", order)
+	}
+	s := h.fresh()
+	if s.Status.Rollout == nil || s.Status.Rollout.Phase != PhaseRestarting || s.Status.Rollout.PodUID == "" {
+		t.Fatalf("stored rollout %+v", s.Status.Rollout)
+	}
+	// Deleted exactly once, even across further reconciles while the new pod is missing.
+	for range 3 {
+		_, _ = h.r.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Name: "tier1", Namespace: h.ns}})
+	}
+	deletes := 0
+	for _, o := range order {
+		if strings.HasPrefix(o, "delete:") {
+			deletes++
+		}
+	}
+	if deletes != 1 {
+		t.Fatalf("pod deleted %d times: %v", deletes, order)
+	}
+}
+
+func TestEnvRevisionChangeDuringRestartReplans(t *testing.T) {
+	h := newHarness(t)
+	h.startAllMembers()
+	h.setUpdateRevision("b", "rev2")
+	for range 3 {
+		h.reconcile()
+	}
+	if s := h.fresh(); s.Status.Rollout == nil || s.Status.Rollout.Phase != PhaseRestarting {
+		t.Fatalf("expected Restarting: %+v", s.Status.Rollout)
+	}
+	// The StatefulSet controller recreates the pod at rev2, but the spec moved on to rev3 meanwhile.
+	h.makePod("b", "10.2.0.22", "rev2")
+	h.setUpdateRevision("b", "rev3")
+	for range 2 {
+		h.reconcile()
+	}
+	s := h.fresh()
+	p := &corev1.Pod{}
+	if err := h.get(PodName(h.set, "b"), p); err != nil {
+		t.Fatal(err)
+	}
+	if s.Status.Rollout == nil || s.Status.Rollout.Phase != PhasePreparing || s.Status.Rollout.PodUID != string(p.UID) {
+		t.Fatalf("expected a fresh plan (Preparing) for the rev2 pod %s, got %+v", p.UID, s.Status.Rollout)
+	}
+}
+
+func TestEnvCertificateChangePropagatesImmediately(t *testing.T) {
+	h := newHarness(t)
+	h.startAllMembers()
+	ctx := context.Background()
+	// Member c (configured last in a pass) is rebuilt from an empty volume: new pod, new certificate.
+	// a and b were configured earlier in the same pass and still trust c's old certificate.
+	pc := &corev1.Pod{}
+	_ = h.get(PodName(h.set, "c"), pc)
+	if err := k8sClient.Delete(ctx, pc); err != nil {
+		t.Fatal(err)
+	}
+	h.sql.certGen["10.2.0.33"] = 7
+	h.makePod("c", "10.2.0.33", "rev1")
+	res := h.reconcile()
+	s := h.fresh()
+	if s.Status.Phase == PhaseSetReady {
+		t.Fatalf("set must not be Ready while peers trust a stale certificate: %+v", s.Status.Members)
+	}
+	if res.RequeueAfter > 2*time.Second {
+		t.Fatalf("expected an immediate requeue, got %s", res.RequeueAfter)
+	}
+	h.reconcile()
+	if s = h.fresh(); s.Status.Phase != PhaseSetReady {
+		t.Fatalf("peers should have the new certificate now: %+v", s.Status.Members)
+	}
+	newDER := fmt.Sprintf("%X", []byte("der:10.2.0.33:sqlop_ep_c:7"))
+	for _, ip := range []string{"10.2.0.11", "10.2.0.12"} {
+		if !strings.Contains(h.sql.all(ip), newDER) {
+			t.Fatalf("peer %s did not receive member c's new certificate", ip)
+		}
+	}
+
+	// Member a (configured first) is rebuilt: b and c pick the new certificate up in the same pass.
+	pa := &corev1.Pod{}
+	_ = h.get(PodName(h.set, "a"), pa)
+	if err := k8sClient.Delete(ctx, pa); err != nil {
+		t.Fatal(err)
+	}
+	h.sql.certGen["10.2.0.31"] = 3
+	h.makePod("a", "10.2.0.31", "rev1")
+	h.reconcile()
+	newDER = fmt.Sprintf("%X", []byte("der:10.2.0.31:sqlop_ep_a:3"))
+	for _, ip := range []string{"10.2.0.12", "10.2.0.33"} {
+		if !strings.Contains(h.sql.all(ip), newDER) {
+			t.Fatalf("peer %s did not receive member a's new certificate in the same pass", ip)
+		}
+	}
+	if s = h.fresh(); s.Status.Phase != PhaseSetReady {
+		t.Fatalf("phase %s", s.Status.Phase)
+	}
+}
+
+func TestEnvMissingBackupSecretIsItsOwnCondition(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	if err := k8sClient.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "sql-backup-s3", Namespace: h.ns}}); err != nil {
+		t.Fatal(err)
+	}
+	h.startAllMembers()
+	s := h.fresh()
+	for _, ms := range s.Status.Members {
+		if !ms.Reachable || !ms.Configured {
+			t.Fatalf("a missing credential Secret must not make members unreachable: %+v", ms)
+		}
+	}
+	c := apimeta.FindStatusCondition(s.Status.Conditions, CondBackupCredential)
+	if c == nil || c.Status != metav1.ConditionFalse || c.Reason != "SecretMissing" {
+		t.Fatalf("backup credential condition %+v", c)
+	}
+}
+
+func TestEnvNetworkDisabledRemovesOnlyOwnPolicies(t *testing.T) {
+	h := newHarness(t)
+	h.reconcile()
+	ctx := context.Background()
+	// A same-named policy in another set's namespace is not ours; here: relabel nothing, but add an
+	// unrelated policy that must survive.
+	foreign := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: "someone-elses", Namespace: h.ns},
+		Spec: networkingv1.NetworkPolicySpec{PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress}}}
+	if err := k8sClient.Create(ctx, foreign); err != nil {
+		t.Fatal(err)
+	}
+	set := h.fresh()
+	set.Spec.Network.Disabled = true
+	if err := k8sClient.Update(ctx, set); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	for _, n := range []string{IngressPolicyName(h.set), EgressPolicyName(h.set)} {
+		if err := h.get(n, &networkingv1.NetworkPolicy{}); !apierrors.IsNotFound(err) {
+			t.Fatalf("%s must be removed when network.disabled is true: %v", n, err)
+		}
+	}
+	if err := h.get("someone-elses", &networkingv1.NetworkPolicy{}); err != nil {
+		t.Fatalf("an unrelated policy must not be touched: %v", err)
+	}
+	c := apimeta.FindStatusCondition(h.fresh().Status.Conditions, CondNetworkPolicyApplied)
+	if c == nil || c.Status != metav1.ConditionFalse || c.Reason != "Disabled" || !strings.Contains(c.Message, "not isolated") {
+		t.Fatalf("condition must say the pods are not isolated: %+v", c)
+	}
+	// A policy with our name but without our label is left alone.
+	impostor := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: IngressPolicyName(h.set), Namespace: h.ns},
+		Spec: networkingv1.NetworkPolicySpec{PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress}}}
+	if err := k8sClient.Create(ctx, impostor); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	if err := h.get(IngressPolicyName(h.set), &networkingv1.NetworkPolicy{}); err != nil {
+		t.Fatalf("an unlabelled object must not be deleted: %v", err)
+	}
+	// Re-enabling recreates them.
+	set = h.fresh()
+	set.Spec.Network.Disabled = false
+	if err := k8sClient.Update(ctx, set); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	if err := h.get(EgressPolicyName(h.set), &networkingv1.NetworkPolicy{}); err != nil {
+		t.Fatalf("egress policy must come back: %v", err)
+	}
+}
+
+// Adapted from the review (F4): the endpoint block is defaulted, so its port stays immutable even
+// when it was omitted at creation.
+func TestEnvEndpointOmittedAtCreationStaysImmutable(t *testing.T) {
+	h := newHarness(t)
+	raw := []byte(`{"apiVersion":"sqlop.squiderp.net/v1alpha1","kind":"SQLInstanceSet","metadata":{"name":"noep","namespace":"` + h.ns + `"},
+"spec":{"acceptEula":true,"image":"` + testDigest + `","saPasswordSecretRef":{"name":"x","key":"password"},
+"members":[{"name":"a","nodeSelector":{"m":"a"}},{"name":"b","nodeSelector":{"m":"b"}},{"name":"c","nodeSelector":{"m":"c"}}],
+"resources":{},"memory":{"memoryLimitMB":20000,"maxServerMemoryMB":10000},"storage":{"size":"1Gi"}}}`)
+	u := &unstructured.Unstructured{}
+	if err := u.UnmarshalJSON(raw); err != nil {
+		t.Fatal(err)
+	}
+	if err := k8sClient.Create(context.Background(), u); err != nil {
+		t.Fatal(err)
+	}
+	got := &sqlv1alpha1.SQLInstanceSet{}
+	if err := h.get("noep", got); err != nil || got.Spec.Endpoint.Port != 5022 {
+		t.Fatalf("endpoint must be defaulted to port 5022: %+v %v", got.Spec.Endpoint, err)
+	}
+	err := k8sClient.Patch(context.Background(), u, client.RawPatch(types.MergePatchType, []byte(`{"spec":{"endpoint":{"port":6022}}}`)))
+	if err == nil || !strings.Contains(err.Error(), "immutable") {
+		t.Fatalf("endpoint port change must be refused, got %v", err)
+	}
+}
+
+// TestEnvManagerWiring runs the real SetupWithManager (scoped cache, label watches, direct Secret
+// reads) against the API server and checks that a set is reconciled end to end.
+func TestEnvManagerWiring(t *testing.T) {
+	needEnv(t)
+	mgr, err := ctrl.NewManager(restCfg, ctrl.Options{
+		Scheme:  k8sClient.Scheme(),
+		Metrics: metricsserver.Options{BindAddress: "0"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := &Reconciler{SQL: newFakeSQL(), Resolver: fakeResolver{}, OperatorNamespace: "sqlop-system"}
+	if err := r.SetupWithManager(mgr); err != nil {
+		t.Fatal(err)
+	}
+	ctx := t.Context() // cancelled when the test ends, which stops the manager
+	go func() { _ = mgr.Start(ctx) }()
+
+	ns := fmt.Sprintf("sqlop-mgr-%d", nsCounter.Add(1))
+	if err := k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil {
+		t.Fatal(err)
+	}
+	set := newTestSet(ns)
+	if err := k8sClient.Create(ctx, set); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		sts := &appsv1.StatefulSet{}
+		np := &networkingv1.NetworkPolicy{}
+		errSts := k8sClient.Get(ctx, types.NamespacedName{Name: StatefulSetName(set, "c"), Namespace: ns}, sts)
+		errNp := k8sClient.Get(ctx, types.NamespacedName{Name: EgressPolicyName(set), Namespace: ns}, np)
+		if errSts == nil && errNp == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("manager did not reconcile the set: sts=%v np=%v", errSts, errNp)
+		}
+		time.Sleep(200 * time.Millisecond)
 	}
 }

@@ -105,8 +105,12 @@ spec:
                 - StandardDeveloper
                 type: string
               endpoint:
-                description: InstanceEndpointSpec configures the database mirroring
-                  endpoint shared by all groups.
+                default:
+                  certificateValidity: 8760h
+                  port: 5022
+                description: |-
+                  Endpoint is always present (defaulted), so its immutability rule applies even when it was
+                  omitted at creation.
                 properties:
                   certificateValidity:
                     default: 8760h
@@ -403,8 +407,10 @@ spec:
                       type: object
                     type: array
                   disabled:
-                    description: Disabled turns off NetworkPolicy generation (not
-                      recommended).
+                    description: |-
+                      Disabled removes the operator's two NetworkPolicies for this set (only objects it labelled) and
+                      stops generating them. The pods are then not isolated. Meant as an incident switch; the
+                      condition NetworkPolicyApplied=False/Disabled and a Warning event record it.
                     type: boolean
                 type: object
               productKeySecretRef:
@@ -562,10 +568,11 @@ spec:
                 properties:
                   reclaimPolicy:
                     default: Retain
-                    description: ReclaimPolicy applied to the bound PersistentVolumes.
+                    description: |-
+                      ReclaimPolicy applied to the bound PersistentVolumes. Only Retain is accepted: the operator never
+                      sets a live data volume to Delete. Releasing volumes is a manual step.
                     enum:
                     - Retain
-                    - Delete
                     type: string
                   size:
                     anyOf:
@@ -733,6 +740,11 @@ spec:
                     consecutiveProbeFailures:
                       format: int32
                       type: integer
+                    credentialHash:
+                      description: |-
+                        CredentialHash is the hash of the backup credential last applied (the secret itself cannot be
+                        read back from SQL Server).
+                      type: string
                     draining:
                       type: boolean
                     endpointCertificateNotAfter:
@@ -753,6 +765,11 @@ spec:
                     name:
                       type: string
                     node:
+                      type: string
+                    peerCertsHash:
+                      description: |-
+                        PeerCertsHash is the hash of the peer certificates installed on this member; when a peer's
+                        certificate changes, the member is reconfigured at once and is not counted as configured.
                       type: string
                     pod:
                       type: string
@@ -2098,6 +2115,7 @@ rules:
   - networkpolicies
   verbs:
   - create
+  - delete
   - get
   - list
   - patch

@@ -89,8 +89,9 @@ type InstanceStorageSpec struct {
 	StorageClassName *string `json:"storageClassName,omitempty"`
 	// Size of each member's data volume. Grow-only.
 	Size resource.Quantity `json:"size"`
-	// ReclaimPolicy applied to the bound PersistentVolumes.
-	// +kubebuilder:validation:Enum=Retain;Delete
+	// ReclaimPolicy applied to the bound PersistentVolumes. Only Retain is accepted: the operator never
+	// sets a live data volume to Delete. Releasing volumes is a manual step.
+	// +kubebuilder:validation:Enum=Retain
 	// +kubebuilder:default=Retain
 	// +optional
 	ReclaimPolicy corev1.PersistentVolumeReclaimPolicy `json:"reclaimPolicy,omitempty"`
@@ -192,7 +193,9 @@ type BackupEgressSpec struct {
 
 // InstanceNetworkSpec drives the generated NetworkPolicies.
 type InstanceNetworkSpec struct {
-	// Disabled turns off NetworkPolicy generation (not recommended).
+	// Disabled removes the operator's two NetworkPolicies for this set (only objects it labelled) and
+	// stops generating them. The pods are then not isolated. Meant as an incident switch; the
+	// condition NetworkPolicyApplied=False/Disabled and a Warning event record it.
 	// +optional
 	Disabled bool `json:"disabled,omitempty"`
 	// Clients allowed to connect on 1433, in addition to the operator and the set's jobs.
@@ -254,8 +257,11 @@ type SQLInstanceSetSpec struct {
 
 	Storage InstanceStorageSpec `json:"storage"`
 
+	// Endpoint is always present (defaulted), so its immutability rule applies even when it was
+	// omitted at creation.
+	// +kubebuilder:default={port:5022,certificateValidity:"8760h"}
 	// +optional
-	Endpoint InstanceEndpointSpec `json:"endpoint,omitempty"`
+	Endpoint InstanceEndpointSpec `json:"endpoint"`
 
 	// +optional
 	BackupCredential *BackupCredentialSpec `json:"backupCredential,omitempty"`
@@ -320,6 +326,14 @@ type MemberStatus struct {
 	ConfiguredGeneration int64 `json:"configuredGeneration,omitempty"`
 	// +optional
 	LastConfigured *metav1.Time `json:"lastConfigured,omitempty"`
+	// PeerCertsHash is the hash of the peer certificates installed on this member; when a peer's
+	// certificate changes, the member is reconfigured at once and is not counted as configured.
+	// +optional
+	PeerCertsHash string `json:"peerCertsHash,omitempty"`
+	// CredentialHash is the hash of the backup credential last applied (the secret itself cannot be
+	// read back from SQL Server).
+	// +optional
+	CredentialHash string `json:"credentialHash,omitempty"`
 	// +optional
 	Message string `json:"message,omitempty"`
 }

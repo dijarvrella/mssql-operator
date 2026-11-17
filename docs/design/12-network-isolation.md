@@ -16,6 +16,12 @@ outbound connections except what SQL needs. Today `sql-ag` has no NetworkPolicy.
 > 51.81.0.0/16 (both the CIDR and the resolved /32 are allowed); exec probes need no rule. The fence-agent
 > port (8090) and API-server egress arrive with the fence agent (SQLOP-6); the change guard of 12.5 needs
 > availability-group link state and arrives with SQLOP-5/6.
+> Validation refuses empty selectors (`{}`), backup CIDRs wider than /16 (the live rule is the provider's
+> 51.81.0.0/16), IPv6 CIDRs and any CIDR that overlaps private, cluster or reserved space; resolved backup
+> addresses in those ranges are ignored. `network.disabled: true` removes the operator's two policies (only
+> objects carrying the set's label) and reports `NetworkPolicyApplied=False/Disabled` plus a Warning event.
+> The endpoint certificates the policies protect are created inside SQL Server; their rotation is SQLOP-6
+> (see 09-code-plan.md, SQLOP-4 step 5).
 
 All in namespace `sqlop`, selecting the set's SQL pods (`sqlop.squiderp.net/instance-set: tier1`),
 labelled `sqlop.squiderp.net/instance-set: tier1`, no owner reference (section 1.1):

@@ -19,7 +19,10 @@ package instanceset
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -81,18 +84,33 @@ func newTestSet(ns string) *sqlv1alpha1.SQLInstanceSet {
 	}
 }
 
-// fakeSQL records every batch per host and answers probes from a table.
+// fakeSQL records every batch per host, answers probes from a table and keeps just enough state
+// (endpoint, sp_configure values, credentials) for the diff logic to be exercised.
 type fakeSQL struct {
 	mu        sync.Mutex
 	batches   map[string][]string
 	primaries map[string]int32
 	down      map[string]bool
 	failExec  string // substring: Exec fails for batches containing it
+	endpoints map[string][]EndpointInfo
+	configs   map[string]map[string]int64
+	creds     map[string]map[string]bool
+	certGen   map[string]int // bump to simulate a rebuilt member with a new certificate
 }
 
 func newFakeSQL() *fakeSQL {
-	return &fakeSQL{batches: map[string][]string{}, primaries: map[string]int32{}, down: map[string]bool{}}
+	return &fakeSQL{batches: map[string][]string{}, primaries: map[string]int32{}, down: map[string]bool{},
+		endpoints: map[string][]EndpointInfo{}, configs: map[string]map[string]int64{},
+		creds: map[string]map[string]bool{}, certGen: map[string]int{}}
 }
+
+var (
+	reCreateEndpoint = regexp.MustCompile(`CREATE ENDPOINT \[([^\]]+)\] STATE = STARTED AS TCP \(LISTENER_PORT = (\d+)\)[\s\S]*AUTHENTICATION = CERTIFICATE \[([^\]]+)\]`)
+	reAlterPort      = regexp.MustCompile(`LISTENER_PORT = (\d+)\);`)
+	reAlterCert      = regexp.MustCompile(`FOR DATABASE_MIRRORING \(AUTHENTICATION = CERTIFICATE \[([^\]]+)\]\);`)
+	reSPConfigure    = regexp.MustCompile(`EXEC sp_configure N'([^']+)', (\d+);`)
+	reCredential     = regexp.MustCompile(`CREDENTIAL \[([^\]]+)\]`)
+)
 
 func (f *fakeSQL) Probe(_ context.Context, t Target) (InstanceInfo, error) {
 	f.mu.Lock()
@@ -113,6 +131,37 @@ func (f *fakeSQL) Exec(_ context.Context, t Target, batch string) error {
 		return errors.New("injected failure")
 	}
 	f.batches[t.Host] = append(f.batches[t.Host], batch)
+	if m := reCreateEndpoint.FindStringSubmatch(batch); m != nil {
+		port, _ := strconv.Atoi(m[2])
+		f.endpoints[t.Host] = []EndpointInfo{{Name: m[1], Port: int32(port), State: EndpointStateStarted, CertName: m[3]}}
+	} else if strings.HasPrefix(batch, "ALTER ENDPOINT") && len(f.endpoints[t.Host]) == 1 {
+		ep := &f.endpoints[t.Host][0]
+		if m := reAlterPort.FindStringSubmatch(batch); m != nil {
+			port, _ := strconv.Atoi(m[1])
+			ep.Port = int32(port)
+		}
+		if m := reAlterCert.FindStringSubmatch(batch); m != nil {
+			ep.CertName = m[1]
+		}
+		if strings.Contains(batch, "STATE = STARTED") {
+			ep.State = EndpointStateStarted
+		}
+	}
+	for _, m := range reSPConfigure.FindAllStringSubmatch(batch, -1) {
+		if f.configs[t.Host] == nil {
+			f.configs[t.Host] = map[string]int64{}
+		}
+		v, _ := strconv.ParseInt(m[2], 10, 64)
+		f.configs[t.Host][m[1]] = v
+	}
+	if strings.Contains(batch, "CREATE CREDENTIAL") {
+		if m := reCredential.FindStringSubmatch(batch); m != nil {
+			if f.creds[t.Host] == nil {
+				f.creds[t.Host] = map[string]bool{}
+			}
+			f.creds[t.Host][m[1]] = true
+		}
+	}
 	return nil
 }
 
@@ -122,7 +171,42 @@ func (f *fakeSQL) Certificate(_ context.Context, t Target, name string) (*Certif
 	if f.down[t.Host] {
 		return nil, errors.New("connection refused")
 	}
-	return &CertificateInfo{DER: []byte("der:" + t.Host + ":" + name), Thumbprint: "AB" + t.Host, NotAfter: time.Date(2027, 11, 17, 0, 0, 0, 0, time.UTC)}, nil
+	der := fmt.Sprintf("der:%s:%s:%d", t.Host, name, f.certGen[t.Host])
+	return &CertificateInfo{DER: []byte(der), Thumbprint: fmt.Sprintf("AB%s%d", t.Host, f.certGen[t.Host]),
+		NotAfter: time.Date(2027, 11, 17, 0, 0, 0, 0, time.UTC)}, nil
+}
+
+func (f *fakeSQL) MirroringEndpoints(_ context.Context, t Target) ([]EndpointInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.down[t.Host] {
+		return nil, errors.New("connection refused")
+	}
+	return append([]EndpointInfo(nil), f.endpoints[t.Host]...), nil
+}
+
+func (f *fakeSQL) Configurations(_ context.Context, t Target, names []string) (map[string]int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := map[string]int64{}
+	for _, n := range names {
+		if v, ok := f.configs[t.Host][n]; ok {
+			out[n] = v
+		}
+	}
+	return out, nil
+}
+
+func (f *fakeSQL) CredentialExists(_ context.Context, t Target, name string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.creds[t.Host][name], nil
+}
+
+func (f *fakeSQL) count(host string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.batches[host])
 }
 
 func (f *fakeSQL) all(host string) string {

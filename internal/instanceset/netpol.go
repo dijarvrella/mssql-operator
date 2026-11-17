@@ -63,7 +63,7 @@ func ResolveBackupAddresses(ctx context.Context, r Resolver, hostnames []string,
 			continue
 		}
 		for _, a := range addrs {
-			if v4 := a.IP.To4(); v4 != nil {
+			if v4 := a.IP.To4(); v4 != nil && PublicIPv4(v4) {
 				seen[key{h, v4.String()}] = metav1.NewTime(now)
 			}
 		}
@@ -122,7 +122,7 @@ func BuildNetworkPolicies(set *sqlv1alpha1.SQLInstanceSet, operatorNamespace str
 		{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{LabelInstanceSet: set.Name, LabelRole: RoleSQLJob}}},
 	}
 	for _, c := range set.Spec.Network.Clients {
-		if c.NamespaceSelector == nil && c.PodSelector == nil {
+		if (c.NamespaceSelector == nil && c.PodSelector == nil) || emptySelector(c.NamespaceSelector) || emptySelector(c.PodSelector) {
 			continue // refused by Validate; never turn an empty peer into "allow all"
 		}
 		clients = append(clients, networkingv1.NetworkPolicyPeer{

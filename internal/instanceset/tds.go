@@ -129,3 +129,91 @@ func (c TDSClient) Certificate(ctx context.Context, t Target, name string) (*Cer
 	ci.Thumbprint = fmt.Sprintf("%X", thumb)
 	return &ci, nil
 }
+
+// MirroringEndpoints lists the database mirroring endpoints with port, state and certificate.
+func (c TDSClient) MirroringEndpoints(ctx context.Context, t Target) ([]EndpointInfo, error) {
+	db, err := c.open(t)
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx, cancel := context.WithTimeout(ctx, tdsTimeout)
+	defer cancel()
+	rows, err := db.QueryContext(ctx, `SELECT e.name, t.port, e.state_desc, ISNULL(c.name, N'')
+FROM sys.database_mirroring_endpoints e
+JOIN sys.tcp_endpoints t ON t.endpoint_id = e.endpoint_id
+LEFT JOIN sys.certificates c ON c.certificate_id = e.certificate_id`)
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []EndpointInfo
+	for rows.Next() {
+		var e EndpointInfo
+		if err := rows.Scan(&e.Name, &e.Port, &e.State, &e.CertName); err != nil {
+			return nil, sanitize(err)
+		}
+		out = append(out, e)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, sanitize(err)
+	}
+	return out, nil
+}
+
+// Configurations returns value_in_use for the named sp_configure options.
+func (c TDSClient) Configurations(ctx context.Context, t Target, names []string) (map[string]int64, error) {
+	db, err := c.open(t)
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx, cancel := context.WithTimeout(ctx, tdsTimeout)
+	defer cancel()
+	rows, err := db.QueryContext(ctx, `SELECT name, CAST(value_in_use AS bigint) FROM sys.configurations`)
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	defer func() { _ = rows.Close() }()
+	want := map[string]bool{}
+	for _, n := range names {
+		want[strings.ToLower(n)] = true
+	}
+	out := map[string]int64{}
+	for rows.Next() {
+		var name string
+		var v int64
+		if err := rows.Scan(&name, &v); err != nil {
+			return nil, sanitize(err)
+		}
+		for _, n := range names {
+			if strings.EqualFold(n, name) && want[strings.ToLower(n)] {
+				out[n] = v
+			}
+		}
+	}
+	return out, sanitizeNil(rows.Err())
+}
+
+// CredentialExists reports whether the named server credential exists.
+func (c TDSClient) CredentialExists(ctx context.Context, t Target, name string) (bool, error) {
+	db, err := c.open(t)
+	if err != nil {
+		return false, sanitize(err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx, cancel := context.WithTimeout(ctx, tdsTimeout)
+	defer cancel()
+	var n int
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sys.credentials WHERE name = @p1`, name).Scan(&n); err != nil {
+		return false, sanitize(err)
+	}
+	return n > 0, nil
+}
+
+func sanitizeNil(err error) error {
+	if err == nil {
+		return nil
+	}
+	return sanitize(err)
+}

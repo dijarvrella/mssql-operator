@@ -54,6 +54,31 @@ type SQLClient interface {
 	Probe(ctx context.Context, t Target) (InstanceInfo, error)
 	Exec(ctx context.Context, t Target, batch string) error
 	Certificate(ctx context.Context, t Target, name string) (*CertificateInfo, error)
+	// MirroringEndpoints lists the database mirroring endpoints (at most one can exist).
+	MirroringEndpoints(ctx context.Context, t Target) ([]EndpointInfo, error)
+	// Configurations returns sys.configurations.value_in_use for the given option names.
+	Configurations(ctx context.Context, t Target, names []string) (map[string]int64, error)
+	// CredentialExists reports whether a server credential with this name exists.
+	CredentialExists(ctx context.Context, t Target, name string) (bool, error)
+}
+
+// EndpointStateStarted is sys.database_mirroring_endpoints.state_desc of a running endpoint.
+const EndpointStateStarted = "STARTED"
+
+// EndpointInfo describes a database mirroring endpoint.
+type EndpointInfo struct {
+	Name     string
+	Port     int32
+	State    string
+	CertName string
+}
+
+// ForeignEndpointError means the instance already has a database mirroring endpoint that the
+// operator did not create. Only one can exist per instance; the operator does not take it over.
+type ForeignEndpointError struct{ Name string }
+
+func (e *ForeignEndpointError) Error() string {
+	return fmt.Sprintf("a database mirroring endpoint named %q already exists; the operator manages only %q and will not change or replace it", e.Name, EndpointName)
 }
 
 // quoteName brackets a T-SQL identifier.
@@ -75,15 +100,29 @@ func EndpointCertificateSQL(certName, subject string, notAfter time.Time) string
 		quoteString(certName), quoteName(certName), quoteString(subject), notAfter.UTC().Format("20060102"))
 }
 
-// EndpointSQL creates the database mirroring endpoint shared by every availability group on the
-// instance, authenticated by the member's certificate and AES-encrypted.
-func EndpointSQL(certName string, port int32) string {
-	return fmt.Sprintf("IF NOT EXISTS (SELECT 1 FROM sys.database_mirroring_endpoints)\n"+
-		"    CREATE ENDPOINT %s STATE = STARTED AS TCP (LISTENER_PORT = %d)\n"+
-		"    FOR DATABASE_MIRRORING (ROLE = ALL, AUTHENTICATION = CERTIFICATE %s, ENCRYPTION = REQUIRED ALGORITHM AES);\n"+
-		"IF EXISTS (SELECT 1 FROM sys.database_mirroring_endpoints WHERE name = %s AND state_desc <> 'STARTED')\n"+
-		"    ALTER ENDPOINT %s STATE = STARTED;",
-		quoteName(EndpointName), port, quoteName(certName), quoteString(EndpointName), quoteName(EndpointName))
+// CreateEndpointSQL creates the database mirroring endpoint shared by every availability group on
+// the instance, authenticated by the member's certificate and AES-encrypted.
+func CreateEndpointSQL(certName string, port int32) string {
+	return fmt.Sprintf("CREATE ENDPOINT %s STATE = STARTED AS TCP (LISTENER_PORT = %d)\n"+
+		"    FOR DATABASE_MIRRORING (ROLE = ALL, AUTHENTICATION = CERTIFICATE %s, ENCRYPTION = REQUIRED ALGORITHM AES);",
+		quoteName(EndpointName), port, quoteName(certName))
+}
+
+// EndpointRepairSQL returns the statements that bring an existing operator endpoint to the desired
+// port, certificate and state, or "" when nothing differs.
+func EndpointRepairSQL(cur EndpointInfo, certName string, port int32) string {
+	var stmts []string
+	if cur.Port != port {
+		stmts = append(stmts, fmt.Sprintf("ALTER ENDPOINT %s AS TCP (LISTENER_PORT = %d);", quoteName(EndpointName), port))
+	}
+	if cur.CertName != certName {
+		stmts = append(stmts, fmt.Sprintf("ALTER ENDPOINT %s FOR DATABASE_MIRRORING (AUTHENTICATION = CERTIFICATE %s);",
+			quoteName(EndpointName), quoteName(certName)))
+	}
+	if cur.State != EndpointStateStarted {
+		stmts = append(stmts, fmt.Sprintf("ALTER ENDPOINT %s STATE = STARTED;", quoteName(EndpointName)))
+	}
+	return strings.Join(stmts, "\n")
 }
 
 // PeerSQL installs a peer member's public certificate, a login mapped to it and CONNECT on the
@@ -102,6 +141,17 @@ func PeerSQL(peer string, der []byte) string {
 		"    CREATE LOGIN %[5]s FROM CERTIFICATE %[2]s;\n"+
 		"GRANT CONNECT ON ENDPOINT::%[6]s TO %[5]s;",
 		quoteString(cert), quoteName(cert), bin, quoteString(login), quoteName(login), quoteName(EndpointName))
+}
+
+// SPConfigureDiff returns the options whose value_in_use differs from the desired value.
+func SPConfigureDiff(desired, inUse map[string]int64) map[string]int64 {
+	out := map[string]int64{}
+	for n, v := range desired {
+		if cur, ok := inUse[n]; !ok || cur != v {
+			out[n] = v
+		}
+	}
+	return out
 }
 
 // SPConfigureSQL applies sp_configure values (name -> value) and RECONFIGURE.
@@ -140,8 +190,32 @@ type MemberConfig struct {
 	SPConfigure       map[string]int64
 	// PeerCerts holds the public endpoint certificates of the other members that are known.
 	PeerCerts map[string][]byte
-	// Credential, when set, is created or updated.
+	// Credential, when set, is created, or updated when its hash differs from AppliedCredentialHash.
 	Credential *Credential
+	// AppliedCredentialHash is the hash of the credential last applied to this member.
+	AppliedCredentialHash string
+}
+
+// Hash identifies a credential's content without revealing it.
+func (c *Credential) Hash() string {
+	if c == nil {
+		return ""
+	}
+	return hashOf([]string{c.URL, c.AccessKey, c.SecretKey})
+}
+
+// PeerCertsHash identifies the set of peer certificates installed on a member.
+func PeerCertsHash(peers map[string][]byte) string {
+	names := make([]string, 0, len(peers))
+	for n := range peers {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	parts := make([]string, 0, 2*len(names))
+	for _, n := range names {
+		parts = append(parts, n, hex.EncodeToString(peers[n]))
+	}
+	return hashOf(parts)
 }
 
 // Credential is the BACKUP TO URL credential.
@@ -154,28 +228,54 @@ type MemberConfigResult struct {
 	Certificate *CertificateInfo
 	// PeersConfigured counts the peers whose certificate login is in place.
 	PeersConfigured int
+	// CredentialHash is the hash of the credential now in place ("" when none).
+	CredentialHash string
+	// Statements counts the batches that changed something (0 in steady state).
+	Statements int
 }
 
-// ConfigureMember applies the instance-level configuration in a fixed order: master key, own
-// certificate, endpoint, read own certificate, peers, sp_configure, credential. Every statement
-// is idempotent, so a failure part-way is repaired by the next reconcile.
+// ConfigureMember applies the configuration in a fixed order: master key, own certificate, endpoint,
+// read own certificate, peers, sp_configure, credential. Creation statements are guarded by
+// IF NOT EXISTS; sp_configure and the credential run only when they differ from what is in place.
 func ConfigureMember(ctx context.Context, c SQLClient, t Target, cfg MemberConfig, now time.Time) (MemberConfigResult, error) {
-	var res MemberConfigResult
+	res := MemberConfigResult{CredentialHash: cfg.AppliedCredentialHash}
 	certName := EndpointCertName(cfg.Member)
-	steps := []struct {
-		what  string
-		batch string
-	}{
-		{"master key", MasterKeySQL(cfg.MasterKeyPassword)},
-		{"endpoint certificate", EndpointCertificateSQL(certName,
-			fmt.Sprintf("sqlop %s member %s endpoint", cfg.SetName, cfg.Member), now.Add(cfg.CertValidity))},
-		{"endpoint", EndpointSQL(certName, cfg.EndpointPort)},
+	exec := func(what, batch string) error {
+		if err := c.Exec(ctx, t, batch); err != nil {
+			return fmt.Errorf("%s: %w", what, err)
+		}
+		res.Statements++
+		return nil
 	}
-	for _, s := range steps {
-		if err := c.Exec(ctx, t, s.batch); err != nil {
-			return res, fmt.Errorf("%s: %w", s.what, err)
+	if err := exec("master key", MasterKeySQL(cfg.MasterKeyPassword)); err != nil {
+		return res, err
+	}
+	if err := exec("endpoint certificate", EndpointCertificateSQL(certName,
+		fmt.Sprintf("sqlop %s member %s endpoint", cfg.SetName, cfg.Member), now.Add(cfg.CertValidity))); err != nil {
+		return res, err
+	}
+	// The two guarded statements above are no-ops in steady state; do not count them.
+	res.Statements = 0
+
+	eps, err := c.MirroringEndpoints(ctx, t)
+	if err != nil {
+		return res, fmt.Errorf("read endpoints: %w", err)
+	}
+	switch {
+	case len(eps) == 0:
+		if err := exec("endpoint", CreateEndpointSQL(certName, cfg.EndpointPort)); err != nil {
+			return res, err
+		}
+	case eps[0].Name != EndpointName:
+		return res, &ForeignEndpointError{Name: eps[0].Name}
+	default:
+		if fix := EndpointRepairSQL(eps[0], certName, cfg.EndpointPort); fix != "" {
+			if err := exec("endpoint repair", fix); err != nil {
+				return res, err
+			}
 		}
 	}
+
 	cert, err := c.Certificate(ctx, t, certName)
 	if err != nil {
 		return res, fmt.Errorf("read endpoint certificate: %w", err)
@@ -196,16 +296,36 @@ func ConfigureMember(ctx context.Context, c SQLClient, t Target, cfg MemberConfi
 		}
 		res.PeersConfigured++
 	}
+
 	if len(cfg.SPConfigure) > 0 {
-		if err := c.Exec(ctx, t, SPConfigureSQL(cfg.SPConfigure)); err != nil {
-			return res, fmt.Errorf("sp_configure: %w", err)
+		names := make([]string, 0, len(cfg.SPConfigure))
+		for n := range cfg.SPConfigure {
+			names = append(names, n)
+		}
+		inUse, err := c.Configurations(ctx, t, names)
+		if err != nil {
+			return res, fmt.Errorf("read sp_configure: %w", err)
+		}
+		if diff := SPConfigureDiff(cfg.SPConfigure, inUse); len(diff) > 0 {
+			if err := exec("sp_configure", SPConfigureSQL(diff)); err != nil {
+				return res, err
+			}
 		}
 	}
+
 	if cfg.Credential != nil {
-		// The error text is not wrapped with the batch: it would contain the secret.
-		if err := c.Exec(ctx, t, CredentialSQL(cfg.Credential.URL, cfg.Credential.AccessKey, cfg.Credential.SecretKey)); err != nil {
-			return res, fmt.Errorf("backup credential could not be created or updated")
+		exists, err := c.CredentialExists(ctx, t, cfg.Credential.URL)
+		if err != nil {
+			return res, fmt.Errorf("read credential: %w", err)
 		}
+		if !exists || cfg.Credential.Hash() != cfg.AppliedCredentialHash {
+			// The error text is not wrapped with the batch: it would contain the secret.
+			if err := c.Exec(ctx, t, CredentialSQL(cfg.Credential.URL, cfg.Credential.AccessKey, cfg.Credential.SecretKey)); err != nil {
+				return res, fmt.Errorf("backup credential could not be created or updated")
+			}
+			res.Statements++
+		}
+		res.CredentialHash = cfg.Credential.Hash()
 	}
 	return res, nil
 }

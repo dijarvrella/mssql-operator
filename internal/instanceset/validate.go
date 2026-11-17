@@ -23,6 +23,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 )
@@ -95,11 +96,14 @@ func Validate(set *sqlv1alpha1.SQLInstanceSet) []string {
 		if c.NamespaceSelector == nil && c.PodSelector == nil {
 			add("network client %q needs a namespaceSelector or a podSelector", c.Name)
 		}
+		if emptySelector(c.NamespaceSelector) || emptySelector(c.PodSelector) {
+			add("network client %q has an empty selector ({}), which matches every namespace or pod; name the clients explicitly", c.Name)
+		}
 	}
 	if be := set.Spec.Network.BackupEgress; be != nil {
 		for _, cidr := range be.CIDRs {
-			if _, _, err := net.ParseCIDR(cidr); err != nil {
-				add("network.backupEgress.cidrs: %q is not a CIDR", cidr)
+			if msg := checkBackupCIDR(cidr); msg != "" {
+				add("network.backupEgress.cidrs: %s", msg)
 			}
 		}
 	}
@@ -107,4 +111,64 @@ func Validate(set *sqlv1alpha1.SQLInstanceSet) []string {
 		add("backupCredential.url must not contain ] or '")
 	}
 	return problems
+}
+
+// emptySelector reports a selector that is present but selects everything.
+func emptySelector(sel *metav1.LabelSelector) bool {
+	return sel != nil && len(sel.MatchLabels) == 0 && len(sel.MatchExpressions) == 0
+}
+
+// MinBackupPrefixLength is the widest backup egress range accepted: a /16. The live rule on the old
+// tier (GOV-129) is the object storage provider's 51.81.0.0/16; anything wider spans several
+// providers' allocations and is effectively "the internet" for this purpose.
+const MinBackupPrefixLength = 16
+
+// nonPublicRanges may never be backup egress targets: they cover the cluster's pod and service
+// networks (10.2.0.0/16 and 10.3.0.0/16 on OVH MKS) and other non-routable space, where an
+// allow on 443 would reach in-cluster services instead of the object store.
+var nonPublicRanges = func() []*net.IPNet {
+	cidrs := []string{"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+		"172.16.0.0/12", "192.168.0.0/16", "224.0.0.0/4", "240.0.0.0/4"}
+	out := make([]*net.IPNet, 0, len(cidrs))
+	for _, c := range cidrs {
+		_, n, _ := net.ParseCIDR(c)
+		out = append(out, n)
+	}
+	return out
+}()
+
+func overlaps(a, b *net.IPNet) bool { return a.Contains(b.IP) || b.Contains(a.IP) }
+
+// checkBackupCIDR returns a problem description, or "" when the CIDR is acceptable.
+func checkBackupCIDR(cidr string) string {
+	ip, n, err := net.ParseCIDR(cidr)
+	if err != nil {
+		return fmt.Sprintf("%q is not a CIDR", cidr)
+	}
+	if ip.To4() == nil {
+		return fmt.Sprintf("%q is IPv6; the SQL pods have IPv4 only", cidr)
+	}
+	if ones, _ := n.Mask.Size(); ones < MinBackupPrefixLength {
+		return fmt.Sprintf("%q is wider than /%d", cidr, MinBackupPrefixLength)
+	}
+	for _, p := range nonPublicRanges {
+		if overlaps(n, p) {
+			return fmt.Sprintf("%q overlaps non-public range %s (cluster or reserved addresses)", cidr, p.String())
+		}
+	}
+	return ""
+}
+
+// PublicIPv4 reports whether a resolved backup address may be allowed.
+func PublicIPv4(ip net.IP) bool {
+	v4 := ip.To4()
+	if v4 == nil {
+		return false
+	}
+	for _, p := range nonPublicRanges {
+		if p.Contains(v4) {
+			return false
+		}
+	}
+	return true
 }
