@@ -1,0 +1,120 @@
+# 5. Scale check: ~85 groups on three instances
+
+Inputs (all from `_work/gov-127/sql-live/`, measured 2026-11-17): 83 group databases today, 616 GB data +
+171 GB log (`sizes.txt`), log generated 532,028,874,752 bytes between SQL start 2026-11-11 23:34 and
+2026-11-17 20:38 (`combined.txt` logflush total, `load.txt` start time) = ~141 h, so **~3.8 GB/h, ~1 MB/s
+average** across all databases. Planning number below: 85 groups.
+
+## 5.1 Replicas per instance
+
+| | Standard (2 replicas) | Enterprise, 3 replicas | Enterprise, 2 replicas |
+|---|---|---|---|
+| Groups with a replica on each instance | ~57 | 85 | ~57 |
+| Primaries per instance (normal) | ~28 | ~28 | ~28 |
+| Secondary databases per instance | ~29 | ~57 | ~29 |
+| After one member is lost: primaries per survivor | ~42 | ~42 | ~42 |
+
+Microsoft has tested up to 10 availability groups and 100 databases per machine; it is "not a binding
+limit"; overload shows as worker thread exhaustion, slow HADR DMVs, stalled dispatcher dumps
+[verified: prerequisites doc]. ~57-85 groups per instance is **beyond the tested group count**, below the
+tested database count. Test T27 runs the full count with load before any tenant moves.
+
+## 5.2 Worker threads
+
+Per Microsoft [verified: prerequisites doc]: availability groups use at most `max worker threads - 40`;
+each primary database has 1 log capture thread and 1 log send thread per secondary database; SQL Server
+2022 and later use an instance-level parallel redo pool; idle HADR threads are released after ~15 s. Default
+`max worker threads` at 32 logical CPUs is 960 [verified: max worker threads doc].
+
+| | Today (one primary, 83 dbs, 1 secondary) | Standard, per instance | Enterprise 3 replicas, per instance |
+|---|---|---|---|
+| Log capture threads (busy databases only) | 83 | ~28 | ~28 |
+| Log send threads | 83 | ~28 | ~56 |
+| Redo | 83 secondary dbs on the other instance | ~29 dbs, shared redo pool | ~57 dbs, shared redo pool |
+| After member loss, per survivor | n/a (all fail over) | ~42 capture + ~42 send (Exposed groups send nothing) | ~42 capture + ~84 send |
+
+So per instance the HADR thread demand is at or below today's single primary, which runs with 242 running
+requests and a secondary with 404 current tasks and empty work queues (`pressure.txt`,
+`pressure-secondary.txt`). The unknown is the fixed cost per availability group (state machine, HADR
+DMVs, mirroring session bookkeeping) at 57-85 groups [unverified]. T27 measures: `sys.dm_os_schedulers`
+`work_queue_count`, total workers in `sys.dm_os_workers`, latency of a `sys.dm_hadr_*` sweep (target < 1 s),
+idle CPU of the instance with 85 groups and no load, and HADR waits.
+
+The mirroring endpoint is one per instance, shared by all groups [verified: prerequisites doc]. One TCP
+transport per instance pair is expected to carry all groups [unverified]; at ~1 MB/s average log volume
+bandwidth is not a concern.
+
+## 5.3 Seeding
+
+Automatic seeding "is a single-threaded process that can handle up to five databases"; the primary's log
+cannot be truncated for that database until seeding completes [verified: automatic seeding doc]. Whether
+"five" is per group or per instance is [unverified]; the operator caps concurrency itself at
+`seeding.maxConcurrentPerInstance` = 2 per source instance. Observed rate today ~220 MB/s
+(20 GB in ~1.5 min, 53 GB in ~3 min, `project_oms_ag_crash_repair_oct12_2026.md`). The data volume caps at
+512 MB/s and 20k IOPS (`k8s/platform/sql-ag/availability-group.yaml:79-80`).
+
+| Seeding job | Size | Time at 220 MB/s, one stream [estimate] |
+|---|---|---|
+| Average database | ~9 GB | ~45 s |
+| Largest (Shell-Headquarters) | 66.5 GB | ~5 min |
+| Standard re-protection after losing a member (~57 groups, ~2/3 of data) | ~410 GB data | ~31 min one stream; ~20-45 min with 2 streams [estimate] |
+| Fresh standby layer for all groups (initial build without pre-seeding) | ~616 GB | ~47 min one stream |
+
+Trace flag 9567 (seeding compression) is off by default and trades CPU for bandwidth [verified]; T27
+decides whether to set it.
+
+## 5.4 Log backups and seeding
+
+Backups stay CronJobs (owned by the platform repo, adapted in SQLOP-9), not operator code:
+- The job lists `SQLDatabaseGroup` objects, connects to each group's Service (`sql-<group>`, which is the
+  primary) with the `sqlop_backup` login, and runs the same `BACKUP ... TO URL` statements as today
+  (`k8s/platform/sql-ag/maintenance-cronjobs.yaml:142-151, 209-224, 291-293`). Backups on a basic group's
+  secondary are not allowed [verified: basic AG doc], so primary-only is the rule for both editions.
+- Mutual exclusion with seeding through a Kubernetes Lease per database: the operator holds
+  `sqlop-seed-<group>` for the whole seeding; the log job skips a database whose seed lease is held (prints
+  `skip LOG <db> (seeding)`), and holds `sqlop-backup-<group>` while it backs up; the operator does not
+  start a seed while that lease is held. The current DMV-based skip (lines 281-289) stays as a second guard.
+  This removes the error 1412 failure (31 of 785 seedings failed that way, incident 2026-10-12).
+- `status.lastLogBackup` is filled by the operator from `msdb.dbo.backupset` (max over all members, since
+  history is per instance). Alert when older than 30 minutes.
+- Twelve log backup slots an hour run against three instances instead of one; per-instance backup load drops
+  to about a third.
+
+## 5.5 Failover scale and recovery time
+
+Today: losing or moving the primary moves all 83 databases. The 2026-11-10 planned failover left every
+database unusable ~2-2.5 min; databases logged "Recovery completed in 123 second(s)" two seconds after the
+old primary reconnected (`project_oms_ag_fts_and_failover_lessons_oct2026.md`). That wait matches
+Microsoft's statement that with two replicas and REQUIRED 1 the new primary rejects connections until the
+former primary rejoins [verified: HA doc]. It was not redo time.
+
+New tier, one member dies [all estimates; measured in T03, T06, T27]:
+
+| Phase | Standard | Enterprise (3 replicas) |
+|---|---|---|
+| Detection (3 probes x 2 s + peer session timeout 10 s, overlapping) | ~10-12 s | ~10-12 s |
+| Fence wait (lease 15 s + margin 5 s after the last renewal; overlaps detection) | not required (P4c) | ~10-15 s beyond detection |
+| Promotions: ~28 groups, 8 in parallel per target, ~2-5 s each | ~8-20 s | ~8-20 s |
+| Database recovery on a synchronized target (small redo queue) | ~1-10 s | ~1-10 s |
+| EndpointSlice + kube-proxy | ~1-2 s | ~1-2 s |
+| **Write outage, databases whose primary was on the dead member (~28)** | **~25-60 s** | **~40-75 s** |
+| Write pause, databases whose standby was on the dead member | ~28 groups, ~15-30 s | none |
+| Other databases | none | none |
+
+This assumes the forced-failover variant chosen in T03 makes the new primary writable without waiting for the
+old one (section 3.6). If T03 shows the 2-minute wait also happens after FORCE_FAILOVER with REQUIRED 1, the
+U2 variant (remove the dead replica first) applies and adds ~2-5 s per group [estimate].
+
+## 5.6 Memory, CPU, disk per member
+
+- Memory: today's primary holds ~179 GB of buffer pages for all 83 databases (`q11.out`); the secondary
+  also grew to ~202 GB total server memory doing redo (`pressure-secondary.txt`). Per member in normal
+  operation: ~60 GB of hot primary pages plus redo pages of its secondaries; after a member loss ~90 GB of
+  primary pages plus redo [estimate]. Max server memory 221,184 MB on today's flavour leaves headroom. SQL
+  Server 2025 Standard caps the buffer pool at 256 GB per instance (pricing doc section 5.1), above that figure.
+- CPU: today p95 15, max 22.6 cores for everything. Per member ~5-8 cores p95 normally, ~8-12 after a
+  member loss, plus redo [estimate; the per-tenant skew is low: no tenant above 7 %].
+- Disk: Standard keeps 2 copies (~1.6 TB total, ~525 GB per member normally, up to ~790 GB per survivor after
+  a loss); Enterprise 3 replicas keeps ~790 GB per member. Today's 3 TiB volumes are 42-47 % used, including
+  test databases and leftovers (`df.txt`). Recommendation: 3 TiB per member (cost is space only; the storage
+  class caps IOPS at 1 TiB already, `availability-group.yaml:79-80`).

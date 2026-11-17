@@ -1,0 +1,235 @@
+# 9. Code plan
+
+The owner has asked for implementation to follow this design. Each backlog item below is written so a
+worker can implement it without further design: scope, files, types, behaviour, tests, acceptance. Items
+depend on each other in the order given; SQLOP-4 and SQLOP-7 can run in parallel after SQLOP-3, and SQLOP-8
+starts its harness in parallel with SQLOP-5.
+
+## 9.1 What v0.46 gives us
+
+| v0.46 part | Location | Decision | Reason |
+|---|---|---|---|
+| Kubebuilder scaffolding, manager, metrics, RBAC generation | `cmd/main.go`, `config/` | Keep, rename | Standard |
+| Leader election | `cmd/main.go:62-73, 166-171` | Keep, new ID | Needed (3.1) |
+| StatefulSet builder for one instance | `internal/controller/sqlserverinstance_controller.go:316-475` | Keep as basis for the member StatefulSet | fsGroup, env, mssql.conf, PVC template are right |
+| mssql.conf rendering | `sqlserverinstance_controller.go:534-576` | Keep | |
+| PVC reclaim policy and online grow | `sqlserveravailabilitygroup_controller.go:2695-2830`, `internal/controller/storage_helpers.go` | Keep, move to instance set | Works on Cinder; add an in-pod `df` check (the 2026-11-10 resize lesson) |
+| T-SQL identifier helpers | `internal/sqlutil/agscripts.go:44-68` | Keep, widen: bracket-quote any name (database names contain `-`) | |
+| Master key, certificate, endpoint, cert login, CONNECT grant builders | `agscripts.go:238-317` | Keep; switch certificate exchange from file copy to `CREATE CERTIFICATE ... FROM BINARY` | No pod exec needed |
+| JOIN builder | `agscripts.go` `JoinAGSQL` | Keep with idempotency guard | |
+| Seeding DMV query | `ActiveAutomaticSeedingSQL`, `sqlserveravailabilitygroup_controller.go:2069` | Keep | |
+| Certificate expiry monitor | `:2831-2915` | Keep, add rotation (SQLOP-4) | |
+| `sp_server_diagnostics` evaluation | `:2361-2447`, `internal/sqlutil/executor.go:147-220` | Keep logic, call over TDS | Gray-failure detection |
+| Upstream lessons | `docs/LESSONS.md` | Keep as reference | |
+| Pod-exec SQL executor | `internal/sqlutil/executor.go:69-145` | **Replace** with TDS client | Depends on API server and kubelet for every statement; no typed errors; partitions look like SQL failures |
+| AG controller (bootstrap once, listener by label, failover, 41104 handling) | `sqlserveravailabilitygroup_controller.go` (2,944 lines) | **Replace** | One CR = own pods; setup runs once; see unsafe list |
+| AG and Instance CRD types | `api/v1alpha1/*` | **Replace** by new kinds | |
+| Webhooks | `internal/webhook/v1alpha1/*` | **Drop**; validation moves to CEL rules in the CRDs plus controller checks | Webhooks are off in our install (`ENABLE_WEBHOOKS=false`); CEL needs no cert-manager |
+| e2e tests and `testing/` scripts | `test/e2e`, `testing/` | Reuse patterns for SQLOP-8 | |
+
+### Unsafe in v0.46 (must not survive into our code)
+
+1. `preStop` picks a target with `SELECT TOP 1` without ORDER BY and runs non-forced `FAILOVER`, which does not
+   demote on EXTERNAL groups; its role query is not filtered by group, so on a shared instance it reads an
+   arbitrary group's role (`internal/controller/ag_helpers.go:69-98`).
+2. Automatic failover sends non-forced `FAILOVER` to the target with no demotion or fence of the old primary
+   (`sqlserveravailabilitygroup_controller.go:2639-2650`, `:2239-2240`).
+3. Failover target = first candidate in pod order with "best effort" fallbacks to not-HEALTHY or unreachable
+   replicas (`:1549-1615`).
+4. Bilateral HADR endpoint restart on 41104 (`:1877-1950`, `agscripts.go:185-197`): instance-wide on shared
+   instances.
+5. `ALTER AG OFFLINE` on a replica that reports PRIMARY in reaction to 41104 without checking sequence numbers
+   (`:1892-1903`).
+6. `dropAGOnAllReplicas` in the bootstrap retry path (`:887-913`, `:988-1007`), reachable again whenever
+   `status.initializationComplete` is lost.
+7. Controller owner references from the CR to StatefulSet, Services, ConfigMap (`:316, 334, 383`): deleting the
+   CR deletes the database pods.
+8. Labelling the new primary before un-labelling the old (`:563-575`): two pods behind the listener.
+9. Readiness probe that marks the whole pod NotReady when any primary database is not ONLINE
+   (`ag_helpers.go:135`): on a shared instance one broken database would pull all primaries out of service and
+   start a whole-instance failover.
+10. `PublishNotReadyAddresses: true` on the listener (`:430`) combined with label-based selection.
+11. In-memory recovery timers (`reseatFirstFailureTime` sync.Map) that reset on operator restart.
+
+## 9.2 Target package layout
+
+```
+api/v1alpha1/                 sqlinstanceset_types.go, sqldatabasegroup_types.go, sqldatabasemove_types.go (CEL rules inline)
+cmd/manager/main.go           operator
+cmd/fence-agent/main.go       sidecar
+internal/tds/                 TDS client: Exec(ctx, member, batch, args...) -> rows, typed SQLError{Number}
+internal/tsql/                statement builders (from internal/sqlutil/agscripts.go), all identifiers bracket-quoted
+internal/observe/             per-member poller -> in-memory snapshot -> events to group reconciler
+internal/instanceset/         SQLInstanceSet reconciler (members, config, certs, logins, netpol, rollout)
+internal/group/               SQLDatabaseGroup reconciler and its state machine (transitions table)
+internal/failover/            promotion preconditions P1-P5, planned/unplanned sequences, steps as functions
+internal/placement/           default placement and rebalance planner
+internal/fence/               Lease logic shared by operator and agent
+internal/netpol/              NetworkPolicy generator and change guard
+internal/logins/              login reconciliation and Secret writer
+internal/move/                SQLDatabaseMove reconciler (SQLOP-9)
+test/chaos/                   failure-test harness (SQLOP-8)
+```
+
+## 9.3 SQLOP-3: rename module, API group, and CI
+
+Scope: mechanical rename and CI. No behaviour change.
+- `go.mod` module `github.com/dijarvrella/mssql-operator`; update all imports (20 Go files import
+  `github.com/anocentino/sql-on-k8s-operator`).
+- `PROJECT`: domain `squiderp.net`, group `sqlop`, projectName `mssql-operator`, repo path.
+- API group `sqlop.squiderp.net` in `api/v1alpha1/groupversion_info.go:30`; regenerate CRDs and RBAC
+  (`make manifests generate`); rename `config/crd/bases/*` accordingly.
+- Every string `mssql.microsoft.com` (81 occurrences in `.go`/`.yaml`) to `sqlop.squiderp.net`:
+  finalizer, labels (`ag-role`), leader election ID `mssql-operator.sqlop.squiderp.net`.
+- Namespace `sqlop-system`, name prefix `mssql-operator-` in `config/default/kustomization.yaml`.
+- Image `ghcr.io/dijarvrella/mssql-operator` (Q11), pinned by digest in deploy manifests.
+- NOTICE: keep the upstream Apache-2.0 attribution and add "Modified by ..."; keep `LICENSE`.
+- CI (`.github/workflows/ci.yaml`): on pull request and push to main: `make lint`, `make test` (envtest),
+  `go vet`, `govulncheck ./...`, `make build`, `make manifests` + `git diff --exit-code` (generated files
+  committed), a check that `grep -r "mssql.microsoft.com\|anocentino" --include=*.go --include=*.yaml .`
+  returns nothing outside `NOTICE` and `docs/`. `release.yaml`: on tag `v*`, build and push the image,
+  attach `dist/install.yaml` with the digest.
+Acceptance: CI green on the PR; `make deploy` into a kind cluster creates CRDs only in group
+`sqlop.squiderp.net`; the old kinds still compile (deleted in SQLOP-4/5).
+
+## 9.4 SQLOP-4: instance set controller
+
+Scope: `SQLInstanceSet` type and reconciler, TDS client, fence agent binary (lease renewal only; self-fence
+logic lands in SQLOP-6), NetworkPolicies.
+1. Types per section 1.2 with CEL validation rules listed there. Remove `SQLServerInstance` kind and webhook.
+2. `internal/tds`: `github.com/microsoft/go-mssqldb`; connection per member to pod IP:1433, encrypt on,
+   certificate pinned to the member's generated TLS cert; 3 s connect timeout; `Exec` wraps a batch and
+   returns `*SQLError` with number, state, message; helper `ExternalCluster(batch)` prefixes the session
+   context statement. Unit tests against a SQL Server container (testcontainers) in CI.
+3. Member StatefulSets `sqlop-<set>-<member>` (1 replica, `OnDelete`, nodeSelector from member,
+   required pod anti-affinity on `kubernetes.io/hostname` against other members, tolerations,
+   `terminationGracePeriodSeconds: 600`, Guaranteed resources, env `MSSQL_PID`, `ACCEPT_EULA`,
+   `MSSQL_ENABLE_HADR=1`, `MSSQL_SA_PASSWORD` from secret, imagePullSecrets, fence-agent sidecar, preStop
+   calling the agent's `/drain`). Readiness = local `SELECT 1` only. No owner references; label
+   `sqlop.squiderp.net/instance-set`.
+4. Headless Service `sqlop-<set>-hadr` (1433, 5022, `publishNotReadyAddresses`), ConfigMap with mssql.conf
+   (`memory.memorylimitmb`, `hadr.hadrenabled=1`, `spec.mssqlConf`), PDB `maxUnavailable: 0`.
+5. Instance bootstrap per member, idempotent, every reconcile: master key (password in Secret
+   `sqlop-<set>-dmk`), endpoint certificate generated by the operator (RSA 3072, validity from spec; RSA is what
+   v0.46 uses through `CREATE CERTIFICATE`, other key types [unverified]) stored in Secret `sqlop-<set>-<member>-cert`, created with
+   `CREATE CERTIFICATE [sqlop_<member>] FROM BINARY = 0x... WITH PRIVATE KEY (BINARY = 0x..., DECRYPTION BY PASSWORD = @p)`;
+   peers' public certificates + certificate logins + `GRANT CONNECT ON ENDPOINT`; endpoint
+   `CREATE ENDPOINT [sqlop_hadr] STATE = STARTED AS TCP (LISTENER_PORT = 5022) FOR DATABASE_MIRRORING (ROLE = ALL, AUTHENTICATION = CERTIFICATE [sqlop_<member>], ENCRYPTION = REQUIRED ALGORITHM AES)`.
+   Certificate rotation: new certificate created alongside, endpoint switched with `ALTER ENDPOINT ... AUTHENTICATION = CERTIFICATE`,
+   peers learn the new public certificate before the switch; only on a member with zero primaries.
+6. Instance configuration reconcile (section 1.5): sp_configure, trace flags, `CREATE CREDENTIAL` for S3,
+   `serverLogins`; drift recorded in status.
+7. `internal/observe` poller: one goroutine per member, every `probeIntervalSeconds`, one batch returning
+   instance health, `sp_server_diagnostics` summary (every 5th probe), and for all groups on the member:
+   group name, local role, sequence_number, REQUIRED value, each replica's connected state, each local
+   database's state, synchronization state, `last_hardened_lsn`, suspend reason, seeding rows. Results in a
+   snapshot keyed by group; changes are pushed into the group reconciler through a `source.Channel`.
+   Probe failures counted per member; Suspect after threshold.
+8. NetworkPolicies per section 12 with the change guard; resolver for backup host names.
+9. Staged rollout per section 1.2 (needs SQLOP-6's planned failover for members with primaries; until then
+   the rollout refuses to restart a member holding primaries).
+10. Fence agent: renews `sqlop-fence-<pod>` Lease every 3 s; exposes `/peer` and `/drain`; writes
+    `armed` after the first renewal. No killing yet.
+Tests: envtest for object generation and validation; kind with 3 workers and a SQL Server Developer image for
+bootstrap (endpoints connect, certificates, logins identical, drift fixed after manual change).
+Acceptance: a 3-member set comes up from empty in kind; each member reports the endpoint STARTED and peer
+certificate logins; deleting a member pod brings it back with identical config; deleting the
+`SQLInstanceSet` leaves pods and PVCs in place (finalizer waits for the confirm annotation).
+
+## 9.5 SQLOP-5: per-database group controller
+
+Scope: `SQLDatabaseGroup` type, group creation, seeding, Services/EndpointSlices, membership changes,
+deletion; no automatic failover yet (planned moves only through SQLOP-6).
+1. Types per section 1.3 with CEL rules. Remove `SQLServerAvailabilityGroup` kind, controller, webhook,
+   `ag_helpers.go`.
+2. Phase machine in `internal/group` as a table of (phase, observation) -> action. Every action that changes
+   SQL roles or membership first performs `bumpGeneration(ctx, group, transition)` (status update with
+   resourceVersion precondition; returns error on conflict); actions are idempotent and resumable from
+   `transition.step`.
+3. Bootstrap modes New / RestoreFromURL / Adopt (section 4.5), CREATE AVAILABILITY GROUP with `BASIC` on
+   Standard editions, JOIN, GRANT CREATE ANY DATABASE, SET ROLE = SECONDARY from RESOLVING, seeding with the
+   `sqlop-seed-<group>` Lease and the `sqlop-backup-<group>` check, `maxConcurrentPerInstance`, then REQUIRED 1
+   and `promotable: true`.
+4. Pre-join stale-name check on the target member (section 4.4 rule); refuse to join over an existing database
+   unless it is a recorded stale copy.
+5. Service + EndpointSlice per section 2.3; endpoint only after ONLINE + READ_WRITE on the generation holder.
+6. Membership change (`placement.members` edit or re-protection): REMOVE REPLICA / ADD REPLICA / JOIN as in
+   4.4.
+7. Deletion with finalizer and confirm annotation (4.6).
+8. Default placement planner (`internal/placement`): weights, six ordered pairs for Standard, writes the
+   result into spec.
+9. Status: all fields of section 1.3; conditions Ready, Protected, Seeding, AtPreferredPrimary, Blocked.
+10. Metrics: `sqlop_group_phase`, `sqlop_group_exposed_seconds`, `sqlop_group_generation`,
+    `sqlop_seeding_bytes`, `sqlop_role_change_duration_seconds{kind}`.
+Acceptance: in kind with StandardDeveloper and EnterpriseDeveloper: create 20 groups, all reach Healthy with
+REQUIRED 1; Service resolves to the primary; deleting a group without the annotation does nothing; with it,
+the database is backed up then dropped per policy.
+
+## 9.6 SQLOP-6: failover and fencing
+
+Scope: everything in section 3 and 4.1-4.3, 4.7, rollout integration.
+1. `internal/failover`: `CheckPreconditions(group, target, snapshot) error` implementing P1-P5 exactly; each
+   failure is a distinct error type logged and surfaced in an Event.
+2. Planned sequence (3.5) as ordered steps `EmptyEndpoint, OldPrimaryOffline, VerifyOldResolving, ForcePromote,
+   OldToSecondary, Resume, WaitWritable, SetEndpoint, Finish`, each recorded in `transition.step` before it runs.
+   Timeouts: OFFLINE 60 s, promote 30 s, writable 120 s; on timeout at OldPrimaryOffline with the old still
+   PRIMARY: restore endpoint to old and end the transition (no role change).
+3. Unplanned sequence (3.6) with the variant chosen by T03 behind a constant (`U1`/`U2`); member Suspect
+   logic with the peer cross-check; throttle `maxParallelRoleChanges`; heavy writers first.
+4. Standby-loss handling (Exposed), REQUIRED restore when synchronized, `reprotectAfter` timer persisted in
+   status (not in memory), log-space early trigger.
+5. Returning-replica handling (3.7): sequence-number comparison, per-group OFFLINE, SET ROLE, RESUME,
+   DROP AVAILABILITY GROUP for removed replicas, stale-copy rule; Blocked on contradictions.
+6. Endpoint restart allowed only with zero primaries on the member, rate limited.
+7. Drain/undrain and the agent `/drain` handshake (4.3); rebalance planner with windows and the
+   `rebalance-now` annotation (4.7); `move-primary-to` annotation (4.2); rollout integration (1.2).
+8. Fence agent self-fence logic (3.4) and operator-side lease expiry check (P4b), plus `force-promote`
+   annotation handling with an Event recording the loss window.
+9. Operator Deployment with 2 replicas, anti-affinity, not on SQL nodes.
+Acceptance: T01-T15 pass in both edition modes on the scratch cluster (section 10).
+
+## 9.7 SQLOP-7: logins
+
+Scope: section 6 in full: `internal/logins`, tenant Secret writer with the restricted RBAC, slots A/B and
+rotation, `serverLogins`, `DENY VIEW ANY DATABASE` option (`spec.logins[].hideOtherDatabases`, default true),
+drift check with `PWDCOMPARE`. Never log a password, SID is not secret but kept in the same Secret.
+Acceptance: logins identical (name, SID, password check) on all three members; after a planned failover the
+tenant login connects to the new primary without remapping; rotation with a live client pool shows zero failed
+connections until the old slot is disabled; a member rebuilt from an empty volume gets every login before any
+group joins it.
+
+## 9.8 SQLOP-8: failure-test suite
+
+Scope: section 10 harness and cases, in `test/chaos`, runnable against a scratch cluster with a kubeconfig
+context passed explicitly (never the default context). Components: a ledger writer per database (Go, writes
+monotonically increasing ids with the commit time; records every acknowledged id to a local file), a
+write-probe that tries a write directly on every member's pod IP per database every 500 ms, a role watcher, a
+fault injector (pod delete, `kill -STOP/-KILL` of `sqlservr` via the agent's debug endpoint enabled only by a
+test flag, node power-off through the cloud API or `kubectl debug node` + `systemctl stop kubelet containerd`,
+NetworkPolicy and `iptables` splits from a privileged DaemonSet, `fallocate` to fill disks, cgroup I/O
+throttling). Reports per case: pass/fail per criterion, timings, operator and SQL error logs collected.
+Acceptance: the suite runs end to end in one command and produces a report; all cases pass in both modes
+before SQLOP-9 production use.
+
+## 9.9 SQLOP-9: move tooling
+
+Scope: section 8: `SQLDatabaseMove` type and reconciler (`internal/move`): restore chain discovery from S3
+(list, HEADERONLY, LSN continuity), following, cutover SQL steps 3-10, reverse log shipping, rollback, status.
+Plus the platform-repo changes listed in 8.8 as a separate checklist PR in the k8s repository: new backup
+CronJobs with the seed/backup Leases, exporter targets, alerts on group conditions, chart value
+`sql.secretName` and NetworkPolicy egress, provisioning/decommission scripts creating/deleting groups.
+Acceptance: wave 0 rehearsal on the scratch cluster with a copy of a real tenant backup chain (restored from
+S3, read-only credentials): cutover, verify, write, rollback with no lost row (T-MIG), then cutover again.
+
+## 9.10 Order and rough size
+
+| Item | Depends on | Size [estimate] |
+|---|---|---|
+| SQLOP-3 | - | 1-2 days |
+| SQLOP-4 | 3 | 1.5-2 weeks |
+| SQLOP-7 | 4 (TDS, members) | 3-5 days |
+| SQLOP-5 | 4 | 2 weeks |
+| SQLOP-8 harness | 4 | 1 week, in parallel with 5 |
+| SQLOP-6 | 5 | 2-3 weeks |
+| SQLOP-8 cases | 6 | 1-2 weeks including fixes |
+| SQLOP-9 | 5, 6, 7 | 2 weeks |

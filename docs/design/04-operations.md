@@ -1,0 +1,174 @@
+# 4. Operations
+
+All statements below run with the session-context prefix from section 3.5 where they change roles or
+membership. Every operation starts with a generation write (section 3.1) and is resumable from its
+recorded `transition.step`.
+
+## 4.1 Automatic failover of only the affected databases
+
+Node death, instance crash, pod deletion, or a frozen instance (probe failures while the pod is Ready)
+on member X:
+1. Member X becomes Suspect (section 3.6, detection 6-9 s), confirmed by peers (session timeout 10 s).
+2. Only groups with a replica on X are touched:
+   - primary on X: unplanned failover to their standby (Standard) or best secondary (Enterprise);
+   - standby on X (Standard): mark not promotable, REQUIRED 0 (Exposed);
+   - standby on X (Enterprise, 3 replicas): status only (`connected: false`); REQUIRED 1 still satisfied.
+3. Groups with no replica on X are not touched. In Standard that is about a third of the groups; in
+   Enterprise with 3 replicas every group has a replica on X, but only those with the primary there
+   change role.
+4. Gray failure (`sp_server_diagnostics` reports error, or the database is SUSPECT/RECOVERY_PENDING on the
+   primary): per-group failover of that database only, through the planned path if the old primary still
+   answers (OFFLINE works) or the unplanned path otherwise. v0.46's readiness probe that marks the whole pod
+   NotReady when any primary database is broken (`internal/controller/ag_helpers.go:135`) is replaced by a
+   per-group check in the poller; pod readiness only means "the instance answers".
+
+Throttle: at most `maxParallelRoleChanges` (8) promotions in flight per target member, so 28 promotions run
+in about 4 batches. Order: heavy writers (`weight` 3) first, then by size.
+
+## 4.2 Planned failover of one database (with demotion)
+
+Trigger: `kubectl annotate sqldg oms-skoolkraft sqlop.squiderp.net/move-primary-to=c` (one-shot; the
+operator removes the annotation and records the result in status and an Event). Sequence in section 3.5.
+Refused (condition and Event, no action) when: target not promotable, a seeding or backup lease is held
+for the database, the group is Exposed, or another transition is in progress. Outside a maintenance window a
+human-initiated move is allowed (the human chose the time); automatic moves are not.
+
+## 4.3 Draining a member
+
+Trigger: `spec.members[].drain: true` or the preStop path (below).
+1. Planned failover of every primary on the member, one group at a time per target member, up to the
+   throttle.
+2. Standard: for each group whose standby is on the member, write `promotable: false` for that replica,
+   then REQUIRED 0 on the primary. Enterprise 3-replica: nothing.
+3. `status.members[].draining = true`, `primaries = 0`. The pod may now stop.
+4. Undrain (`drain: false` or the pod returns): every group's replica on the member must be SECONDARY and
+   SYNCHRONIZED; then REQUIRED 1 on the primary, then `promotable: true`. Primaries do not move back until
+   the next rebalance window (4.7).
+
+preStop: the v0.46 hook that picks a target with `SELECT TOP 1` and issues `FAILOVER`
+(`internal/controller/ag_helpers.go:69-98`) is removed. The new preStop calls the fence agent at
+`localhost:8090/drain`; the agent sets annotation `sqlop.squiderp.net/drain-requested=<time>` on the pod and
+waits (up to `terminationGracePeriodSeconds: 600`) until the operator reports `primaries == 0` for the member.
+If the operator does not answer in time the hook returns and SQL Server shuts down cleanly; the operator later
+handles it as an unplanned failure. The preStop never runs role-changing SQL itself.
+
+PodDisruptionBudget `maxUnavailable: 0` on the SQL pods blocks evictions (node drain, cluster autoscaler,
+node upgrades). Node maintenance therefore goes through the operator drain. Whether OVH MKS node upgrades
+wait for or override PDBs is [unverified]; T21 checks with a scratch node pool upgrade.
+
+## 4.4 Losing a member for good, and restoring protection
+
+### Enterprise (3 replicas per group)
+Every group still has two copies and REQUIRED 1 is satisfied. Nothing is urgent. When a replacement node
+is labelled `sqlop.squiderp.net/member=X`, the pod starts with either its old PVC (catch-up from the log)
+or an empty PVC (each group: `REMOVE REPLICA` then `ADD REPLICA` and automatic seeding, two at a time).
+
+### Standard (2 replicas per group)
+After member X is lost, about a third of the groups had their primary on X and now run on their former
+standby, Exposed; another third had their standby on X and are Exposed too. The third member is free for
+both kinds.
+
+Timeline:
+- 0 to `reprotectAfter` (default 30 min): wait. Most losses are reboots; a returning member with its PVC
+  catches up from the log in seconds to minutes, far cheaper than re-seeding.
+  The primary's log cannot truncate past what the lost replica still needs
+  (`log_reuse_wait_desc = AVAILABILITY_REPLICA`). The operator watches log space and starts re-protection
+  early for any group whose log is more than 70 % full.
+- After `reprotectAfter`, per affected group (two seeds at a time per source member, heavy writers first):
+  1. Status gen +1, transition `Reprotect`, `placement.members` replaces X with the third member Y.
+  2. On the primary: `ALTER AVAILABILITY GROUP [ag] REMOVE REPLICA ON N'sqlop-tier1-X-0';`
+  3. On Y: make sure no database or group of the same name exists. If a stale copy exists (from an earlier
+     move), apply the stale-copy rule below first. Seeding fails with "database with name already exists"
+     otherwise (incident 2026-10-12).
+  4. On the primary: `ALTER AVAILABILITY GROUP [ag] ADD REPLICA ON N'sqlop-tier1-Y-0' WITH (ENDPOINT_URL = N'TCP://sqlop-tier1-Y-0.sqlop-tier1-hadr.sqlop.svc.cluster.local:5022', AVAILABILITY_MODE = SYNCHRONOUS_COMMIT, FAILOVER_MODE = EXTERNAL, SEEDING_MODE = AUTOMATIC, SECONDARY_ROLE (ALLOW_CONNECTIONS = NO));`
+  5. On Y: `ALTER AVAILABILITY GROUP [ag] JOIN WITH (CLUSTER_TYPE = EXTERNAL); ALTER AVAILABILITY GROUP [ag] GRANT CREATE ANY DATABASE;`
+     then `SET (ROLE = SECONDARY)` if it shows RESOLVING.
+  6. Take the seeding lease `sqlop-seed-<db>` (section 5.4) for the duration; watch
+     `sys.dm_hadr_physical_seeding_stats` and `sys.dm_hadr_automatic_seeding`.
+  7. When Y's database is SYNCHRONIZED: REQUIRED 1, then `promotable: true` for Y. Phase Healthy.
+- When X comes back after its groups were moved away: for each group X still has locally, run
+  `DROP AVAILABILITY GROUP [ag]` on X (allowed on any replica for EXTERNAL groups [verified: planned failover
+  doc note]) and apply the stale-copy rule.
+
+**Stale-copy rule.** A database copy left on a member that is no longer in its group: if ONLINE, set it
+OFFLINE immediately (`ALTER DATABASE [db] SET OFFLINE WITH ROLLBACK IMMEDIATE`); if RESTORING, leave it.
+Record it in `SQLInstanceSet.status.members[].staleCopies` with the generation it came from. It is
+dropped automatically after 7 days, or earlier when the operator needs the name on that member for a join.
+It can never hold a write that exists nowhere else: under the rules of section 3 a replica that left a group
+was either not promotable or was the primary of an Exposed group that has itself been lost, in which case
+the group is Blocked and no join happens without a human. Same-named ONLINE copies on the wrong instance
+were a silent trap in October (test databases); this rule removes it.
+
+## 4.5 Adding a database
+
+`kubectl apply` a `SQLDatabaseGroup` (normally generated by the provisioning script).
+`bootstrap.mode`:
+- `New`: on the preferred primary `CREATE DATABASE [db]` (collation SQL_Latin1_General_CP1_CI_AS,
+  today's 94 of 94 databases, `q11.out`), `ALTER DATABASE [db] SET RECOVERY FULL`, full `BACKUP DATABASE ... TO URL`
+  (starts the log chain; required before joining a group [verified: prerequisites doc]).
+- `RestoreFromURL`: RESTORE full/diff/logs from S3 WITH NORECOVERY, then RECOVERY (used by vault-style
+  restores of a new tenant).
+- `Adopt`: the database already exists ONLINE on the preferred primary (migration path, section 8).
+
+Then:
+```sql
+-- on the primary
+EXEC sp_set_session_context @key = N'external_cluster', @value = N'yes';
+CREATE AVAILABILITY GROUP [AG_OMS_X]
+  WITH (CLUSTER_TYPE = EXTERNAL, BASIC,            -- BASIC on Standard only; omitted on Enterprise
+        DB_FAILOVER = OFF, DTC_SUPPORT = NONE, AUTOMATED_BACKUP_PREFERENCE = PRIMARY)
+  FOR DATABASE [OMS_X]
+  REPLICA ON
+    N'sqlop-tier1-b-0' WITH (ENDPOINT_URL = N'TCP://sqlop-tier1-b-0.sqlop-tier1-hadr.sqlop.svc.cluster.local:5022',
+        AVAILABILITY_MODE = SYNCHRONOUS_COMMIT, FAILOVER_MODE = EXTERNAL, SEEDING_MODE = AUTOMATIC,
+        SESSION_TIMEOUT = 10, SECONDARY_ROLE (ALLOW_CONNECTIONS = NO)),
+    N'sqlop-tier1-c-0' WITH (... same ...);
+-- on each secondary
+EXEC sp_set_session_context @key = N'external_cluster', @value = N'yes';
+ALTER AVAILABILITY GROUP [AG_OMS_X] JOIN WITH (CLUSTER_TYPE = EXTERNAL);
+ALTER AVAILABILITY GROUP [AG_OMS_X] GRANT CREATE ANY DATABASE;
+-- if RESOLVING
+ALTER AVAILABILITY GROUP [AG_OMS_X] SET (ROLE = SECONDARY);
+```
+Seeding runs with REQUIRED 0 (the group starts Exposed: it was a single copy anyway). After SYNCHRONIZED:
+`ALTER AVAILABILITY GROUP [AG_OMS_X] SET (REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT = 1);` then
+`promotable: true`. Then logins (section 6), Service + EndpointSlice, NetworkPolicy client entries.
+
+Placement is chosen as in section 1.3 if not given. The group creation does not wait for a window.
+
+## 4.6 Removing a database
+
+Deleting a `SQLDatabaseGroup` is blocked by finalizer `sqlop.squiderp.net/group` until the object carries
+`sqlop.squiderp.net/confirm-delete: <databaseName>` (exact name). Then:
+1. Final `BACKUP DATABASE ... TO URL ... WITH COPY_ONLY, CHECKSUM` and `RESTORE VERIFYONLY FROM URL`.
+2. EndpointSlice emptied; Service deleted; tenant login Secret deleted; logins disabled on all members.
+3. On every secondary, then the primary: `DROP AVAILABILITY GROUP [ag]`.
+4. Secondary copies (RESTORING): `DROP DATABASE`.
+5. Primary copy: `deletionPolicy: Retain` -> `SET OFFLINE` and recorded as a stale copy (dropped after 30
+   days); `Drop` -> `DROP DATABASE`.
+6. Finalizer removed.
+Deleting the CRD or the namespace therefore never drops a database: without the confirmation annotation
+the finalizer holds.
+
+## 4.7 Rebalancing to the preferred layout
+
+A group not on its `preferredPrimary` has condition `AtPreferredPrimary=False`. The rebalancer moves it back
+only:
+- inside a `maintenance.windows` entry (default proposal: Saturday 06:00-10:00 UTC, i.e. 01:00-05:00 US
+  Eastern; owner decision Q3), or on an explicit annotation `sqlop.squiderp.net/rebalance-now=<RFC3339>`
+  less than 1 hour old set by a person;
+- one group at a time per target member, at most `maxPrimaryMovesPerWindow`;
+- only when both replicas are SYNCHRONIZED and promotable, no seeding or backup lease is held, and the
+  instance set is not rolling out.
+Never automatically during business hours. After re-protection (4.4) the operator also proposes a new
+`placement` (written to a status field `proposedPlacement`), but applies it only through this path.
+
+## 4.8 Image upgrade
+
+Edit `SQLInstanceSet.spec.image` (digest). The staged rollout of section 1.2 runs inside the maintenance
+window: per member, drain primaries, protect standbys (Standard), delete pod, wait for SYNCHRONIZED,
+restore REQUIRED 1, next member. Version rule from section 1.2. After the last member: rebalance in the same
+window if time remains. Rollback = set the old digest; the same procedure runs (a database that was already
+upgraded internally by the newer build cannot be opened by an older one [unverified for a CU-to-CU
+change; T21 checks a downgrade inside one major version]). The FTS image is built per base digest; the
+full-text check from section 8.4 runs after each member.
