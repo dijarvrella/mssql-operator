@@ -88,8 +88,9 @@ func (c TDSClient) Probe(ctx context.Context, t Target) (InstanceInfo, error) {
 	row := db.QueryRowContext(ctx, `SET NOCOUNT ON;
 SELECT CAST(SERVERPROPERTY('Edition') AS nvarchar(128)),
        CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(128)),
-       (SELECT COUNT(*) FROM sys.dm_hadr_availability_replica_states WHERE is_local = 1 AND role = 1);`)
-	if err := row.Scan(&info.Edition, &info.ProductVersion, &info.Primaries); err != nil {
+       (SELECT COUNT(*) FROM sys.dm_hadr_availability_replica_states WHERE is_local = 1 AND role = 1),
+       (SELECT COUNT(*) FROM sys.dm_hadr_availability_replica_states WHERE is_local = 1);`)
+	if err := row.Scan(&info.Edition, &info.ProductVersion, &info.Primaries, &info.Replicas); err != nil {
 		return InstanceInfo{}, sanitize(err)
 	}
 	return info, nil
@@ -216,4 +217,23 @@ func sanitizeNil(err error) error {
 		return nil
 	}
 	return sanitize(err)
+}
+
+// PrimariesOf counts the groups in which this instance sees replica serverName as PRIMARY.
+func (c TDSClient) PrimariesOf(ctx context.Context, t Target, serverName string) (int32, error) {
+	db, err := c.open(t)
+	if err != nil {
+		return 0, sanitize(err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx, cancel := context.WithTimeout(ctx, tdsTimeout)
+	defer cancel()
+	var n int32
+	err = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sys.dm_hadr_availability_replica_states rs
+JOIN sys.availability_replicas ar ON ar.replica_id = rs.replica_id
+WHERE ar.replica_server_name = @p1 AND rs.role = 1`, serverName).Scan(&n)
+	if err != nil {
+		return 0, sanitize(err)
+	}
+	return n, nil
 }

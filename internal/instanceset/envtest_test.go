@@ -977,3 +977,383 @@ func TestEnvManagerWiring(t *testing.T) {
 		time.Sleep(200 * time.Millisecond)
 	}
 }
+
+// reconcileWith runs a reconcile with another reconciler; errors (injected API failures) are
+// expected in these tests and only logged.
+func (h *harness) reconcileWith(r *Reconciler) {
+	h.t.Helper()
+	if _, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: testSetName, Namespace: h.ns}}); err != nil {
+		h.t.Logf("reconcile returned: %v", err)
+	}
+}
+
+// failingPodDeletes wraps the API client so pod deletes fail while *fail is true.
+func failingPodDeletes(fail *bool) client.WithWatch {
+	return interceptor.NewClient(k8sWatchClient, interceptor.Funcs{
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if _, ok := obj.(*corev1.Pod); ok && *fail {
+				return errors.New("injected: API server unavailable")
+			}
+			return c.Delete(ctx, obj, opts...)
+		},
+	})
+}
+
+// Adapted from review round 2 (N1): Restarting is recorded, the delete fails; meanwhile another
+// member goes down and the target gains primaries. The retry must re-check and not delete.
+func TestEnvRestartRetryRechecksGateAndPrimaries(t *testing.T) {
+	h := newHarness(t)
+	h.startAllMembers()
+	h.setUpdateRevision("b", "rev2")
+	failDelete := true
+	h.r.Client = failingPodDeletes(&failDelete)
+	for range 4 {
+		h.reconcileWith(h.r)
+	}
+	if s := h.fresh(); s.Status.Rollout == nil || s.Status.Rollout.Phase != PhaseRestarting {
+		t.Fatalf("setup: %+v", s.Status.Rollout)
+	}
+	h.sql.down["10.2.0.13"] = true
+	failDelete = false
+	for range 2 {
+		h.reconcileWith(h.r)
+	}
+	if err := h.get(PodName(h.set, "b"), &corev1.Pod{}); err != nil {
+		t.Fatalf("pod b deleted on retry although member c is unreachable: %v", err)
+	}
+	if s := h.fresh(); s.Status.Rollout == nil || s.Status.Rollout.Phase != PhasePreparing {
+		t.Fatalf("a failed gate on retry must go back to Preparing: %+v", s.Status.Rollout)
+	}
+	// c is back but b now holds primaries: the coordinator refuses, b stays.
+	h.sql.down["10.2.0.13"] = false
+	h.sql.primaries["10.2.0.12"] = 2
+	for range 3 {
+		h.reconcile()
+	}
+	if err := h.get(PodName(h.set, "b"), &corev1.Pod{}); err != nil {
+		t.Fatalf("pod b deleted although it holds primaries: %v", err)
+	}
+}
+
+// N1: the operator restarts between "Restarting recorded" and the delete (hours of downtime).
+// A fresh reconciler instance re-evaluates and deletes only when the gate and coordinator agree.
+func TestEnvOperatorRestartMidRollout(t *testing.T) {
+	h := newHarness(t)
+	h.startAllMembers()
+	h.setUpdateRevision("b", "rev2")
+	failDelete := true
+	h.r.Client = failingPodDeletes(&failDelete)
+	for range 4 {
+		h.reconcileWith(h.r)
+	}
+	if s := h.fresh(); s.Status.Rollout == nil || s.Status.Rollout.Phase != PhaseRestarting {
+		t.Fatalf("setup: %+v", s.Status.Rollout)
+	}
+	// "Operator restarts": a brand-new reconciler with no memory; b gained a primary meanwhile.
+	h.sql.primaries["10.2.0.12"] = 1
+	fresh := &Reconciler{Client: k8sClient, Scheme: k8sClient.Scheme(), SQL: h.sql, Coordinator: RefuseWithPrimaries{},
+		Resolver: h.r.Resolver, OperatorNamespace: "sqlop-system", Now: h.r.Now}
+	for range 3 {
+		h.reconcileWith(fresh)
+	}
+	if err := h.get(PodName(h.set, "b"), &corev1.Pod{}); err != nil {
+		t.Fatalf("restarted operator deleted pod b although it holds a primary: %v", err)
+	}
+	s := h.fresh()
+	if s.Status.Rollout == nil || s.Status.Rollout.Phase != PhasePreparing || !strings.Contains(s.Status.Rollout.Message, "primary") {
+		t.Fatalf("expected Preparing with the refusal reason: %+v", s.Status.Rollout)
+	}
+	h.sql.primaries["10.2.0.12"] = 0
+	for range 2 {
+		h.reconcileWith(fresh)
+	}
+	if err := h.get(PodName(h.set, "b"), &corev1.Pod{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("with gate and coordinator agreeing the pod is deleted: %v", err)
+	}
+}
+
+// Adapted from review round 2 (N2): a bad new pod, then a revert. The only unhealthy, outdated
+// member without primaries is restarted once and the set converges.
+func TestEnvRecoveryAfterRevertConverges(t *testing.T) {
+	h := newHarness(t)
+	rec := &countingRecorder{reasons: map[string]int{}}
+	h.r.Recorder = rec
+	h.startAllMembers()
+	h.setUpdateRevision("b", "rev2")
+	for range 4 {
+		h.reconcile()
+	}
+	if err := h.get(PodName(h.set, "b"), &corev1.Pod{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("setup: b should be deleted: %v", err)
+	}
+	h.makePod("b", "10.2.0.22", "rev2")
+	h.sql.down["10.2.0.22"] = true // listener opens, SQL never answers logins
+	for range 3 {
+		h.reconcile()
+	}
+	h.setUpdateRevision("b", "rev3") // owner reverts the image
+	for range 6 {
+		h.reconcile()
+	}
+	if err := h.get(PodName(h.set, "b"), &corev1.Pod{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("the bad pod must be restarted onto the reverted revision: %v (%+v)", err, h.fresh().Status.Conditions)
+	}
+	if rec.reasons["RecoveryRestart"] != 1 {
+		t.Fatalf("expected exactly one RecoveryRestart, got %d", rec.reasons["RecoveryRestart"])
+	}
+	h.makePod("b", "10.2.0.23", "rev3")
+	for range 4 {
+		h.reconcile()
+	}
+	s := h.fresh()
+	if s.Status.Phase != PhaseSetReady || s.Status.Rollout != nil {
+		t.Fatalf("set should converge: phase %s rollout %+v", s.Status.Phase, s.Status.Rollout)
+	}
+	if len(s.Status.RecoveryRestarts) != 1 || s.Status.RecoveryRestarts[0].Member != "b" || s.Status.RecoveryRestarts[0].Revision != "rev3" {
+		t.Fatalf("recovery record %+v", s.Status.RecoveryRestarts)
+	}
+}
+
+func (h *harness) badPodAfterRevert() {
+	h.t.Helper()
+	h.startAllMembers()
+	h.setUpdateRevision("b", "rev2")
+	for range 4 {
+		h.reconcile()
+	}
+	h.makePod("b", "10.2.0.22", "rev2")
+	h.sql.down["10.2.0.22"] = true
+	for range 3 {
+		h.reconcile()
+	}
+	h.setUpdateRevision("b", "rev3")
+}
+
+func TestEnvRecoveryRefusedWhenAnotherMemberIsUnhealthy(t *testing.T) {
+	h := newHarness(t)
+	h.badPodAfterRevert()
+	h.sql.down["10.2.0.13"] = true // c down as well
+	for range 5 {
+		h.reconcile()
+	}
+	if err := h.get(PodName(h.set, "b"), &corev1.Pod{}); err != nil {
+		t.Fatalf("no recovery restart while another member is unhealthy: %v", err)
+	}
+}
+
+func TestEnvRecoveryRefusedWhenPrimariesUnknownOrPresent(t *testing.T) {
+	h := newHarness(t)
+	h.badPodAfterRevert()
+	h.sql.peerViewFails = true // b cannot answer and the peers cannot tell
+	for range 4 {
+		h.reconcile()
+	}
+	if err := h.get(PodName(h.set, "b"), &corev1.Pod{}); err != nil {
+		t.Fatalf("unknown primaries must refuse: %v", err)
+	}
+	c := apimeta.FindStatusCondition(h.fresh().Status.Conditions, CondRecoveryBlocked)
+	if c == nil || c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, "kubectl -n") {
+		t.Fatalf("RecoveryBlocked must name the manual step: %+v", c)
+	}
+	h.sql.peerViewFails = false
+	h.sql.peerView[PodName(h.set, "b")] = 2 // peers see b as primary of 2 groups
+	for range 3 {
+		h.reconcile()
+	}
+	if err := h.get(PodName(h.set, "b"), &corev1.Pod{}); err != nil {
+		t.Fatalf("a member that peers see as primary must not be restarted: %v", err)
+	}
+}
+
+func TestEnvRecoveryDoesNotLoop(t *testing.T) {
+	h := newHarness(t)
+	rec := &countingRecorder{reasons: map[string]int{}}
+	h.r.Recorder = rec
+	h.badPodAfterRevert()
+	for range 4 {
+		h.reconcile()
+	}
+	if rec.reasons["RecoveryRestart"] != 1 {
+		t.Fatalf("setup: expected one recovery restart, got %d", rec.reasons["RecoveryRestart"])
+	}
+	// The recreated pod comes up outdated and broken again (e.g. the StatefulSet status lagged).
+	h.makePod("b", "10.2.0.24", "rev2")
+	h.sql.down["10.2.0.24"] = true
+	for range 6 {
+		h.reconcile()
+	}
+	if err := h.get(PodName(h.set, "b"), &corev1.Pod{}); err != nil {
+		t.Fatalf("a second recovery restart for the same revision must not happen: %v", err)
+	}
+	if rec.reasons["RecoveryRestart"] != 1 {
+		t.Fatalf("recovery restarts: %d", rec.reasons["RecoveryRestart"])
+	}
+	c := apimeta.FindStatusCondition(h.fresh().Status.Conditions, CondRecoveryBlocked)
+	if c == nil || c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, "already done") {
+		t.Fatalf("RecoveryBlocked expected: %+v", c)
+	}
+}
+
+// N4: the set used for rollout decisions is read from the API server, not from a (stale) cache.
+func TestEnvStaleCacheDoesNotDriveRollout(t *testing.T) {
+	h := newHarness(t)
+	h.startAllMembers()
+	stale := h.fresh().DeepCopy() // no rollout recorded
+	h.setUpdateRevision("b", "rev2")
+	for range 3 {
+		h.reconcile()
+	}
+	if s := h.fresh(); s.Status.Rollout == nil || s.Status.Rollout.Phase != PhaseRestarting {
+		t.Fatalf("setup: %+v", s.Status.Rollout)
+	}
+	// The cached client returns the stale copy of the set; the API reader is current.
+	h.r.Client = interceptor.NewClient(k8sWatchClient, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if s, ok := obj.(*sqlv1alpha1.SQLInstanceSet); ok {
+				stale.DeepCopyInto(s)
+				return nil
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	})
+	h.r.APIReader = k8sClient
+	h.makePod("b", "10.2.0.22", "rev2")
+	for range 3 {
+		h.reconcile()
+	}
+	s := h.fresh()
+	if s.Status.Rollout != nil {
+		t.Fatalf("the restart should have been verified and finished from the current state: %+v", s.Status.Rollout)
+	}
+	if c := apimeta.FindStatusCondition(s.Status.Conditions, CondRolloutInProgress); c == nil || c.Reason != "MemberDone" && c.Reason != "UpToDate" {
+		t.Fatalf("rollout must complete through RestartComplete: %+v", c)
+	}
+}
+
+// N4: a status write that changes status.rollout uses the resourceVersion lock; a concurrent change
+// makes the reconcile stop without acting.
+func TestEnvRolloutWriteConflictActsOnNothing(t *testing.T) {
+	h := newHarness(t)
+	h.startAllMembers()
+	h.setUpdateRevision("b", "rev2")
+	// Every status patch from the reconciler sees a concurrent writer first.
+	h.r.Client = interceptor.NewClient(k8sWatchClient, interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			cur := &sqlv1alpha1.SQLInstanceSet{}
+			_ = c.Get(ctx, client.ObjectKeyFromObject(obj), cur)
+			cur.Annotations = map[string]string{"touched": time.Now().String()}
+			_ = c.Update(ctx, cur)
+			return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+		},
+	})
+	for range 5 {
+		h.reconcile()
+	}
+	if err := h.get(PodName(h.set, "b"), &corev1.Pod{}); err != nil {
+		t.Fatalf("no pod may be deleted while every status write conflicts: %v", err)
+	}
+}
+
+// N7: same-named objects without the set's label are reported, never adopted or looped on.
+func TestEnvUnlabelledObjectsRequireAdoption(t *testing.T) {
+	needEnv(t)
+	h := newHarness(t)
+	ctx := context.Background()
+	// Pre-existing, unlabelled: a StatefulSet for member a, a PVC for member b and the ingress policy.
+	stsA := BuildStatefulSet(h.set, h.set.Spec.Members[0])
+	stsA.Labels = map[string]string{"app": "someone-else"}
+	if err := k8sClient.Create(ctx, stsA); err != nil {
+		t.Fatal(err)
+	}
+	pvc := &corev1.PersistentVolumeClaim{
+		ObjectMeta: metav1.ObjectMeta{Name: PVCName(h.set, "b"), Namespace: h.ns},
+		Spec: corev1.PersistentVolumeClaimSpec{AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+			Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("1Gi")}}},
+	}
+	if err := k8sClient.Create(ctx, pvc); err != nil {
+		t.Fatal(err)
+	}
+	np := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: IngressPolicyName(h.set), Namespace: h.ns},
+		Spec: networkingv1.NetworkPolicySpec{PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress}}}
+	if err := k8sClient.Create(ctx, np); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate the label-scoped cache: unlabelled objects are invisible, so Create hits AlreadyExists.
+	h.r.Client = interceptor.NewClient(k8sWatchClient, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if err := c.Get(ctx, key, obj, opts...); err != nil {
+				return err
+			}
+			if _, isSet := obj.(*sqlv1alpha1.SQLInstanceSet); !isSet && obj.GetLabels()[LabelInstanceSet] == "" {
+				if _, isSecret := obj.(*corev1.Secret); !isSecret {
+					return apierrors.NewNotFound(sqlv1alpha1.GroupVersion.WithResource("x").GroupResource(), key.Name)
+				}
+			}
+			return nil
+		},
+	})
+	h.r.APIReader = k8sClient
+	for range 3 {
+		h.reconcile()
+	}
+	s := h.fresh()
+	c := apimeta.FindStatusCondition(s.Status.Conditions, CondAdoptionRequired)
+	if c == nil || c.Status != metav1.ConditionTrue {
+		t.Fatalf("AdoptionRequired expected: %+v", c)
+	}
+	for _, want := range []string{"StatefulSet/" + stsA.Name, "PersistentVolumeClaim/" + pvc.Name, "NetworkPolicy/" + np.Name} {
+		if !strings.Contains(c.Message, want) {
+			t.Fatalf("condition must name %s: %s", want, c.Message)
+		}
+	}
+	if npc := apimeta.FindStatusCondition(s.Status.Conditions, CondNetworkPolicyApplied); npc == nil || npc.Status != metav1.ConditionFalse {
+		t.Fatalf("NetworkPolicyApplied must be False while the policy is not ours: %+v", npc)
+	}
+	got := &appsv1.StatefulSet{}
+	_ = h.get(stsA.Name, got)
+	if got.Labels[LabelInstanceSet] != "" {
+		t.Fatalf("the unlabelled StatefulSet must not be adopted")
+	}
+	gotNP := &networkingv1.NetworkPolicy{}
+	_ = h.get(np.Name, gotNP)
+	if len(gotNP.Spec.Ingress) != 0 || gotNP.Labels[LabelInstanceSet] != "" {
+		t.Fatalf("the unlabelled policy must not be changed")
+	}
+}
+
+// N3 through the controller: a member listed as fenced keeps its stopped endpoint.
+func TestEnvFencedEndpointIsLeftAlone(t *testing.T) {
+	h := newHarness(t)
+	h.startAllMembers()
+	set := h.fresh()
+	set.Annotations = map[string]string{AnnotationEndpointFenced: "c"}
+	if err := k8sClient.Update(context.Background(), set); err != nil {
+		t.Fatal(err)
+	}
+	h.sql.endpoints["10.2.0.13"][0].State = endpointStateStopped
+	h.now = h.now.Add(11 * time.Minute) // periodic re-check of the instance configuration
+	before := h.sql.count("10.2.0.13")
+	for range 2 {
+		h.reconcile()
+	}
+	for _, b := range h.sql.batches["10.2.0.13"][before:] {
+		if strings.Contains(b, "ALTER ENDPOINT") {
+			t.Fatalf("a fenced member's endpoint must never be altered: %s", b)
+		}
+	}
+	c := apimeta.FindStatusCondition(h.fresh().Status.Conditions, CondEndpointDrift)
+	if c == nil || c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, "member c") {
+		t.Fatalf("EndpointDrift must report member c: %+v", c)
+	}
+	// Member b holds primaries and its endpoint drifted: reported, not altered.
+	h.sql.primaries["10.2.0.12"] = 3
+	h.sql.endpoints["10.2.0.12"][0].State = endpointStateStopped
+	h.now = h.now.Add(22 * time.Minute) // force reconfiguration
+	before = h.sql.count("10.2.0.12")
+	h.reconcile()
+	for _, b := range h.sql.batches["10.2.0.12"][before:] {
+		if strings.Contains(b, "ALTER ENDPOINT") {
+			t.Fatalf("a member holding primaries must not get ALTER ENDPOINT: %s", b)
+		}
+	}
+}

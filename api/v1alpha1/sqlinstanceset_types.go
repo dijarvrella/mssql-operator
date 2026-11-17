@@ -349,10 +349,21 @@ type RolloutStatus struct {
 	// PodUID of the member pod that is being replaced.
 	// +optional
 	PodUID string `json:"podUID,omitempty"`
+	// Recovery marks a recovery restart: the member is the only unhealthy member, outdated and holds
+	// no primaries, so it is restarted to converge (at most once per member and revision).
+	// +optional
+	Recovery bool `json:"recovery,omitempty"`
 	// +optional
 	StartedAt *metav1.Time `json:"startedAt,omitempty"`
 	// +optional
 	Message string `json:"message,omitempty"`
+}
+
+// RecoveryRestart records a recovery restart, so it happens at most once per member and revision.
+type RecoveryRestart struct {
+	Member   string      `json:"member"`
+	Revision string      `json:"revision"`
+	At       metav1.Time `json:"at"`
 }
 
 // ResolvedAddress is one address seen for a backup host name.
@@ -379,6 +390,8 @@ type SQLInstanceSetStatus struct {
 	Rollout *RolloutStatus `json:"rollout,omitempty"`
 	// +optional
 	BackupAddresses []ResolvedAddress `json:"backupAddresses,omitempty"`
+	// +optional
+	RecoveryRestarts []RecoveryRestart `json:"recoveryRestarts,omitempty"`
 	// +listType=map
 	// +listMapKey=type
 	// +optional

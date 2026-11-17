@@ -94,10 +94,13 @@ func TestBuildStatefulSetPinnedOnDeleteNoOwner(t *testing.T) {
 		if c.LivenessProbe != nil {
 			t.Fatalf("no liveness probe: the kubelet must never restart SQL Server on its own")
 		}
-		if c.ReadinessProbe.Exec == nil || c.StartupProbe.Exec == nil {
-			t.Fatalf("probes must be exec probes (no network rule needed)")
+		if c.StartupProbe != nil {
+			t.Fatalf("no startup probe: without liveness it only adds a kill path for slow starts")
 		}
-		for _, pr := range []*corev1.Probe{c.ReadinessProbe, c.StartupProbe} {
+		if c.ReadinessProbe.Exec == nil {
+			t.Fatalf("readiness must be an exec probe (no network rule needed)")
+		}
+		for _, pr := range []*corev1.Probe{c.ReadinessProbe} {
 			cmd := strings.Join(pr.Exec.Command, " ")
 			if strings.Contains(cmd, "SA_PASSWORD") || strings.Contains(cmd, "sqlcmd") || strings.Contains(cmd, "-U sa") {
 				t.Fatalf("probes must not depend on the sa password: %s", cmd)
@@ -357,10 +360,11 @@ func TestPlanRolloutOrderingAndGate(t *testing.T) {
 	if d := PlanRollout(gated, cur); d.Action != ActionPrepare {
 		t.Fatalf("prepare: %+v", d)
 	}
-	// Restarting: old pod still there -> delete; new pod not healthy -> wait; healthy -> verify.
+	// Restarting: old pod still there -> re-evaluate through Prepare (never delete blindly);
+	// new pod not healthy -> wait; healthy -> verify.
 	cur = &sqlv1alpha1.RolloutStatus{Member: "a", Phase: PhaseRestarting, PodUID: "uid-a"}
-	if d := PlanRollout(gated, cur); d.Action != ActionDeletePod {
-		t.Fatalf("delete old pod: %+v", d)
+	if d := PlanRollout(gated, cur); d.Action != ActionPrepare {
+		t.Fatalf("recorded but not deleted: expected Prepare, got %+v", d)
 	}
 	newPod := []MemberView{{Name: "a", StatefulSetExists: true, PodExists: true, PodUID: "new", RevisionKnown: true, UpToDate: true},
 		healthyView("b", 0, true), healthyView("c", 0, true)}
@@ -429,34 +433,50 @@ func TestPlanRolloutTerminatingAndRevisionChange(t *testing.T) {
 	}
 }
 
-// RBAC: render the rules declared by THIS controller's markers only and check the deletion surface.
+// rbacMarkerFiles are the files of this package allowed to carry RBAC markers. A marker in any
+// other file fails the test, so a new permission cannot slip in unreviewed.
+var rbacMarkerFiles = map[string]bool{"controller.go": true}
+
+// RBAC: render the rules declared by this package's markers (every file) and check the deletion surface.
 func TestControllerRBACMarkersHaveNoDestructiveVerbs(t *testing.T) {
-	src, err := os.ReadFile("controller.go")
+	entries, err := os.ReadDir(".")
 	if err != nil {
 		t.Fatal(err)
 	}
 	verbs := map[string]map[string]bool{} // resource -> verbs
-	for line := range strings.SplitSeq(string(src), "\n") {
-		line = strings.TrimSpace(line)
-		if !strings.HasPrefix(line, "// +kubebuilder:rbac:") {
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") {
 			continue
 		}
-		var resources, vs []string
-		for kv := range strings.SplitSeq(strings.TrimPrefix(line, "// +kubebuilder:rbac:"), ",") {
-			k, v, _ := strings.Cut(kv, "=")
-			switch k {
-			case "resources":
-				resources = strings.Split(v, ";")
-			case "verbs":
-				vs = strings.Split(v, ";")
-			}
+		src, err := os.ReadFile(e.Name())
+		if err != nil {
+			t.Fatal(err)
 		}
-		for _, r := range resources {
-			if verbs[r] == nil {
-				verbs[r] = map[string]bool{}
+		for line := range strings.SplitSeq(string(src), "\n") {
+			line = strings.TrimSpace(line)
+			if !strings.HasPrefix(line, "// +kubebuilder:rbac:") {
+				continue
 			}
-			for _, v := range vs {
-				verbs[r][v] = true
+			if !rbacMarkerFiles[e.Name()] {
+				t.Errorf("RBAC marker in %s, which is not in rbacMarkerFiles: %s", e.Name(), line)
+			}
+			var resources, vs []string
+			for kv := range strings.SplitSeq(strings.TrimPrefix(line, "// +kubebuilder:rbac:"), ",") {
+				k, v, _ := strings.Cut(kv, "=")
+				switch k {
+				case "resources":
+					resources = strings.Split(v, ";")
+				case "verbs":
+					vs = strings.Split(v, ";")
+				}
+			}
+			for _, r := range resources {
+				if verbs[r] == nil {
+					verbs[r] = map[string]bool{}
+				}
+				for _, v := range vs {
+					verbs[r][v] = true
+				}
 			}
 		}
 	}
@@ -475,6 +495,82 @@ func TestControllerRBACMarkersHaveNoDestructiveVerbs(t *testing.T) {
 	}
 	if verbs["secrets"]["list"] || verbs["secrets"]["watch"] {
 		t.Errorf("secrets are read directly by name; no list/watch")
+	}
+}
+
+// Adapted from review round 2 (N3): the endpoint is never altered on a member holding primaries,
+// with an unknown primary count, or fenced; it is created only on a member without replicas.
+func TestEndpointNeverTouchedWithPrimariesOrFence(t *testing.T) {
+	stopped := []EndpointInfo{{Name: EndpointName, Port: 5022, State: endpointStateStopped, CertName: EndpointCertName("a")}}
+	for name, cfg := range map[string]MemberConfig{
+		"primaries": {Member: "a", SetName: "s", EndpointPort: 5022, Primaries: 5},
+		"unknown":   {Member: "a", SetName: "s", EndpointPort: 5022, Primaries: -1},
+		"fenced":    {Member: "a", SetName: "s", EndpointPort: 5022, EndpointFenced: true},
+	} {
+		f := newFakeSQL()
+		f.endpoints["h"] = append([]EndpointInfo(nil), stopped...)
+		res, err := ConfigureMember(context.Background(), f, Target{Host: "h"}, cfg, time.Now())
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if strings.Contains(f.all("h"), "ALTER ENDPOINT") {
+			t.Errorf("%s: ALTER ENDPOINT issued: %q", name, f.all("h"))
+		}
+		if res.EndpointDrift == "" {
+			t.Errorf("%s: drift must be reported", name)
+		}
+	}
+	// Missing endpoint on a member that has replicas (or is fenced): not created.
+	for name, cfg := range map[string]MemberConfig{
+		"replicas": {Member: "a", EndpointPort: 5022, Replicas: 3},
+		"fenced":   {Member: "a", EndpointPort: 5022, EndpointFenced: true},
+	} {
+		f := newFakeSQL()
+		res, err := ConfigureMember(context.Background(), f, Target{Host: "h"}, cfg, time.Now())
+		if err != nil || strings.Contains(f.all("h"), "CREATE ENDPOINT") || res.EndpointDrift == "" {
+			t.Errorf("%s: endpoint must not be created: %v %q", name, err, f.all("h"))
+		}
+	}
+	// No primaries, not fenced: repaired; no replicas: created.
+	f := newFakeSQL()
+	f.endpoints["h"] = append([]EndpointInfo(nil), stopped...)
+	if _, err := ConfigureMember(context.Background(), f, Target{Host: "h"}, MemberConfig{Member: "a", EndpointPort: 5022}, time.Now()); err != nil ||
+		!strings.Contains(f.all("h"), "STATE = STARTED") {
+		t.Errorf("a member without primaries must be repaired: %v %q", err, f.all("h"))
+	}
+}
+
+func TestPlanRolloutRestartingRetryReevaluates(t *testing.T) {
+	cur := &sqlv1alpha1.RolloutStatus{Member: "b", Phase: PhaseRestarting, PodUID: "uid-b"}
+	views := []MemberView{healthyView("a", 0, true), healthyView("b", 0, false), healthyView("c", 0, true)}
+	if d := PlanRollout(views, cur); d.Action != ActionPrepare {
+		t.Fatalf("retry must go through Prepare (coordinator again): %+v", d)
+	}
+	views[2].Reachable = false
+	if d := PlanRollout(views, cur); d.Action != ActionRevert {
+		t.Fatalf("gate fails on retry: expected Revert, got %+v", d)
+	}
+	views[2].Reachable = true
+	views[1].UpToDate = true
+	if d := PlanRollout(views, cur); d.Action != ActionAbort {
+		t.Fatalf("no longer outdated on retry: expected Abort, got %+v", d)
+	}
+}
+
+func TestPlanRolloutRecovery(t *testing.T) {
+	views := []MemberView{healthyView("a", 0, true), healthyView("b", -1, false), healthyView("c", 0, true)}
+	views[1].Reachable = false // the only unhealthy member, outdated
+	if d := PlanRollout(views, nil); d.Action != ActionRecover || d.Member != "b" {
+		t.Fatalf("expected Recover b, got %+v", d)
+	}
+	views[2].Ready = false // a second unhealthy member
+	if d := PlanRollout(views, nil); d.Action != ActionWait {
+		t.Fatalf("two unhealthy members: expected Wait, got %+v", d)
+	}
+	views[2].Ready = true
+	views[1].UpToDate = true // unhealthy but current: nothing to recover by restarting
+	if d := PlanRollout(views, nil); d.Action != ActionNone {
+		t.Fatalf("unhealthy but current: expected None, got %+v", d)
 	}
 }
 
@@ -514,7 +610,7 @@ func TestSQLBuilders(t *testing.T) {
 	if fix := EndpointRepairSQL(EndpointInfo{Name: EndpointName, Port: 5022, State: "STARTED", CertName: "sqlop_ep_a"}, "sqlop_ep_a", 5022); fix != "" {
 		t.Fatalf("no repair expected: %s", fix)
 	}
-	fix := EndpointRepairSQL(EndpointInfo{Name: EndpointName, Port: 6022, State: "STOPPED", CertName: "old"}, "sqlop_ep_a", 5022)
+	fix := EndpointRepairSQL(EndpointInfo{Name: EndpointName, Port: 6022, State: endpointStateStopped, CertName: "old"}, "sqlop_ep_a", 5022)
 	for _, want := range []string{"LISTENER_PORT = 5022", "AUTHENTICATION = CERTIFICATE [sqlop_ep_a]", "STATE = STARTED"} {
 		if !strings.Contains(fix, want) {
 			t.Fatalf("repair missing %q:\n%s", want, fix)

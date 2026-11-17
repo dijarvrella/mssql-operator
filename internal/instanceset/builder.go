@@ -39,7 +39,7 @@ import (
 // make members NotReady. It is an exec probe, so no network rule is needed. Real health (a login
 // and a query) is the operator's TDS probe, which feeds the rollout health gate and status.
 //
-// There is no liveness probe: the kubelet must never restart SQL Server on its own. Restarts are
+// There is no liveness and no startup probe: the kubelet must never restart SQL Server on its own. Restarts are
 // decided by the operator (staged rollout, health gate, group coordinator) and, from SQLOP-6, by the
 // fence agent. Liveness restarts on slow cold starts kept ~35 pods crash-looping on 2026-10-29.
 const probeScript = `exec 3<>/dev/tcp/127.0.0.1/1433`
@@ -240,8 +240,9 @@ func BuildStatefulSet(set *sqlv1alpha1.SQLInstanceSet, member sqlv1alpha1.Instan
 					{Name: DataVolumeName, MountPath: "/var/opt/mssql"},
 					{Name: "mssql-conf", MountPath: "/var/opt/mssql/mssql.conf", SubPath: "mssql.conf"},
 				},
-				// The listener can take minutes to open after a crash: allow up to 20 minutes.
-				StartupProbe:   execProbe(10, 5, 120),
+				// No startup probe: it exists to hold off a liveness probe, and there is none. With it the
+				// kubelet would kill a container whose listener is slow to open (long recovery on a large
+				// volume); readiness alone keeps a starting member out of service without any restart.
 				ReadinessProbe: execProbe(10, 5, 3),
 			}},
 			Volumes: []corev1.Volume{{

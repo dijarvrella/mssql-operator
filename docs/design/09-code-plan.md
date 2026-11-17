@@ -105,7 +105,7 @@ logic lands in SQLOP-6), NetworkPolicies.
    required pod anti-affinity on `kubernetes.io/hostname` against other members, tolerations,
    `terminationGracePeriodSeconds: 600`, Guaranteed resources, env `MSSQL_PID`, `ACCEPT_EULA`,
    `MSSQL_ENABLE_HADR=1`, `MSSQL_SA_PASSWORD` from secret, imagePullSecrets, fence-agent sidecar, preStop
-   calling the agent's `/drain`). Readiness and startup = a local TCP connect to 1433 (no credentials); no liveness probe. No owner references; label
+   calling the agent's `/drain`). Readiness = a local TCP connect to 1433 (no credentials); no liveness and no startup probe (the kubelet never restarts SQL Server). No owner references; label
    `sqlop.squiderp.net/instance-set`.
 4. Headless Service `sqlop-<set>-hadr` (1433, 5022, `publishNotReadyAddresses`), ConfigMap with mssql.conf
    (`memory.memorylimitmb`, `hadr.hadrenabled=1`, `spec.mssqlConf`), PDB `maxUnavailable: 0`.

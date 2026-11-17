@@ -804,6 +804,24 @@ spec:
                 type: string
               productVersion:
                 type: string
+              recoveryRestarts:
+                items:
+                  description: RecoveryRestart records a recovery restart, so it happens
+                    at most once per member and revision.
+                  properties:
+                    at:
+                      format: date-time
+                      type: string
+                    member:
+                      type: string
+                    revision:
+                      type: string
+                  required:
+                  - at
+                  - member
+                  - revision
+                  type: object
+                type: array
               rollout:
                 description: RolloutStatus records the member currently being restarted
                   by the staged rollout.
@@ -819,6 +837,11 @@ spec:
                   podUID:
                     description: PodUID of the member pod that is being replaced.
                     type: string
+                  recovery:
+                    description: |-
+                      Recovery marks a recovery restart: the member is the only unhealthy member, outdated and holds
+                      no primaries, so it is restarted to converge (at most once per member and revision).
+                    type: boolean
                   revision:
                     description: Revision the member is being moved to.
                     type: string

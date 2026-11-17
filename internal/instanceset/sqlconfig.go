@@ -39,6 +39,8 @@ type InstanceInfo struct {
 	ProductVersion string
 	// Primaries is the number of availability groups whose local replica is PRIMARY.
 	Primaries int32
+	// Replicas is the number of availability groups with a local replica (any role).
+	Replicas int32
 }
 
 // CertificateInfo describes a certificate in master.
@@ -60,6 +62,9 @@ type SQLClient interface {
 	Configurations(ctx context.Context, t Target, names []string) (map[string]int64, error)
 	// CredentialExists reports whether a server credential with this name exists.
 	CredentialExists(ctx context.Context, t Target, name string) (bool, error)
+	// PrimariesOf returns how many availability groups this instance sees with replica
+	// serverName in the PRIMARY role (a peer's view of another member).
+	PrimariesOf(ctx context.Context, t Target, serverName string) (int32, error)
 }
 
 // EndpointStateStarted is sys.database_mirroring_endpoints.state_desc of a running endpoint.
@@ -98,6 +103,13 @@ func MasterKeySQL(password string) string {
 func EndpointCertificateSQL(certName, subject string, notAfter time.Time) string {
 	return fmt.Sprintf("IF CERT_ID(%s) IS NULL\n    CREATE CERTIFICATE %s WITH SUBJECT = %s, EXPIRY_DATE = '%s';",
 		quoteString(certName), quoteName(certName), quoteString(subject), notAfter.UTC().Format("20060102"))
+}
+
+func primariesText(n int32) string {
+	if n < 0 {
+		return "an unknown number of primaries"
+	}
+	return fmt.Sprintf("%d primary replica(s)", n)
 }
 
 // CreateEndpointSQL creates the database mirroring endpoint shared by every availability group on
@@ -194,6 +206,13 @@ type MemberConfig struct {
 	Credential *Credential
 	// AppliedCredentialHash is the hash of the credential last applied to this member.
 	AppliedCredentialHash string
+	// Primaries is the member's primary count from the probe (-1 unknown) and Replicas its count of
+	// local replicas; EndpointFenced marks an endpoint stopped on purpose (fencing, SQLOP-6). The
+	// endpoint is never altered when the member holds a primary, the count is unknown, or it is
+	// fenced; it is created only on a member without any replica.
+	Primaries      int32
+	Replicas       int32
+	EndpointFenced bool
 }
 
 // Hash identifies a credential's content without revealing it.
@@ -232,6 +251,8 @@ type MemberConfigResult struct {
 	CredentialHash string
 	// Statements counts the batches that changed something (0 in steady state).
 	Statements int
+	// EndpointDrift describes an endpoint difference that was deliberately NOT repaired.
+	EndpointDrift string
 }
 
 // ConfigureMember applies the configuration in a fixed order: master key, own certificate, endpoint,
@@ -263,13 +284,26 @@ func ConfigureMember(ctx context.Context, c SQLClient, t Target, cfg MemberConfi
 	}
 	switch {
 	case len(eps) == 0:
+		if cfg.Replicas != 0 || cfg.EndpointFenced {
+			res.EndpointDrift = "no database mirroring endpoint, but the member has availability group replicas or is fenced; not creating one"
+			break
+		}
 		if err := exec("endpoint", CreateEndpointSQL(certName, cfg.EndpointPort)); err != nil {
 			return res, err
 		}
 	case eps[0].Name != EndpointName:
 		return res, &ForeignEndpointError{Name: eps[0].Name}
 	default:
-		if fix := EndpointRepairSQL(eps[0], certName, cfg.EndpointPort); fix != "" {
+		fix := EndpointRepairSQL(eps[0], certName, cfg.EndpointPort)
+		switch {
+		case fix == "":
+		case cfg.EndpointFenced:
+			res.EndpointDrift = fmt.Sprintf("endpoint differs (port %d, state %s, certificate %s) but the member is fenced; left as it is",
+				eps[0].Port, eps[0].State, eps[0].CertName)
+		case cfg.Primaries != 0:
+			res.EndpointDrift = fmt.Sprintf("endpoint differs (port %d, state %s, certificate %s) but the member holds %s; not altering it",
+				eps[0].Port, eps[0].State, eps[0].CertName, primariesText(cfg.Primaries))
+		default:
 			if err := exec("endpoint repair", fix); err != nil {
 				return res, err
 			}

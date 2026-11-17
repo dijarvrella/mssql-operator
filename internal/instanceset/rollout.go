@@ -74,12 +74,16 @@ const (
 	ActionStart Action = "Start"
 	// ActionPrepare: ask the group coordinator whether Member may restart.
 	ActionPrepare Action = "Prepare"
-	// ActionDeletePod: delete Member's recorded pod (UID precondition).
-	ActionDeletePod Action = "DeletePod"
 	// ActionVerify: the new pod is healthy; ask the coordinator whether its groups caught up.
 	ActionVerify Action = "Verify"
 	// ActionAbort: the recorded step no longer applies; clear the rollout and plan again.
 	ActionAbort Action = "Abort"
+	// ActionRevert: a restart was recorded but the pod is still there and the health gate now fails;
+	// go back to Preparing (recorded intent is permission to re-evaluate, never to act).
+	ActionRevert Action = "Revert"
+	// ActionRecover: Member is the only unhealthy member and is outdated; it may be restarted once
+	// per revision to converge, if it holds no primaries.
+	ActionRecover Action = "Recover"
 )
 
 // Decision is the planner's output.
@@ -98,63 +102,83 @@ func gate(members []MemberView) (string, bool) {
 	return "", true
 }
 
+// planCurrent decides the next step of a rollout that is already recorded.
+func planCurrent(members []MemberView, current *sqlv1alpha1.RolloutStatus) Decision {
+	byName := map[string]MemberView{}
+	for _, m := range members {
+		byName[m.Name] = m
+	}
+	m, ok := byName[current.Member]
+	if !ok {
+		return Decision{Action: ActionAbort, Member: current.Member, Reason: "member under rollout is not part of the set"}
+	}
+	switch current.Phase {
+	case PhasePreparing:
+		if !m.PodExists || m.PodUID != current.PodUID {
+			return Decision{Action: ActionAbort, Member: m.Name, Reason: "the pod recorded at start was replaced"}
+		}
+		if !m.outdated() {
+			return Decision{Action: ActionAbort, Member: m.Name, Reason: "the member is no longer outdated"}
+		}
+		if reason, ok := gate(members); !ok {
+			return Decision{Action: ActionWait, Member: m.Name, Reason: reason}
+		}
+		return Decision{Action: ActionPrepare, Member: m.Name}
+	case PhaseRestarting:
+		if m.PodExists && m.PodUID == current.PodUID {
+			if m.Terminating {
+				return Decision{Action: ActionWait, Member: m.Name, Reason: "waiting for the old pod to terminate"}
+			}
+			// The delete did not happen (API error, operator restart). The recorded intent is not
+			// permission to act: re-check everything before deleting.
+			if current.Recovery {
+				return Decision{Action: ActionRecover, Member: m.Name}
+			}
+			if !m.outdated() {
+				return Decision{Action: ActionAbort, Member: m.Name, Reason: "the member is no longer outdated"}
+			}
+			if reason, ok := gate(members); !ok {
+				return Decision{Action: ActionRevert, Member: m.Name, Reason: reason}
+			}
+			return Decision{Action: ActionPrepare, Member: m.Name}
+		}
+		if current.Recovery && m.PodExists && !m.Terminating && m.RevisionKnown && m.UpToDate {
+			// A recovery restart is done once the member runs the current revision; whether it
+			// is healthy is reported by the Ready condition, not retried.
+			return Decision{Action: ActionVerify, Member: m.Name}
+		}
+		if !m.PodExists || m.Terminating {
+			return Decision{Action: ActionWait, Member: m.Name, Reason: "waiting for the new pod"}
+		}
+		if !m.RevisionKnown {
+			return Decision{Action: ActionWait, Member: m.Name, Reason: "waiting for the StatefulSet status to catch up"}
+		}
+		if !m.UpToDate {
+			// The spec changed again while restarting: this pod is already outdated. Plan again.
+			return Decision{Action: ActionAbort, Member: m.Name, Reason: "the update revision changed during the restart"}
+		}
+		if !m.healthy() {
+			return Decision{Action: ActionWait, Member: m.Name, Reason: "waiting for the new pod to be ready, reachable and configured"}
+		}
+		return Decision{Action: ActionVerify, Member: m.Name}
+	case PhaseVerifying:
+		if !m.healthy() && !current.Recovery {
+			return Decision{Action: ActionWait, Member: m.Name, Reason: "waiting for the new pod to be healthy"}
+		}
+		return Decision{Action: ActionVerify, Member: m.Name}
+	default:
+		return Decision{Action: ActionAbort, Member: m.Name, Reason: "unknown rollout phase " + current.Phase}
+	}
+}
+
 // PlanRollout decides the next step of the staged rollout. It restarts at most one member at a
 // time, starts only when every member is healthy (the health gate), prefers the outdated member
 // with the fewest primaries, and finishes a member only when its new pod is healthy. A step whose
 // premise no longer holds (pod replaced, member no longer outdated, revision moved on) is aborted
 // and planned again, never carried out on a different pod.
 func PlanRollout(members []MemberView, current *sqlv1alpha1.RolloutStatus) Decision {
-	byName := map[string]MemberView{}
-	for _, m := range members {
-		byName[m.Name] = m
-	}
 	if current != nil {
-		m, ok := byName[current.Member]
-		if !ok {
-			return Decision{Action: ActionAbort, Member: current.Member, Reason: "member under rollout is not part of the set"}
-		}
-		switch current.Phase {
-		case PhasePreparing:
-			if !m.PodExists || m.PodUID != current.PodUID {
-				return Decision{Action: ActionAbort, Member: m.Name, Reason: "the pod recorded at start was replaced"}
-			}
-			if !m.outdated() {
-				return Decision{Action: ActionAbort, Member: m.Name, Reason: "the member is no longer outdated"}
-			}
-			if reason, ok := gate(members); !ok {
-				return Decision{Action: ActionWait, Member: m.Name, Reason: reason}
-			}
-			return Decision{Action: ActionPrepare, Member: m.Name}
-		case PhaseRestarting:
-			if m.PodExists && m.PodUID == current.PodUID {
-				if m.Terminating {
-					return Decision{Action: ActionWait, Member: m.Name, Reason: "waiting for the old pod to terminate"}
-				}
-				// Delete did not happen (or failed): retry, still bound to the recorded UID.
-				return Decision{Action: ActionDeletePod, Member: m.Name}
-			}
-			if !m.PodExists || m.Terminating {
-				return Decision{Action: ActionWait, Member: m.Name, Reason: "waiting for the new pod"}
-			}
-			if !m.RevisionKnown {
-				return Decision{Action: ActionWait, Member: m.Name, Reason: "waiting for the StatefulSet status to catch up"}
-			}
-			if !m.UpToDate {
-				// The spec changed again while restarting: this pod is already outdated. Plan again.
-				return Decision{Action: ActionAbort, Member: m.Name, Reason: "the update revision changed during the restart"}
-			}
-			if !m.healthy() {
-				return Decision{Action: ActionWait, Member: m.Name, Reason: "waiting for the new pod to be ready, reachable and configured"}
-			}
-			return Decision{Action: ActionVerify, Member: m.Name}
-		case PhaseVerifying:
-			if !m.healthy() {
-				return Decision{Action: ActionWait, Member: m.Name, Reason: "waiting for the new pod to be healthy"}
-			}
-			return Decision{Action: ActionVerify, Member: m.Name}
-		default:
-			return Decision{Action: ActionAbort, Member: m.Name, Reason: "unknown rollout phase " + current.Phase}
-		}
+		return planCurrent(members, current)
 	}
 
 	var outdated []MemberView
@@ -167,6 +191,16 @@ func PlanRollout(members []MemberView, current *sqlv1alpha1.RolloutStatus) Decis
 		return Decision{Action: ActionNone}
 	}
 	if reason, ok := gate(members); !ok {
+		var unhealthy []MemberView
+		for _, m := range members {
+			if !m.healthy() {
+				unhealthy = append(unhealthy, m)
+			}
+		}
+		if len(unhealthy) == 1 && unhealthy[0].outdated() {
+			return Decision{Action: ActionRecover, Member: unhealthy[0].Name,
+				Reason: "member is the only unhealthy member and runs an outdated revision"}
+		}
 		return Decision{Action: ActionWait, Member: outdated[0].Name, Reason: reason}
 	}
 	sort.SliceStable(outdated, func(i, j int) bool {

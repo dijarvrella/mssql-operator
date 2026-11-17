@@ -36,6 +36,8 @@ import (
 
 const testSetName = "tier1"
 
+const endpointStateStopped = "STOPPED"
+
 const testDigest = "ghcr.io/squiderp/mssql-server-fts@sha256:c154470bef1d5cda091ac0eccb37cc50494a17e65d8d0127369f18ce42d6d9cb"
 
 func newTestSet(ns string) *sqlv1alpha1.SQLInstanceSet {
@@ -96,12 +98,16 @@ type fakeSQL struct {
 	configs   map[string]map[string]int64
 	creds     map[string]map[string]bool
 	certGen   map[string]int // bump to simulate a rebuilt member with a new certificate
+	replicas  map[string]int32
+	// peerView: what peers report as the primary count of a member (by pod name).
+	peerView      map[string]int32
+	peerViewFails bool
 }
 
 func newFakeSQL() *fakeSQL {
 	return &fakeSQL{batches: map[string][]string{}, primaries: map[string]int32{}, down: map[string]bool{},
 		endpoints: map[string][]EndpointInfo{}, configs: map[string]map[string]int64{},
-		creds: map[string]map[string]bool{}, certGen: map[string]int{}}
+		creds: map[string]map[string]bool{}, certGen: map[string]int{}, replicas: map[string]int32{}, peerView: map[string]int32{}}
 }
 
 var (
@@ -118,7 +124,7 @@ func (f *fakeSQL) Probe(_ context.Context, t Target) (InstanceInfo, error) {
 	if f.down[t.Host] {
 		return InstanceInfo{}, errors.New("connection refused")
 	}
-	return InstanceInfo{Edition: "Enterprise Edition: Core-based Licensing (64-bit)", ProductVersion: "17.0.5005.3", Primaries: f.primaries[t.Host]}, nil
+	return InstanceInfo{Edition: "Enterprise Edition: Core-based Licensing (64-bit)", ProductVersion: "17.0.5005.3", Primaries: f.primaries[t.Host], Replicas: f.replicas[t.Host]}, nil
 }
 
 func (f *fakeSQL) Exec(_ context.Context, t Target, batch string) error {
@@ -201,6 +207,15 @@ func (f *fakeSQL) CredentialExists(_ context.Context, t Target, name string) (bo
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.creds[t.Host][name], nil
+}
+
+func (f *fakeSQL) PrimariesOf(_ context.Context, t Target, serverName string) (int32, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.down[t.Host] || f.peerViewFails {
+		return 0, errors.New("peer view unavailable")
+	}
+	return f.peerView[serverName], nil
 }
 
 func (f *fakeSQL) count(host string) int {
