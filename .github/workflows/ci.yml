@@ -1,0 +1,58 @@
+# Lint, unit tests (envtest) and build on every pull request and on push to main.
+# No e2e job: the e2e suite needs a real cluster and is run by hand.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # bin/ holds controller-gen, kustomize, setup-envtest, the custom golangci-lint
+      # and the envtest Kubernetes binaries; all versions are pinned in the Makefile.
+      - name: Cache tool binaries
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: bin
+          key: tools-${{ runner.os }}-${{ hashFiles('Makefile', '.custom-gcl.yml', 'go.mod') }}
+
+      - name: No reference to the old API group or module path
+        run: |
+          if git grep -n -I -e 'mssql\.microsoft\.com' -e 'anocentino/sql-on-k8s-operator' \
+               -- api cmd internal config dist test Makefile PROJECT go.mod Dockerfile; then
+            echo "::error::old API group or module path found"; exit 1
+          fi
+
+      - name: Generated files are up to date
+        run: |
+          make manifests generate
+          git diff --exit-code -- api config
+
+      - name: Lint
+        run: make lint
+
+      - name: Unit tests
+        run: make test
+
+      - name: Build
+        run: make build

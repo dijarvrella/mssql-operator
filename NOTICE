@@ -17,3 +17,8 @@ Changes from the upstream v0.46 tree in the initial import:
 - LICENSE (the Apache License 2.0 text) and this NOTICE file were added.
 
 The original copyright and licence headers in the source files are kept.
+
+Further changes in this repository are recorded in its git history. Notably
+(SQLOP-3): the Go module path, the API group (now sqlop.squiderp.net), the
+operator namespace, resource names and pod label keys were renamed, and
+continuous integration workflows were added.

@@ -1,3 +1,23 @@
+# mssql-operator
+
+Our own Kubernetes operator for SQL Server on Linux: SQL Server instance sets and one Always On
+availability group per database, built to run the OMS SQL tier.
+
+- **Origin.** Derived from [sql-on-k8s-operator](https://github.com/nocentino/sql-on-k8s-operator) at tag
+  v0.46 (Apache License 2.0). See [NOTICE](NOTICE) and [LICENSE](LICENSE). No upstream code after v0.46 is
+  included.
+- **Names.** Go module `github.com/dijarvrella/mssql-operator`, API group `sqlop.squiderp.net`, operator
+  namespace `sqlop-system`, image `ghcr.io/dijarvrella/mssql-operator`. The API group is deliberately
+  different from upstream's `sql.mssql.microsoft.com`, so this operator never touches objects of an
+  upstream installation.
+- **Design.** The target design (instance set, per-database groups, fencing, migration, code plan) lives in
+  [docs/design](docs/design/README.md). The code is being moved towards it item by item.
+- **Status.** The code below still behaves exactly like upstream v0.46 (only names changed). The rest of this
+  README is the upstream text as imported and still uses upstream names in places; it will be rewritten as
+  the new resources land.
+
+---
+
 # sql-on-k8s-operator
 
 A Kubernetes operator for **SQL Server on Linux** that automates the full lifecycle of standalone instances and Always On Availability Groups (AG).
