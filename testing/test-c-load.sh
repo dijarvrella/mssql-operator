@@ -193,8 +193,8 @@ for round in 1 2 3; do
 
     # Check 4: Operator logs show no "unplanned failover"
     UNPLANNED_COUNT=0
-    for opod in $(kubectl get pods -n sql-on-k8s-operator-system -l control-plane=controller-manager -o name 2>/dev/null); do
-        uc=$(kubectl logs -n sql-on-k8s-operator-system "$opod" -c manager --since=120s 2>/dev/null | grep -c "unplanned failover" || true)
+    for opod in $(kubectl get pods -n sqlop-system -l control-plane=controller-manager -o name 2>/dev/null); do
+        uc=$(kubectl logs -n sqlop-system "$opod" -c manager --since=120s 2>/dev/null | grep -c "unplanned failover" || true)
         UNPLANNED_COUNT=$((UNPLANNED_COUNT + uc))
     done
     if [ "$UNPLANNED_COUNT" -eq 0 ]; then

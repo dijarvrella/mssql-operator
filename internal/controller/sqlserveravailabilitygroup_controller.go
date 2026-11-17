@@ -47,8 +47,8 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
-	sqlv1alpha1 "github.com/anocentino/sql-on-k8s-operator/api/v1alpha1"
-	"github.com/anocentino/sql-on-k8s-operator/internal/sqlutil"
+	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
+	"github.com/dijarvrella/mssql-operator/internal/sqlutil"
 )
 
 // SQLServerAvailabilityGroupReconciler reconciles a SQLServerAvailabilityGroup object.
@@ -79,7 +79,7 @@ func effectiveClusterType(ct sqlv1alpha1.AGClusterType) string {
 const (
 	// labelAGRole is set on every AG pod to reflect its current SQL Server AG role.
 	// Values: "primary", "readable-secondary", "secondary".
-	labelAGRole = "sql.mssql.microsoft.com/ag-role"
+	labelAGRole = "sqlop.squiderp.net/ag-role"
 	// agRolePrimary is the SQL Server AG role string returned by DMV queries for the primary replica.
 	agRolePrimary = "PRIMARY"
 	// agRoleSecondary is the SQL Server AG role string returned by DMV queries for secondary replicas.
@@ -115,9 +115,9 @@ type bilateralRestartState struct {
 	lastAttempt time.Time
 }
 
-// +kubebuilder:rbac:groups=sql.mssql.microsoft.com,resources=sqlserveravailabilitygroups,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=sql.mssql.microsoft.com,resources=sqlserveravailabilitygroups/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=sql.mssql.microsoft.com,resources=sqlserveravailabilitygroups/finalizers,verbs=update
+// +kubebuilder:rbac:groups=sqlop.squiderp.net,resources=sqlserveravailabilitygroups,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=sqlop.squiderp.net,resources=sqlserveravailabilitygroups/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=sqlop.squiderp.net,resources=sqlserveravailabilitygroups/finalizers,verbs=update
 // +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=configmaps,verbs=get;list;watch;create;update;patch;delete
@@ -397,7 +397,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileAGHeadlessService(ctx co
 }
 
 // reconcileListenerService creates or updates the read-write AG listener Service.
-// The selector targets only pods labelled sql.mssql.microsoft.com/ag-role=primary so
+// The selector targets only pods labelled sqlop.squiderp.net/ag-role=primary so
 // that all client traffic is always directed at the current primary replica, regardless
 // of which pod holds that role after a failover.
 func (r *SQLServerAvailabilityGroupReconciler) reconcileListenerService(ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup) error {
@@ -453,7 +453,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileListenerService(ctx cont
 }
 
 // reconcileReadOnlyListenerService creates or updates the read-only AG listener Service.
-// It selects only pods labelled sql.mssql.microsoft.com/ag-role=readable-secondary and
+// It selects only pods labelled sqlop.squiderp.net/ag-role=readable-secondary and
 // enables ClientIP session affinity so each client connection is pinned to the same
 // replica for the lifetime of the connection (important for read-scale workloads).
 func (r *SQLServerAvailabilityGroupReconciler) reconcileReadOnlyListenerService(ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup) error {
@@ -510,7 +510,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileReadOnlyListenerService(
 	return r.Patch(ctx, existing, patch)
 }
 
-// reconcilePodLabels patches the sql.mssql.microsoft.com/ag-role label on every AG replica pod
+// reconcilePodLabels patches the sqlop.squiderp.net/ag-role label on every AG replica pod
 // so that the listener and read-only Services route to the correct pods.
 // Label values:
 //   - "primary"            — the pod currently holding the PRIMARY role
@@ -1171,7 +1171,7 @@ func (r *SQLServerAvailabilityGroupReconciler) getOrCreateMasterKeyPassword(
 			Namespace: ag.Namespace,
 			Labels: map[string]string{
 				"app":                          ag.Name,
-				"app.kubernetes.io/managed-by": "sql-on-k8s-operator",
+				"app.kubernetes.io/managed-by": "mssql-operator",
 				"app.kubernetes.io/component":  "ag-master-key",
 			},
 		},
@@ -1337,7 +1337,7 @@ func (r *SQLServerAvailabilityGroupReconciler) buildAGStatefulSet(ag *sqlv1alpha
 		"role":                         "mssql-ag",
 		"app.kubernetes.io/name":       "sqlserveravailabilitygroup",
 		"app.kubernetes.io/instance":   ag.Name,
-		"app.kubernetes.io/managed-by": "sql-on-k8s-operator",
+		"app.kubernetes.io/managed-by": "mssql-operator",
 	}
 	replicas := int32(len(ag.Spec.Replicas))
 	port := int32(1433)
@@ -2925,7 +2925,7 @@ func (r *SQLServerAvailabilityGroupReconciler) SetupWithManager(mgr ctrl.Manager
 	// Watching them lets the controller react quickly to primary pod readiness changes
 	// without waiting for the 60-second RequeueAfter poll interval.
 	isManagedAGPod := predicate.NewPredicateFuncs(func(obj client.Object) bool {
-		return obj.GetLabels()["app.kubernetes.io/managed-by"] == "sql-on-k8s-operator" &&
+		return obj.GetLabels()["app.kubernetes.io/managed-by"] == "mssql-operator" &&
 			obj.GetLabels()["role"] == "mssql-ag"
 	})
 

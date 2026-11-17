@@ -39,7 +39,7 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
-	sqlv1alpha1 "github.com/anocentino/sql-on-k8s-operator/api/v1alpha1"
+	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 	// +kubebuilder:scaffold:imports
 )
 

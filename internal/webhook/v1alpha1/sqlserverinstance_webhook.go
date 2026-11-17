@@ -28,7 +28,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
-	sqlv1alpha1 "github.com/anocentino/sql-on-k8s-operator/api/v1alpha1"
+	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 )
 
 var sqlserverinstancelog = logf.Log.WithName("sqlserverinstance-resource")
@@ -42,7 +42,7 @@ func SetupSQLServerInstanceWebhookWithManager(mgr ctrl.Manager) error {
 		Complete()
 }
 
-// +kubebuilder:webhook:path=/validate-sql-mssql-microsoft-com-v1alpha1-sqlserverinstance,mutating=false,failurePolicy=fail,sideEffects=None,groups=sql.mssql.microsoft.com,resources=sqlserverinstances,verbs=create;update,versions=v1alpha1,name=vsqlserverinstance-v1alpha1.kb.io,admissionReviewVersions=v1
+// +kubebuilder:webhook:path=/validate-sqlop-squiderp-net-v1alpha1-sqlserverinstance,mutating=false,failurePolicy=fail,sideEffects=None,groups=sqlop.squiderp.net,resources=sqlserverinstances,verbs=create;update,versions=v1alpha1,name=vsqlserverinstance-v1alpha1.kb.io,admissionReviewVersions=v1
 
 // SQLServerInstanceCustomValidator enforces admission-time invariants for the
 // SQLServerInstance CRD. CRD OpenAPI schema covers required fields and basic
@@ -52,7 +52,7 @@ type SQLServerInstanceCustomValidator struct {
 	Client client.Client
 }
 
-var sqlInstanceGK = schema.GroupKind{Group: "sql.mssql.microsoft.com", Kind: "SQLServerInstance"}
+var sqlInstanceGK = schema.GroupKind{Group: "sqlop.squiderp.net", Kind: "SQLServerInstance"}
 
 // ValidateCreate runs the shared spec checks at admission time.
 func (v *SQLServerInstanceCustomValidator) ValidateCreate(_ context.Context, obj *sqlv1alpha1.SQLServerInstance) (admission.Warnings, error) {

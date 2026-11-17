@@ -29,7 +29,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
-	sqlv1alpha1 "github.com/anocentino/sql-on-k8s-operator/api/v1alpha1"
+	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 )
 
 var sqlserveravailabilitygrouplog = logf.Log.WithName("sqlserveravailabilitygroup-resource")
@@ -49,7 +49,7 @@ func SetupSQLServerAvailabilityGroupWebhookWithManager(mgr ctrl.Manager) error {
 		Complete()
 }
 
-// +kubebuilder:webhook:path=/validate-sql-mssql-microsoft-com-v1alpha1-sqlserveravailabilitygroup,mutating=false,failurePolicy=fail,sideEffects=None,groups=sql.mssql.microsoft.com,resources=sqlserveravailabilitygroups,verbs=create;update,versions=v1alpha1,name=vsqlserveravailabilitygroup-v1alpha1.kb.io,admissionReviewVersions=v1
+// +kubebuilder:webhook:path=/validate-sqlop-squiderp-net-v1alpha1-sqlserveravailabilitygroup,mutating=false,failurePolicy=fail,sideEffects=None,groups=sqlop.squiderp.net,resources=sqlserveravailabilitygroups,verbs=create;update,versions=v1alpha1,name=vsqlserveravailabilitygroup-v1alpha1.kb.io,admissionReviewVersions=v1
 
 // SQLServerAvailabilityGroupCustomValidator enforces admission-time invariants
 // for the SQLServerAvailabilityGroup CRD.
@@ -57,7 +57,7 @@ type SQLServerAvailabilityGroupCustomValidator struct {
 	Client client.Client
 }
 
-var sqlAGGK = schema.GroupKind{Group: "sql.mssql.microsoft.com", Kind: "SQLServerAvailabilityGroup"}
+var sqlAGGK = schema.GroupKind{Group: "sqlop.squiderp.net", Kind: "SQLServerAvailabilityGroup"}
 
 // ValidateCreate runs cross-field checks not expressible in the CRD schema.
 func (v *SQLServerAvailabilityGroupCustomValidator) ValidateCreate(_ context.Context, obj *sqlv1alpha1.SQLServerAvailabilityGroup) (admission.Warnings, error) {

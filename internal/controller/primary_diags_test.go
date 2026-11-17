@@ -14,7 +14,7 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/anocentino/sql-on-k8s-operator/internal/sqlutil"
+	"github.com/dijarvrella/mssql-operator/internal/sqlutil"
 )
 
 // TestEvaluatePrimaryDiagsResult covers the pure state-transition that drives

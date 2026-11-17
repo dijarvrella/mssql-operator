@@ -46,6 +46,6 @@ done
 
 echo ""
 echo "=== Operator logs (last 30 lines) ==="
-kubectl logs -n sql-on-k8s-operator-system \
-    deployment/sql-on-k8s-operator-controller-manager \
+kubectl logs -n sqlop-system \
+    deployment/mssql-operator-controller-manager \
     -c manager --since=5m 2>&1 | tail -30

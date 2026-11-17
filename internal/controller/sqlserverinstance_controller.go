@@ -36,7 +36,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
-	sqlv1alpha1 "github.com/anocentino/sql-on-k8s-operator/api/v1alpha1"
+	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 )
 
 // SQLServerInstanceReconciler reconciles a SQLServerInstance object.
@@ -45,9 +45,9 @@ type SQLServerInstanceReconciler struct {
 	Scheme *runtime.Scheme
 }
 
-// +kubebuilder:rbac:groups=sql.mssql.microsoft.com,resources=sqlserverinstances,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=sql.mssql.microsoft.com,resources=sqlserverinstances/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=sql.mssql.microsoft.com,resources=sqlserverinstances/finalizers,verbs=update
+// +kubebuilder:rbac:groups=sqlop.squiderp.net,resources=sqlserverinstances,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=sqlop.squiderp.net,resources=sqlserverinstances/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=sqlop.squiderp.net,resources=sqlserverinstances/finalizers,verbs=update
 // +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=configmaps,verbs=get;list;watch;create;update;patch;delete
@@ -318,7 +318,7 @@ func (r *SQLServerInstanceReconciler) buildStatefulSet(instance *sqlv1alpha1.SQL
 		"app":                          instance.Name,
 		"app.kubernetes.io/name":       "sqlserverinstance",
 		"app.kubernetes.io/instance":   instance.Name,
-		"app.kubernetes.io/managed-by": "sql-on-k8s-operator",
+		"app.kubernetes.io/managed-by": "mssql-operator",
 	}
 	port := instance.Spec.Port
 	if port == 0 {

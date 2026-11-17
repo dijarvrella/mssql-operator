@@ -16,7 +16,7 @@ limitations under the License.
 
 // Package v1alpha1 contains API Schema definitions for the sql v1alpha1 API group.
 // +kubebuilder:object:generate=true
-// +groupName=sql.mssql.microsoft.com
+// +groupName=sqlop.squiderp.net
 package v1alpha1
 
 import (
@@ -27,7 +27,7 @@ import (
 var (
 	// SchemeGroupVersion is group version used to register these objects.
 	// This name is used by applyconfiguration generators (e.g. controller-gen).
-	SchemeGroupVersion = schema.GroupVersion{Group: "sql.mssql.microsoft.com", Version: "v1alpha1"}
+	SchemeGroupVersion = schema.GroupVersion{Group: "sqlop.squiderp.net", Version: "v1alpha1"}
 
 	// GroupVersion is an alias for SchemeGroupVersion, for backward compatibility.
 	GroupVersion = SchemeGroupVersion

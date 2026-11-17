@@ -27,7 +27,7 @@ package e2e
 // No Pacemaker installation is required; the operator fulfils the cluster-manager role.
 // The secret mssql-ag-secret must be created before applying.
 const agCRYAML = `
-apiVersion: sql.mssql.microsoft.com/v1alpha1
+apiVersion: sqlop.squiderp.net/v1alpha1
 kind: SQLServerAvailabilityGroup
 metadata:
   name: mssql-ag
@@ -77,7 +77,7 @@ spec:
 
 // ag2ReplicaCRYAML is a minimal 2-replica AG used for scale-down tests.
 const ag2ReplicaCRYAML = `
-apiVersion: sql.mssql.microsoft.com/v1alpha1
+apiVersion: sqlop.squiderp.net/v1alpha1
 kind: SQLServerAvailabilityGroup
 metadata:
   name: mssql-ag
@@ -123,7 +123,7 @@ spec:
 
 // instanceCRYAML is a standalone SQLServerInstance used in standalone tests.
 const instanceCRYAML = `
-apiVersion: sql.mssql.microsoft.com/v1alpha1
+apiVersion: sqlop.squiderp.net/v1alpha1
 kind: SQLServerInstance
 metadata:
   name: mssql-e2e

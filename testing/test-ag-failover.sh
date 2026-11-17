@@ -21,7 +21,7 @@ AG_NAME="mssql-ag"
 AG_SQL_NAME="AG1"
 SECRET_NAME="mssql-ag-secret"
 SAMPLE_CR="config/samples/sql_v1alpha1_sqlserveravailabilitygroup.yaml"
-OPERATOR_NS="sql-on-k8s-operator-system"
+OPERATOR_NS="sqlop-system"
 OPERATOR_DEPLOY="sql-on-k8s-operator-controller-manager"
 FAILOVER_THRESHOLD=30          # must match spec.automaticFailover.failoverThresholdSeconds
 # PLANNED_TARGET_POD is resolved dynamically at runtime to the first secondary

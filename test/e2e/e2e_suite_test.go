@@ -29,13 +29,13 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/anocentino/sql-on-k8s-operator/test/utils"
+	"github.com/dijarvrella/mssql-operator/test/utils"
 )
 
 var (
 	// managerImage is the manager image to be built and loaded for testing.
-	// Override with IMG env var (e.g. IMG=sql-on-k8s-operator:latest).
-	managerImage = "sql-on-k8s-operator:latest"
+	// Override with IMG env var (e.g. IMG=mssql-operator:latest).
+	managerImage = "mssql-operator:latest"
 	// shouldCleanupCertManager tracks whether CertManager was installed by this suite.
 	shouldCleanupCertManager = false
 )
@@ -43,7 +43,7 @@ var (
 // TestE2E runs the e2e test suite to validate the solution in a running cluster.
 //
 // Environment variables:
-//   - IMG                     - override the operator image (default: sql-on-k8s-operator:latest)
+//   - IMG                     - override the operator image (default: mssql-operator:latest)
 //   - CERT_MANAGER_INSTALL_SKIP=true - skip cert-manager installation
 //   - KIND_CLUSTER_SKIP=true  - skip Kind image loading (use this for Docker Desktop)
 func TestE2E(t *testing.T) {
@@ -51,7 +51,7 @@ func TestE2E(t *testing.T) {
 		managerImage = v
 	}
 	RegisterFailHandler(Fail)
-	_, _ = fmt.Fprintf(GinkgoWriter, "Starting sql-on-k8s-operator e2e test suite (image=%s)\n", managerImage)
+	_, _ = fmt.Fprintf(GinkgoWriter, "Starting mssql-operator e2e test suite (image=%s)\n", managerImage)
 	RunSpecs(t, "e2e suite")
 }
 
@@ -86,11 +86,11 @@ var _ = AfterSuite(func() {
 // This is called once in BeforeSuite so all specs share the same operator instance.
 func deployOperator(image string) {
 	By("creating manager namespace")
-	cmd := exec.Command("kubectl", "create", "ns", "sql-on-k8s-operator-system")
+	cmd := exec.Command("kubectl", "create", "ns", "sqlop-system")
 	_, _ = utils.Run(cmd) // idempotent: ignore error if namespace already exists
 
 	By("labeling the namespace to enforce the restricted security policy")
-	cmd = exec.Command("kubectl", "label", "--overwrite", "ns", "sql-on-k8s-operator-system",
+	cmd = exec.Command("kubectl", "label", "--overwrite", "ns", "sqlop-system",
 		"pod-security.kubernetes.io/enforce=restricted")
 	_, err := utils.Run(cmd)
 	ExpectWithOffset(1, err).NotTo(HaveOccurred(), "Failed to label namespace")
@@ -108,8 +108,8 @@ func deployOperator(image string) {
 	// Force a rollout restart so that if a stale pod from a previous test run (same image
 	// tag) is still running, it gets replaced with a fresh pod that runs the current image.
 	By("restarting the controller-manager to ensure the current image is running")
-	cmd = exec.Command("kubectl", "rollout", "restart", "deployment/sql-on-k8s-operator-controller-manager",
-		"-n", "sql-on-k8s-operator-system")
+	cmd = exec.Command("kubectl", "rollout", "restart", "deployment/mssql-operator-controller-manager",
+		"-n", "sqlop-system")
 	_, _ = utils.Run(cmd) // best-effort: may fail if deployment doesn't exist yet
 
 	By("waiting for controller-manager to be ready")
@@ -117,7 +117,7 @@ func deployOperator(image string) {
 		cmd := exec.Command("kubectl", "get", "pods",
 			"-l", "control-plane=controller-manager",
 			"-o", "jsonpath={.items[0].status.phase}",
-			"-n", "sql-on-k8s-operator-system")
+			"-n", "sqlop-system")
 		out, err := utils.Run(cmd)
 		g.Expect(err).NotTo(HaveOccurred())
 		g.Expect(out).To(Equal("Running"))
@@ -135,7 +135,7 @@ func teardownOperator() {
 	_, _ = utils.Run(cmd)
 
 	By("removing manager namespace")
-	cmd = exec.Command("kubectl", "delete", "ns", "sql-on-k8s-operator-system", "--ignore-not-found=true")
+	cmd = exec.Command("kubectl", "delete", "ns", "sqlop-system", "--ignore-not-found=true")
 	_, _ = utils.Run(cmd)
 }
 

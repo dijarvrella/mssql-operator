@@ -3,20 +3,20 @@
 # and allow the plugins properly work.
 # More info: https://book.kubebuilder.io/reference/project-config.html
 cliVersion: 4.13.1
-domain: mssql.microsoft.com
+domain: squiderp.net
 layout:
 - go.kubebuilder.io/v4
-projectName: sql-on-k8s-operator
-repo: github.com/anocentino/sql-on-k8s-operator
+projectName: mssql-operator
+repo: github.com/dijarvrella/mssql-operator
 resources:
 - api:
     crdVersion: v1
     namespaced: true
   controller: true
-  domain: mssql.microsoft.com
-  group: sql
+  domain: squiderp.net
+  group: sqlop
   kind: SQLServerInstance
-  path: github.com/anocentino/sql-on-k8s-operator/api/v1alpha1
+  path: github.com/dijarvrella/mssql-operator/api/v1alpha1
   version: v1alpha1
   webhooks:
     validation: true
@@ -25,10 +25,10 @@ resources:
     crdVersion: v1
     namespaced: true
   controller: true
-  domain: mssql.microsoft.com
-  group: sql
+  domain: squiderp.net
+  group: sqlop
   kind: SQLServerAvailabilityGroup
-  path: github.com/anocentino/sql-on-k8s-operator/api/v1alpha1
+  path: github.com/dijarvrella/mssql-operator/api/v1alpha1
   version: v1alpha1
   webhooks:
     validation: true

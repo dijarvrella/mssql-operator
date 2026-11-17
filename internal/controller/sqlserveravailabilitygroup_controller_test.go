@@ -33,8 +33,8 @@ import (
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
-	sqlv1alpha1 "github.com/anocentino/sql-on-k8s-operator/api/v1alpha1"
-	"github.com/anocentino/sql-on-k8s-operator/internal/sqlutil"
+	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
+	"github.com/dijarvrella/mssql-operator/internal/sqlutil"
 )
 
 // ── agscripts unit tests (pure functions, no envtest needed) ─────────────────

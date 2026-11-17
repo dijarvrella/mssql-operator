@@ -14,7 +14,7 @@ import (
 	"fmt"
 	"strings"
 
-	sqlv1alpha1 "github.com/anocentino/sql-on-k8s-operator/api/v1alpha1"
+	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 )
 
 // Container, endpoint, and label constants used across the AG controller.
@@ -31,7 +31,7 @@ const (
 	// this AG. Kubernetes owner references already handle the StatefulSet/Service
 	// tear-down, so the finalizer does not issue any SQL (the pods may already
 	// be gone).
-	agFinalizer = "sql.mssql.microsoft.com/ag-finalizer"
+	agFinalizer = "sqlop.squiderp.net/ag-finalizer"
 )
 
 // clearAllRecoveryState removes every entry in the shared sync.Map that was

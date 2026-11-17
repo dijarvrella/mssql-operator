@@ -28,7 +28,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/anocentino/sql-on-k8s-operator/test/utils"
+	"github.com/dijarvrella/mssql-operator/test/utils"
 )
 
 // AG Bootstrap verifies the state of the AG that was created by BeforeSuite in e2e_suite_test.go.

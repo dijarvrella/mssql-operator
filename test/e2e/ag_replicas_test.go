@@ -29,7 +29,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/anocentino/sql-on-k8s-operator/test/utils"
+	"github.com/dijarvrella/mssql-operator/test/utils"
 )
 
 var _ = Describe("AG Replica Scale", Ordered, Label("ag", "scale"), func() {

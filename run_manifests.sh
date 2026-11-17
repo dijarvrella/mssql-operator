@@ -1,7 +1,7 @@
 #!/bin/sh
 set -e
 export PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin
-cd /Users/anocentino/Documents/GitHub/sql-on-k8s-operator
+cd /Users/anocentino/Documents/GitHub/mssql-operator
 make manifests generate
 echo "MANIFESTS_OK"
 go build ./...

@@ -1,5 +1,5 @@
 # SQLServerAvailabilityGroup — 3 synchronous-commit replicas for failover testing
-apiVersion: sql.mssql.microsoft.com/v1alpha1
+apiVersion: sqlop.squiderp.net/v1alpha1
 kind: SQLServerAvailabilityGroup
 metadata:
   name: mssql-ag

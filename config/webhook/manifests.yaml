@@ -10,12 +10,12 @@ webhooks:
     service:
       name: webhook-service
       namespace: system
-      path: /validate-sql-mssql-microsoft-com-v1alpha1-sqlserveravailabilitygroup
+      path: /validate-sqlop-squiderp-net-v1alpha1-sqlserveravailabilitygroup
   failurePolicy: Fail
   name: vsqlserveravailabilitygroup-v1alpha1.kb.io
   rules:
   - apiGroups:
-    - sql.mssql.microsoft.com
+    - sqlop.squiderp.net
     apiVersions:
     - v1alpha1
     operations:
@@ -30,12 +30,12 @@ webhooks:
     service:
       name: webhook-service
       namespace: system
-      path: /validate-sql-mssql-microsoft-com-v1alpha1-sqlserverinstance
+      path: /validate-sqlop-squiderp-net-v1alpha1-sqlserverinstance
   failurePolicy: Fail
   name: vsqlserverinstance-v1alpha1.kb.io
   rules:
   - apiGroups:
-    - sql.mssql.microsoft.com
+    - sqlop.squiderp.net
     apiVersions:
     - v1alpha1
     operations:

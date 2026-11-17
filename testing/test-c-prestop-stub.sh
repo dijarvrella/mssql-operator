@@ -179,8 +179,8 @@ for round in 1 2 3; do
 
     # Check 4: Operator logs show no "unplanned failover" (preStop handled it)
     UNPLANNED_COUNT=0
-    for opod in $(kubectl get pods -n sql-on-k8s-operator-system -l control-plane=controller-manager -o name 2>/dev/null); do
-        uc=$(kubectl logs -n sql-on-k8s-operator-system "$opod" -c manager --since=120s 2>/dev/null | grep -c "unplanned failover" || true)
+    for opod in $(kubectl get pods -n sqlop-system -l control-plane=controller-manager -o name 2>/dev/null); do
+        uc=$(kubectl logs -n sqlop-system "$opod" -c manager --since=120s 2>/dev/null | grep -c "unplanned failover" || true)
         UNPLANNED_COUNT=$((UNPLANNED_COUNT + uc))
     done
     if [ "$UNPLANNED_COUNT" -eq 0 ]; then
@@ -212,7 +212,7 @@ echo "FAIL: $FAIL_COUNT / 3" | tee -a "$REPORT"
 echo "" | tee -a "$REPORT"
 echo "=== Operator Log Analysis ===" | tee -a "$REPORT"
 echo "Looking for evidence that failover was preStop-initiated (not operator-initiated)..." | tee -a "$REPORT"
-kubectl logs -n sql-on-k8s-operator-system deployment/sql-on-k8s-operator-controller-manager -c manager --tail=200 2>/dev/null \
+kubectl logs -n sqlop-system deployment/mssql-operator-controller-manager -c manager --tail=200 2>/dev/null \
     | grep -iE "(failover|promoted|NotReady|threshold|prestop|OFFLINE)" \
     | tail -20 | tee -a "$REPORT"
 

@@ -4,9 +4,9 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.20.1
-  name: sqlserveravailabilitygroups.sql.mssql.microsoft.com
+  name: sqlserveravailabilitygroups.sqlop.squiderp.net
 spec:
-  group: sql.mssql.microsoft.com
+  group: sqlop.squiderp.net
   names:
     kind: SQLServerAvailabilityGroup
     listKind: SQLServerAvailabilityGroupList

@@ -3,18 +3,18 @@ kind: Namespace
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: sql-on-k8s-operator
+    app.kubernetes.io/name: mssql-operator
     control-plane: controller-manager
-  name: sql-on-k8s-operator-system
+  name: sqlop-system
 ---
 apiVersion: apiextensions.k8s.io/v1
 kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.20.1
-  name: sqlserveravailabilitygroups.sql.mssql.microsoft.com
+  name: sqlserveravailabilitygroups.sqlop.squiderp.net
 spec:
-  group: sql.mssql.microsoft.com
+  group: sqlop.squiderp.net
   names:
     kind: SQLServerAvailabilityGroup
     listKind: SQLServerAvailabilityGroupList
@@ -630,9 +630,9 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.20.1
-  name: sqlserverinstances.sql.mssql.microsoft.com
+  name: sqlserverinstances.sqlop.squiderp.net
 spec:
-  group: sql.mssql.microsoft.com
+  group: sqlop.squiderp.net
   names:
     kind: SQLServerInstance
     listKind: SQLServerInstanceList
@@ -1160,18 +1160,18 @@ kind: ServiceAccount
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: sql-on-k8s-operator
-  name: sql-on-k8s-operator-controller-manager
-  namespace: sql-on-k8s-operator-system
+    app.kubernetes.io/name: mssql-operator
+  name: mssql-operator-controller-manager
+  namespace: sqlop-system
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: sql-on-k8s-operator
-  name: sql-on-k8s-operator-leader-election-role
-  namespace: sql-on-k8s-operator-system
+    app.kubernetes.io/name: mssql-operator
+  name: mssql-operator-leader-election-role
+  namespace: sqlop-system
 rules:
 - apiGroups:
   - ""
@@ -1208,7 +1208,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: sql-on-k8s-operator-manager-role
+  name: mssql-operator-manager-role
 rules:
 - apiGroups:
   - ""
@@ -1271,7 +1271,7 @@ rules:
   - update
   - watch
 - apiGroups:
-  - sql.mssql.microsoft.com
+  - sqlop.squiderp.net
   resources:
   - sqlserveravailabilitygroups
   - sqlserverinstances
@@ -1284,14 +1284,14 @@ rules:
   - update
   - watch
 - apiGroups:
-  - sql.mssql.microsoft.com
+  - sqlop.squiderp.net
   resources:
   - sqlserveravailabilitygroups/finalizers
   - sqlserverinstances/finalizers
   verbs:
   - update
 - apiGroups:
-  - sql.mssql.microsoft.com
+  - sqlop.squiderp.net
   resources:
   - sqlserveravailabilitygroups/status
   - sqlserverinstances/status
@@ -1311,7 +1311,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: sql-on-k8s-operator-metrics-auth-role
+  name: mssql-operator-metrics-auth-role
 rules:
 - apiGroups:
   - authentication.k8s.io
@@ -1329,7 +1329,7 @@ rules:
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
-  name: sql-on-k8s-operator-metrics-reader
+  name: mssql-operator-metrics-reader
 rules:
 - nonResourceURLs:
   - /metrics
@@ -1341,17 +1341,17 @@ kind: ClusterRole
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: sql-on-k8s-operator
-  name: sql-on-k8s-operator-sqlserveravailabilitygroup-admin-role
+    app.kubernetes.io/name: mssql-operator
+  name: mssql-operator-sqlserveravailabilitygroup-admin-role
 rules:
 - apiGroups:
-  - sql.mssql.microsoft.com
+  - sqlop.squiderp.net
   resources:
   - sqlserveravailabilitygroups
   verbs:
   - '*'
 - apiGroups:
-  - sql.mssql.microsoft.com
+  - sqlop.squiderp.net
   resources:
   - sqlserveravailabilitygroups/status
   verbs:
@@ -1362,11 +1362,11 @@ kind: ClusterRole
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: sql-on-k8s-operator
-  name: sql-on-k8s-operator-sqlserveravailabilitygroup-editor-role
+    app.kubernetes.io/name: mssql-operator
+  name: mssql-operator-sqlserveravailabilitygroup-editor-role
 rules:
 - apiGroups:
-  - sql.mssql.microsoft.com
+  - sqlop.squiderp.net
   resources:
   - sqlserveravailabilitygroups
   verbs:
@@ -1378,7 +1378,7 @@ rules:
   - update
   - watch
 - apiGroups:
-  - sql.mssql.microsoft.com
+  - sqlop.squiderp.net
   resources:
   - sqlserveravailabilitygroups/status
   verbs:
@@ -1389,11 +1389,11 @@ kind: ClusterRole
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: sql-on-k8s-operator
-  name: sql-on-k8s-operator-sqlserveravailabilitygroup-viewer-role
+    app.kubernetes.io/name: mssql-operator
+  name: mssql-operator-sqlserveravailabilitygroup-viewer-role
 rules:
 - apiGroups:
-  - sql.mssql.microsoft.com
+  - sqlop.squiderp.net
   resources:
   - sqlserveravailabilitygroups
   verbs:
@@ -1401,7 +1401,7 @@ rules:
   - list
   - watch
 - apiGroups:
-  - sql.mssql.microsoft.com
+  - sqlop.squiderp.net
   resources:
   - sqlserveravailabilitygroups/status
   verbs:
@@ -1412,17 +1412,17 @@ kind: ClusterRole
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: sql-on-k8s-operator
-  name: sql-on-k8s-operator-sqlserverinstance-admin-role
+    app.kubernetes.io/name: mssql-operator
+  name: mssql-operator-sqlserverinstance-admin-role
 rules:
 - apiGroups:
-  - sql.mssql.microsoft.com
+  - sqlop.squiderp.net
   resources:
   - sqlserverinstances
   verbs:
   - '*'
 - apiGroups:
-  - sql.mssql.microsoft.com
+  - sqlop.squiderp.net
   resources:
   - sqlserverinstances/status
   verbs:
@@ -1433,11 +1433,11 @@ kind: ClusterRole
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: sql-on-k8s-operator
-  name: sql-on-k8s-operator-sqlserverinstance-editor-role
+    app.kubernetes.io/name: mssql-operator
+  name: mssql-operator-sqlserverinstance-editor-role
 rules:
 - apiGroups:
-  - sql.mssql.microsoft.com
+  - sqlop.squiderp.net
   resources:
   - sqlserverinstances
   verbs:
@@ -1449,7 +1449,7 @@ rules:
   - update
   - watch
 - apiGroups:
-  - sql.mssql.microsoft.com
+  - sqlop.squiderp.net
   resources:
   - sqlserverinstances/status
   verbs:
@@ -1460,11 +1460,11 @@ kind: ClusterRole
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: sql-on-k8s-operator
-  name: sql-on-k8s-operator-sqlserverinstance-viewer-role
+    app.kubernetes.io/name: mssql-operator
+  name: mssql-operator-sqlserverinstance-viewer-role
 rules:
 - apiGroups:
-  - sql.mssql.microsoft.com
+  - sqlop.squiderp.net
   resources:
   - sqlserverinstances
   verbs:
@@ -1472,7 +1472,7 @@ rules:
   - list
   - watch
 - apiGroups:
-  - sql.mssql.microsoft.com
+  - sqlop.squiderp.net
   resources:
   - sqlserverinstances/status
   verbs:
@@ -1483,56 +1483,56 @@ kind: RoleBinding
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: sql-on-k8s-operator
-  name: sql-on-k8s-operator-leader-election-rolebinding
-  namespace: sql-on-k8s-operator-system
+    app.kubernetes.io/name: mssql-operator
+  name: mssql-operator-leader-election-rolebinding
+  namespace: sqlop-system
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: Role
-  name: sql-on-k8s-operator-leader-election-role
+  name: mssql-operator-leader-election-role
 subjects:
 - kind: ServiceAccount
-  name: sql-on-k8s-operator-controller-manager
-  namespace: sql-on-k8s-operator-system
+  name: mssql-operator-controller-manager
+  namespace: sqlop-system
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: sql-on-k8s-operator
-  name: sql-on-k8s-operator-manager-rolebinding
+    app.kubernetes.io/name: mssql-operator
+  name: mssql-operator-manager-rolebinding
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: sql-on-k8s-operator-manager-role
+  name: mssql-operator-manager-role
 subjects:
 - kind: ServiceAccount
-  name: sql-on-k8s-operator-controller-manager
-  namespace: sql-on-k8s-operator-system
+  name: mssql-operator-controller-manager
+  namespace: sqlop-system
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
 metadata:
-  name: sql-on-k8s-operator-metrics-auth-rolebinding
+  name: mssql-operator-metrics-auth-rolebinding
 roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
-  name: sql-on-k8s-operator-metrics-auth-role
+  name: mssql-operator-metrics-auth-role
 subjects:
 - kind: ServiceAccount
-  name: sql-on-k8s-operator-controller-manager
-  namespace: sql-on-k8s-operator-system
+  name: mssql-operator-controller-manager
+  namespace: sqlop-system
 ---
 apiVersion: v1
 kind: Service
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: sql-on-k8s-operator
+    app.kubernetes.io/name: mssql-operator
     control-plane: controller-manager
-  name: sql-on-k8s-operator-controller-manager-metrics-service
-  namespace: sql-on-k8s-operator-system
+  name: mssql-operator-controller-manager-metrics-service
+  namespace: sqlop-system
 spec:
   ports:
   - name: https
@@ -1540,7 +1540,7 @@ spec:
     protocol: TCP
     targetPort: 8443
   selector:
-    app.kubernetes.io/name: sql-on-k8s-operator
+    app.kubernetes.io/name: mssql-operator
     control-plane: controller-manager
 ---
 apiVersion: v1
@@ -1548,16 +1548,16 @@ kind: Service
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: sql-on-k8s-operator
-  name: sql-on-k8s-operator-webhook-service
-  namespace: sql-on-k8s-operator-system
+    app.kubernetes.io/name: mssql-operator
+  name: mssql-operator-webhook-service
+  namespace: sqlop-system
 spec:
   ports:
   - port: 443
     protocol: TCP
     targetPort: 9443
   selector:
-    app.kubernetes.io/name: sql-on-k8s-operator
+    app.kubernetes.io/name: mssql-operator
     control-plane: controller-manager
 ---
 apiVersion: apps/v1
@@ -1565,22 +1565,22 @@ kind: Deployment
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: sql-on-k8s-operator
+    app.kubernetes.io/name: mssql-operator
     control-plane: controller-manager
-  name: sql-on-k8s-operator-controller-manager
-  namespace: sql-on-k8s-operator-system
+  name: mssql-operator-controller-manager
+  namespace: sqlop-system
 spec:
   replicas: 2
   selector:
     matchLabels:
-      app.kubernetes.io/name: sql-on-k8s-operator
+      app.kubernetes.io/name: mssql-operator
       control-plane: controller-manager
   template:
     metadata:
       annotations:
         kubectl.kubernetes.io/default-container: manager
       labels:
-        app.kubernetes.io/name: sql-on-k8s-operator
+        app.kubernetes.io/name: mssql-operator
         control-plane: controller-manager
     spec:
       containers:
@@ -1591,7 +1591,7 @@ spec:
         - --webhook-cert-path=/tmp/k8s-webhook-server/serving-certs
         command:
         - /manager
-        image: nocentino/sql-on-k8s-operator:v0.46
+        image: ghcr.io/dijarvrella/mssql-operator:main
         imagePullPolicy: IfNotPresent
         livenessProbe:
           httpGet:
@@ -1633,7 +1633,7 @@ spec:
         runAsNonRoot: true
         seccompProfile:
           type: RuntimeDefault
-      serviceAccountName: sql-on-k8s-operator-controller-manager
+      serviceAccountName: mssql-operator-controller-manager
       terminationGracePeriodSeconds: 10
       volumes:
       - name: webhook-certs
@@ -1645,16 +1645,16 @@ kind: Certificate
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: sql-on-k8s-operator
-  name: sql-on-k8s-operator-metrics-certs
-  namespace: sql-on-k8s-operator-system
+    app.kubernetes.io/name: mssql-operator
+  name: mssql-operator-metrics-certs
+  namespace: sqlop-system
 spec:
   dnsNames:
   - SERVICE_NAME.SERVICE_NAMESPACE.svc
   - SERVICE_NAME.SERVICE_NAMESPACE.svc.cluster.local
   issuerRef:
     kind: Issuer
-    name: sql-on-k8s-operator-selfsigned-issuer
+    name: mssql-operator-selfsigned-issuer
   secretName: metrics-server-cert
 ---
 apiVersion: cert-manager.io/v1
@@ -1662,16 +1662,16 @@ kind: Certificate
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: sql-on-k8s-operator
-  name: sql-on-k8s-operator-serving-cert
-  namespace: sql-on-k8s-operator-system
+    app.kubernetes.io/name: mssql-operator
+  name: mssql-operator-serving-cert
+  namespace: sqlop-system
 spec:
   dnsNames:
-  - sql-on-k8s-operator-webhook-service.sql-on-k8s-operator-system.svc
-  - sql-on-k8s-operator-webhook-service.sql-on-k8s-operator-system.svc.cluster.local
+  - mssql-operator-webhook-service.sqlop-system.svc
+  - mssql-operator-webhook-service.sqlop-system.svc.cluster.local
   issuerRef:
     kind: Issuer
-    name: sql-on-k8s-operator-selfsigned-issuer
+    name: mssql-operator-selfsigned-issuer
   secretName: webhook-server-cert
 ---
 apiVersion: cert-manager.io/v1
@@ -1679,9 +1679,9 @@ kind: Issuer
 metadata:
   labels:
     app.kubernetes.io/managed-by: kustomize
-    app.kubernetes.io/name: sql-on-k8s-operator
-  name: sql-on-k8s-operator-selfsigned-issuer
-  namespace: sql-on-k8s-operator-system
+    app.kubernetes.io/name: mssql-operator
+  name: mssql-operator-selfsigned-issuer
+  namespace: sqlop-system
 spec:
   selfSigned: {}
 ---
@@ -1689,21 +1689,21 @@ apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingWebhookConfiguration
 metadata:
   annotations:
-    cert-manager.io/inject-ca-from: sql-on-k8s-operator-system/sql-on-k8s-operator-serving-cert
-  name: sql-on-k8s-operator-validating-webhook-configuration
+    cert-manager.io/inject-ca-from: sqlop-system/mssql-operator-serving-cert
+  name: mssql-operator-validating-webhook-configuration
 webhooks:
 - admissionReviewVersions:
   - v1
   clientConfig:
     service:
-      name: sql-on-k8s-operator-webhook-service
-      namespace: sql-on-k8s-operator-system
-      path: /validate-sql-mssql-microsoft-com-v1alpha1-sqlserveravailabilitygroup
+      name: mssql-operator-webhook-service
+      namespace: sqlop-system
+      path: /validate-sqlop-squiderp-net-v1alpha1-sqlserveravailabilitygroup
   failurePolicy: Fail
   name: vsqlserveravailabilitygroup-v1alpha1.kb.io
   rules:
   - apiGroups:
-    - sql.mssql.microsoft.com
+    - sqlop.squiderp.net
     apiVersions:
     - v1alpha1
     operations:
@@ -1716,14 +1716,14 @@ webhooks:
   - v1
   clientConfig:
     service:
-      name: sql-on-k8s-operator-webhook-service
-      namespace: sql-on-k8s-operator-system
-      path: /validate-sql-mssql-microsoft-com-v1alpha1-sqlserverinstance
+      name: mssql-operator-webhook-service
+      namespace: sqlop-system
+      path: /validate-sqlop-squiderp-net-v1alpha1-sqlserverinstance
   failurePolicy: Fail
   name: vsqlserverinstance-v1alpha1.kb.io
   rules:
   - apiGroups:
-    - sql.mssql.microsoft.com
+    - sqlop.squiderp.net
     apiVersions:
     - v1alpha1
     operations:

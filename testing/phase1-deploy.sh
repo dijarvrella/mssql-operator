@@ -29,8 +29,8 @@ echo ""
 echo "=== Phase 1: Deploy operator (v0.25) ==="
 cd "$REPO"
 kubectl apply -f dist/install.yaml 2>&1 | grep -v "unchanged"
-kubectl rollout status deployment/sql-on-k8s-operator-controller-manager \
-    -n sql-on-k8s-operator-system --timeout=120s
+kubectl rollout status deployment/mssql-operator-controller-manager \
+    -n sqlop-system --timeout=120s
 
 echo ""
 echo "=== Phase 1: Create secret and deploy 3-sync AG ==="

@@ -36,6 +36,6 @@ run_sql mssql-ag-0 "EXEC sp_readerrorlog 0, 1, 'GRANT';" | tail -10
 
 echo ""
 echo "=== Operator logs (last 5 min) ==="
-kubectl logs -n sql-on-k8s-operator-system \
-    deployment/sql-on-k8s-operator-controller-manager \
+kubectl logs -n sqlop-system \
+    deployment/mssql-operator-controller-manager \
     -c manager --since=5m 2>&1 | tail -40

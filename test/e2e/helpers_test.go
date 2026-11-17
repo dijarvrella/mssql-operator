@@ -30,12 +30,12 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 
-	"github.com/anocentino/sql-on-k8s-operator/test/utils"
+	"github.com/dijarvrella/mssql-operator/test/utils"
 )
 
 const (
 	agNamespace        = "default"
-	operatorNamespace  = "sql-on-k8s-operator-system"
+	operatorNamespace  = "sqlop-system"
 	sqlPassword        = "YourStrong!Passw0rd"
 	agSecretName       = "mssql-ag-secret"
 	instanceSecretName = "mssql-secret"
@@ -198,7 +198,7 @@ func captureArtifacts(testName string) {
 
 	// Operator logs
 	if out, err := exec.Command("kubectl", "logs", "-n", operatorNamespace,
-		"deployment/sql-on-k8s-operator-controller-manager").CombinedOutput(); err == nil {
+		"deployment/mssql-operator-controller-manager").CombinedOutput(); err == nil {
 		_ = os.WriteFile(filepath.Join(dir, "operator.log"), out, 0o644)
 	}
 	// AG pod logs

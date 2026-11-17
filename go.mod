@@ -1,4 +1,4 @@
-module github.com/anocentino/sql-on-k8s-operator
+module github.com/dijarvrella/mssql-operator
 
 go 1.25.3
 

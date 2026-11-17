@@ -7,8 +7,8 @@ LOG_DIR="${DIR}/logs"
 mkdir -p "$LOG_DIR"
 
 echo "=== Collecting operator logs ==="
-kubectl logs -n sql-on-k8s-operator-system \
-    deployment/sql-on-k8s-operator-controller-manager -c manager \
+kubectl logs -n sqlop-system \
+    deployment/mssql-operator-controller-manager -c manager \
     > "${LOG_DIR}/operator.log" 2>&1
 echo "  operator.log: $(wc -l < "${LOG_DIR}/operator.log") lines"
 
