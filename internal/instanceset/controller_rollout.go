@@ -19,6 +19,7 @@ package instanceset
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -26,6 +27,7 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
@@ -61,8 +63,8 @@ func (r *Reconciler) reconcileRollout(ctx context.Context, st *reconcileState,
 		}
 		return ""
 	}
-	if d.Action != ActionRecover {
-		r.setCondition(set, CondRecoveryBlocked, metav1.ConditionFalse, "None", "")
+	if d.Action != ActionBlocked {
+		r.setCondition(set, CondRolloutBlocked, metav1.ConditionFalse, "None", "")
 	}
 	switch d.Action {
 	case ActionNone:
@@ -111,8 +113,9 @@ func (r *Reconciler) reconcileRollout(ctx context.Context, st *reconcileState,
 	case ActionPrepare:
 		return r.prepareAndRestart(ctx, st, viewOf(d.Member))
 
-	case ActionRecover:
-		return r.recoverMember(ctx, st, views, viewOf(d.Member), revisionOf(d.Member))
+	case ActionBlocked:
+		r.reportBlocked(set, viewOf(d.Member), revisionOf(d.Member))
+		return time.Minute, nil
 
 	case ActionVerify:
 		done, reason, err := r.Coordinator.RestartComplete(ctx, set, viewOf(d.Member))
@@ -167,102 +170,31 @@ func (r *Reconciler) prepareAndRestart(ctx context.Context, st *reconcileState, 
 	return 5 * time.Second, r.deleteMemberPod(ctx, set, v.Name, v.PodUID)
 }
 
-// maxRecoveryRecords bounds status.recoveryRestarts (oldest dropped first).
-const maxRecoveryRecords = 20
-
-// recoverMember restarts a member that is the only unhealthy member and runs an outdated revision
-// (for example a bad image that was reverted), so the set can converge. It requires that the member
-// holds no primaries, by its own probe or, when it cannot answer, by every healthy peer's view; an
-// unknown count refuses. At most one recovery restart per member and revision; after that the
-// condition RecoveryBlocked names the manual step.
-func (r *Reconciler) recoverMember(ctx context.Context, st *reconcileState, views []MemberView, v MemberView, revision string) (time.Duration, error) {
-	set := st.set
-	block := func(reason string) (time.Duration, error) {
-		msg := fmt.Sprintf("member %s (pod %s) is unhealthy and outdated: %s. Manual step: check that it holds no primary replica, "+
-			"then delete the pod by hand (kubectl -n %s delete pod %s) or fix the image", v.Name, PodName(set, v.Name), reason,
-			set.Namespace, PodName(set, v.Name))
-		r.setCondition(set, CondRecoveryBlocked, metav1.ConditionTrue, "RecoveryRefused", msg)
-		r.setCondition(set, CondRolloutInProgress, metav1.ConditionTrue, "Blocked", msg)
-		if set.Status.Rollout != nil && set.Status.Rollout.Recovery {
-			if err := r.persistStatus(ctx, st, func(s *sqlv1alpha1.SQLInstanceSetStatus) { s.Rollout = nil }); err != nil {
-				return 0, err
-			}
-		}
-		return time.Minute, nil
-	}
-	resuming := set.Status.Rollout != nil && set.Status.Rollout.Recovery && set.Status.Rollout.PodUID == v.PodUID
-	if !resuming {
-		for _, rr := range set.Status.RecoveryRestarts {
-			if rr.Member == v.Name && rr.Revision == revision {
-				return block(fmt.Sprintf("one recovery restart was already done for revision %s", revision))
-			}
+// reportBlocked sets RolloutBlocked/MemberUnhealthy with what an operator needs to act, and emits a
+// Warning event only when the blocked state is new (member or revisions changed). It deletes nothing.
+func (r *Reconciler) reportBlocked(set *sqlv1alpha1.SQLInstanceSet, v MemberView, target string) {
+	var ms sqlv1alpha1.MemberStatus
+	for _, m := range set.Status.Members {
+		if m.Name == v.Name {
+			ms = m
 		}
 	}
-	// Re-check the premise: still the only unhealthy member.
-	for _, o := range views {
-		if o.Name != v.Name && !o.healthy() {
-			return block(fmt.Sprintf("member %s is unhealthy too", o.Name))
-		}
+	since := "unknown"
+	if ms.UnhealthySince != nil {
+		since = fmt.Sprintf("%s (%s)", ms.UnhealthySince.UTC().Format(time.RFC3339),
+			r.now().Sub(ms.UnhealthySince.Time).Round(time.Second))
 	}
-	primaries := v.Primaries
-	if !v.Reachable {
-		primaries = r.primariesByPeers(ctx, set, views, v.Name)
+	key := fmt.Sprintf("member %s at revision %s, target revision %s", v.Name, ms.Revision, target)
+	msg := fmt.Sprintf("%s: unhealthy since %s (%s). The rollout needs every member healthy and will not restart it. "+
+		"Manual step: confirm the member holds no primary replica, then delete its pod: kubectl -n %s delete pod %s. "+
+		"The StatefulSet recreates it at the target revision and the rollout continues.",
+		key, since, ms.Message, set.Namespace, PodName(set, v.Name))
+	prev := apimeta.FindStatusCondition(set.Status.Conditions, CondRolloutBlocked)
+	if prev == nil || prev.Status != metav1.ConditionTrue || !strings.HasPrefix(prev.Message, key+":") {
+		r.event(set, corev1.EventTypeWarning, "RolloutBlocked", msg)
 	}
-	switch {
-	case primaries < 0:
-		return block("its number of primary replicas is unknown")
-	case primaries > 0:
-		return block(fmt.Sprintf("it holds %d primary replica(s)", primaries))
-	}
-	now := metav1.NewTime(r.now())
-	rollout := &sqlv1alpha1.RolloutStatus{Member: v.Name, Revision: revision, Phase: PhaseRestarting, PodUID: v.PodUID,
-		StartedAt: &now, Recovery: true, Message: "recovery restart: only unhealthy member, outdated, no primaries"}
-	if err := r.persistStatus(ctx, st, func(s *sqlv1alpha1.SQLInstanceSetStatus) {
-		s.Rollout = rollout.DeepCopy()
-		if !resuming {
-			s.RecoveryRestarts = append(s.RecoveryRestarts, sqlv1alpha1.RecoveryRestart{Member: v.Name, Revision: revision, At: now})
-			if len(s.RecoveryRestarts) > maxRecoveryRecords {
-				s.RecoveryRestarts = s.RecoveryRestarts[len(s.RecoveryRestarts)-maxRecoveryRecords:]
-			}
-		}
-	}); err != nil {
-		return 0, err
-	}
-	r.event(set, corev1.EventTypeWarning, "RecoveryRestart", fmt.Sprintf("member %s: %s", v.Name, rollout.Message))
-	return 5 * time.Second, r.deleteMemberPod(ctx, set, v.Name, v.PodUID)
-}
-
-// primariesByPeers asks every healthy peer how many groups it sees with member as PRIMARY. Any
-// peer that cannot answer makes the result unknown (-1).
-func (r *Reconciler) primariesByPeers(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet, views []MemberView, member string) int32 {
-	sa, err := r.secretValue(ctx, set.Namespace, set.Spec.SAPasswordSecretRef.Name, set.Spec.SAPasswordSecretRef.Key)
-	if err != nil {
-		return -1
-	}
-	ips := map[string]string{}
-	for _, ms := range set.Status.Members {
-		ips[ms.Name] = ms.PodIP
-	}
-	var maxSeen int32
-	asked := 0
-	for _, o := range views {
-		if o.Name == member {
-			continue
-		}
-		if !o.healthy() || ips[o.Name] == "" {
-			return -1
-		}
-		n, err := r.SQL.PrimariesOf(ctx, Target{Host: ips[o.Name], Port: SQLPort, User: "sa", Password: sa}, PodName(set, member))
-		if err != nil {
-			return -1
-		}
-		asked++
-		maxSeen = max(maxSeen, n)
-	}
-	if asked == 0 {
-		return -1
-	}
-	return maxSeen
+	r.setCondition(set, CondRolloutBlocked, metav1.ConditionTrue, "MemberUnhealthy", msg)
+	r.setCondition(set, CondRolloutInProgress, metav1.ConditionTrue, "Blocked", key)
 }
 
 // deleteMemberPod deletes the member pod only if it is still the pod recorded in the rollout

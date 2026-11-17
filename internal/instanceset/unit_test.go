@@ -557,20 +557,49 @@ func TestPlanRolloutRestartingRetryReevaluates(t *testing.T) {
 	}
 }
 
-func TestPlanRolloutRecovery(t *testing.T) {
+func TestPlanRolloutBlockedNeverDeletes(t *testing.T) {
 	views := []MemberView{healthyView("a", 0, true), healthyView("b", -1, false), healthyView("c", 0, true)}
 	views[1].Reachable = false // the only unhealthy member, outdated
-	if d := PlanRollout(views, nil); d.Action != ActionRecover || d.Member != "b" {
-		t.Fatalf("expected Recover b, got %+v", d)
+	if d := PlanRollout(views, nil); d.Action != ActionBlocked || d.Member != "b" {
+		t.Fatalf("expected Blocked b, got %+v", d)
 	}
-	views[2].Ready = false // a second unhealthy member
+	views[2].Ready = false
 	if d := PlanRollout(views, nil); d.Action != ActionWait {
 		t.Fatalf("two unhealthy members: expected Wait, got %+v", d)
 	}
 	views[2].Ready = true
-	views[1].UpToDate = true // unhealthy but current: nothing to recover by restarting
+	views[1].UpToDate = true
 	if d := PlanRollout(views, nil); d.Action != ActionNone {
 		t.Fatalf("unhealthy but current: expected None, got %+v", d)
+	}
+}
+
+// An unknown primary count (-1) is never treated as zero at any decision point.
+func TestUnknownPrimariesNeverReadAsZero(t *testing.T) {
+	if ready, _, _ := (RefuseWithPrimaries{}).PrepareRestart(context.Background(), nil, MemberView{Name: "a", Primaries: -1}); ready {
+		t.Fatalf("coordinator stub accepted an unknown primary count")
+	}
+	views := []MemberView{healthyView("a", -1, false), healthyView("b", 0, false), healthyView("c", 7, false)}
+	if d := PlanRollout(views, nil); d.Member != "b" {
+		t.Fatalf("unknown must sort after every known count: %+v", d)
+	}
+	f := newFakeSQL()
+	f.endpoints["h"] = []EndpointInfo{{Name: EndpointName, Port: 5022, State: endpointStateStopped, CertName: EndpointCertName("a")}}
+	res, err := ConfigureMember(context.Background(), f, Target{Host: "h"}, MemberConfig{Member: "a", EndpointPort: 5022, Primaries: -1}, time.Now())
+	if err != nil || strings.Contains(f.all("h"), "ALTER ENDPOINT") || !strings.Contains(res.EndpointDrift, "unknown") {
+		t.Fatalf("endpoint repaired with an unknown primary count: %v %q %q", err, f.all("h"), res.EndpointDrift)
+	}
+	// The package has no code that derives a member's primary count from its peers.
+	for _, file := range []string{"controller.go", "controller_rollout.go", "rollout.go", "sqlconfig.go", "tds.go"} {
+		src, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, banned := range []string{"PrimariesOf", "primariesByPeers", "replica_server_name = @p1"} {
+			if strings.Contains(string(src), banned) {
+				t.Fatalf("%s contains %q: a peer's view must not decide anything", file, banned)
+			}
+		}
 	}
 }
 

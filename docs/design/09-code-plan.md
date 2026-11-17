@@ -174,6 +174,11 @@ the database is backed up then dropped per policy.
 
 ## 9.6 SQLOP-6: failover and fencing
 
+Carried over from the SQLOP-4 review (see 04-operations.md section 4.9): automatic recovery of an outdated
+member that never became healthy (through `Coordinator.PrepareRestart`, primaries from the groups' recorded
+state, sustained unhealthiness, never healthy at this revision, unknown never zero), and endpoint repair for
+at most one member per reconcile while the other members are healthy (R3, also for SQLOP-5).
+
 Scope: everything in section 3 and 4.1-4.3, 4.7, rollout integration.
 1. `internal/failover`: `CheckPreconditions(group, target, snapshot) error` implementing P1-P5 exactly; each
    failure is a distinct error type logged and surfaced in an Event.

@@ -81,9 +81,10 @@ const (
 	// ActionRevert: a restart was recorded but the pod is still there and the health gate now fails;
 	// go back to Preparing (recorded intent is permission to re-evaluate, never to act).
 	ActionRevert Action = "Revert"
-	// ActionRecover: Member is the only unhealthy member and is outdated; it may be restarted once
-	// per revision to converge, if it holds no primaries.
-	ActionRecover Action = "Recover"
+	// ActionBlocked: the rollout cannot proceed because Member, which is outdated, is the only
+	// unhealthy member (for example a bad image that was then reverted). Nothing is deleted; the
+	// condition RolloutBlocked names the manual step. Automatic recovery is SQLOP-6.
+	ActionBlocked Action = "Blocked"
 )
 
 // Decision is the planner's output.
@@ -131,9 +132,6 @@ func planCurrent(members []MemberView, current *sqlv1alpha1.RolloutStatus) Decis
 			}
 			// The delete did not happen (API error, operator restart). The recorded intent is not
 			// permission to act: re-check everything before deleting.
-			if current.Recovery {
-				return Decision{Action: ActionRecover, Member: m.Name}
-			}
 			if !m.outdated() {
 				return Decision{Action: ActionAbort, Member: m.Name, Reason: "the member is no longer outdated"}
 			}
@@ -141,11 +139,6 @@ func planCurrent(members []MemberView, current *sqlv1alpha1.RolloutStatus) Decis
 				return Decision{Action: ActionRevert, Member: m.Name, Reason: reason}
 			}
 			return Decision{Action: ActionPrepare, Member: m.Name}
-		}
-		if current.Recovery && m.PodExists && !m.Terminating && m.RevisionKnown && m.UpToDate {
-			// A recovery restart is done once the member runs the current revision; whether it
-			// is healthy is reported by the Ready condition, not retried.
-			return Decision{Action: ActionVerify, Member: m.Name}
 		}
 		if !m.PodExists || m.Terminating {
 			return Decision{Action: ActionWait, Member: m.Name, Reason: "waiting for the new pod"}
@@ -162,7 +155,7 @@ func planCurrent(members []MemberView, current *sqlv1alpha1.RolloutStatus) Decis
 		}
 		return Decision{Action: ActionVerify, Member: m.Name}
 	case PhaseVerifying:
-		if !m.healthy() && !current.Recovery {
+		if !m.healthy() {
 			return Decision{Action: ActionWait, Member: m.Name, Reason: "waiting for the new pod to be healthy"}
 		}
 		return Decision{Action: ActionVerify, Member: m.Name}
@@ -198,8 +191,8 @@ func PlanRollout(members []MemberView, current *sqlv1alpha1.RolloutStatus) Decis
 			}
 		}
 		if len(unhealthy) == 1 && unhealthy[0].outdated() {
-			return Decision{Action: ActionRecover, Member: unhealthy[0].Name,
-				Reason: "member is the only unhealthy member and runs an outdated revision"}
+			return Decision{Action: ActionBlocked, Member: unhealthy[0].Name,
+				Reason: "the member is the only unhealthy member and runs an outdated revision"}
 		}
 		return Decision{Action: ActionWait, Member: outdated[0].Name, Reason: reason}
 	}

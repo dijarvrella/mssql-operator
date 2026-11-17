@@ -336,6 +336,12 @@ type MemberStatus struct {
 	CredentialHash string `json:"credentialHash,omitempty"`
 	// +optional
 	Message string `json:"message,omitempty"`
+	// Revision is the StatefulSet revision the member's pod runs (controller-revision-hash).
+	// +optional
+	Revision string `json:"revision,omitempty"`
+	// UnhealthySince is when the member last stopped passing the health gate (cleared when healthy).
+	// +optional
+	UnhealthySince *metav1.Time `json:"unhealthySince,omitempty"`
 }
 
 // RolloutStatus records the member currently being restarted by the staged rollout.
@@ -349,21 +355,10 @@ type RolloutStatus struct {
 	// PodUID of the member pod that is being replaced.
 	// +optional
 	PodUID string `json:"podUID,omitempty"`
-	// Recovery marks a recovery restart: the member is the only unhealthy member, outdated and holds
-	// no primaries, so it is restarted to converge (at most once per member and revision).
-	// +optional
-	Recovery bool `json:"recovery,omitempty"`
 	// +optional
 	StartedAt *metav1.Time `json:"startedAt,omitempty"`
 	// +optional
 	Message string `json:"message,omitempty"`
-}
-
-// RecoveryRestart records a recovery restart, so it happens at most once per member and revision.
-type RecoveryRestart struct {
-	Member   string      `json:"member"`
-	Revision string      `json:"revision"`
-	At       metav1.Time `json:"at"`
 }
 
 // ResolvedAddress is one address seen for a backup host name.
@@ -390,8 +385,6 @@ type SQLInstanceSetStatus struct {
 	Rollout *RolloutStatus `json:"rollout,omitempty"`
 	// +optional
 	BackupAddresses []ResolvedAddress `json:"backupAddresses,omitempty"`
-	// +optional
-	RecoveryRestarts []RecoveryRestart `json:"recoveryRestarts,omitempty"`
 	// +listType=map
 	// +listMapKey=type
 	// +optional

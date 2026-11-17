@@ -99,15 +99,12 @@ type fakeSQL struct {
 	creds     map[string]map[string]bool
 	certGen   map[string]int // bump to simulate a rebuilt member with a new certificate
 	replicas  map[string]int32
-	// peerView: what peers report as the primary count of a member (by pod name).
-	peerView      map[string]int32
-	peerViewFails bool
 }
 
 func newFakeSQL() *fakeSQL {
 	return &fakeSQL{batches: map[string][]string{}, primaries: map[string]int32{}, down: map[string]bool{},
 		endpoints: map[string][]EndpointInfo{}, configs: map[string]map[string]int64{},
-		creds: map[string]map[string]bool{}, certGen: map[string]int{}, replicas: map[string]int32{}, peerView: map[string]int32{}}
+		creds: map[string]map[string]bool{}, certGen: map[string]int{}, replicas: map[string]int32{}}
 }
 
 var (
@@ -207,15 +204,6 @@ func (f *fakeSQL) CredentialExists(_ context.Context, t Target, name string) (bo
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.creds[t.Host][name], nil
-}
-
-func (f *fakeSQL) PrimariesOf(_ context.Context, t Target, serverName string) (int32, error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	if f.down[t.Host] || f.peerViewFails {
-		return 0, errors.New("peer view unavailable")
-	}
-	return f.peerView[serverName], nil
 }
 
 func (f *fakeSQL) count(host string) int {

@@ -788,6 +788,15 @@ spec:
                     ready:
                       description: Ready is the pod's Ready condition.
                       type: boolean
+                    revision:
+                      description: Revision is the StatefulSet revision the member's
+                        pod runs (controller-revision-hash).
+                      type: string
+                    unhealthySince:
+                      description: UnhealthySince is when the member last stopped
+                        passing the health gate (cleared when healthy).
+                      format: date-time
+                      type: string
                     upToDate:
                       description: UpToDate means the pod runs the StatefulSet's current
                         revision.
@@ -804,24 +813,6 @@ spec:
                 type: string
               productVersion:
                 type: string
-              recoveryRestarts:
-                items:
-                  description: RecoveryRestart records a recovery restart, so it happens
-                    at most once per member and revision.
-                  properties:
-                    at:
-                      format: date-time
-                      type: string
-                    member:
-                      type: string
-                    revision:
-                      type: string
-                  required:
-                  - at
-                  - member
-                  - revision
-                  type: object
-                type: array
               rollout:
                 description: RolloutStatus records the member currently being restarted
                   by the staged rollout.
@@ -837,11 +828,6 @@ spec:
                   podUID:
                     description: PodUID of the member pod that is being replaced.
                     type: string
-                  recovery:
-                    description: |-
-                      Recovery marks a recovery restart: the member is the only unhealthy member, outdated and holds
-                      no primaries, so it is restarted to converge (at most once per member and revision).
-                    type: boolean
                   revision:
                     description: Revision the member is being moved to.
                     type: string

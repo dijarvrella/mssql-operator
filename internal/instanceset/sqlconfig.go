@@ -62,9 +62,6 @@ type SQLClient interface {
 	Configurations(ctx context.Context, t Target, names []string) (map[string]int64, error)
 	// CredentialExists reports whether a server credential with this name exists.
 	CredentialExists(ctx context.Context, t Target, name string) (bool, error)
-	// PrimariesOf returns how many availability groups this instance sees with replica
-	// serverName in the PRIMARY role (a peer's view of another member).
-	PrimariesOf(ctx context.Context, t Target, serverName string) (int32, error)
 }
 
 // EndpointStateStarted is sys.database_mirroring_endpoints.state_desc of a running endpoint.

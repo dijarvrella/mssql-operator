@@ -24,6 +24,7 @@ import (
 	"maps"
 	"math/big"
 	"strings"
+	"sync"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -57,7 +58,7 @@ const (
 	CondEndpointConflict     = "EndpointConflict"
 	CondEndpointDrift        = "EndpointDrift"
 	CondAdoptionRequired     = "AdoptionRequired"
-	CondRecoveryBlocked      = "RecoveryBlocked"
+	CondRolloutBlocked       = "RolloutBlocked"
 )
 
 // AnnotationEndpointFenced lists members (comma separated) whose database mirroring endpoint is
@@ -107,7 +108,27 @@ type Reconciler struct {
 	Recorder events.EventRecorder
 	// Now is the clock; time.Now when nil.
 	Now func() time.Time
+
+	// conflicts counts consecutive optimistic-lock conflicts per set for a capped backoff.
+	conflicts sync.Map
 }
+
+// conflictBackoff returns the requeue delay after another conflict: 1 s, 2 s, 4 s ... capped at
+// maxConflictBackoff. resetConflicts is called after a reconcile that wrote its status.
+func (r *Reconciler) conflictBackoff(key types.NamespacedName) time.Duration {
+	n := 0
+	if v, ok := r.conflicts.Load(key); ok {
+		n = v.(int)
+	}
+	r.conflicts.Store(key, n+1)
+	d := time.Second << min(n, 5)
+	return min(d, maxConflictBackoff)
+}
+
+func (r *Reconciler) resetConflicts(key types.NamespacedName) { r.conflicts.Delete(key) }
+
+// maxConflictBackoff caps the requeue delay after repeated status write conflicts.
+const maxConflictBackoff = 30 * time.Second
 
 // +kubebuilder:rbac:groups=sqlop.squiderp.net,resources=sqlinstancesets,verbs=get;list;watch;update;patch
 // +kubebuilder:rbac:groups=sqlop.squiderp.net,resources=sqlinstancesets/status,verbs=get;update;patch
@@ -160,15 +181,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err := r.reconcileStorage(ctx, st); err != nil {
 		return ctrl.Result{}, err
 	}
-	views, certsChanged, err := r.observeAndConfigure(ctx, set, stsByMember)
+	views, certsChanged, err := r.observeAndConfigure(ctx, st, stsByMember)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	requeue, err := r.reconcileRollout(ctx, st, views, stsByMember)
 	if err != nil {
 		if apierrors.IsConflict(err) {
-			// Someone else changed the set: act on nothing, re-read and plan again.
-			return ctrl.Result{RequeueAfter: time.Second}, nil
+			// Someone else changed the set: act on nothing, re-read and plan again (with backoff).
+			return ctrl.Result{RequeueAfter: r.conflictBackoff(client.ObjectKeyFromObject(set))}, nil
 		}
 		return ctrl.Result{}, err
 	}
@@ -197,12 +218,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 // finish writes the status with an optimistic lock. On a conflict nothing more is done; the next
 // reconcile re-reads the set from the API server.
 func (r *Reconciler) finish(ctx context.Context, st *reconcileState, requeue time.Duration) (ctrl.Result, error) {
+	key := client.ObjectKeyFromObject(st.set)
 	if err := r.patchStatus(ctx, st.orig, st.set); err != nil {
 		if apierrors.IsConflict(err) {
-			return ctrl.Result{RequeueAfter: time.Second}, nil
+			return ctrl.Result{RequeueAfter: r.conflictBackoff(key)}, nil
 		}
 		return ctrl.Result{}, err
 	}
+	r.resetConflicts(key)
 	return ctrl.Result{RequeueAfter: requeue}, nil
 }
 
@@ -650,9 +673,22 @@ func (r *Reconciler) loadSQLAccess(ctx context.Context, set *sqlv1alpha1.SQLInst
 	return acc, ""
 }
 
-func (r *Reconciler) saveCertificates(ctx context.Context, cm *corev1.ConfigMap) error {
+// saveCertificates stores the public endpoint certificates. A same-named ConfigMap without this
+// set's label is never written (AdoptionRequired), neither by Update nor in an AlreadyExists loop.
+func (r *Reconciler) saveCertificates(ctx context.Context, st *reconcileState, cm *corev1.ConfigMap) error {
 	if cm.ResourceVersion == "" {
-		return r.Create(ctx, cm)
+		if err := r.Create(ctx, cm); err != nil {
+			if apierrors.IsAlreadyExists(err) {
+				st.adopt("ConfigMap", cm.Name)
+				return nil
+			}
+			return err
+		}
+		return nil
+	}
+	if cm.Labels[LabelInstanceSet] != st.set.Name {
+		st.adopt("ConfigMap", cm.Name)
+		return nil
 	}
 	return r.Update(ctx, cm)
 }
@@ -697,8 +733,9 @@ func needsConfigure(ms sqlv1alpha1.MemberStatus, podUID string, generation int64
 // observeAndConfigure reads each member's pod, probes it over TDS and applies the instance
 // configuration where needed. It fills set.Status.Members and returns the rollout view and whether
 // a member's endpoint certificate changed.
-func (r *Reconciler) observeAndConfigure(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet,
+func (r *Reconciler) observeAndConfigure(ctx context.Context, st *reconcileState,
 	stsByMember map[string]*appsv1.StatefulSet) ([]MemberView, bool, error) {
+	set := st.set
 	prev := memberStatusByName(set)
 	acc, accProblem := r.loadSQLAccess(ctx, set)
 	now := r.now()
@@ -724,7 +761,7 @@ func (r *Reconciler) observeAndConfigure(ctx context.Context, set *sqlv1alpha1.S
 		}
 		if apierrors.IsNotFound(err) {
 			ms.Ready, ms.Reachable, ms.UpToDate, ms.Configured = false, false, false, false
-			ms.Node, ms.PodIP, ms.Image = "", "", ""
+			ms.Node, ms.PodIP, ms.Image, ms.Revision = "", "", "", ""
 			ms.Primaries = -1
 			ms.Message = "pod not created yet"
 			statuses = append(statuses, ms)
@@ -739,7 +776,8 @@ func (r *Reconciler) observeAndConfigure(ctx context.Context, set *sqlv1alpha1.S
 		}
 		ms.Ready = podReady(pod)
 		view.Ready = ms.Ready
-		view.UpToDate = view.RevisionKnown && pod.Labels[appsv1.ControllerRevisionHashLabelKey] == sts.Status.UpdateRevision
+		ms.Revision = pod.Labels[appsv1.ControllerRevisionHashLabelKey]
+		view.UpToDate = view.RevisionKnown && ms.Revision == sts.Status.UpdateRevision
 		ms.UpToDate = view.UpToDate
 
 		changed, memberConflict := r.probeAndConfigure(ctx, set, m.Name, pod, view.Terminating, acc, accProblem, &ms, now)
@@ -794,8 +832,17 @@ func (r *Reconciler) observeAndConfigure(ctx context.Context, set *sqlv1alpha1.S
 			fmt.Sprintf("credential applied on %d/%d members", applied, len(statuses)))
 	}
 	if certsChanged && acc != nil && len(acc.certs.BinaryData) > 0 {
-		if err := r.saveCertificates(ctx, acc.certs); err != nil {
+		if err := r.saveCertificates(ctx, st, acc.certs); err != nil {
 			return nil, false, fmt.Errorf("save endpoint certificates: %w", err)
+		}
+	}
+	// Health bookkeeping for the RolloutBlocked condition: when a member stopped being healthy.
+	now2 := metav1.NewTime(now)
+	for i := range statuses {
+		if views[i].healthy() {
+			statuses[i].UnhealthySince = nil
+		} else if statuses[i].UnhealthySince == nil {
+			statuses[i].UnhealthySince = &now2
 		}
 	}
 	set.Status.Members = statuses

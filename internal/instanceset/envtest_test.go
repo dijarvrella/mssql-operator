@@ -1072,48 +1072,6 @@ func TestEnvOperatorRestartMidRollout(t *testing.T) {
 	}
 }
 
-// Adapted from review round 2 (N2): a bad new pod, then a revert. The only unhealthy, outdated
-// member without primaries is restarted once and the set converges.
-func TestEnvRecoveryAfterRevertConverges(t *testing.T) {
-	h := newHarness(t)
-	rec := &countingRecorder{reasons: map[string]int{}}
-	h.r.Recorder = rec
-	h.startAllMembers()
-	h.setUpdateRevision("b", "rev2")
-	for range 4 {
-		h.reconcile()
-	}
-	if err := h.get(PodName(h.set, "b"), &corev1.Pod{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("setup: b should be deleted: %v", err)
-	}
-	h.makePod("b", "10.2.0.22", "rev2")
-	h.sql.down["10.2.0.22"] = true // listener opens, SQL never answers logins
-	for range 3 {
-		h.reconcile()
-	}
-	h.setUpdateRevision("b", "rev3") // owner reverts the image
-	for range 6 {
-		h.reconcile()
-	}
-	if err := h.get(PodName(h.set, "b"), &corev1.Pod{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("the bad pod must be restarted onto the reverted revision: %v (%+v)", err, h.fresh().Status.Conditions)
-	}
-	if rec.reasons["RecoveryRestart"] != 1 {
-		t.Fatalf("expected exactly one RecoveryRestart, got %d", rec.reasons["RecoveryRestart"])
-	}
-	h.makePod("b", "10.2.0.23", "rev3")
-	for range 4 {
-		h.reconcile()
-	}
-	s := h.fresh()
-	if s.Status.Phase != PhaseSetReady || s.Status.Rollout != nil {
-		t.Fatalf("set should converge: phase %s rollout %+v", s.Status.Phase, s.Status.Rollout)
-	}
-	if len(s.Status.RecoveryRestarts) != 1 || s.Status.RecoveryRestarts[0].Member != "b" || s.Status.RecoveryRestarts[0].Revision != "rev3" {
-		t.Fatalf("recovery record %+v", s.Status.RecoveryRestarts)
-	}
-}
-
 func (h *harness) badPodAfterRevert() {
 	h.t.Helper()
 	h.startAllMembers()
@@ -1121,76 +1079,180 @@ func (h *harness) badPodAfterRevert() {
 	for range 4 {
 		h.reconcile()
 	}
+	if err := h.get(PodName(h.set, "b"), &corev1.Pod{}); !apierrors.IsNotFound(err) {
+		h.t.Fatalf("setup: b should be deleted by the rollout: %v", err)
+	}
 	h.makePod("b", "10.2.0.22", "rev2")
-	h.sql.down["10.2.0.22"] = true
+	h.sql.down["10.2.0.22"] = true // listener opens, SQL never answers logins
 	for range 3 {
 		h.reconcile()
 	}
-	h.setUpdateRevision("b", "rev3")
+	h.setUpdateRevision("b", "rev3") // owner reverts the image
 }
 
-func TestEnvRecoveryRefusedWhenAnotherMemberIsUnhealthy(t *testing.T) {
-	h := newHarness(t)
-	h.badPodAfterRevert()
-	h.sql.down["10.2.0.13"] = true // c down as well
-	for range 5 {
-		h.reconcile()
-	}
-	if err := h.get(PodName(h.set, "b"), &corev1.Pod{}); err != nil {
-		t.Fatalf("no recovery restart while another member is unhealthy: %v", err)
-	}
-}
-
-func TestEnvRecoveryRefusedWhenPrimariesUnknownOrPresent(t *testing.T) {
-	h := newHarness(t)
-	h.badPodAfterRevert()
-	h.sql.peerViewFails = true // b cannot answer and the peers cannot tell
-	for range 4 {
-		h.reconcile()
-	}
-	if err := h.get(PodName(h.set, "b"), &corev1.Pod{}); err != nil {
-		t.Fatalf("unknown primaries must refuse: %v", err)
-	}
-	c := apimeta.FindStatusCondition(h.fresh().Status.Conditions, CondRecoveryBlocked)
-	if c == nil || c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, "kubectl -n") {
-		t.Fatalf("RecoveryBlocked must name the manual step: %+v", c)
-	}
-	h.sql.peerViewFails = false
-	h.sql.peerView[PodName(h.set, "b")] = 2 // peers see b as primary of 2 groups
-	for range 3 {
-		h.reconcile()
-	}
-	if err := h.get(PodName(h.set, "b"), &corev1.Pod{}); err != nil {
-		t.Fatalf("a member that peers see as primary must not be restarted: %v", err)
-	}
-}
-
-func TestEnvRecoveryDoesNotLoop(t *testing.T) {
+// Review round 3 (R1): automatic recovery is out of SQLOP-4. A bad pod after a revert blocks the
+// rollout with a condition naming the manual step; a manual pod delete lets it finish.
+func TestEnvBadImageThenRevertBlocksUntilManualDelete(t *testing.T) {
 	h := newHarness(t)
 	rec := &countingRecorder{reasons: map[string]int{}}
 	h.r.Recorder = rec
 	h.badPodAfterRevert()
-	for range 4 {
-		h.reconcile()
-	}
-	if rec.reasons["RecoveryRestart"] != 1 {
-		t.Fatalf("setup: expected one recovery restart, got %d", rec.reasons["RecoveryRestart"])
-	}
-	// The recreated pod comes up outdated and broken again (e.g. the StatefulSet status lagged).
-	h.makePod("b", "10.2.0.24", "rev2")
-	h.sql.down["10.2.0.24"] = true
 	for range 6 {
 		h.reconcile()
 	}
 	if err := h.get(PodName(h.set, "b"), &corev1.Pod{}); err != nil {
-		t.Fatalf("a second recovery restart for the same revision must not happen: %v", err)
+		t.Fatalf("the operator must not delete the unhealthy pod by itself: %v", err)
 	}
-	if rec.reasons["RecoveryRestart"] != 1 {
-		t.Fatalf("recovery restarts: %d", rec.reasons["RecoveryRestart"])
+	s := h.fresh()
+	c := apimeta.FindStatusCondition(s.Status.Conditions, CondRolloutBlocked)
+	if c == nil || c.Status != metav1.ConditionTrue || c.Reason != "MemberUnhealthy" {
+		t.Fatalf("RolloutBlocked/MemberUnhealthy expected: %+v", c)
 	}
-	c := apimeta.FindStatusCondition(h.fresh().Status.Conditions, CondRecoveryBlocked)
-	if c == nil || c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, "already done") {
-		t.Fatalf("RecoveryBlocked expected: %+v", c)
+	for _, want := range []string{"member b", "revision rev2", "target revision rev3", "unhealthy since", "kubectl -n " + h.ns + " delete pod " + PodName(h.set, "b")} {
+		if !strings.Contains(c.Message, want) {
+			t.Fatalf("condition must contain %q: %s", want, c.Message)
+		}
+	}
+	if rec.reasons["RolloutBlocked"] != 1 {
+		t.Fatalf("one Warning event per new blocked state, got %d", rec.reasons["RolloutBlocked"])
+	}
+	// Manual step: the owner deletes the pod; the StatefulSet recreates it at rev3.
+	p := &corev1.Pod{}
+	_ = h.get(PodName(h.set, "b"), p)
+	if err := k8sClient.Delete(context.Background(), p); err != nil {
+		t.Fatal(err)
+	}
+	h.makePod("b", "10.2.0.23", "rev3")
+	for range 4 {
+		h.reconcile()
+	}
+	s = h.fresh()
+	if s.Status.Phase != PhaseSetReady || s.Status.Rollout != nil {
+		t.Fatalf("set should finish: phase %s rollout %+v", s.Status.Phase, s.Status.Rollout)
+	}
+	if c := apimeta.FindStatusCondition(s.Status.Conditions, CondRolloutBlocked); c == nil || c.Status != metav1.ConditionFalse {
+		t.Fatalf("RolloutBlocked must clear: %+v", c)
+	}
+}
+
+// Adapted from review round 3 (R3a): an unreachable member that holds primaries is never deleted.
+func TestEnvUnreachablePrimaryIsNeverDeleted(t *testing.T) {
+	h := newHarness(t)
+	h.startAllMembers()
+	h.setUpdateRevision("b", "rev2")
+	h.sql.primaries["10.2.0.12"] = 28
+	h.sql.down["10.2.0.12"] = true
+	for range 6 {
+		h.reconcile()
+	}
+	if err := h.get(PodName(h.set, "b"), &corev1.Pod{}); err != nil {
+		t.Fatalf("pod b (primary of 28 groups, unreachable) was deleted: %v", err)
+	}
+}
+
+// Adapted from review round 3 (R3b): one failed probe on an outdated member deletes nothing.
+func TestEnvTransientBlipDeletesNothing(t *testing.T) {
+	h := newHarness(t)
+	h.startAllMembers()
+	for _, m := range []string{"a", "b", "c"} {
+		h.setUpdateRevision(m, "rev2")
+	}
+	h.sql.down["10.2.0.13"] = true
+	h.reconcile()
+	h.sql.down["10.2.0.13"] = false
+	if err := h.get(PodName(h.set, "c"), &corev1.Pod{}); err != nil {
+		t.Fatalf("a single failed probe must not lead to a restart of c: %v", err)
+	}
+}
+
+// Adapted from review round 3 (R3c): a blip on the primary right after an image change.
+func TestEnvBlipOnPrimaryAfterImageChangeDeletesNothing(t *testing.T) {
+	h := newHarness(t)
+	h.startAllMembers()
+	h.sql.primaries["10.2.0.12"] = 28
+	h.reconcile()
+	for _, m := range []string{"a", "b", "c"} {
+		h.setUpdateRevision(m, "rev2")
+	}
+	h.sql.down["10.2.0.12"] = true
+	h.reconcile()
+	h.sql.down["10.2.0.12"] = false
+	if err := h.get(PodName(h.set, "b"), &corev1.Pod{}); err != nil {
+		t.Fatalf("the primary must not be restarted after one failed probe: %v", err)
+	}
+	// And the normal rollout never picks b while it holds primaries.
+	for range 8 {
+		h.reconcile()
+	}
+	if err := h.get(PodName(h.set, "b"), &corev1.Pod{}); err != nil {
+		t.Fatalf("b holds primaries; RefuseWithPrimaries must keep it: %v", err)
+	}
+}
+
+// R4: repeated conflicts back off (1 s, 2 s, 4 s ... capped), not a hot 1 s loop.
+func TestEnvConflictBackoff(t *testing.T) {
+	h := newHarness(t)
+	h.startAllMembers()
+	h.r.Client = interceptor.NewClient(k8sWatchClient, interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			return apierrors.NewConflict(sqlv1alpha1.GroupVersion.WithResource("sqlinstancesets").GroupResource(), obj.GetName(), errors.New("injected"))
+		},
+	})
+	delays := make([]time.Duration, 0, 8)
+	for range 8 {
+		res, err := h.r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: testSetName, Namespace: h.ns}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		delays = append(delays, res.RequeueAfter)
+	}
+	want := []time.Duration{time.Second, 2 * time.Second, 4 * time.Second, 8 * time.Second, 16 * time.Second, 30 * time.Second, 30 * time.Second, 30 * time.Second}
+	for i := range want {
+		if delays[i] != want[i] {
+			t.Fatalf("backoff %v, want %v", delays, want)
+		}
+	}
+	h.r.Client = k8sClient
+	if res := h.reconcile(); res.RequeueAfter >= 30*time.Second && res.RequeueAfter != time.Minute {
+		t.Fatalf("a successful write must reset the backoff: %s", res.RequeueAfter)
+	}
+	if _, ok := h.r.conflicts.Load(types.NamespacedName{Name: testSetName, Namespace: h.ns}); ok {
+		t.Fatalf("conflict counter not reset")
+	}
+}
+
+// N7 rest: an unlabelled same-named certificates ConfigMap is reported, never written.
+func TestEnvUnlabelledCertificateConfigMap(t *testing.T) {
+	h := newHarness(t)
+	foreign := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: CertConfigMapName(h.set), Namespace: h.ns},
+		Data: map[string]string{"owner": "someone-else"}}
+	if err := k8sClient.Create(context.Background(), foreign); err != nil {
+		t.Fatal(err)
+	}
+	// Label-scoped cache: the unlabelled ConfigMap is invisible to the cached client.
+	h.r.Client = interceptor.NewClient(k8sWatchClient, interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if err := c.Get(ctx, key, obj, opts...); err != nil {
+				return err
+			}
+			if cm, ok := obj.(*corev1.ConfigMap); ok && cm.Labels[LabelInstanceSet] == "" {
+				return apierrors.NewNotFound(corev1.Resource("configmaps"), key.Name)
+			}
+			return nil
+		},
+	})
+	h.r.APIReader = k8sClient
+	h.startAllMembers()
+	got := &corev1.ConfigMap{}
+	if err := h.get(CertConfigMapName(h.set), got); err != nil {
+		t.Fatal(err)
+	}
+	if len(got.BinaryData) != 0 || got.Data["owner"] != "someone-else" {
+		t.Fatalf("the foreign ConfigMap was written: %+v", got)
+	}
+	c := apimeta.FindStatusCondition(h.fresh().Status.Conditions, CondAdoptionRequired)
+	if c == nil || c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, "ConfigMap/"+CertConfigMapName(h.set)) {
+		t.Fatalf("AdoptionRequired must name the certificates ConfigMap: %+v", c)
 	}
 }
 

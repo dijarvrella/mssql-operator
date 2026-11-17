@@ -218,22 +218,3 @@ func sanitizeNil(err error) error {
 	}
 	return sanitize(err)
 }
-
-// PrimariesOf counts the groups in which this instance sees replica serverName as PRIMARY.
-func (c TDSClient) PrimariesOf(ctx context.Context, t Target, serverName string) (int32, error) {
-	db, err := c.open(t)
-	if err != nil {
-		return 0, sanitize(err)
-	}
-	defer func() { _ = db.Close() }()
-	ctx, cancel := context.WithTimeout(ctx, tdsTimeout)
-	defer cancel()
-	var n int32
-	err = db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sys.dm_hadr_availability_replica_states rs
-JOIN sys.availability_replicas ar ON ar.replica_id = rs.replica_id
-WHERE ar.replica_server_name = @p1 AND rs.role = 1`, serverName).Scan(&n)
-	if err != nil {
-		return 0, sanitize(err)
-	}
-	return n, nil
-}

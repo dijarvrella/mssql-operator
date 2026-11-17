@@ -177,3 +177,28 @@ window if time remains. Rollback = set the old digest; the same procedure runs (
 upgraded internally by the newer build cannot be opened by an older one [unverified for a CU-to-CU
 change; T21 checks a downgrade inside one major version]). The FTS image is built per base digest; the
 full-text check from section 8.4 runs after each member.
+
+## 4.9 A member that never becomes healthy (rollout blocked)
+
+**As built in SQLOP-4:** the staged rollout restarts a member only through the gated step approved by
+`Coordinator.PrepareRestart`. If the member that still runs an outdated revision is also the only unhealthy
+member (typical case: a bad image, then the owner reverts it), the rollout cannot proceed, because its gate
+needs every member healthy. The operator then deletes nothing. It sets condition `RolloutBlocked`, reason
+`MemberUnhealthy`, naming the member, since when it is unhealthy, the revision it runs, the target revision
+and the manual step (confirm the member holds no primary, then `kubectl -n <ns> delete pod <pod>`), and emits
+one Warning event per new blocked state. After the manual delete the rollout continues.
+
+**Automatic recovery belongs to SQLOP-6** (decided in the SQLOP-4 review, 2026-11-18). Rules (R2):
+- the decision goes through `Coordinator.PrepareRestart`; the coordinator knows a member's primaries from
+  each group's own recorded generation and primary (`SQLDatabaseGroup.status`), never from a peer's
+  `sys.dm_hadr_availability_replica_states`, which on a secondary shows only local information, so an
+  unreachable primary would read as 0;
+- the member must be unhealthy for a sustained period (not one failed probe), and must never have been
+  healthy at its current revision;
+- an unknown primary count is never read as zero.
+
+**Endpoint repair (R3, for SQLOP-5/6):** repair a member's mirroring endpoint for at most one member per
+reconcile, and only when the other members are healthy. SQLOP-4 already never alters the endpoint of a
+member that holds primaries, whose primary count is unknown, or that is listed as fenced
+(`sqlop.squiderp.net/endpoint-fenced`), and reports the drift as condition `EndpointDrift`.
+
