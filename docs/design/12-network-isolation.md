@@ -6,6 +6,17 @@ outbound connections except what SQL needs. Today `sql-ag` has no NetworkPolicy.
 
 ## 12.1 Objects the instance set owns
 
+> **As implemented in SQLOP-4 (refined by GOV-129, applied to the old tier on 2026-11-17).** The rules
+> below are generated as exactly **two** objects, `sqlop-<set>-ingress` and `sqlop-<set>-egress`. Each one
+> is the default deny for its direction *and* all of that direction's allows, because a policy that selects
+> the pods isolates them the moment it exists; one object per direction makes every change atomic and
+> removes the apply-order problem. Further facts from GOV-129 used here: Calico lets established flows
+> continue, so a wrong rule shows only on new connections; BACKUP/RESTORE TO URL is done by `sqlservr`
+> itself, so the SQL pods need the S3 egress; the S3 host resolved to one stable address inside
+> 51.81.0.0/16 (both the CIDR and the resolved /32 are allowed); exec probes need no rule. The fence-agent
+> port (8090) and API-server egress arrive with the fence agent (SQLOP-6); the change guard of 12.5 needs
+> availability-group link state and arrives with SQLOP-5/6.
+
 All in namespace `sqlop`, selecting the set's SQL pods (`sqlop.squiderp.net/instance-set: tier1`),
 labelled `sqlop.squiderp.net/instance-set: tier1`, no owner reference (section 1.1):
 

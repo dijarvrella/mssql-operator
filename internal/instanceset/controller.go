@@ -1,0 +1,631 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package instanceset
+
+import (
+	"context"
+	"crypto/rand"
+	"fmt"
+	"maps"
+	"math/big"
+	"strings"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	policyv1 "k8s.io/api/policy/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+
+	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
+)
+
+// Condition types on SQLInstanceSet.
+const (
+	CondValid                = "Valid"
+	CondReady                = "Ready"
+	CondConfigured           = "Configured"
+	CondRolloutInProgress    = "RolloutInProgress"
+	CondNetworkPolicyApplied = "NetworkPolicyApplied"
+	CondDeletionBlocked      = "DeletionBlocked"
+)
+
+// Phases of SQLInstanceSet.status.phase.
+const (
+	PhaseSetPending    = "Pending"
+	PhaseSetReady      = "Ready"
+	PhaseSetDegraded   = "Degraded"
+	PhaseSetRollingOut = "RollingOut"
+	PhaseSetInvalid    = "Invalid"
+)
+
+// reconfigureEvery re-applies the (idempotent) instance configuration to repair drift.
+const reconfigureEvery = 10 * time.Minute
+
+// Reconciler reconciles SQLInstanceSet objects.
+type Reconciler struct {
+	client.Client
+	Scheme *runtime.Scheme
+	// SQL is the operator's TDS access to the members.
+	SQL SQLClient
+	// Coordinator decides whether a member may restart (RefuseWithPrimaries until SQLOP-5/6).
+	Coordinator GroupCoordinator
+	// Resolver resolves backup host names for the egress policy.
+	Resolver Resolver
+	// OperatorNamespace is where the operator pods run (allowed to reach 1433).
+	OperatorNamespace string
+	// Recorder emits Events; may be nil.
+	Recorder events.EventRecorder
+	// Now is the clock; time.Now when nil.
+	Now func() time.Time
+}
+
+// +kubebuilder:rbac:groups=sqlop.squiderp.net,resources=sqlinstancesets,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups=sqlop.squiderp.net,resources=sqlinstancesets/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=sqlop.squiderp.net,resources=sqlinstancesets/finalizers,verbs=update
+// +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;update;patch
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;delete
+// +kubebuilder:rbac:groups="",resources=services;configmaps,verbs=get;list;watch;create;update;patch
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create
+// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;patch
+// +kubebuilder:rbac:groups="",resources=persistentvolumes,verbs=get;patch
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch;create;update;patch
+// +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch
+
+// Reconcile drives one SQLInstanceSet towards its spec. The controller never deletes a
+// StatefulSet, PVC or Service and sets no owner references, so neither deleting the set nor its
+// CRD can remove a database pod or volume.
+func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	set := &sqlv1alpha1.SQLInstanceSet{}
+	if err := r.Get(ctx, req.NamespacedName, set); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if !set.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, r.handleDeletion(ctx, set)
+	}
+	if !controllerutil.ContainsFinalizer(set, Finalizer) {
+		controllerutil.AddFinalizer(set, Finalizer)
+		if err := r.Update(ctx, set); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
+	orig := set.DeepCopy()
+	if problems := Validate(set); len(problems) > 0 {
+		set.Status.Phase = PhaseSetInvalid
+		r.setCondition(set, CondValid, metav1.ConditionFalse, "SpecInvalid", strings.Join(problems, "; "))
+		return ctrl.Result{}, r.patchStatus(ctx, orig, set)
+	}
+	r.setCondition(set, CondValid, metav1.ConditionTrue, "SpecValid", "")
+
+	if err := r.reconcileChildren(ctx, set); err != nil {
+		return ctrl.Result{}, err
+	}
+	stsByMember, err := r.reconcileStatefulSets(ctx, set)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.reconcileStorage(ctx, set); err != nil {
+		return ctrl.Result{}, err
+	}
+	views, err := r.observeAndConfigure(ctx, set, stsByMember)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	requeue, err := r.reconcileRollout(ctx, set, views, stsByMember)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	r.summarize(set, views)
+	if err := r.patchStatus(ctx, orig, set); err != nil {
+		return ctrl.Result{}, err
+	}
+	if requeue == 0 {
+		requeue = time.Minute
+		if set.Status.Phase != PhaseSetReady {
+			requeue = 10 * time.Second
+		}
+	}
+	return ctrl.Result{RequeueAfter: requeue}, nil
+}
+
+func (r *Reconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
+}
+
+func (r *Reconciler) event(set *sqlv1alpha1.SQLInstanceSet, typ, reason, msg string) {
+	if r.Recorder != nil {
+		r.Recorder.Eventf(set, nil, typ, reason, "Reconcile", "%s", msg)
+	}
+}
+
+func (r *Reconciler) setCondition(set *sqlv1alpha1.SQLInstanceSet, typ string, status metav1.ConditionStatus, reason, msg string) {
+	apimeta.SetStatusCondition(&set.Status.Conditions, metav1.Condition{
+		Type: typ, Status: status, Reason: reason, Message: msg, ObservedGeneration: set.Generation,
+	})
+}
+
+func (r *Reconciler) patchStatus(ctx context.Context, orig, set *sqlv1alpha1.SQLInstanceSet) error {
+	set.Status.ObservedGeneration = set.Generation
+	return r.Status().Patch(ctx, set, client.MergeFrom(orig))
+}
+
+// handleDeletion removes the finalizer only when the deletion is confirmed by annotation. The
+// children are never deleted by the operator; removing them is a deliberate manual step.
+func (r *Reconciler) handleDeletion(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet) error {
+	if !controllerutil.ContainsFinalizer(set, Finalizer) {
+		return nil
+	}
+	if set.Annotations[AnnotationConfirmDelete] != set.Name {
+		orig := set.DeepCopy()
+		r.setCondition(set, CondDeletionBlocked, metav1.ConditionTrue, "NotConfirmed",
+			fmt.Sprintf("set annotation %s=%s to let the deletion through; StatefulSets, volumes and Services are kept either way",
+				AnnotationConfirmDelete, set.Name))
+		return r.Status().Patch(ctx, set, client.MergeFrom(orig))
+	}
+	r.event(set, corev1.EventTypeWarning, "DeletionConfirmed",
+		"finalizer removed; StatefulSets, PVCs, Services and NetworkPolicies are left in place")
+	controllerutil.RemoveFinalizer(set, Finalizer)
+	return r.Update(ctx, set)
+}
+
+// apply creates obj or updates it with mutate. It never sets an owner reference.
+func (r *Reconciler) apply(ctx context.Context, obj client.Object, mutate func() error) error {
+	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, obj, mutate)
+	return err
+}
+
+func mergeLabels(dst map[string]string, src map[string]string) map[string]string {
+	if dst == nil {
+		dst = map[string]string{}
+	}
+	maps.Copy(dst, src)
+	return dst
+}
+
+// reconcileChildren applies the master key Secret, mssql.conf, the headless Service, the PDB and
+// the NetworkPolicies.
+func (r *Reconciler) reconcileChildren(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet) error {
+	if err := r.ensureMasterKeySecret(ctx, set); err != nil {
+		return fmt.Errorf("master key secret: %w", err)
+	}
+	cm := BuildConfigMap(set)
+	cur := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: cm.Name, Namespace: cm.Namespace}}
+	if err := r.apply(ctx, cur, func() error {
+		cur.Labels = mergeLabels(cur.Labels, cm.Labels)
+		cur.Data = cm.Data
+		return nil
+	}); err != nil {
+		return fmt.Errorf("configmap: %w", err)
+	}
+	svc := BuildHeadlessService(set)
+	curSvc := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: svc.Name, Namespace: svc.Namespace}}
+	if err := r.apply(ctx, curSvc, func() error {
+		curSvc.Labels = mergeLabels(curSvc.Labels, svc.Labels)
+		if curSvc.Spec.ClusterIP == "" {
+			curSvc.Spec.ClusterIP = corev1.ClusterIPNone
+		}
+		curSvc.Spec.Selector = svc.Spec.Selector
+		curSvc.Spec.Ports = svc.Spec.Ports
+		curSvc.Spec.PublishNotReadyAddresses = true
+		return nil
+	}); err != nil {
+		return fmt.Errorf("headless service: %w", err)
+	}
+	pdb := BuildPDB(set)
+	curPDB := &policyv1.PodDisruptionBudget{ObjectMeta: metav1.ObjectMeta{Name: pdb.Name, Namespace: pdb.Namespace}}
+	if err := r.apply(ctx, curPDB, func() error {
+		curPDB.Labels = mergeLabels(curPDB.Labels, pdb.Labels)
+		curPDB.Spec = pdb.Spec
+		return nil
+	}); err != nil {
+		return fmt.Errorf("pdb: %w", err)
+	}
+	return r.reconcileNetworkPolicies(ctx, set)
+}
+
+func (r *Reconciler) reconcileNetworkPolicies(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet) error {
+	if set.Spec.Network.Disabled {
+		r.setCondition(set, CondNetworkPolicyApplied, metav1.ConditionFalse, "Disabled", "network.disabled is true")
+		return nil
+	}
+	var hosts []string
+	if be := set.Spec.Network.BackupEgress; be != nil {
+		hosts = be.Hostnames
+	}
+	if r.Resolver != nil && len(hosts) > 0 {
+		set.Status.BackupAddresses = ResolveBackupAddresses(ctx, r.Resolver, hosts, set.Status.BackupAddresses, r.now())
+	} else if len(hosts) == 0 {
+		set.Status.BackupAddresses = nil
+	}
+	ingress, egress := BuildNetworkPolicies(set, r.OperatorNamespace, set.Status.BackupAddresses)
+	for _, desired := range []*networkingv1.NetworkPolicy{ingress, egress} {
+		cur := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: desired.Name, Namespace: desired.Namespace}}
+		if err := r.apply(ctx, cur, func() error {
+			cur.Labels = mergeLabels(cur.Labels, desired.Labels)
+			cur.Spec = desired.Spec
+			return nil
+		}); err != nil {
+			r.setCondition(set, CondNetworkPolicyApplied, metav1.ConditionFalse, "ApplyFailed", err.Error())
+			return fmt.Errorf("networkpolicy %s: %w", desired.Name, err)
+		}
+	}
+	r.setCondition(set, CondNetworkPolicyApplied, metav1.ConditionTrue, "Applied",
+		fmt.Sprintf("%s and %s", ingress.Name, egress.Name))
+	return nil
+}
+
+const passwordAlphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
+
+func randomPassword(n int) (string, error) {
+	b := make([]byte, n)
+	max := big.NewInt(int64(len(passwordAlphabet)))
+	for i := range b {
+		v, err := rand.Int(rand.Reader, max)
+		if err != nil {
+			return "", err
+		}
+		b[i] = passwordAlphabet[v.Int64()]
+	}
+	// Satisfy SQL Server's complexity rule (upper, lower, digit) regardless of the draw.
+	return "Aa1" + string(b), nil
+}
+
+func (r *Reconciler) ensureMasterKeySecret(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet) error {
+	s := &corev1.Secret{}
+	err := r.Get(ctx, types.NamespacedName{Name: MasterKeySecretName(set), Namespace: set.Namespace}, s)
+	if err == nil || !apierrors.IsNotFound(err) {
+		return err
+	}
+	pw, err := randomPassword(32)
+	if err != nil {
+		return err
+	}
+	s = &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: MasterKeySecretName(set), Namespace: set.Namespace, Labels: SetLabels(set)},
+		Type:       corev1.SecretTypeOpaque,
+		Data:       map[string][]byte{"password": []byte(pw)},
+	}
+	return r.Create(ctx, s)
+}
+
+// reconcileStatefulSets creates each member's StatefulSet or updates its pod template when the
+// desired template changed. With OnDelete the update restarts nothing; the rollout does that.
+func (r *Reconciler) reconcileStatefulSets(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet) (map[string]*appsv1.StatefulSet, error) {
+	out := map[string]*appsv1.StatefulSet{}
+	for _, m := range set.Spec.Members {
+		desired := BuildStatefulSet(set, m)
+		cur := &appsv1.StatefulSet{}
+		err := r.Get(ctx, client.ObjectKeyFromObject(desired), cur)
+		switch {
+		case apierrors.IsNotFound(err):
+			if err := r.Create(ctx, desired); err != nil {
+				return nil, fmt.Errorf("create statefulset %s: %w", desired.Name, err)
+			}
+			out[m.Name] = desired
+			continue
+		case err != nil:
+			return nil, err
+		}
+		if cur.Annotations[AnnotationTemplateHash] != desired.Annotations[AnnotationTemplateHash] {
+			cur.Annotations = mergeLabels(cur.Annotations, desired.Annotations)
+			cur.Labels = mergeLabels(cur.Labels, desired.Labels)
+			cur.Spec.Template = desired.Spec.Template
+			cur.Spec.UpdateStrategy = desired.Spec.UpdateStrategy
+			cur.Spec.PersistentVolumeClaimRetentionPolicy = desired.Spec.PersistentVolumeClaimRetentionPolicy
+			if err := r.Update(ctx, cur); err != nil {
+				return nil, fmt.Errorf("update statefulset %s: %w", cur.Name, err)
+			}
+		}
+		out[m.Name] = cur
+	}
+	return out, nil
+}
+
+// reconcileStorage grows member PVCs to spec.storage.size and applies the PV reclaim policy.
+func (r *Reconciler) reconcileStorage(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet) error {
+	want := set.Spec.Storage.ReclaimPolicy
+	if want == "" {
+		want = corev1.PersistentVolumeReclaimRetain
+	}
+	for _, m := range set.Spec.Members {
+		pvc := &corev1.PersistentVolumeClaim{}
+		err := r.Get(ctx, types.NamespacedName{Name: PVCName(set, m.Name), Namespace: set.Namespace}, pvc)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		cur := pvc.Spec.Resources.Requests[corev1.ResourceStorage]
+		if cur.Cmp(set.Spec.Storage.Size) < 0 {
+			patch := client.MergeFrom(pvc.DeepCopy())
+			if pvc.Spec.Resources.Requests == nil {
+				pvc.Spec.Resources.Requests = corev1.ResourceList{}
+			}
+			pvc.Spec.Resources.Requests[corev1.ResourceStorage] = set.Spec.Storage.Size
+			if err := r.Patch(ctx, pvc, patch); err != nil {
+				return fmt.Errorf("grow pvc %s: %w", pvc.Name, err)
+			}
+			r.event(set, corev1.EventTypeNormal, "VolumeExpansion",
+				fmt.Sprintf("%s requested %s; check df inside the pod after the resize", pvc.Name, set.Spec.Storage.Size.String()))
+		}
+		if pvc.Spec.VolumeName == "" {
+			continue
+		}
+		pv := &corev1.PersistentVolume{}
+		if err := r.Get(ctx, types.NamespacedName{Name: pvc.Spec.VolumeName}, pv); err != nil {
+			if apierrors.IsNotFound(err) {
+				continue
+			}
+			return err
+		}
+		if pv.Spec.PersistentVolumeReclaimPolicy != want {
+			patch := client.MergeFrom(pv.DeepCopy())
+			pv.Spec.PersistentVolumeReclaimPolicy = want
+			if err := r.Patch(ctx, pv, patch); err != nil {
+				return fmt.Errorf("pv %s reclaim policy: %w", pv.Name, err)
+			}
+		}
+	}
+	return nil
+}
+
+func podReady(p *corev1.Pod) bool {
+	for _, c := range p.Status.Conditions {
+		if c.Type == corev1.PodReady {
+			return c.Status == corev1.ConditionTrue
+		}
+	}
+	return false
+}
+
+func (r *Reconciler) secretValue(ctx context.Context, ns, name, key string) (string, error) {
+	s := &corev1.Secret{}
+	if err := r.Get(ctx, types.NamespacedName{Name: name, Namespace: ns}, s); err != nil {
+		return "", err
+	}
+	v, ok := s.Data[key]
+	if !ok {
+		return "", fmt.Errorf("secret %s has no key %s", name, key)
+	}
+	return string(v), nil
+}
+
+// desiredSPConfigure maps the spec to sp_configure option names.
+func desiredSPConfigure(set *sqlv1alpha1.SQLInstanceSet) map[string]int64 {
+	v := map[string]int64{"max server memory (MB)": set.Spec.Memory.MaxServerMemoryMB}
+	c := set.Spec.SQLConfig
+	if c.MaxDegreeOfParallelism != nil {
+		v["max degree of parallelism"] = int64(*c.MaxDegreeOfParallelism)
+	}
+	if c.CostThresholdForParallelism != nil {
+		v["cost threshold for parallelism"] = int64(*c.CostThresholdForParallelism)
+	}
+	if c.AgentXPs != nil {
+		v["Agent XPs"] = int64(*c.AgentXPs)
+	}
+	return v
+}
+
+func memberStatusByName(set *sqlv1alpha1.SQLInstanceSet) map[string]sqlv1alpha1.MemberStatus {
+	out := map[string]sqlv1alpha1.MemberStatus{}
+	for _, ms := range set.Status.Members {
+		out[ms.Name] = ms
+	}
+	return out
+}
+
+// sqlAccess holds what is needed to talk to and configure members.
+type sqlAccess struct {
+	saPassword string
+	dmk        string
+	credential *Credential
+	certs      *corev1.ConfigMap
+}
+
+func (r *Reconciler) loadSQLAccess(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet) (*sqlAccess, string) {
+	ref := set.Spec.SAPasswordSecretRef
+	sa, err := r.secretValue(ctx, set.Namespace, ref.Name, ref.Key)
+	if err != nil {
+		return nil, "sa password: " + err.Error()
+	}
+	dmk, err := r.secretValue(ctx, set.Namespace, MasterKeySecretName(set), "password")
+	if err != nil {
+		return nil, "master key password: " + err.Error()
+	}
+	acc := &sqlAccess{saPassword: sa, dmk: dmk}
+	if bc := set.Spec.BackupCredential; bc != nil {
+		ak, err1 := r.secretValue(ctx, set.Namespace, bc.SecretRef.Name, "AWS_ACCESS_KEY_ID")
+		sk, err2 := r.secretValue(ctx, set.Namespace, bc.SecretRef.Name, "AWS_SECRET_ACCESS_KEY")
+		if err1 != nil || err2 != nil {
+			return nil, "backup credential secret is missing or incomplete"
+		}
+		acc.credential = &Credential{URL: bc.URL, AccessKey: ak, SecretKey: sk}
+	}
+	cm := &corev1.ConfigMap{}
+	err = r.Get(ctx, types.NamespacedName{Name: CertConfigMapName(set), Namespace: set.Namespace}, cm)
+	switch {
+	case apierrors.IsNotFound(err):
+		cm = &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: CertConfigMapName(set), Namespace: set.Namespace, Labels: SetLabels(set)}}
+	case err != nil:
+		return nil, "endpoint certificate configmap: " + err.Error()
+	}
+	acc.certs = cm
+	return acc, ""
+}
+
+func (r *Reconciler) saveCertificates(ctx context.Context, cm *corev1.ConfigMap) error {
+	if cm.ResourceVersion == "" {
+		return r.Create(ctx, cm)
+	}
+	return r.Update(ctx, cm)
+}
+
+func needsConfigure(ms sqlv1alpha1.MemberStatus, podUID string, generation int64, now time.Time) bool {
+	return !ms.Configured || ms.ConfiguredPodUID != podUID || ms.ConfiguredGeneration != generation ||
+		ms.LastConfigured == nil || now.Sub(ms.LastConfigured.Time) > reconfigureEvery
+}
+
+// observeAndConfigure reads each member's pod, probes it over TDS and applies the instance
+// configuration where needed. It fills set.Status.Members and returns the rollout view.
+func (r *Reconciler) observeAndConfigure(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet,
+	stsByMember map[string]*appsv1.StatefulSet) ([]MemberView, error) {
+	log := logf.FromContext(ctx)
+	prev := memberStatusByName(set)
+	acc, accProblem := r.loadSQLAccess(ctx, set)
+	now := r.now()
+	certsChanged := false
+
+	views := make([]MemberView, 0, len(set.Spec.Members))
+	statuses := make([]sqlv1alpha1.MemberStatus, 0, len(set.Spec.Members))
+	for _, m := range set.Spec.Members {
+		ms := prev[m.Name]
+		ms.Name = m.Name
+		ms.Pod = PodName(set, m.Name)
+		ms.Draining = m.Drain
+		view := MemberView{Name: m.Name, Primaries: -1}
+
+		pod := &corev1.Pod{}
+		err := r.Get(ctx, types.NamespacedName{Name: PodName(set, m.Name), Namespace: set.Namespace}, pod)
+		if err != nil && !apierrors.IsNotFound(err) {
+			return nil, err
+		}
+		if apierrors.IsNotFound(err) {
+			ms.Ready, ms.Reachable, ms.UpToDate, ms.Configured = false, false, false, false
+			ms.Node, ms.PodIP, ms.Image = "", "", ""
+			ms.Primaries = -1
+			ms.Message = "pod not created yet"
+			statuses = append(statuses, ms)
+			views = append(views, view)
+			continue
+		}
+		view.PodExists = true
+		view.PodUID = string(pod.UID)
+		ms.Node, ms.PodIP = pod.Spec.NodeName, pod.Status.PodIP
+		if len(pod.Spec.Containers) > 0 {
+			ms.Image = pod.Spec.Containers[0].Image
+		}
+		ms.Ready = podReady(pod)
+		view.Ready = ms.Ready
+		sts := stsByMember[m.Name]
+		ms.UpToDate = sts == nil || sts.Status.UpdateRevision == "" ||
+			pod.Labels[appsv1.ControllerRevisionHashLabelKey] == sts.Status.UpdateRevision
+		view.UpToDate = ms.UpToDate
+
+		ms.Reachable, ms.Primaries, ms.Message = false, -1, ""
+		switch {
+		case acc == nil:
+			ms.Message = accProblem
+		case pod.Status.PodIP == "" || !ms.Ready:
+			ms.Message = "pod not ready"
+		default:
+			t := Target{Host: pod.Status.PodIP, Port: SQLPort, User: "sa", Password: acc.saPassword}
+			info, perr := r.SQL.Probe(ctx, t)
+			lp := metav1.NewTime(now)
+			ms.LastProbe = &lp
+			if perr != nil {
+				ms.ConsecutiveProbeFailures++
+				ms.Message = "probe: " + perr.Error()
+				break
+			}
+			ms.ConsecutiveProbeFailures = 0
+			ms.Reachable = true
+			ms.Primaries = info.Primaries
+			set.Status.Edition, set.Status.ProductVersion = info.Edition, info.ProductVersion
+			if needsConfigure(ms, string(pod.UID), set.Generation, now) {
+				changed, cerr := r.configureMember(ctx, set, m.Name, string(pod.UID), t, acc, &ms, now)
+				if cerr != nil {
+					log.Info("configuring member failed; will retry", "member", m.Name, "err", cerr.Error())
+					ms.Configured = false
+					ms.Message = "configure: " + cerr.Error()
+				}
+				certsChanged = certsChanged || changed
+			}
+		}
+		if ms.ConfiguredPodUID != string(pod.UID) {
+			ms.Configured = false
+		}
+		view.Reachable, view.Configured, view.Primaries = ms.Reachable, ms.Configured, ms.Primaries
+		statuses = append(statuses, ms)
+		views = append(views, view)
+	}
+	if certsChanged && acc != nil {
+		if err := r.saveCertificates(ctx, acc.certs); err != nil {
+			return nil, fmt.Errorf("save endpoint certificates: %w", err)
+		}
+	}
+	set.Status.Members = statuses
+	return views, nil
+}
+
+// configureMember applies the configuration and records the member's certificate. It returns
+// whether the shared certificate ConfigMap changed.
+func (r *Reconciler) configureMember(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet, member, podUID string, t Target,
+	acc *sqlAccess, ms *sqlv1alpha1.MemberStatus, now time.Time) (bool, error) {
+	validity := set.Spec.Endpoint.CertificateValidity.Duration
+	if validity == 0 {
+		validity = 8760 * time.Hour
+	}
+	peers := map[string][]byte{}
+	for _, other := range set.Spec.Members {
+		if other.Name != member {
+			peers[other.Name] = acc.certs.BinaryData[other.Name]
+		}
+	}
+	res, err := ConfigureMember(ctx, r.SQL, t, MemberConfig{
+		Member: member, SetName: set.Name, MasterKeyPassword: acc.dmk, EndpointPort: EndpointPort(set),
+		CertValidity: validity, SPConfigure: desiredSPConfigure(set), PeerCerts: peers, Credential: acc.credential,
+	}, now)
+	changed := false
+	if res.Certificate != nil {
+		if string(acc.certs.BinaryData[member]) != string(res.Certificate.DER) {
+			if acc.certs.BinaryData == nil {
+				acc.certs.BinaryData = map[string][]byte{}
+			}
+			acc.certs.BinaryData[member] = res.Certificate.DER
+			changed = true
+		}
+		ms.EndpointCertificateThumbprint = res.Certificate.Thumbprint
+		na := metav1.NewTime(res.Certificate.NotAfter)
+		ms.EndpointCertificateNotAfter = &na
+	}
+	if err != nil {
+		return changed, err
+	}
+	if res.PeersConfigured < len(set.Spec.Members)-1 {
+		ms.Configured = false
+		ms.Message = fmt.Sprintf("waiting for peer certificates (%d of %d)", res.PeersConfigured, len(set.Spec.Members)-1)
+		return changed, nil
+	}
+	lc := metav1.NewTime(now)
+	ms.Configured, ms.ConfiguredPodUID, ms.ConfiguredGeneration, ms.LastConfigured = true, podUID, set.Generation, &lc
+	return changed, nil
+}

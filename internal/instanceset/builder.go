@@ -1,0 +1,278 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package instanceset
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"maps"
+	"sort"
+	"strings"
+
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	policyv1 "k8s.io/api/policy/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
+
+	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
+)
+
+// probeScript checks that the local SQL Server answers. It runs as an exec probe, so it needs no
+// network rule. The sentinel and pipefail make a hung or failing sqlcmd fail the probe.
+const probeScript = `set -o pipefail; SQLCMDPASSWORD="${MSSQL_SA_PASSWORD}" /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -b -l 5 -t 5 -Q "SET NOCOUNT ON; SELECT 'PROBEOK'" 2>/dev/null | grep -q '^PROBEOK$'`
+
+// fsGroup 10001 is the mssql group, needed to write the data volume.
+const mssqlFSGroup int64 = 10001
+
+// terminationGracePeriod gives SQL Server time for a clean shutdown (and, from SQLOP-6, the
+// drain handshake in preStop).
+const terminationGracePeriod int64 = 600
+
+// MSSQLConf renders mssql.conf. The operator always sets hadr.hadrenabled and
+// memory.memorylimitmb; validation refuses those keys in spec.mssqlConf.
+func MSSQLConf(set *sqlv1alpha1.SQLInstanceSet) string {
+	conf := map[string]string{}
+	maps.Copy(conf, set.Spec.MSSQLConf)
+	conf["hadr.hadrenabled"] = "1"
+	conf["memory.memorylimitmb"] = fmt.Sprintf("%d", set.Spec.Memory.MemoryLimitMB)
+
+	sections := map[string][]string{}
+	var toplevel []string
+	for k, v := range conf {
+		section, key, ok := strings.Cut(k, ".")
+		if !ok {
+			toplevel = append(toplevel, fmt.Sprintf("%s = %s", k, v))
+			continue
+		}
+		sections[section] = append(sections[section], fmt.Sprintf("%s = %s", key, v))
+	}
+	sort.Strings(toplevel)
+	names := make([]string, 0, len(sections))
+	for n := range sections {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	var b strings.Builder
+	for _, l := range toplevel {
+		b.WriteString(l + "\n")
+	}
+	for _, n := range names {
+		entries := sections[n]
+		sort.Strings(entries)
+		fmt.Fprintf(&b, "[%s]\n", n)
+		for _, e := range entries {
+			b.WriteString(e + "\n")
+		}
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+// hashOf returns a short stable hash of any JSON-encodable value.
+func hashOf(v any) string {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		// Only plain API structs are hashed; a marshal error is a programming error.
+		panic(err)
+	}
+	sum := sha256.Sum256(raw)
+	return hex.EncodeToString(sum[:])[:16]
+}
+
+// BuildConfigMap renders the mssql.conf ConfigMap shared by all members.
+func BuildConfigMap(set *sqlv1alpha1.SQLInstanceSet) *corev1.ConfigMap {
+	return &corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      ConfigMapName(set),
+			Namespace: set.Namespace,
+			Labels:    SetLabels(set),
+		},
+		Data: map[string]string{"mssql.conf": MSSQLConf(set)},
+	}
+}
+
+// BuildHeadlessService gives each member pod a stable DNS name for the endpoint URL.
+func BuildHeadlessService(set *sqlv1alpha1.SQLInstanceSet) *corev1.Service {
+	return &corev1.Service{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      HeadlessServiceName(set),
+			Namespace: set.Namespace,
+			Labels:    SetLabels(set),
+		},
+		Spec: corev1.ServiceSpec{
+			ClusterIP:                corev1.ClusterIPNone,
+			PublishNotReadyAddresses: true,
+			Selector:                 PodSelectorLabels(set),
+			Ports: []corev1.ServicePort{
+				{Name: "mssql", Port: SQLPort, TargetPort: intstr.FromInt32(SQLPort), Protocol: corev1.ProtocolTCP},
+				{Name: "hadr", Port: EndpointPort(set), TargetPort: intstr.FromInt32(EndpointPort(set)), Protocol: corev1.ProtocolTCP},
+			},
+		},
+	}
+}
+
+// BuildPDB blocks every eviction of a SQL pod; node maintenance goes through the operator's
+// drain (docs/design/04-operations.md section 4.3).
+func BuildPDB(set *sqlv1alpha1.SQLInstanceSet) *policyv1.PodDisruptionBudget {
+	zero := intstr.FromInt32(0)
+	return &policyv1.PodDisruptionBudget{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      PDBName(set),
+			Namespace: set.Namespace,
+			Labels:    SetLabels(set),
+		},
+		Spec: policyv1.PodDisruptionBudgetSpec{
+			MaxUnavailable: &zero,
+			Selector:       &metav1.LabelSelector{MatchLabels: PodSelectorLabels(set)},
+		},
+	}
+}
+
+// mssqlPIDEnv returns the MSSQL_PID variable: the product key from a Secret when one is given,
+// the edition name otherwise (EnterpriseCore by default).
+func mssqlPIDEnv(set *sqlv1alpha1.SQLInstanceSet) corev1.EnvVar {
+	if set.Spec.ProductKeySecretRef != nil {
+		return corev1.EnvVar{Name: "MSSQL_PID", ValueFrom: &corev1.EnvVarSource{
+			SecretKeyRef: &corev1.SecretKeySelector{LocalObjectReference: *set.Spec.ProductKeySecretRef, Key: "productKey"},
+		}}
+	}
+	return corev1.EnvVar{Name: "MSSQL_PID", Value: string(Edition(set))}
+}
+
+// Edition returns the set's edition with the default applied.
+func Edition(set *sqlv1alpha1.SQLInstanceSet) sqlv1alpha1.SQLEdition {
+	if set.Spec.Edition == "" {
+		return sqlv1alpha1.EditionEnterpriseCore
+	}
+	return set.Spec.Edition
+}
+
+// BuildStatefulSet builds the single-pod StatefulSet of one member. It has no owner reference,
+// uses the OnDelete update strategy (only the operator restarts a SQL pod, one member at a
+// time) and keeps the PVC when the StatefulSet is deleted or scaled.
+func BuildStatefulSet(set *sqlv1alpha1.SQLInstanceSet, member sqlv1alpha1.InstanceSetMember) *appsv1.StatefulSet {
+	podLabels := MemberLabels(set, member.Name)
+	podLabels["app.kubernetes.io/managed-by"] = ManagedBy
+	podLabels["app.kubernetes.io/name"] = "mssql"
+	stsLabels := SetLabels(set)
+	stsLabels[LabelMember] = member.Name
+
+	one := int32(1)
+	fsGroup := mssqlFSGroup
+	grace := terminationGracePeriod
+	endpointPort := EndpointPort(set)
+
+	env := []corev1.EnvVar{
+		{Name: "ACCEPT_EULA", Value: "Y"},
+		mssqlPIDEnv(set),
+		{Name: "MSSQL_SA_PASSWORD", ValueFrom: &corev1.EnvVarSource{SecretKeyRef: set.Spec.SAPasswordSecretRef.DeepCopy()}},
+		{Name: "MSSQL_ENABLE_HADR", Value: "1"},
+		{Name: "MSSQL_TCP_PORT", Value: fmt.Sprintf("%d", SQLPort)},
+	}
+
+	execProbe := func(period, timeout, failures int32) *corev1.Probe {
+		return &corev1.Probe{
+			ProbeHandler: corev1.ProbeHandler{
+				Exec: &corev1.ExecAction{Command: []string{"/bin/bash", "-c", probeScript}},
+			},
+			PeriodSeconds:    period,
+			TimeoutSeconds:   timeout,
+			FailureThreshold: failures,
+		}
+	}
+
+	template := corev1.PodTemplateSpec{
+		ObjectMeta: metav1.ObjectMeta{
+			Labels:      podLabels,
+			Annotations: map[string]string{AnnotationConfigHash: hashOf(MSSQLConf(set))},
+		},
+		Spec: corev1.PodSpec{
+			SecurityContext:               &corev1.PodSecurityContext{FSGroup: &fsGroup},
+			TerminationGracePeriodSeconds: &grace,
+			NodeSelector:                  maps.Clone(member.NodeSelector),
+			Tolerations:                   set.Spec.Tolerations,
+			ImagePullSecrets:              set.Spec.ImagePullSecrets,
+			Affinity: &corev1.Affinity{
+				PodAntiAffinity: &corev1.PodAntiAffinity{
+					RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{{
+						LabelSelector: &metav1.LabelSelector{MatchLabels: PodSelectorLabels(set)},
+						TopologyKey:   "kubernetes.io/hostname",
+					}},
+				},
+			},
+			Containers: []corev1.Container{{
+				Name:      ContainerName,
+				Image:     set.Spec.Image,
+				Env:       env,
+				Resources: set.Spec.Resources,
+				Ports: []corev1.ContainerPort{
+					{Name: "mssql", ContainerPort: SQLPort, Protocol: corev1.ProtocolTCP},
+					{Name: "hadr", ContainerPort: endpointPort, Protocol: corev1.ProtocolTCP},
+				},
+				VolumeMounts: []corev1.VolumeMount{
+					{Name: DataVolumeName, MountPath: "/var/opt/mssql"},
+					{Name: "mssql-conf", MountPath: "/var/opt/mssql/mssql.conf", SubPath: "mssql.conf"},
+				},
+				// Crash recovery of many databases can take minutes: allow up to 20 minutes to start.
+				StartupProbe:   execProbe(10, 8, 120),
+				ReadinessProbe: execProbe(10, 8, 3),
+				LivenessProbe:  execProbe(30, 15, 6),
+			}},
+			Volumes: []corev1.Volume{{
+				Name: "mssql-conf",
+				VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
+					LocalObjectReference: corev1.LocalObjectReference{Name: ConfigMapName(set)},
+				}},
+			}},
+		},
+	}
+
+	sts := &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      StatefulSetName(set, member.Name),
+			Namespace: set.Namespace,
+			Labels:    stsLabels,
+		},
+		Spec: appsv1.StatefulSetSpec{
+			Replicas:            &one,
+			ServiceName:         HeadlessServiceName(set),
+			PodManagementPolicy: appsv1.ParallelPodManagement,
+			UpdateStrategy:      appsv1.StatefulSetUpdateStrategy{Type: appsv1.OnDeleteStatefulSetStrategyType},
+			PersistentVolumeClaimRetentionPolicy: &appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy{
+				WhenDeleted: appsv1.RetainPersistentVolumeClaimRetentionPolicyType,
+				WhenScaled:  appsv1.RetainPersistentVolumeClaimRetentionPolicyType,
+			},
+			Selector: &metav1.LabelSelector{MatchLabels: MemberLabels(set, member.Name)},
+			Template: template,
+			VolumeClaimTemplates: []corev1.PersistentVolumeClaim{{
+				ObjectMeta: metav1.ObjectMeta{Name: DataVolumeName, Labels: MemberLabels(set, member.Name)},
+				Spec: corev1.PersistentVolumeClaimSpec{
+					AccessModes:      []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+					StorageClassName: set.Spec.Storage.StorageClassName,
+					Resources: corev1.VolumeResourceRequirements{
+						Requests: corev1.ResourceList{corev1.ResourceStorage: set.Spec.Storage.Size},
+					},
+				},
+			}},
+		},
+	}
+	sts.Annotations = map[string]string{AnnotationTemplateHash: hashOf(sts.Spec.Template)}
+	return sts
+}

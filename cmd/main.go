@@ -19,6 +19,7 @@ package main
 import (
 	"crypto/tls"
 	"flag"
+	"net"
 	"os"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
@@ -38,6 +39,7 @@ import (
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 	"github.com/dijarvrella/mssql-operator/internal/controller"
+	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 	webhookv1alpha1 "github.com/dijarvrella/mssql-operator/internal/webhook/v1alpha1"
 	// +kubebuilder:scaffold:imports
 )
@@ -204,6 +206,22 @@ func main() {
 		RestConfig: restConfig,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "SQLServerAvailabilityGroup")
+		os.Exit(1)
+	}
+	operatorNamespace := os.Getenv("POD_NAMESPACE")
+	if operatorNamespace == "" {
+		operatorNamespace = "sqlop-system"
+	}
+	if err := (&instanceset.Reconciler{
+		Client:            mgr.GetClient(),
+		Scheme:            mgr.GetScheme(),
+		SQL:               instanceset.TDSClient{},
+		Coordinator:       instanceset.RefuseWithPrimaries{},
+		Resolver:          net.DefaultResolver,
+		OperatorNamespace: operatorNamespace,
+		Recorder:          mgr.GetEventRecorder("sqlinstanceset-controller"),
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "SQLInstanceSet")
 		os.Exit(1)
 	}
 	// nolint:goconst

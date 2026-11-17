@@ -4,6 +4,7 @@
 resources:
 - bases/sqlop.squiderp.net_sqlserverinstances.yaml
 - bases/sqlop.squiderp.net_sqlserveravailabilitygroups.yaml
+- bases/sqlop.squiderp.net_sqlinstancesets.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:

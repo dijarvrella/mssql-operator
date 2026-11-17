@@ -1,0 +1,63 @@
+# Example SQLInstanceSet (docs/design/01-resources.md). Enterprise is the production mode.
+# Nodes must carry sqlop.squiderp.net/member=a|b|c (one node per member).
+apiVersion: sqlop.squiderp.net/v1alpha1
+kind: SQLInstanceSet
+metadata:
+  name: tier1
+  namespace: sqlop
+spec:
+  edition: EnterpriseCore
+  acceptEula: true
+  image: ghcr.io/squiderp/mssql-server-fts@sha256:c154470bef1d5cda091ac0eccb37cc50494a17e65d8d0127369f18ce42d6d9cb
+  imagePullSecrets:
+  - name: ghcr-pull-secret
+  saPasswordSecretRef: {name: sqlop-tier1-sa, key: password}
+  members:
+  - name: a
+    nodeSelector: {sqlop.squiderp.net/member: a}
+  - name: b
+    nodeSelector: {sqlop.squiderp.net/member: b}
+  - name: c
+    nodeSelector: {sqlop.squiderp.net/member: c}
+  tolerations:
+  - {key: workload, operator: Equal, value: sqlop, effect: NoSchedule}
+  resources:
+    requests: {cpu: "31", memory: 238Gi}
+    limits: {cpu: "31", memory: 238Gi}
+  memory:
+    memoryLimitMB: 237568
+    maxServerMemoryMB: 221184
+  sqlConfig:
+    maxDegreeOfParallelism: 2
+    costThresholdForParallelism: 50
+    agentXPs: 1
+  mssqlConf:
+    telemetry.customerfeedback: "false"
+  storage:
+    storageClassName: csi-cinder-high-speed-gen2
+    size: 3Ti
+    reclaimPolicy: Retain
+  endpoint:
+    port: 5022
+    certificateValidity: 8760h
+  backupCredential:
+    url: s3://s3.us-east-va.io.cloud.ovh.us/squiderp-oms-attachments
+    secretRef: {name: sql-backup-s3}
+  network:
+    clients:
+    - name: tenants
+      namespaceSelector: {matchLabels: {oms-tenant: "true"}}
+    - name: ecp
+      namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ecp}}
+    - name: exporters
+      namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: platform-data}}
+      podSelector:
+        matchExpressions:
+        - {key: app.kubernetes.io/name, operator: In, values: [mssql-exporter, mssql-locks-exporter]}
+    backupEgress:
+      # GOV-129 (2026-11-17): the S3 host resolved to one stable address inside 51.81.0.0/16 (OVH US).
+      cidrs: [51.81.0.0/16]
+      hostnames: [s3.us-east-va.io.cloud.ovh.us]
+  maintenance:
+    windows:
+    - {days: [Sat], start: "06:00", end: "10:00", timeZone: UTC}

@@ -65,6 +65,63 @@ rules:
   - update
   - watch
 - apiGroups:
+  - events.k8s.io
+  resources:
+  - events
+  verbs:
+  - create
+  - patch
+- apiGroups:
+  - networking.k8s.io
+  resources:
+  - networkpolicies
+  verbs:
+  - create
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - policy
+  resources:
+  - poddisruptionbudgets
+  verbs:
+  - create
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - sqlop.squiderp.net
+  resources:
+  - sqlinstancesets
+  verbs:
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - sqlop.squiderp.net
+  resources:
+  - sqlinstancesets/finalizers
+  - sqlserveravailabilitygroups/finalizers
+  - sqlserverinstances/finalizers
+  verbs:
+  - update
+- apiGroups:
+  - sqlop.squiderp.net
+  resources:
+  - sqlinstancesets/status
+  - sqlserveravailabilitygroups/status
+  - sqlserverinstances/status
+  verbs:
+  - get
+  - patch
+  - update
+- apiGroups:
   - sqlop.squiderp.net
   resources:
   - sqlserveravailabilitygroups
@@ -77,22 +134,6 @@ rules:
   - patch
   - update
   - watch
-- apiGroups:
-  - sqlop.squiderp.net
-  resources:
-  - sqlserveravailabilitygroups/finalizers
-  - sqlserverinstances/finalizers
-  verbs:
-  - update
-- apiGroups:
-  - sqlop.squiderp.net
-  resources:
-  - sqlserveravailabilitygroups/status
-  - sqlserverinstances/status
-  verbs:
-  - get
-  - patch
-  - update
 - apiGroups:
   - storage.k8s.io
   resources:

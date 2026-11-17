@@ -1,0 +1,407 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package v1alpha1
+
+import (
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+// SQLEdition selects the SQL Server edition (MSSQL_PID) and the operator mode.
+// Enterprise editions run advanced availability groups with three replicas (the default and
+// production mode); Standard editions run basic availability groups with two replicas.
+// +kubebuilder:validation:Enum=EnterpriseCore;EnterpriseDeveloper;Standard;StandardDeveloper
+type SQLEdition string
+
+const (
+	EditionEnterpriseCore      SQLEdition = "EnterpriseCore"
+	EditionEnterpriseDeveloper SQLEdition = "EnterpriseDeveloper"
+	EditionStandard            SQLEdition = "Standard"
+	EditionStandardDeveloper   SQLEdition = "StandardDeveloper"
+)
+
+// IsStandard reports whether the edition runs basic (two-replica) availability groups.
+func (e SQLEdition) IsStandard() bool {
+	return e == EditionStandard || e == EditionStandardDeveloper
+}
+
+// InstanceSetMember is one SQL Server instance of the set, pinned to its own node.
+type InstanceSetMember struct {
+	// Name of the member (a, b, c). Permanent: it is part of the pod, PVC and replica names.
+	// +kubebuilder:validation:Pattern=`^[a-z]([a-z0-9]{0,7})$`
+	Name string `json:"name"`
+
+	// NodeSelector that pins this member's pod to its node,
+	// for example {sqlop.squiderp.net/member: a}.
+	// +kubebuilder:validation:MinProperties=1
+	NodeSelector map[string]string `json:"nodeSelector"`
+
+	// Drain asks the operator to move every primary off this member (SQLOP-6).
+	// +optional
+	Drain bool `json:"drain,omitempty"`
+}
+
+// InstanceMemorySpec sets the memory SQL Server sees and uses.
+// +kubebuilder:validation:XValidation:rule="self.maxServerMemoryMB <= self.memoryLimitMB - 8192",message="maxServerMemoryMB must be at most memoryLimitMB - 8192"
+type InstanceMemorySpec struct {
+	// MemoryLimitMB is written to mssql.conf as memory.memorylimitmb (what SQL Server treats as
+	// physical memory). Must be at least 4 GiB below the container memory limit.
+	// +kubebuilder:validation:Minimum=2048
+	MemoryLimitMB int64 `json:"memoryLimitMB"`
+
+	// MaxServerMemoryMB is applied with sp_configure 'max server memory (MB)' on every member.
+	// +kubebuilder:validation:Minimum=1024
+	MaxServerMemoryMB int64 `json:"maxServerMemoryMB"`
+}
+
+// InstanceSQLConfig holds sp_configure values applied on every member.
+type InstanceSQLConfig struct {
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	MaxDegreeOfParallelism *int32 `json:"maxDegreeOfParallelism,omitempty"`
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	CostThresholdForParallelism *int32 `json:"costThresholdForParallelism,omitempty"`
+	// +optional
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=1
+	AgentXPs *int32 `json:"agentXPs,omitempty"`
+}
+
+// InstanceStorageSpec describes each member's data volume.
+type InstanceStorageSpec struct {
+	// +optional
+	StorageClassName *string `json:"storageClassName,omitempty"`
+	// Size of each member's data volume. Grow-only.
+	Size resource.Quantity `json:"size"`
+	// ReclaimPolicy applied to the bound PersistentVolumes.
+	// +kubebuilder:validation:Enum=Retain;Delete
+	// +kubebuilder:default=Retain
+	// +optional
+	ReclaimPolicy corev1.PersistentVolumeReclaimPolicy `json:"reclaimPolicy,omitempty"`
+}
+
+// InstanceEndpointSpec configures the database mirroring endpoint shared by all groups.
+// +kubebuilder:validation:XValidation:rule="self.port == oldSelf.port",message="endpoint port is immutable"
+type InstanceEndpointSpec struct {
+	// +kubebuilder:default=5022
+	// +kubebuilder:validation:Minimum=1024
+	// +kubebuilder:validation:Maximum=65535
+	// +optional
+	Port int32 `json:"port,omitempty"`
+	// CertificateValidity of each member's endpoint certificate.
+	// +kubebuilder:default="8760h"
+	// +optional
+	CertificateValidity metav1.Duration `json:"certificateValidity,omitempty"`
+}
+
+// BackupCredentialSpec creates the BACKUP/RESTORE TO URL credential on every member.
+type BackupCredentialSpec struct {
+	// URL is the credential name, for example s3://host/bucket.
+	// +kubebuilder:validation:Pattern=`^s3://[^\s']+$`
+	URL string `json:"url"`
+	// SecretRef names a Secret with keys AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.
+	SecretRef corev1.LocalObjectReference `json:"secretRef"`
+}
+
+// ServerLoginSpec is a non-tenant login kept identical on every member (reconciled in SQLOP-7).
+type ServerLoginSpec struct {
+	Name string `json:"name"`
+	// SecretRef holds the password (key "password").
+	SecretRef corev1.LocalObjectReference `json:"secretRef"`
+	// +optional
+	ServerPermissions []string `json:"serverPermissions,omitempty"`
+}
+
+// FailoverSpec holds detection and fencing settings (used by SQLOP-6).
+type FailoverSpec struct {
+	// +kubebuilder:default=true
+	// +optional
+	Automatic *bool `json:"automatic,omitempty"`
+	// +kubebuilder:default=2
+	// +optional
+	ProbeIntervalSeconds int32 `json:"probeIntervalSeconds,omitempty"`
+	// +kubebuilder:default=3
+	// +optional
+	ProbeFailureThreshold int32 `json:"probeFailureThreshold,omitempty"`
+	// +kubebuilder:default=10
+	// +optional
+	SessionTimeoutSeconds int32 `json:"sessionTimeoutSeconds,omitempty"`
+	// +kubebuilder:default=8
+	// +optional
+	MaxParallelRoleChanges int32 `json:"maxParallelRoleChanges,omitempty"`
+}
+
+// MaintenanceWindow is a weekly time range in which primaries may be moved automatically.
+type MaintenanceWindow struct {
+	// +kubebuilder:validation:MinItems=1
+	Days []string `json:"days"`
+	// Start in HH:MM.
+	// +kubebuilder:validation:Pattern=`^([01][0-9]|2[0-3]):[0-5][0-9]$`
+	Start string `json:"start"`
+	// End in HH:MM; must be after Start (windows do not cross midnight).
+	// +kubebuilder:validation:Pattern=`^([01][0-9]|2[0-3]):[0-5][0-9]$`
+	End string `json:"end"`
+	// +kubebuilder:default=UTC
+	// +optional
+	TimeZone string `json:"timeZone,omitempty"`
+}
+
+// MaintenanceSpec lists the windows for automatic primary moves.
+type MaintenanceSpec struct {
+	// +optional
+	Windows []MaintenanceWindow `json:"windows,omitempty"`
+}
+
+// NetworkClient is one allowed source of client connections on 1433.
+type NetworkClient struct {
+	Name string `json:"name"`
+	// +optional
+	NamespaceSelector *metav1.LabelSelector `json:"namespaceSelector,omitempty"`
+	// +optional
+	PodSelector *metav1.LabelSelector `json:"podSelector,omitempty"`
+}
+
+// BackupEgressSpec allows the SQL pods to reach the backup endpoint (BACKUP/RESTORE TO URL).
+type BackupEgressSpec struct {
+	// CIDRs allowed on Port, e.g. the provider's object storage range.
+	// +optional
+	CIDRs []string `json:"cidrs,omitempty"`
+	// Hostnames resolved by the operator; every address seen in the last 24 h is allowed as /32.
+	// +optional
+	Hostnames []string `json:"hostnames,omitempty"`
+	// +kubebuilder:default=443
+	// +optional
+	Port int32 `json:"port,omitempty"`
+}
+
+// InstanceNetworkSpec drives the generated NetworkPolicies.
+type InstanceNetworkSpec struct {
+	// Disabled turns off NetworkPolicy generation (not recommended).
+	// +optional
+	Disabled bool `json:"disabled,omitempty"`
+	// Clients allowed to connect on 1433, in addition to the operator and the set's jobs.
+	// +optional
+	Clients []NetworkClient `json:"clients,omitempty"`
+	// +optional
+	BackupEgress *BackupEgressSpec `json:"backupEgress,omitempty"`
+}
+
+// SQLInstanceSetSpec defines the desired state of SQLInstanceSet.
+// +kubebuilder:validation:XValidation:rule="self.edition == oldSelf.edition",message="edition is immutable: create a new set and move the databases"
+type SQLInstanceSetSpec struct {
+	// Edition (MSSQL_PID). EnterpriseCore is the production default.
+	// +kubebuilder:default=EnterpriseCore
+	// +optional
+	Edition SQLEdition `json:"edition,omitempty"`
+
+	// ProductKeySecretRef optionally holds a product key (key "productKey"); when set it is
+	// passed as MSSQL_PID instead of the edition name.
+	// +optional
+	ProductKeySecretRef *corev1.LocalObjectReference `json:"productKeySecretRef,omitempty"`
+
+	// AcceptEULA must be true.
+	// +kubebuilder:validation:XValidation:rule="self == true",message="acceptEula must be true"
+	AcceptEULA bool `json:"acceptEula"`
+
+	// Image by digest.
+	// +kubebuilder:validation:Pattern=`^[^\s@]+@sha256:[a-f0-9]{64}$`
+	Image string `json:"image"`
+
+	// +optional
+	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty"`
+
+	// SAPasswordSecretRef is the sa password, used by the operator only.
+	SAPasswordSecretRef corev1.SecretKeySelector `json:"saPasswordSecretRef"`
+
+	// Members: exactly three, names permanent.
+	// +kubebuilder:validation:MinItems=3
+	// +kubebuilder:validation:MaxItems=3
+	// +kubebuilder:validation:XValidation:rule="self.all(m, self.exists_one(n, n.name == m.name))",message="member names must be unique"
+	// +kubebuilder:validation:XValidation:rule="self.map(m, m.name) == oldSelf.map(m, m.name)",message="member names are permanent"
+	Members []InstanceSetMember `json:"members"`
+
+	// +optional
+	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
+
+	// Resources of the SQL container; requests must equal limits (Guaranteed QoS).
+	Resources corev1.ResourceRequirements `json:"resources"`
+
+	Memory InstanceMemorySpec `json:"memory"`
+
+	// +optional
+	SQLConfig InstanceSQLConfig `json:"sqlConfig,omitempty"`
+
+	// MSSQLConf holds extra mssql.conf entries as "section.key": "value".
+	// hadr.hadrenabled and memory.memorylimitmb are set by the operator.
+	// +optional
+	MSSQLConf map[string]string `json:"mssqlConf,omitempty"`
+
+	Storage InstanceStorageSpec `json:"storage"`
+
+	// +optional
+	Endpoint InstanceEndpointSpec `json:"endpoint,omitempty"`
+
+	// +optional
+	BackupCredential *BackupCredentialSpec `json:"backupCredential,omitempty"`
+
+	// ServerLogins are reconciled in SQLOP-7 (accepted and stored, not acted on yet).
+	// +optional
+	ServerLogins []ServerLoginSpec `json:"serverLogins,omitempty"`
+
+	// +optional
+	Failover FailoverSpec `json:"failover,omitempty"`
+
+	// +optional
+	Maintenance MaintenanceSpec `json:"maintenance,omitempty"`
+
+	// +optional
+	Network InstanceNetworkSpec `json:"network,omitempty"`
+}
+
+// MemberStatus is the observed state of one member.
+type MemberStatus struct {
+	Name string `json:"name"`
+	// +optional
+	Pod string `json:"pod,omitempty"`
+	// +optional
+	Node string `json:"node,omitempty"`
+	// +optional
+	PodIP string `json:"podIP,omitempty"`
+	// +optional
+	Image string `json:"image,omitempty"`
+	// Ready is the pod's Ready condition.
+	// +optional
+	Ready bool `json:"ready,omitempty"`
+	// Reachable means the operator's last SQL probe over TDS succeeded.
+	// +optional
+	Reachable bool `json:"reachable,omitempty"`
+	// UpToDate means the pod runs the StatefulSet's current revision.
+	// +optional
+	UpToDate bool `json:"upToDate,omitempty"`
+	// Configured means instance-level configuration (endpoint, certificates, sp_configure,
+	// credential) was applied after the pod's last start.
+	// +optional
+	Configured bool `json:"configured,omitempty"`
+	// Primaries is the number of availability groups for which this member is primary
+	// (-1 when unknown).
+	// +optional
+	Primaries int32 `json:"primaries,omitempty"`
+	// +optional
+	LastProbe *metav1.Time `json:"lastProbe,omitempty"`
+	// +optional
+	ConsecutiveProbeFailures int32 `json:"consecutiveProbeFailures,omitempty"`
+	// +optional
+	EndpointCertificateThumbprint string `json:"endpointCertificateThumbprint,omitempty"`
+	// +optional
+	EndpointCertificateNotAfter *metav1.Time `json:"endpointCertificateNotAfter,omitempty"`
+	// +optional
+	Draining bool `json:"draining,omitempty"`
+	// ConfiguredPodUID is the pod UID the instance configuration was last applied to.
+	// +optional
+	ConfiguredPodUID string `json:"configuredPodUID,omitempty"`
+	// ConfiguredGeneration is the set generation the configuration was last applied for.
+	// +optional
+	ConfiguredGeneration int64 `json:"configuredGeneration,omitempty"`
+	// +optional
+	LastConfigured *metav1.Time `json:"lastConfigured,omitempty"`
+	// +optional
+	Message string `json:"message,omitempty"`
+}
+
+// RolloutStatus records the member currently being restarted by the staged rollout.
+type RolloutStatus struct {
+	// Member being restarted.
+	Member string `json:"member"`
+	// Revision the member is being moved to.
+	Revision string `json:"revision"`
+	// Phase: Preparing, Restarting, Verifying.
+	Phase string `json:"phase"`
+	// PodUID of the member pod that is being replaced.
+	// +optional
+	PodUID string `json:"podUID,omitempty"`
+	// +optional
+	StartedAt *metav1.Time `json:"startedAt,omitempty"`
+	// +optional
+	Message string `json:"message,omitempty"`
+}
+
+// ResolvedAddress is one address seen for a backup host name.
+type ResolvedAddress struct {
+	Hostname string      `json:"hostname"`
+	Address  string      `json:"address"`
+	LastSeen metav1.Time `json:"lastSeen"`
+}
+
+// SQLInstanceSetStatus defines the observed state of SQLInstanceSet.
+type SQLInstanceSetStatus struct {
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+	// Phase: Pending, Ready, Degraded, RollingOut, Invalid.
+	// +optional
+	Phase string `json:"phase,omitempty"`
+	// +optional
+	Edition string `json:"edition,omitempty"`
+	// +optional
+	ProductVersion string `json:"productVersion,omitempty"`
+	// +optional
+	Members []MemberStatus `json:"members,omitempty"`
+	// +optional
+	Rollout *RolloutStatus `json:"rollout,omitempty"`
+	// +optional
+	BackupAddresses []ResolvedAddress `json:"backupAddresses,omitempty"`
+	// +listType=map
+	// +listMapKey=type
+	// +optional
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:resource:shortName=sqlis
+// +kubebuilder:printcolumn:name="Edition",type=string,JSONPath=`.spec.edition`
+// +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+
+// SQLInstanceSet is a set of three SQL Server instances, one pod per node, that host the
+// per-database availability groups.
+type SQLInstanceSet struct {
+	metav1.TypeMeta `json:",inline"`
+
+	// +optional
+	metav1.ObjectMeta `json:"metadata,omitzero"`
+
+	// +required
+	Spec SQLInstanceSetSpec `json:"spec"`
+
+	// +optional
+	Status SQLInstanceSetStatus `json:"status,omitzero"`
+}
+
+// +kubebuilder:object:root=true
+
+// SQLInstanceSetList contains a list of SQLInstanceSet.
+type SQLInstanceSetList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitzero"`
+	Items           []SQLInstanceSet `json:"items"`
+}
+
+func init() {
+	SchemeBuilder.Register(&SQLInstanceSet{}, &SQLInstanceSetList{})
+}
