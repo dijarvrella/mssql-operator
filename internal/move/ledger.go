@@ -352,6 +352,25 @@ func (r *Reconciler) writeLedger(ctx context.Context, mv *sqlv1alpha1.SQLDatabas
 			merged.LostMembers = append(merged.LostMembers, m)
 		}
 	}
+	mergeWayBack(&merged, now)
+	if merged.Entry == "" && entry != "" && now.PreferredPrimary != "" {
+		// Recorded at the cutover gate (the first write of the attempt's facts).
+		merged.Entry, merged.EntryHash = entry, entryHash(entry)
+	}
+	raw, err := json.Marshal(merged)
+	if err != nil {
+		return err
+	}
+	if cm.Data[ledgerKey] == string(raw) {
+		return nil
+	}
+	cm.Data = map[string]string{ledgerKey: string(raw)}
+	return r.Update(ctx, cm)
+}
+
+// mergeWayBack adds the way back's facts (copies seen, readings and removal, honoured statements,
+// restores sent) to the record; none is ever removed.
+func mergeWayBack(merged *ledgerRecord, now ledgerRecord) {
 	for _, m := range now.CopySeen {
 		if !slices.Contains(merged.CopySeen, m) {
 			merged.CopySeen = append(merged.CopySeen, m)
@@ -389,19 +408,6 @@ func (r *Reconciler) writeLedger(ctx context.Context, mv *sqlv1alpha1.SQLDatabas
 			merged.Restores[i] = n
 		}
 	}
-	if merged.Entry == "" && entry != "" && now.PreferredPrimary != "" {
-		// Recorded at the cutover gate (the first write of the attempt's facts).
-		merged.Entry, merged.EntryHash = entry, entryHash(entry)
-	}
-	raw, err := json.Marshal(merged)
-	if err != nil {
-		return err
-	}
-	if cm.Data[ledgerKey] == string(raw) {
-		return nil
-	}
-	cm.Data = map[string]string{ledgerKey: string(raw)}
-	return r.Update(ctx, cm)
 }
 
 // entryNote is the non-secret description of an allowlist entry kept in the record.

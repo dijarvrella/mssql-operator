@@ -97,8 +97,8 @@ func (e *r5env) tick(d time.Duration) {
 }
 
 // copyAt places a copy of the database on host, restored up to last.
-func (e *r5env) copyAt(host, name, state, group, role, last string) *fakeDB {
-	d := &fakeDB{state: state, group: group, role: role, family: "fam-1", created: e.now.Add(-time.Hour)}
+func (e *r5env) copyAt(host, name, state, ag, role, last string) *fakeDB {
+	d := &fakeDB{state: state, group: ag, role: role, family: "fam-1", created: e.now.Add(-time.Hour)}
 	d.applied = []fakeBackup{{BackupSet: BackupSet{Type: TypeLog, LastLSN: last, FamilyGUID: "fam-1"}}}
 	e.f.mu.Lock()
 	e.f.host(host).dbs[name] = d
