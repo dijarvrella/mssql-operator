@@ -32,9 +32,11 @@ import (
 	mssql "github.com/microsoft/go-mssqldb"
 
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
+	"github.com/dijarvrella/mssql-operator/internal/logins"
 )
 
-// SnapshotSQL reads everything about databases and groups in one batch with four result sets.
+// SnapshotSQL reads everything about databases, groups and SQL logins in one batch with six result
+// sets. The fifth carries SQL login password hashes: held in memory only, never logged.
 const SnapshotSQL = `SET NOCOUNT ON;
 SELECT d.name, d.state_desc, d.recovery_model_desc,
        CAST(CASE WHEN d.group_database_id IS NULL THEN 0 ELSE 1 END AS bit),
@@ -61,7 +63,12 @@ SELECT ag.name, ar.replica_server_name
 FROM sys.dm_hadr_automatic_seeding s
 JOIN sys.availability_groups ag ON ag.group_id = s.ag_id
 JOIN sys.availability_replicas ar ON ar.replica_id = s.ag_remote_replica_id
-WHERE s.is_source = 1 AND s.completion_time IS NULL AND s.start_time > DATEADD(minute, -120, SYSDATETIME());`
+WHERE s.is_source = 1 AND s.completion_time IS NULL AND s.start_time > DATEADD(minute, -120, SYSDATETIME());
+SELECT l.name, CONVERT(nvarchar(200), l.sid, 1), ISNULL(CONVERT(nvarchar(400), l.password_hash, 1), N''), CAST(l.is_disabled AS bit),
+       CAST(CASE WHEN EXISTS (SELECT 1 FROM sys.server_permissions p WHERE p.grantee_principal_id = l.principal_id
+            AND p.permission_name = N'VIEW ANY DATABASE' AND p.state = 'D') THEN 1 ELSE 0 END AS bit)
+FROM sys.sql_logins l WHERE l.name NOT LIKE N'##%' AND l.name <> N'sa';
+SELECT login_name, COUNT(*) FROM sys.dm_exec_sessions WHERE is_user_process = 1 GROUP BY login_name;`
 
 // MaxSeedHold is the upper bound for treating an automatic seeding operation without a completion
 // time as running (the 120 minutes in the fourth result set of SnapshotSQL). The DMV has no
@@ -188,11 +195,21 @@ func (p *Pool) Snapshot(ctx context.Context, t instanceset.Target) (*MemberSnaps
 			g.Replicas[r.Server] = r
 		}
 	}
+	if err := readSeeding(rows, snap); err != nil {
+		return nil, err
+	}
+	if err := readLogins(rows, snap); err != nil {
+		return nil, err
+	}
+	return snap, sanitize(rows.Err())
+}
+
+func readSeeding(rows *sql.Rows, snap *MemberSnapshot) error {
 	if rows.NextResultSet() {
 		for rows.Next() {
 			var ag, server string
 			if err := rows.Scan(&ag, &server); err != nil {
-				return nil, sanitize(err)
+				return sanitize(err)
 			}
 			if g, ok := snap.Groups[ag]; ok {
 				if g.SeedingTo == nil {
@@ -202,5 +219,72 @@ func (p *Pool) Snapshot(ctx context.Context, t instanceset.Target) (*MemberSnaps
 			}
 		}
 	}
-	return snap, sanitize(rows.Err())
+	return nil
+}
+
+func readLogins(rows *sql.Rows, snap *MemberSnapshot) error {
+	snap.Logins = map[string]logins.Observed{}
+	snap.Sessions = map[string]int{}
+	if !rows.NextResultSet() {
+		return nil
+	}
+	for rows.Next() {
+		var name, sid, hash string
+		var o logins.Observed
+		if err := rows.Scan(&name, &sid, &hash, &o.Disabled, &o.DenyViewDB); err != nil {
+			return sanitize(err)
+		}
+		o.Name = name
+		o.SID, _ = logins.ParseHex(sid)
+		o.Hash, _ = logins.ParseHex(hash)
+		snap.Logins[strings.ToLower(name)] = o
+	}
+	if !rows.NextResultSet() {
+		return nil
+	}
+	for rows.Next() {
+		var name string
+		var n int
+		if err := rows.Scan(&name, &n); err != nil {
+			return sanitize(err)
+		}
+		snap.Sessions[strings.ToLower(name)] = n
+	}
+	return nil
+}
+
+// Query runs a batch and returns every row of its first result set as strings.
+func (p *Pool) Query(ctx context.Context, t instanceset.Target, batch string, args ...any) ([][]string, error) {
+	db, err := p.db(t)
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	rows, err := db.QueryContext(ctx, batch, args...)
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	defer func() { _ = rows.Close() }()
+	cols, err := rows.Columns()
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	var out [][]string
+	for rows.Next() {
+		vals := make([]sql.NullString, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			return nil, sanitize(err)
+		}
+		row := make([]string, len(cols))
+		for i, v := range vals {
+			row[i] = v.String
+		}
+		out = append(out, row)
+	}
+	return out, sanitize(rows.Err())
 }

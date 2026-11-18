@@ -108,8 +108,10 @@ type Reconciler struct {
 	APIReader client.Reader
 	Snapshots *SnapshotCache
 	Exec      Executor
-	Recorder  events.EventRecorder
-	Now       func() time.Time
+	// Query reads rows (database users of the tenant login); the real Pool when nil in production.
+	Query    Querier
+	Recorder events.EventRecorder
+	Now      func() time.Time
 	// AllowPlannedMoves is the operator flag --allow-planned-moves; without it no planned move runs.
 	AllowPlannedMoves bool
 }
@@ -121,7 +123,7 @@ type Reconciler struct {
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=discovery.k8s.io,resources=endpointslices,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;list;create;update;delete
-// +kubebuilder:rbac:groups="",resources=secrets,verbs=get
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;create
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
 type state struct {
@@ -139,6 +141,8 @@ type state struct {
 	// serviceOurs: the client Service carries our label and the UID we recorded.
 	serviceOurs bool
 	adoption    []string
+	// pw is the sa password (from the set's Secret) for member connections; never logged.
+	pw string
 }
 
 func (r *Reconciler) now() time.Time {
@@ -227,6 +231,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, err
 	}
 	if err := r.syncEndpoint(ctx, st); err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.reconcileLogins(ctx, st); err != nil {
+		if apierrors.IsConflict(err) {
+			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+		}
 		return ctrl.Result{}, err
 	}
 	if len(st.adoption) > 0 {
@@ -326,6 +336,7 @@ func (r *Reconciler) observe(ctx context.Context, st *state) error {
 		return nil
 	}
 	pw := string(s.Data[ref.Key])
+	st.pw = pw
 	st.targets = map[string]instanceset.Target{}
 	st.snaps = map[string]*MemberSnapshot{}
 	st.configured = map[string]bool{}
@@ -753,6 +764,9 @@ func (r *Reconciler) joinNext(ctx context.Context, st *state) (time.Duration, bo
 		case "":
 			if !st.configured[m] {
 				continue // endpoint or peer certificates not in place yet (instance set)
+			}
+			if !st.loginOnMember(m) {
+				continue // a rebuilt member gets the tenant login before it joins
 			}
 			if msg := r.staleCopies(st, g.Status.Primary); msg != "" {
 				d, e := r.block(st, "StaleCopy", msg)

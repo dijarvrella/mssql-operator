@@ -86,6 +86,54 @@ spec:
                   members host the replicas.
                 minLength: 1
                 type: string
+              login:
+                description: |-
+                  Login, when set, gives the tenant its own SQL login (design section 6) instead of sa: an A/B
+                  pair with the same SID and password hash on every member of the set, a user in db_owner of
+                  this database only, and a Secret in the tenant namespace for the OMS pods.
+                properties:
+                  graceMinutes:
+                    default: 60
+                    description: |-
+                      GraceMinutes after a rotation switch before the old slot is disabled (and only once no session
+                      of it remains on any member).
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  hideOtherDatabases:
+                    default: true
+                    description: |-
+                      HideOtherDatabases applies DENY VIEW ANY DATABASE so the login does not see other tenants'
+                      database names; the database it is connected to stays visible.
+                    type: boolean
+                  name:
+                    description: |-
+                      Name is the slot A login; slot B is Name + "__b". Defaults to "oms_" + the database name in
+                      lower case with every other character mapped to '_' (OMS_SkoolKraft -> oms_skoolkraft). It is
+                      the stable per-tenant key (SQLOP-14 classifies sessions by it), recorded in status and fixed.
+                    maxLength: 100
+                    pattern: ^[a-z][a-z0-9]*(_[a-z0-9]+)*$
+                    type: string
+                  secret:
+                    description: Secret in the tenant namespace that receives DB_CONNECTION
+                      and the MSSQL_* keys.
+                    properties:
+                      name:
+                        default: oms-sql-login
+                        pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
+                        type: string
+                      namespace:
+                        minLength: 1
+                        type: string
+                    required:
+                    - namespace
+                    type: object
+                required:
+                - secret
+                type: object
+                x-kubernetes-validations:
+                - message: login.name is immutable once set
+                  rule: '!has(oldSelf.name) || (has(self.name) && self.name == oldSelf.name)'
               placement:
                 description: GroupPlacement lists the members that hold a replica
                   and the member that should be primary.
@@ -236,6 +284,56 @@ spec:
                   last read successfully.
                 format: date-time
                 type: string
+              login:
+                description: Login is the tenant login state (spec.login).
+                properties:
+                  activeLogin:
+                    description: ActiveLogin is the login name of the active slot.
+                    type: string
+                  activeSlot:
+                    description: ActiveSlot is the slot written to the tenant Secret
+                      (A or B).
+                    type: string
+                  members:
+                    items:
+                      description: LoginMemberStatus is one member's state of the
+                        tenant logins.
+                      properties:
+                        member:
+                          type: string
+                        message:
+                          type: string
+                        ready:
+                          type: boolean
+                      required:
+                      - member
+                      - ready
+                      type: object
+                    type: array
+                  name:
+                    description: Name is the slot A login name in use (fixed once
+                      recorded).
+                    type: string
+                  previousSlotDisabled:
+                    description: PreviousSlotDisabled reports that the inactive slot
+                      is disabled on every member.
+                    type: boolean
+                  secret:
+                    description: Secret is namespace/name of the tenant Secret.
+                    type: string
+                  switchedAt:
+                    description: SwitchedAt is when the tenant Secret last moved to
+                      another slot.
+                    format: date-time
+                    type: string
+                  userCheckedAt:
+                    description: 'UserCheckedAt and UserCheckedSequence: the database
+                      user was last verified on the primary.'
+                    format: date-time
+                    type: string
+                  userCheckedSequence:
+                    type: string
+                type: object
               observedGeneration:
                 format: int64
                 type: integer

@@ -223,6 +223,9 @@ func TestRBACMarkers(t *testing.T) {
 			t.Errorf("no marker for %s", r)
 		}
 	}
+	if verbs["secrets"]["update"] || verbs["secrets"]["patch"] {
+		t.Errorf("secret updates go through the namespaced Roles in config/tenant-rbac and config/sql-namespace-rbac, never the ClusterRole")
+	}
 	if verbs["secrets"]["list"] || verbs["secrets"]["watch"] || verbs["sqlinstancesets"]["update"] || verbs["sqlinstancesets"]["patch"] {
 		t.Errorf("secrets by name only; instance sets read only: %v %v", verbs["secrets"], verbs["sqlinstancesets"])
 	}

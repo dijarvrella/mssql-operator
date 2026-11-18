@@ -1,0 +1,219 @@
+//go:build sqlserver
+
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package group
+
+// Opt-in test of the tenant login T-SQL on one real SQL Server container (see
+// sqlserver_integration_test.go for the container command). It needs no endpoint:
+//
+//	SQLOP_TEST_SQL_PORT=14333 SQLOP_TEST_SQL_ENDPOINT_A=tcp://sqlop-a:5022 SQLOP_TEST_SQL_PASSWORD_FILE=... \
+//	  go test -tags sqlserver ./internal/group/ -run TestSQLServerTenantLogin -v
+//
+// It proves: CREATE LOGIN with our SID and our computed password HASHED (PWDCOMPARE accepts the
+// password; the snapshot reads back the same SID and hash, so a second plan is empty), the user
+// mapping in db_owner, what DENY VIEW ANY DATABASE hides and what it does not break for the app's
+// own connection, the cross-database denial, and the re-map of an orphaned user after a
+// restore-like sequence (the login recreated with another SID).
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"fmt"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/dijarvrella/mssql-operator/internal/instanceset"
+	"github.com/dijarvrella/mssql-operator/internal/logins"
+)
+
+func connectAs(t *testing.T, sa instanceset.Target, user, pw, database string) (*sql.DB, error) {
+	t.Helper()
+	return open(instanceset.Target{Host: sa.Host, Port: sa.Port, User: user, Password: pw}, database)
+}
+
+func TestSQLServerTenantLogin(t *testing.T) {
+	a := itestMembers(t)[0]
+	ctx := context.Background()
+	const own, other = "OMS_ItestTenant", "OMS_ItestOther"
+	base := logins.Slug(own)
+	cleanupLogins := func() {
+		for _, d := range []string{own, other} {
+			_ = execIn(t, a.target, "master", fmt.Sprintf("IF DB_ID(N'%[1]s') IS NOT NULL BEGIN ALTER DATABASE [%[1]s] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [%[1]s]; END", d))
+		}
+		for _, n := range []string{base, base + logins.SlotBSuffix} {
+			_ = execIn(t, a.target, "master", fmt.Sprintf("IF SUSER_ID(N'%[1]s') IS NOT NULL DROP LOGIN [%[1]s];", n))
+		}
+	}
+	cleanupLogins()
+	t.Cleanup(cleanupLogins)
+	for _, d := range []string{own, other} {
+		if err := execIn(t, a.target, "master", fmt.Sprintf("CREATE DATABASE [%[1]s]; ALTER DATABASE [%[1]s] SET RECOVERY FULL;", d)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p := &Pool{}
+
+	// 1. Login with our SID and our computed hash.
+	pw, _ := logins.NewPassword()
+	sid, _ := logins.NewSID()
+	hash, _ := logins.NewHash(pw)
+	d := logins.Desired{Name: base, SID: sid, Hash: hash, Enabled: true, HideDBs: true, Database: own}
+	stmts, err := logins.Plan(d, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Exec(ctx, a.target, strings.Join(stmts, "\n")); err != nil {
+		t.Fatalf("CREATE LOGIN ... HASHED: %v", err)
+	}
+	var match int
+	db, _ := open(a.target, "master")
+	if err := db.QueryRowContext(ctx, "SELECT PWDCOMPARE(@p1, password_hash) FROM sys.sql_logins WHERE name = @p2", pw, base).Scan(&match); err != nil || match != 1 {
+		t.Fatalf("PWDCOMPARE of the generated password against the stored hash: %d %v (the computed hash format is wrong)", match, err)
+	}
+	_ = db.Close()
+	snap, err := p.Snapshot(ctx, a.target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, ok := snap.Logins[base]
+	if !ok || !bytes.Equal(o.SID, sid) || !bytes.Equal(o.Hash, hash) || !o.DenyViewDB || o.Disabled {
+		t.Fatalf("snapshot of the login: present %v sid-equal %v hash-equal %v deny %v disabled %v", ok, bytes.Equal(o.SID, sid), bytes.Equal(o.Hash, hash), o.DenyViewDB, o.Disabled)
+	}
+	if again, _ := logins.Plan(d, &o); len(again) != 0 {
+		t.Fatalf("second plan must be empty (compare before altering): %d statements", len(again))
+	}
+	t.Logf("login %s created with our SID and HASHED password; PWDCOMPARE=1; second plan empty", base)
+
+	// 2. The user in db_owner of its own database.
+	userStep := func(label string) {
+		rows, err := p.Query(ctx, a.target, logins.UserQuerySQL(own, []string{base}, [][]byte{sid}))
+		if err != nil {
+			t.Fatalf("%s: user query: %v", label, err)
+		}
+		var users []logins.UserRow
+		for _, r := range rows {
+			s, _ := logins.ParseHex(r[1])
+			n, _ := strconv.Atoi(r[2])
+			users = append(users, logins.UserRow{Name: r[0], SID: s, DBOwner: n == 1, LoginName: r[3]})
+		}
+		plan, err := logins.UserPlan(own, base, sid, users)
+		if err != nil {
+			t.Fatalf("%s: %v", label, err)
+		}
+		for _, s := range plan {
+			if err := p.Exec(ctx, a.target, s); err != nil {
+				t.Fatalf("%s: %v", label, err)
+			}
+		}
+		t.Logf("%s: %d user statement(s) (%v)", label, len(plan), users)
+	}
+	userStep("first user pass")
+	userStep("second user pass (expect 0)")
+
+	// 3. Connect as the tenant: own database works, others are hidden and denied.
+	tdb, err := connectAs(t, a.target, base, pw, own)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tdb.Close() }()
+	var cur string
+	if err := tdb.QueryRowContext(ctx, "SELECT DB_NAME()").Scan(&cur); err != nil || cur != own {
+		t.Fatalf("tenant connection to its own database (DENY VIEW ANY DATABASE in effect): %q %v", cur, err)
+	}
+	if _, err := tdb.ExecContext(ctx, "CREATE TABLE dbo.t (id int IDENTITY PRIMARY KEY); INSERT dbo.t DEFAULT VALUES;"); err != nil {
+		t.Fatalf("db_owner work in its own database: %v", err)
+	}
+	rows, err := tdb.QueryContext(ctx, "SELECT name FROM sys.databases ORDER BY name")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var visible []string
+	for rows.Next() {
+		var n string
+		_ = rows.Scan(&n)
+		visible = append(visible, n)
+	}
+	_ = rows.Close()
+	t.Logf("sys.databases as the tenant: %v", visible)
+	for _, n := range visible {
+		if n == other {
+			t.Fatalf("another tenant's database name is visible: %v", visible)
+		}
+	}
+	var ownID, otherID sql.NullInt64
+	_ = tdb.QueryRowContext(ctx, "SELECT DB_ID(N'"+own+"'), DB_ID(N'"+other+"')").Scan(&ownID, &otherID)
+	t.Logf("DB_ID(own)=%v DB_ID(other)=%v (as the tenant)", ownID, otherID)
+	if _, err := tdb.ExecContext(ctx, "SELECT COUNT(*) FROM ["+other+"].sys.tables"); err == nil {
+		t.Fatalf("cross-database read must be denied")
+	} else {
+		t.Logf("cross-database read denied: %v", err)
+	}
+	if odb, err := connectAs(t, a.target, base, pw, other); err == nil {
+		if err := odb.PingContext(ctx); err == nil {
+			t.Fatalf("connecting to another tenant's database must fail")
+		} else {
+			t.Logf("connection to another database refused: %v", err)
+		}
+		_ = odb.Close()
+	}
+
+	// 4. Restore-like sequence: the login disappears and is recreated with another SID (a new
+	// instance); the user is orphaned and is re-mapped by ALTER USER ... WITH LOGIN, not dropped.
+	_ = tdb.Close()
+	if err := p.Exec(ctx, a.target, "DROP LOGIN ["+base+"];"); err != nil {
+		t.Fatal(err)
+	}
+	sid2, _ := logins.NewSID()
+	d.SID = sid2
+	stmts, _ = logins.Plan(d, nil)
+	if err := p.Exec(ctx, a.target, strings.Join(stmts, "\n")); err != nil {
+		t.Fatal(err)
+	}
+	sid = sid2
+	userStep("orphan re-map")
+	tdb2, _ := connectAs(t, a.target, base, pw, own)
+	var n int
+	if err := tdb2.QueryRowContext(ctx, "SELECT COUNT(*) FROM dbo.t").Scan(&n); err != nil || n != 1 {
+		t.Fatalf("after the re-map the tenant reads its data again: %d %v", n, err)
+	}
+	_ = tdb2.Close()
+
+	// 5. Rotation statements: slot B, then disable A; sessions are counted per login.
+	pwB, _ := logins.NewPassword()
+	sidB, _ := logins.NewSID()
+	hashB, _ := logins.NewHash(pwB)
+	dB := logins.Desired{Name: base + logins.SlotBSuffix, SID: sidB, Hash: hashB, Enabled: true, HideDBs: true, Database: own}
+	stmts, _ = logins.Plan(dB, nil)
+	if err := p.Exec(ctx, a.target, strings.Join(stmts, "\n")); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ = p.Snapshot(ctx, a.target)
+	oA := snap.Logins[base]
+	d.Enabled = false
+	stmts, _ = logins.Plan(d, &oA)
+	if err := p.Exec(ctx, a.target, strings.Join(stmts, "\n")); err != nil {
+		t.Fatalf("disable slot A: %v", err)
+	}
+	snap, _ = p.Snapshot(ctx, a.target)
+	if !snap.Logins[base].Disabled || snap.Logins[base+logins.SlotBSuffix].Disabled {
+		t.Fatalf("A disabled, B enabled expected")
+	}
+	t.Logf("rotation statements ok; sessions per login read: %v", snap.Sessions)
+}

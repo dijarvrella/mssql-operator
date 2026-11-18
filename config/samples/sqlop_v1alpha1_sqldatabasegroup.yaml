@@ -16,3 +16,12 @@ spec:
   seeding:
     mode: Automatic
   bootstrap: Adopt
+  # Tenant login (docs/design/06-logins.md 6.5): oms_skoolkraft / oms_skoolkraft__b with the same SID and
+  # password hash on every member, db_owner of OMS_SkoolKraft only; Secret oms-sql-login in namespace
+  # skoolkraft (apply config/tenant-rbac there first).
+  login:
+    secret:
+      namespace: skoolkraft
+    hideOtherDatabases: true
+    graceMinutes: 60
+

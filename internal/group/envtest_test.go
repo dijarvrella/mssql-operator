@@ -77,6 +77,8 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
+const updRW = "READ_WRITE"
+
 const (
 	ipA = "10.2.0.11"
 	ipB = "10.2.0.12"
@@ -92,6 +94,7 @@ type harness struct {
 	set   *sqlv1alpha1.SQLInstanceSet
 	now   time.Time
 	cache *SnapshotCache
+	rec   *recordingRecorder
 }
 
 func newHarness(t *testing.T, edition sqlv1alpha1.SQLEdition) *harness {
@@ -140,7 +143,8 @@ func newHarness(t *testing.T, edition sqlv1alpha1.SQLEdition) *harness {
 	h.fake.add(ipB, instanceset.PodName(set, "b"))
 	h.fake.add(ipC, instanceset.PodName(set, "c"))
 	h.cache = &SnapshotCache{Observer: h.fake, TTL: time.Nanosecond, Now: func() time.Time { return time.Now() }}
-	h.r = &Reconciler{Client: k8sClient, Snapshots: h.cache, Exec: h.fake, Now: func() time.Time { return h.now }}
+	h.rec = &recordingRecorder{}
+	h.r = &Reconciler{Client: k8sClient, Snapshots: h.cache, Exec: h.fake, Query: h.fake, Recorder: h.rec, Now: func() time.Time { return h.now }}
 	return h
 }
 
@@ -414,7 +418,7 @@ func TestEnvEndpointNeverTwoAndEmptyWhenNotWritable(t *testing.T) {
 	if a := addresses(h.slice("g")); len(a) != 0 {
 		t.Fatalf("not READ_WRITE: no address, got %v", a)
 	}
-	d.Updateability = "READ_WRITE"
+	d.Updateability = updRW
 	h.fake.byHost[ipB].dbs[db] = d
 	h.reconcile("g")
 	if a := addresses(h.slice("g")); !slices.Equal(a, []string{ipB}) {

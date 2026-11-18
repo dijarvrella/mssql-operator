@@ -1,0 +1,4 @@
+# Per-tenant onboarding: kustomize edit set namespace <tenant-namespace>, then apply (never with prune).
+resources:
+- role.yaml
+- rolebinding.yaml

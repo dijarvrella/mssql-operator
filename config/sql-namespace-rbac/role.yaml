@@ -1,0 +1,33 @@
+# Applied once in the namespace that holds the SQLInstanceSet and SQLDatabaseGroups (the samples use
+# "sqlop"), NOT part of the default installer. The operator keeps each group's login credentials there
+# (Secret sqlop-login-<group>: SID, password hash and password of slots A and B) and updates them on
+# rotation. Names vary per group, so update/patch cannot be limited by resourceNames; the grant is
+# confined to this namespace, which holds only the SQL tier's own Secrets. Creating and reading by
+# name comes from the operator's ClusterRole; there is no list, watch or delete.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: mssql-operator-login-credentials
+  namespace: sqlop
+  labels:
+    app.kubernetes.io/name: mssql-operator
+rules:
+- apiGroups: [""]
+  resources: [secrets]
+  verbs: [update, patch]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: mssql-operator-login-credentials
+  namespace: sqlop
+  labels:
+    app.kubernetes.io/name: mssql-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: mssql-operator-login-credentials
+subjects:
+- kind: ServiceAccount
+  name: mssql-operator-controller-manager
+  namespace: sqlop-system

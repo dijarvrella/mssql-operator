@@ -27,6 +27,7 @@ import (
 	"sync"
 
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
+	"github.com/dijarvrella/mssql-operator/internal/logins"
 )
 
 // fakeAG is one availability group on one fake member.
@@ -45,6 +46,9 @@ type fakeMember struct {
 	dbs    map[string]DatabaseInfo
 	ags    map[string]*fakeAG
 	down   bool
+	// logins (lower-cased name) and user sessions per login name
+	logins   map[string]*logins.Observed
+	sessions map[string]int
 }
 
 // fakeCluster simulates enough of SQL Server availability groups for the controller: CREATE,
@@ -61,14 +65,19 @@ type fakeCluster struct {
 	disconnect map[string]bool // server -> its replica is DISCONNECTED as seen by the primary
 	// nullLocalLSN: these servers report NULL for their own LSN columns.
 	nullLocalLSN map[string]bool
+	// users simulates database users, which live in the database and replicate: db -> name -> user.
+	users map[string]map[string]*fakeUser
+	// brokenHash makes PWDCOMPARE fail (a wrong hash format).
+	brokenHash bool
 }
 
 func newFakeCluster() *fakeCluster {
-	return &fakeCluster{byHost: map[string]*fakeMember{}, byServer: map[string]*fakeMember{}, seedDone: true, disconnect: map[string]bool{}}
+	return &fakeCluster{byHost: map[string]*fakeMember{}, byServer: map[string]*fakeMember{}, seedDone: true, disconnect: map[string]bool{},
+		users: map[string]map[string]*fakeUser{}}
 }
 
 func (c *fakeCluster) add(host, server string) {
-	m := &fakeMember{server: server, dbs: map[string]DatabaseInfo{}, ags: map[string]*fakeAG{}}
+	m := &fakeMember{server: server, dbs: map[string]DatabaseInfo{}, ags: map[string]*fakeAG{}, logins: map[string]*logins.Observed{}, sessions: map[string]int{}}
 	c.byHost[host] = m
 	c.byServer[server] = m
 }
@@ -95,6 +104,13 @@ var (
 
 func kind(batch string) string {
 	switch {
+	case strings.Contains(batch, " LOGIN ") || strings.Contains(batch, "VIEW ANY DATABASE"):
+		if strings.Contains(batch, "USER ") || strings.Contains(batch, "ALTER ROLE") {
+			return kUser
+		}
+		return kLogin
+	case strings.Contains(batch, "ALTER ROLE"):
+		return kUser
 	case strings.Contains(batch, "CREATE AVAILABILITY GROUP"):
 		return "CREATE"
 	case strings.Contains(batch, " JOIN WITH"):
@@ -126,6 +142,9 @@ func (c *fakeCluster) Exec(_ context.Context, t instanceset.Target, batch string
 	c.log = append(c.log, t.Host+": "+k)
 	if c.failOn != "" && strings.Contains(batch, c.failOn) {
 		return errors.New("injected failure")
+	}
+	if k == kLogin || k == kUser {
+		return c.execLogins(m, batch)
 	}
 	if strings.Contains(batch, "ALTER AVAILABILITY GROUP") || strings.Contains(batch, "CREATE AVAILABILITY GROUP") || k == kForce || k == kOffline {
 		if !strings.Contains(batch, "external_cluster") && k != kJoinDB && k != "RESUME" {
@@ -212,6 +231,11 @@ func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*Member
 	}
 	snap := &MemberSnapshot{Databases: map[string]DatabaseInfo{}, Groups: map[string]*GroupInfo{}}
 	maps.Copy(snap.Databases, m.dbs)
+	snap.Logins = map[string]logins.Observed{}
+	for n, l := range m.logins {
+		snap.Logins[n] = *l
+	}
+	snap.Sessions = maps.Clone(m.sessions)
 	for name, a := range m.ags {
 		gi := &GroupInfo{Name: name, Sequence: fmt.Sprint(a.seq), Required: a.required, LocalRole: a.role, Replicas: map[string]ReplicaInfo{}}
 		local := ReplicaInfo{Server: m.server, IsLocal: true, Role: a.role, Connected: connCONNECTED, LastHardened: fmt.Sprint(a.lsn), EndOfLog: fmt.Sprint(a.lsn)}

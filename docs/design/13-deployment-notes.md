@@ -106,7 +106,15 @@ safety net only; it stays in the code because a volume created from another clas
 the old operator's PVCs during migration, would otherwise keep `Delete`. Recommendation: create the
 dedicated class before the first tier is built (cluster change, owner decision), keep the patch.
 
-## 13.6 Tests on this side of the line
+## 13.6 Tenant logins (SQLOP-7) onboarding
+
+Before setting `spec.login` on a group: apply `config/sql-namespace-rbac` once in the SQL namespace and
+`config/tenant-rbac` in the tenant namespace (set the namespace, and the Secret name if not
+`oms-sql-login`). Wait for `LoginsReady=True` on the group, then switch the tenant by adding the Secret
+as a second `envFrom` source of the app components (after the tenant env Secret); roll back by removing
+it. Never apply these with pruning either.
+
+## 13.7 Tests on this side of the line
 
 All SQL Server tests of this repository run in local containers or envtest. Nothing in the test suite,
 the Makefile or CI reaches a real cluster; the failure-test suite (SQLOP-8) runs on a dedicated test

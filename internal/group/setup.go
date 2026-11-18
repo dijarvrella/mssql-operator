@@ -76,6 +76,9 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		if r.Exec == nil {
 			r.Exec = pool
 		}
+		if r.Query == nil {
+			r.Query = pool
+		}
 	}
 	req, err := labels.NewRequirement(LabelGroup, selection.Exists, nil)
 	if err != nil {

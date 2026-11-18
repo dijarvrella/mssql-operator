@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
+	"github.com/dijarvrella/mssql-operator/internal/logins"
 )
 
 // DatabaseInfo is one user database on a member.
@@ -97,7 +98,10 @@ func CompareLSN(a, b string) int {
 type MemberSnapshot struct {
 	Databases map[string]DatabaseInfo
 	Groups    map[string]*GroupInfo
-	Taken     time.Time
+	// Logins are the SQL logins (lower-cased name), Sessions the user sessions per login name.
+	Logins   map[string]logins.Observed
+	Sessions map[string]int
+	Taken    time.Time
 }
 
 // Observer reads member snapshots.
@@ -108,6 +112,12 @@ type Observer interface {
 // Executor runs statements on a member.
 type Executor interface {
 	Exec(ctx context.Context, t instanceset.Target, batch string) error
+}
+
+// Querier reads rows from a member (first result set, as strings). args are sent as parameters
+// (@p1, @p2, ...), never formatted into the text.
+type Querier interface {
+	Query(ctx context.Context, t instanceset.Target, batch string, args ...any) ([][]string, error)
 }
 
 // SnapshotCache shares member snapshots between all group reconciles: at most one batch per member

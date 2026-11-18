@@ -263,6 +263,16 @@ Scope: everything in section 3 and 4.1-4.3, 4.7, rollout integration.
 Acceptance: T01-T15 and T29 pass in mode E (production) on the scratch cluster, and the E/S cases also in
 mode S (section 10).
 
+Carried forward to SQLOP-6 from the SQLOP-5 review (round 3):
+- An edit of `spec.availabilityGroupName` between a successful CREATE and the first observation
+  switches the controller to a name that does not exist and orphans the group (fails safe, cannot be
+  undone): store the intended name in the bootstrap transition before CREATE, or refuse name edits
+  while bootstrapping.
+- The 2 h seeding cap is not tied to progress (no last-activity column in
+  `sys.dm_hadr_automatic_seeding`; physical seeding stats could provide it).
+- The pre-promotion comparison should include every readable secondary, not only those SYNCHRONIZED
+  at the check.
+
 ## 9.7 SQLOP-7: logins
 
 Scope: section 6 in full: `internal/logins`, tenant Secret writer with the restricted RBAC, slots A/B and
@@ -272,6 +282,10 @@ Acceptance: logins identical (name, SID, password check) on all three members; a
 tenant login connects to the new primary without remapping; rotation with a live client pool shows zero failed
 connections until the old slot is disabled; a member rebuilt from an empty volume gets every login before any
 group joins it.
+
+**As built (SQLOP-7):** section 6.5, with its divergences. `internal/logins` (names, password, SID,
+hash, statements, comparison; pure) and `internal/group/logins.go` (wiring into the group reconcile,
+which already reads every member; logins never influence a role decision, only JOIN waits for them).
 
 ## 9.8 SQLOP-8: failure-test suite
 

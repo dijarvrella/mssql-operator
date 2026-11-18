@@ -1,0 +1,189 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package group
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+
+	"github.com/dijarvrella/mssql-operator/internal/instanceset"
+	"github.com/dijarvrella/mssql-operator/internal/logins"
+)
+
+const (
+	kLogin = "LOGIN"
+	kUser  = "USER"
+)
+
+type fakeUser struct {
+	sid   []byte
+	owner bool
+}
+
+var (
+	reCreateLogin = regexp.MustCompile(`CREATE LOGIN \[([^\]]+)\] WITH PASSWORD = (0x[0-9A-F]+) HASHED, SID = (0x[0-9A-F]+)`)
+	reAlterPw     = regexp.MustCompile(`ALTER LOGIN \[([^\]]+)\] WITH PASSWORD = (0x[0-9A-F]+) HASHED`)
+	reEnable      = regexp.MustCompile(`ALTER LOGIN \[([^\]]+)\] (ENABLE|DISABLE);`)
+	reDeny        = regexp.MustCompile(`DENY VIEW ANY DATABASE TO \[([^\]]+)\]`)
+	reRevoke      = regexp.MustCompile(`REVOKE VIEW ANY DATABASE FROM \[([^\]]+)\]`)
+	reUse         = regexp.MustCompile(`USE \[([^\]]+)\];`)
+	reCreateUser  = regexp.MustCompile(`CREATE USER \[([^\]]+)\] FOR LOGIN \[([^\]]+)\]`)
+	reAlterUser   = regexp.MustCompile(`ALTER USER \[([^\]]+)\] WITH LOGIN = \[([^\]]+)\]`)
+	reAddMember   = regexp.MustCompile(`ALTER ROLE \[db_owner\] ADD MEMBER \[([^\]]+)\]`)
+	reQueryDB     = regexp.MustCompile(`FROM \[([^\]]+)\]\.sys\.database_principals u`)
+	reQueryName   = regexp.MustCompile(`u\.name = N'([^']+)'`)
+	reQuerySID    = regexp.MustCompile(`u\.sid = (0x[0-9A-F]+)`)
+)
+
+func hexb(s string) []byte { b, _ := logins.ParseHex(s); return b }
+
+func (c *fakeCluster) execLogins(m *fakeMember, batch string) error {
+	for line := range strings.SplitSeq(batch, "\n") {
+		switch {
+		case reCreateLogin.MatchString(line):
+			mm := reCreateLogin.FindStringSubmatch(line)
+			if m.logins[strings.ToLower(mm[1])] != nil {
+				return errors.New("sql error 15025: The server principal already exists")
+			}
+			m.logins[strings.ToLower(mm[1])] = &logins.Observed{Name: mm[1], Hash: hexb(mm[2]), SID: hexb(mm[3])}
+		case reAlterPw.MatchString(line):
+			mm := reAlterPw.FindStringSubmatch(line)
+			m.logins[strings.ToLower(mm[1])].Hash = hexb(mm[2])
+		case reEnable.MatchString(line):
+			mm := reEnable.FindStringSubmatch(line)
+			m.logins[strings.ToLower(mm[1])].Disabled = mm[2] == "DISABLE"
+		case reDeny.MatchString(line):
+			m.logins[strings.ToLower(reDeny.FindStringSubmatch(line)[1])].DenyViewDB = true
+		case reRevoke.MatchString(line):
+			m.logins[strings.ToLower(reRevoke.FindStringSubmatch(line)[1])].DenyViewDB = false
+		case reUse.MatchString(line):
+			if err := c.execUser(m, line); err != nil {
+				return err
+			}
+		default:
+			if strings.TrimSpace(line) != "" {
+				return fmt.Errorf("fake: unknown login statement")
+			}
+		}
+	}
+	return nil
+}
+
+// execUser runs a USE [db]; ... statement: only where the database is ONLINE and READ_WRITE (the
+// primary); the users live in the database (shared map, as if replicated).
+func (c *fakeCluster) execUser(m *fakeMember, line string) error {
+	db := reUse.FindStringSubmatch(line)[1]
+	d, ok := m.dbs[db]
+	if !ok || d.State != stateONLINE || d.Updateability != updRW {
+		return errors.New("sql error 976: the database is not accessible (not the primary)")
+	}
+	if c.users[db] == nil {
+		c.users[db] = map[string]*fakeUser{}
+	}
+	loginSID := func(n string) []byte {
+		if l := m.logins[strings.ToLower(n)]; l != nil {
+			return l.SID
+		}
+		return nil
+	}
+	switch {
+	case reCreateUser.MatchString(line):
+		mm := reCreateUser.FindStringSubmatch(line)
+		if c.users[db][strings.ToLower(mm[1])] != nil {
+			return errors.New("sql error 15023: user already exists")
+		}
+		c.users[db][strings.ToLower(mm[1])] = &fakeUser{sid: loginSID(mm[2])}
+	case reAlterUser.MatchString(line):
+		mm := reAlterUser.FindStringSubmatch(line)
+		c.users[db][strings.ToLower(mm[1])].sid = loginSID(mm[2])
+	case reAddMember.MatchString(line):
+		c.users[db][strings.ToLower(reAddMember.FindStringSubmatch(line)[1])].owner = true
+	default:
+		return errors.New("fake: unknown user statement")
+	}
+	return nil
+}
+
+// Query answers UserQuerySQL from the shared users map.
+func (c *fakeCluster) Query(_ context.Context, t instanceset.Target, batch string, args ...any) ([][]string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	m := c.byHost[t.Host]
+	if m == nil || m.down {
+		return nil, errors.New("connection refused")
+	}
+	c.log = append(c.log, t.Host+": QUERY")
+	if batch == logins.PasswordCheckSQL {
+		l := m.logins[strings.ToLower(args[1].(string))]
+		if l == nil {
+			return nil, nil
+		}
+		if c.brokenHash || !logins.Verify(args[0].(string), l.Hash) {
+			return [][]string{{"0"}}, nil
+		}
+		return [][]string{{"1"}}, nil
+	}
+	db := reQueryDB.FindStringSubmatch(batch)[1]
+	names := map[string]bool{}
+	for _, mm := range reQueryName.FindAllStringSubmatch(batch, -1) {
+		names[strings.ToLower(mm[1])] = true
+	}
+	var sids [][]byte
+	for _, mm := range reQuerySID.FindAllStringSubmatch(batch, -1) {
+		sids = append(sids, hexb(mm[1]))
+	}
+	var out [][]string
+	for name, u := range c.users[db] {
+		match := names[name]
+		for _, s := range sids {
+			if bytes.Equal(s, u.sid) {
+				match = true
+			}
+		}
+		if !match {
+			continue
+		}
+		login := ""
+		for _, l := range m.logins {
+			if bytes.Equal(l.SID, u.sid) {
+				login = l.Name
+			}
+		}
+		owner := "0"
+		if u.owner {
+			owner = "1"
+		}
+		out = append(out, []string{name, logins.Hex(u.sid), owner, login})
+	}
+	return out, nil
+}
+
+// loginsOn returns the login map of a host (test helper; caller holds no lock).
+func (c *fakeCluster) loginOn(host, name string) *logins.Observed {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	l := c.byHost[host].logins[strings.ToLower(name)]
+	if l == nil {
+		return nil
+	}
+	cp := *l
+	return &cp
+}

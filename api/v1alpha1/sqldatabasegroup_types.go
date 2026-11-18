@@ -111,6 +111,84 @@ type SQLDatabaseGroupSpec struct {
 
 	// +optional
 	Service GroupServiceSpec `json:"service,omitempty"`
+
+	// Login, when set, gives the tenant its own SQL login (design section 6) instead of sa: an A/B
+	// pair with the same SID and password hash on every member of the set, a user in db_owner of
+	// this database only, and a Secret in the tenant namespace for the OMS pods.
+	// +optional
+	Login *GroupLoginSpec `json:"login,omitempty"`
+}
+
+// TenantSecretRef names the Secret the operator writes in the tenant namespace.
+type TenantSecretRef struct {
+	// +kubebuilder:validation:MinLength=1
+	Namespace string `json:"namespace"`
+	// +kubebuilder:default=oms-sql-login
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$`
+	// +optional
+	Name string `json:"name,omitempty"`
+}
+
+// GroupLoginSpec is the tenant login of a group.
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.name) || (has(self.name) && self.name == oldSelf.name)",message="login.name is immutable once set"
+type GroupLoginSpec struct {
+	// Name is the slot A login; slot B is Name + "__b". Defaults to "oms_" + the database name in
+	// lower case with every other character mapped to '_' (OMS_SkoolKraft -> oms_skoolkraft). It is
+	// the stable per-tenant key (SQLOP-14 classifies sessions by it), recorded in status and fixed.
+	// +kubebuilder:validation:Pattern=`^[a-z][a-z0-9]*(_[a-z0-9]+)*$`
+	// +kubebuilder:validation:MaxLength=100
+	// +optional
+	Name string `json:"name,omitempty"`
+	// Secret in the tenant namespace that receives DB_CONNECTION and the MSSQL_* keys.
+	Secret TenantSecretRef `json:"secret"`
+	// HideOtherDatabases applies DENY VIEW ANY DATABASE so the login does not see other tenants'
+	// database names; the database it is connected to stays visible.
+	// +kubebuilder:default=true
+	// +optional
+	HideOtherDatabases *bool `json:"hideOtherDatabases,omitempty"`
+	// GraceMinutes after a rotation switch before the old slot is disabled (and only once no session
+	// of it remains on any member).
+	// +kubebuilder:default=60
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	GraceMinutes int32 `json:"graceMinutes,omitempty"`
+}
+
+// LoginMemberStatus is one member's state of the tenant logins.
+type LoginMemberStatus struct {
+	Member string `json:"member"`
+	Ready  bool   `json:"ready"`
+	// +optional
+	Message string `json:"message,omitempty"`
+}
+
+// GroupLoginStatus is the observed state of the tenant login.
+type GroupLoginStatus struct {
+	// Name is the slot A login name in use (fixed once recorded).
+	// +optional
+	Name string `json:"name,omitempty"`
+	// ActiveSlot is the slot written to the tenant Secret (A or B).
+	// +optional
+	ActiveSlot string `json:"activeSlot,omitempty"`
+	// ActiveLogin is the login name of the active slot.
+	// +optional
+	ActiveLogin string `json:"activeLogin,omitempty"`
+	// Secret is namespace/name of the tenant Secret.
+	// +optional
+	Secret string `json:"secret,omitempty"`
+	// SwitchedAt is when the tenant Secret last moved to another slot.
+	// +optional
+	SwitchedAt *metav1.Time `json:"switchedAt,omitempty"`
+	// PreviousSlotDisabled reports that the inactive slot is disabled on every member.
+	// +optional
+	PreviousSlotDisabled bool `json:"previousSlotDisabled,omitempty"`
+	// UserCheckedAt and UserCheckedSequence: the database user was last verified on the primary.
+	// +optional
+	UserCheckedAt *metav1.Time `json:"userCheckedAt,omitempty"`
+	// +optional
+	UserCheckedSequence string `json:"userCheckedSequence,omitempty"`
+	// +optional
+	Members []LoginMemberStatus `json:"members,omitempty"`
 }
 
 // GroupReplicaStatus is the observed state of one replica.
@@ -203,6 +281,9 @@ type SQLDatabaseGroupStatus struct {
 	Replicas []GroupReplicaStatus `json:"replicas,omitempty"`
 	// +optional
 	Transition *GroupTransition `json:"transition,omitempty"`
+	// Login is the tenant login state (spec.login).
+	// +optional
+	Login *GroupLoginStatus `json:"login,omitempty"`
 	// LastObserved is when every placement member's state was last read successfully.
 	// +optional
 	LastObserved *metav1.Time `json:"lastObserved,omitempty"`

@@ -379,3 +379,69 @@ func TestLegacyControllersBringTheClusterWidePodWatch(t *testing.T) {
 		time.Sleep(200 * time.Millisecond)
 	}
 }
+
+// SQLOP-7: Secret rights. The default ClusterRole may only create and get Secrets (no update,
+// patch, list, watch, delete anywhere); writing a tenant's login Secret needs the per-tenant Role,
+// whose update/patch are limited to the one Secret name; the credential Role is confined to the
+// SQL namespace and grants only update/patch.
+const kindRole = "Role"
+
+func TestSecretRightsAreNarrow(t *testing.T) {
+	role := &rbacv1.ClusterRole{}
+	raw, err := os.ReadFile(filepath.Join("..", "..", "config", "rbac", "role.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := yaml.Unmarshal(raw, role); err != nil {
+		t.Fatal(err)
+	}
+	for _, rule := range role.Rules {
+		if !slices.Contains(rule.Resources, "secrets") {
+			continue
+		}
+		for _, v := range rule.Verbs {
+			if v != "get" && v != "create" {
+				t.Errorf("default ClusterRole grants %s on secrets", v)
+			}
+		}
+	}
+	for _, b := range readDocs(t, filepath.Join("..", "..", "config", "tenant-rbac", "role.yaml")) {
+		r := &rbacv1.Role{}
+		if err := yaml.Unmarshal(b, r); err != nil {
+			t.Fatal(err)
+		}
+		if r.Kind != kindRole {
+			t.Fatalf("tenant grant must be a namespaced Role, got %s", r.Kind)
+		}
+		for _, rule := range r.Rules {
+			for _, v := range rule.Verbs {
+				switch v {
+				case "create":
+					// resourceNames cannot restrict create
+				case "get", "update", "patch":
+					if !slices.Equal(rule.ResourceNames, []string{"oms-sql-login"}) {
+						t.Errorf("%s on tenant Secrets must be limited to the login Secret name: %v", v, rule.ResourceNames)
+					}
+				default:
+					t.Errorf("tenant Role grants %s", v)
+				}
+			}
+		}
+	}
+	for _, b := range readDocs(t, filepath.Join("..", "..", "config", "sql-namespace-rbac", "role.yaml")) {
+		var d doc
+		_ = yaml.Unmarshal(b, &d)
+		if d.Kind != kindRole {
+			continue
+		}
+		r := &rbacv1.Role{}
+		_ = yaml.Unmarshal(b, r)
+		for _, rule := range r.Rules {
+			for _, v := range rule.Verbs {
+				if v != "update" && v != "patch" {
+					t.Errorf("credential Role grants %s", v)
+				}
+			}
+		}
+	}
+}
