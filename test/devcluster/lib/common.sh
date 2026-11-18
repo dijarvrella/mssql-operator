@@ -82,7 +82,15 @@ if [ "$(date +%N)" = N ]; then now() { date -u +%Y-%m-%dT%H:%M:%SZ; }; else now(
 epoch() { date -u +%s; }
 
 # k runs kubectl against the context given with --context, never the current one.
-k() { kubectl --context "$CONTEXT" --request-timeout=30s "$@"; }
+# A request timeout is set for plain reads only: exec, wait, logs, drain and rollout are long by design.
+k() {
+  local verb="" a
+  for a in "$@"; do case "$a" in -*) ;; *) verb=$a; break ;; esac; done
+  case "$verb" in
+    get|describe|top|api-resources|version) kubectl --context "$CONTEXT" --request-timeout=30s "$@" ;;
+    *) kubectl --context "$CONTEXT" "$@" ;;
+  esac
+}
 
 usage_common() {
   cat >&2 <<EOF
