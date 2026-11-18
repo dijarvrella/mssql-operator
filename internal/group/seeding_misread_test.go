@@ -39,10 +39,22 @@ func TestStaleSeedingRowAfterForceDoesNotStallTheMove(t *testing.T) {
 			h.setPlannedMoves()
 			h.fake.staleSeedingAfterForce, h.fake.staleSeedingState = true, state
 			h.annotate(AnnotationMovePrimaryTo, "c")
-			h.reconcileN("g", 60)
+			// Done is shown for one reconcile (the next one, with no request left, resets the
+			// condition to None); WritesRefused stays. So Done is recorded while it runs.
+			sawDone := false
+			for range 60 {
+				h.reconcile("g")
+				if c := cond(h.group("g"), CondMove); c != nil && c.Reason == "Done" {
+					sawDone = true
+				}
+			}
 			g := h.group("g")
-			if c := cond(g, CondMove); c == nil || c.Reason != "Done" {
-				t.Fatalf("the move ends Done, not on a seeding belief: %+v %+v", c, cond(g, CondBlocked))
+			if !sawDone || g.Status.Transition != nil || g.Status.Primary != "c" {
+				t.Fatalf("the move ends Done, not on a seeding belief: done=%v primary=%s %+v %+v %+v",
+					sawDone, g.Status.Primary, g.Status.Transition, cond(g, CondMove), cond(g, CondBlocked))
+			}
+			if c := cond(g, CondMove); c != nil && c.Reason == ReasonWritesRefused {
+				t.Fatalf("never WritesRefused: %+v", c)
 			}
 			for _, ip := range []string{ipA, ipB} {
 				if countOf(h.fake.kinds(ip), kSetRole) == 0 || countOf(h.fake.kinds(ip), kResume) == 0 {
