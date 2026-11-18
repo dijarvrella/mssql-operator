@@ -231,6 +231,17 @@ type GroupLoginStatus struct {
 	Members []LoginMemberStatus `json:"members,omitempty"`
 }
 
+// JoinAttempt is the failed JOINs of one member that is not joined yet.
+type JoinAttempt struct {
+	Member   string `json:"member"`
+	Attempts int32  `json:"attempts"`
+	// FirstFailedAt / LastFailedAt bound the retries; LastError is the last JOIN's error.
+	FirstFailedAt metav1.Time `json:"firstFailedAt"`
+	LastFailedAt  metav1.Time `json:"lastFailedAt"`
+	// +optional
+	LastError string `json:"lastError,omitempty"`
+}
+
 // GroupReplicaStatus is the observed state of one replica.
 type GroupReplicaStatus struct {
 	Member string `json:"member"`
@@ -481,6 +492,13 @@ type SQLDatabaseGroupStatus struct {
 	// No entry (the member's time could not be read) means no time filter.
 	// +optional
 	MemberJoins []MemberJoin `json:"memberJoins,omitempty"`
+	// JoinAttempts records failed JOINs per member while they are retried (SQLOP-5): a JOIN that
+	// returns an error is not fatal by itself. The member's own view is read again at once and
+	// before every retry; a member that reports the group's replica locally is joined (the error is
+	// an event) and never gets a second JOIN. Otherwise the JOIN is retried with a bounded backoff;
+	// Blocked JoinFailed only after the last attempt. The entry is removed once the member is joined.
+	// +optional
+	JoinAttempts []JoinAttempt `json:"joinAttempts,omitempty"`
 	// PrimaryHistory records, per member that was primary, the epoch and the position at which it
 	// stopped being primary (its fork; "" = unknown): filled at bootstrap / adoption, at a planned
 	// move's promotion, at a stale-primary demotion and from observation (a primary change or an epoch

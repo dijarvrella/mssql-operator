@@ -403,7 +403,11 @@ runs 44219312407, 44223843697, 44225792820, 44231864816, 44233465469, 4423507716
   (`--allow-planned-moves`, `--allow-automatic-resync`, `--allow-automatic-rejoin`): observe every
   member; publish (or withdraw) the client address; bootstrap the group around an adopted database
   (CREATE, once, on the preferred primary); join missing members (JOIN, automatic seeding, under the
-  seeding slots, the backup Lease and the stale-copy rule); adjust REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT
+  seeding slots, the backup Lease and the stale-copy rule; a JOIN that returns an error is not fatal
+  by itself: the member is read again at once and before every retry, a member that reports the
+  group's replica locally is joined and never gets a second JOIN, otherwise up to 4 attempts 5 s,
+  15 s, 45 s apart in `status.joinAttempts`, then Blocked JoinFailed with the last error and both
+  views; run 44322899497: 41180 returned by a JOIN that took effect); adjust REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT
   to the spec once enough secondaries are SYNCHRONIZED (never lowering it on a loss); keep the tenant
   login and its database user, and the Resource Governor configuration, as their own sections say
   (06, 15); and report (status, conditions, events). It sends no SET ROLE, RESUME, OFFLINE,

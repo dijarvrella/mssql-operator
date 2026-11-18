@@ -906,7 +906,8 @@ func (r *Reconciler) joinNext(ctx context.Context, st *state) (time.Duration, bo
 		}
 		switch roles[m] {
 		case roleRESOLVING, roleSECONDARY:
-			continue // suspended ones: the re-synchronization ladder (resyncSteady), bounded, only when connected
+			st.clearJoinAttempt(m) // joined (a failed JOIN that took effect, or a retry)
+			continue               // suspended ones: the re-synchronization ladder (resyncSteady), bounded, only when connected
 		case "":
 			if !st.configured[m] {
 				continue // endpoint or peer certificates not in place yet (instance set)
@@ -932,14 +933,19 @@ func (r *Reconciler) joinNext(ctx context.Context, st *state) (time.Duration, bo
 				}
 			}
 			setCond(g, CondSeedingQueue, metav1.ConditionFalse, "None", "")
+			if d, wait := r.joinRetryGate(ctx, st, m); wait {
+				return d, true, nil
+			}
 			if err := r.bump(ctx, st, sqlv1alpha1.GroupTransition{Kind: KindJoin, To: m, Step: "Join"}); err != nil {
 				return 0, true, err
 			}
 			st.recordJoin(m)
 			if err := r.exec(ctx, st, m, JoinSQL(st.ag)); err != nil {
-				d, e := r.block(st, "JoinFailed", "JOIN on "+m+" failed: "+err.Error())
-				return d, true, e
+				if d, done, e := r.joinFailed(ctx, st, m, err); done {
+					return d, true, e
+				}
 			}
+			st.clearJoinAttempt(m)
 			if seedingMode(g) == sqlv1alpha1.SeedingManual {
 				if err := r.exec(ctx, st, m, JoinRestoredDatabaseSQL(st.ag, g.Spec.DatabaseName)); err != nil {
 					d, e := r.block(st, "JoinFailed", "joining the restored copy on "+m+" failed: "+err.Error())
@@ -951,6 +957,120 @@ func (r *Reconciler) joinNext(ctx context.Context, st *state) (time.Duration, bo
 		}
 	}
 	return 0, false, nil
+}
+
+// Join retries (SQLOP-5, run 44322899497): a JOIN returned sql error 41180 ("non-existent or
+// uninitialized availability group") although the member joined (its error log: RESOLVING_NORMAL ->
+// SECONDARY_NORMAL in the same 10 ms, then seeding started). On a single error the operator blocked.
+const maxJoinAttempts = 4
+
+// joinBackoff is the wait after the n-th failed JOIN of a member before the next one.
+func joinBackoff(n int32) time.Duration {
+	switch {
+	case n <= 1:
+		return 5 * time.Second
+	case n == 2:
+		return 15 * time.Second
+	}
+	return 45 * time.Second
+}
+
+// joinRetryGate: after a failed JOIN of m, wait out the backoff; before the retry, read the member
+// again: never a second JOIN on a member that is joined. wait=false: send the JOIN.
+func (r *Reconciler) joinRetryGate(ctx context.Context, st *state, m string) (time.Duration, bool) {
+	a := st.joinAttempt(m)
+	if a == nil {
+		return 0, false
+	}
+	if wait := joinBackoff(a.Attempts) - r.now().Sub(a.LastFailedAt.Time); wait > 0 {
+		setCond(st.g, CondJoinWaiting, metav1.ConditionTrue, "JoinRetrying", fmt.Sprintf(
+			"JOIN on %s failed %d time(s) since %s (last: %s); the next attempt in %s", m, a.Attempts,
+			a.FirstFailedAt.UTC().Format(time.RFC3339), a.LastError, wait.Round(time.Second)))
+		return wait, true
+	}
+	if joined, _ := r.memberJoined(ctx, st, m); joined {
+		st.clearJoinAttempt(m)
+		return 2 * time.Second, true
+	}
+	return 0, false
+}
+
+// joinFailed handles a JOIN that returned an error: the member's own view is read again at once; a
+// member that reports the group's replica locally is joined (the error is an event, done=false: the
+// join continues); otherwise the failure is recorded and retried after joinBackoff, and only the
+// maxJoinAttempts-th failure blocks, with the last error and both views.
+func (r *Reconciler) joinFailed(ctx context.Context, st *state, m string, joinErr error) (time.Duration, bool, error) {
+	g := st.g
+	joined, own := r.memberJoined(ctx, st, m)
+	if joined {
+		r.event(g, corev1.EventTypeWarning, "JoinErrorButJoined", fmt.Sprintf(
+			"JOIN on %s returned an error but %s reports the group's replica locally (%s); the join continues: %v", m, m, own, joinErr))
+		return 0, false, nil
+	}
+	a := st.recordJoinFailure(m, joinErr, r.now())
+	primaryView := "no row on the primary"
+	if ri, ok := st.followerState(g.Status.Primary, m); ok {
+		primaryView = ri.view()
+	}
+	if a.Attempts >= maxJoinAttempts {
+		d, e := r.block(st, "JoinFailed", fmt.Sprintf("JOIN on %s failed %d times since %s; last error: %s; %s's own view: %s; the primary %s's view: %s",
+			m, a.Attempts, a.FirstFailedAt.UTC().Format(time.RFC3339), a.LastError, m, own, g.Status.Primary, primaryView))
+		return d, true, e
+	}
+	setCond(g, CondJoinWaiting, metav1.ConditionTrue, "JoinRetrying", fmt.Sprintf(
+		"JOIN on %s failed (attempt %d of %d): %s; %s's own view: %s; the next attempt in %s", m, a.Attempts, maxJoinAttempts,
+		a.LastError, m, own, joinBackoff(a.Attempts)))
+	return joinBackoff(a.Attempts), true, r.persistTransition(ctx, st, nil)
+}
+
+// memberJoined reads m's own snapshot again (not the cached one) and says whether it reports the
+// group's replica locally, with what it shows.
+func (r *Reconciler) memberJoined(ctx context.Context, st *state, m string) (bool, string) {
+	t, ok := st.targets[m]
+	if !ok {
+		return false, "no address"
+	}
+	r.Snapshots.Invalidate(t.Host)
+	snap, err := r.Snapshots.Snapshot(ctx, t)
+	if err != nil {
+		return false, "not readable: " + err.Error()
+	}
+	st.snaps[m] = snap
+	db := "absent"
+	if d, ok := snap.Databases[st.g.Spec.DatabaseName]; ok {
+		db = fmt.Sprintf("%s in group %v", d.State, d.InGroup)
+	}
+	gi := snap.Groups[st.ag]
+	if gi == nil || gi.LocalRole == "" {
+		return false, "group not present locally, database " + db
+	}
+	return true, fmt.Sprintf("local role %s, database %s", gi.LocalRole, db)
+}
+
+func (st *state) joinAttempt(m string) *sqlv1alpha1.JoinAttempt {
+	for i := range st.g.Status.JoinAttempts {
+		if st.g.Status.JoinAttempts[i].Member == m {
+			return &st.g.Status.JoinAttempts[i]
+		}
+	}
+	return nil
+}
+
+func (st *state) recordJoinFailure(m string, err error, now time.Time) *sqlv1alpha1.JoinAttempt {
+	at := metav1.NewTime(now)
+	a := st.joinAttempt(m)
+	if a == nil {
+		st.g.Status.JoinAttempts = append(st.g.Status.JoinAttempts, sqlv1alpha1.JoinAttempt{Member: m, FirstFailedAt: at})
+		a = &st.g.Status.JoinAttempts[len(st.g.Status.JoinAttempts)-1]
+	}
+	a.Attempts++
+	a.LastFailedAt = at
+	a.LastError = err.Error()
+	return a
+}
+
+func (st *state) clearJoinAttempt(m string) {
+	st.g.Status.JoinAttempts = slices.DeleteFunc(st.g.Status.JoinAttempts, func(a sqlv1alpha1.JoinAttempt) bool { return a.Member == m })
 }
 
 // membershipDrift compares the replicas defined in the group (primary's view) with the placement

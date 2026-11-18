@@ -63,6 +63,9 @@ type fakeAG struct {
 	joinedAt time.Time
 }
 
+// err41180 is the error a JOIN returned in run 44322899497.
+const err41180 = "sql error 41180: Attempt to access non-existent or uninitialized availability group with ID '{E8F5DB86-7471-3E81-0CC0-4177F98AE3C2}.'"
+
 // testRejoinDisk is the rejoin backup directory of the tests' instance sets.
 const testRejoinDisk = "/var/opt/mssql/rejoin"
 
@@ -143,6 +146,10 @@ type fakeCluster struct {
 	restoreGate chan struct{}
 	// lostResumes: the next n RESUMEs on these servers are lost (the suspension arrives after them).
 	lostResumes map[string]int
+	// joinErrJoined: the next n JOINs on these servers take effect and still return sql error
+	// 41180 (run 44322899497); joinErrNotJoined: the next n JOINs return 41180 without effect
+	// (-1: every JOIN).
+	joinErrJoined, joinErrNotJoined map[string]int
 	// recoverFor: how long a stuck member recovers its database after SET ROLE before the primary
 	// suspends it (default 2 s; tests set it).
 	recoverFor time.Duration
@@ -163,7 +170,7 @@ type fakeCluster struct {
 func newFakeCluster() *fakeCluster {
 	return &fakeCluster{byHost: map[string]*fakeMember{}, byServer: map[string]*fakeMember{}, seedDone: true, disconnect: map[string]bool{},
 		users: map[string]map[string]*fakeUser{}, setRoleRefusedUntil: map[string]time.Time{}, setRoleIneffective: map[string]int{},
-		backups: map[string]fakeLogBackup{}, history: map[string][]fakeLogBackup{}, archive: map[string]int64{}, restored: map[string]map[string]int64{}, manualSeed: map[string]bool{}, logGap: map[string]bool{}, keptLSN: map[string]int64{}, recoverFor: 2 * time.Second, lostResumes: map[string]int{},
+		backups: map[string]fakeLogBackup{}, history: map[string][]fakeLogBackup{}, archive: map[string]int64{}, restored: map[string]map[string]int64{}, manualSeed: map[string]bool{}, logGap: map[string]bool{}, keptLSN: map[string]int64{}, recoverFor: 2 * time.Second, lostResumes: map[string]int{}, joinErrJoined: map[string]int{}, joinErrNotJoined: map[string]int{},
 		restoredFiles: map[string][]string{}, ignoreNext: map[string]int{}, keptAhead: map[string]bool{}}
 }
 
@@ -299,6 +306,40 @@ func (c *fakeCluster) Exec(_ context.Context, t instanceset.Target, batch string
 	return nil
 }
 
+// execJoin applies JOIN on member m (automatic or manual seeding), with the injected 41180 errors.
+func (c *fakeCluster) execJoin(m *fakeMember, batch string) error {
+	ag := reAG.FindStringSubmatch(batch)[1]
+	prim := c.primaryOf(ag)
+	if prim == nil {
+		return errors.New("no primary")
+	}
+	pa := prim.ags[ag]
+	if !slices.Contains(pa.servers, m.server) {
+		return errors.New("Msg 19405: the local instance is not a replica of the availability group")
+	}
+	if a := m.ags[ag]; a != nil && a.role != "" {
+		return errors.New("sql error 41145: the local availability replica has already joined the availability group")
+	}
+	if n := c.joinErrNotJoined[m.server]; n != 0 {
+		if n > 0 {
+			c.joinErrNotJoined[m.server]--
+		}
+		return errors.New(err41180)
+	}
+	if c.manualSeed[m.server] {
+		// manual seeding: the kept copy is attached later (SET HADR AVAILABILITY GROUP)
+		m.ags[ag] = &fakeAG{role: roleSECONDARY, seq: pa.seq, servers: pa.servers, lsn: 0, db: pa.db, awaitingDB: true}
+		return nil
+	}
+	m.ags[ag] = &fakeAG{role: roleSECONDARY, seq: pa.seq, servers: pa.servers, lsn: pa.lsn, db: pa.db, joinedAt: c.clock()}
+	m.dbs[pa.db] = DatabaseInfo{Name: pa.db, State: stateRESTORING, RecoveryModel: "FULL", Updateability: "READ_WRITE", InGroup: true, LogChain: true, SizeMB: prim.dbs[pa.db].SizeMB}
+	if c.joinErrJoined[m.server] > 0 {
+		c.joinErrJoined[m.server]--
+		return errors.New(err41180)
+	}
+	return nil
+}
+
 // execAG applies an availability group statement to member m.
 func (c *fakeCluster) execAG(m *fakeMember, t instanceset.Target, k, batch string) error {
 	switch k {
@@ -315,22 +356,7 @@ func (c *fakeCluster) execAG(m *fakeMember, t instanceset.Target, k, batch strin
 		}
 		m.ags[ag] = &fakeAG{role: rolePRIMARY, seq: 1, servers: servers, lsn: 1000, db: db}
 	case kJoin:
-		ag := reAG.FindStringSubmatch(batch)[1]
-		prim := c.primaryOf(ag)
-		if prim == nil {
-			return errors.New("no primary")
-		}
-		pa := prim.ags[ag]
-		if !slices.Contains(pa.servers, m.server) {
-			return errors.New("Msg 19405: the local instance is not a replica of the availability group")
-		}
-		if c.manualSeed[m.server] {
-			// manual seeding: the kept copy is attached later (SET HADR AVAILABILITY GROUP)
-			m.ags[ag] = &fakeAG{role: roleSECONDARY, seq: pa.seq, servers: pa.servers, lsn: 0, db: pa.db, awaitingDB: true}
-			return nil
-		}
-		m.ags[ag] = &fakeAG{role: roleSECONDARY, seq: pa.seq, servers: pa.servers, lsn: pa.lsn, db: pa.db, joinedAt: c.clock()}
-		m.dbs[pa.db] = DatabaseInfo{Name: pa.db, State: stateRESTORING, RecoveryModel: "FULL", Updateability: "READ_WRITE", InGroup: true, LogChain: true, SizeMB: prim.dbs[pa.db].SizeMB}
+		return c.execJoin(m, batch)
 	case kJoinDB:
 		return c.execAttach(m, batch)
 	case kSetRole:

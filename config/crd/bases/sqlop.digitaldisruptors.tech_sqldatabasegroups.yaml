@@ -330,6 +330,39 @@ spec:
                   role-changing or membership-changing statement.
                 format: int64
                 type: integer
+              joinAttempts:
+                description: |-
+                  JoinAttempts records failed JOINs per member while they are retried (SQLOP-5): a JOIN that
+                  returns an error is not fatal by itself. The member's own view is read again at once and
+                  before every retry; a member that reports the group's replica locally is joined (the error is
+                  an event) and never gets a second JOIN. Otherwise the JOIN is retried with a bounded backoff;
+                  Blocked JoinFailed only after the last attempt. The entry is removed once the member is joined.
+                items:
+                  description: JoinAttempt is the failed JOINs of one member that
+                    is not joined yet.
+                  properties:
+                    attempts:
+                      format: int32
+                      type: integer
+                    firstFailedAt:
+                      description: FirstFailedAt / LastFailedAt bound the retries;
+                        LastError is the last JOIN's error.
+                      format: date-time
+                      type: string
+                    lastError:
+                      type: string
+                    lastFailedAt:
+                      format: date-time
+                      type: string
+                    member:
+                      type: string
+                  required:
+                  - attempts
+                  - firstFailedAt
+                  - lastFailedAt
+                  - member
+                  type: object
+                type: array
               lastObserved:
                 description: LastObserved is when every placement member's state was
                   last read successfully.
