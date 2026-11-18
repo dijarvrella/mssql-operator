@@ -34,6 +34,9 @@ type Case struct {
 	Observation bool
 	numbers     map[string]string
 	done        bool
+	// BeforeFinish runs once, just before the case's result is written (whichever way it ends:
+	// pass, failure, Stop), so numbers it records (a writer's summary) are always in the result.
+	BeforeFinish func()
 }
 
 // NewCase starts a case.
@@ -181,5 +184,15 @@ func (c *Case) finish(kind, summary string) {
 		return
 	}
 	c.done = true
+	if c.BeforeFinish != nil {
+		c.BeforeFinish()
+	}
 	c.Env.Report.Result(c.T, c.ID, kind, summary, c.numbers)
+}
+
+// Data records structured evidence of a case (one SQLOP-EVIDENCE line of the given kind and a
+// one-line entry in the summary). Safe from several goroutines while the test runs.
+func (c *Case) Data(kind, summary string, payload map[string]any) {
+	c.T.Helper()
+	c.Env.Report.Data(c.T, c.ID, kind, summary, payload)
 }

@@ -162,6 +162,30 @@ func TestCaseResultsAreFinalOnce(t *testing.T) {
 	}
 }
 
+func TestBeforeFinishAndData(t *testing.T) {
+	dir := t.TempDir()
+	e := &Env{Report: newReport(dir)}
+	t.Run("inner", func(t *testing.T) {
+		c := e.NewCase(t, "X2", "", "", false)
+		calls := 0
+		c.BeforeFinish = func() { calls++; c.Number("writer: acknowledged", "%d", 7) }
+		c.Data("capture", "one capture", map[string]any{"moment": "before the move"})
+		c.Pass("ok")
+		c.Pass("again: no second result, no second BeforeFinish")
+		if calls != 1 {
+			t.Errorf("BeforeFinish ran %d times, want 1", calls)
+		}
+	})
+	raw, _ := os.ReadFile(filepath.Join(dir, "results.jsonl"))
+	if !strings.Contains(string(raw), `"writer: acknowledged":"7"`) {
+		t.Errorf("the result lacks the number recorded by BeforeFinish: %s", raw)
+	}
+	ev, _ := os.ReadFile(filepath.Join(dir, "evidence.jsonl"))
+	if !strings.Contains(string(ev), `"kind":"capture"`) || !strings.Contains(string(ev), `"moment":"before the move"`) {
+		t.Errorf("evidence.jsonl lacks the capture: %s", ev)
+	}
+}
+
 func TestIsShortID(t *testing.T) {
 	if !isShortID("0123456789ab") || isShortID("sqlop-itest-a") || isShortID("0123456789AB") {
 		t.Fatal("isShortID")

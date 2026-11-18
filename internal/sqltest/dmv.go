@@ -257,6 +257,42 @@ func (e *Env) Seeding(in *Instance, ag string) (auto, phys []SeedingRow, errText
 	return auto, phys, ""
 }
 
+// SeedingModesSQL reads each replica's seeding mode of one group as this instance knows it.
+const SeedingModesSQL = `SET NOCOUNT ON;
+SELECT ar.replica_server_name, ISNULL(ar.seeding_mode_desc, N'NULL')
+FROM sys.availability_replicas ar
+JOIN sys.availability_groups ag ON ag.group_id = ar.group_id
+WHERE ag.name = @p1;`
+
+// SeedingModes returns replica member -> seeding_mode_desc as instance in sees the group; errText
+// is the SQL error text.
+func (e *Env) SeedingModes(in *Instance, ag string) (map[string]string, string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	db, err := OpenCap(in.Conn(), "master", 8*time.Second)
+	if err != nil {
+		return nil, Describe(err)
+	}
+	defer func() { _ = db.Close() }()
+	rows, err := db.QueryContext(ctx, SeedingModesSQL, ag)
+	if err != nil {
+		return nil, Describe(err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := map[string]string{}
+	for rows.Next() {
+		var server, mode string
+		if err := rows.Scan(&server, &mode); err != nil {
+			return out, Describe(err)
+		}
+		out[e.ByServer(server)] = mode
+	}
+	if err := rows.Err(); err != nil {
+		return out, Describe(err)
+	}
+	return out, ""
+}
+
 // ErrorLog returns the SQL Server error log lines of an instance written since a moment (the
 // current log file), optionally only those containing one of the given substrings.
 func (e *Env) ErrorLog(in *Instance, since time.Time, contains ...string) ([]string, string) {

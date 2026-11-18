@@ -284,3 +284,25 @@ pinned by the digest of 14.0. Variables for other tests: `SQLOP_TEST_SQL_PORT=14
 (a volume in every SQL container), `SQLOP_ITEST_REPETITIONS`, and with the `old_tier` input a fourth
 instance `sqlop-itest-old-0` on 127.0.0.1:14334 (`SQLOP_ITEST_OLD_TIER_CONTAINER`,
 `SQLOP_TEST_SQL_PORT_OLD`).
+
+**Where it runs.** In the fork squiderp/mssql-operator on Squiderp's own runners (squiderp-docker,
+Docker-in-Docker; docs/ci-runners.md), with at most two SQL parts at once and every SQL Server
+container capped at 2304 MB and one CPU. RECORDED, one labelled run (44284994153) plus one smoke run
+(44283838484): every instance started at the first attempt, ready in 6 to 10 s (the 2-CPU GitHub
+runner sometimes needed a retry); the peak of all containers of a part in one 5-second sample was
+about 1.3 to 1.7 GB (one container about 0.4 GB in smoke); the node never had less than about 26 GB
+available; two parts in parallel showed no visible effect on durations (core 8m41s, t03-three
+5m42s, t03-two 11m36s, near the GitHub-hosted estimates); the image is pulled again by every job
+(23 to 45 s).
+
+**T01 capture.** The test that drives the controller (T01) records, before each move, right after
+FORCE and every 5 s until it ends, the group's status as the operator wrote it (phase, primary,
+transition with step and observations, status.resync, conditions), what the operator's snapshot
+says each member is seeding to, the operator's statements since the previous capture (class,
+member, time, result; never text), and on every instance `sys.dm_hadr_automatic_seeding`,
+`sys.dm_hadr_physical_seeding_stats` and each replica's `seeding_mode_desc` (evidence kind
+`capture`). Its outcomes: clean pass; "KNOWN DEFECT #20 (...)"; "WRITE OUTAGE (...)"; "WRITES
+REFUSED AFTER MOVE (operator reported it; statements sent after FORCE: n; seconds since FORCE: s)";
+"UNEXPECTED (...)"; every one but the clean pass fails. The writer's summary (acknowledged writes,
+longest gap, seconds without acknowledged writes around the move) is in the result however the
+case ends.

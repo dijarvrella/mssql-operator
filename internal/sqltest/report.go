@@ -94,6 +94,22 @@ func (r *Report) Note(t testing.TB, caseID, format string, args ...any) {
 	r.appendFile("summary.md", "- "+mdEscape(msg)+"\n")
 }
 
+// Data records structured evidence of a case: payload as one SQLOP-EVIDENCE line of the given
+// kind, and summary as one line of the case's section in summary.md.
+func (r *Report) Data(t testing.TB, caseID, kind, summary string, payload map[string]any) {
+	t.Helper()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.header(caseID)
+	if payload == nil {
+		payload = map[string]any{}
+	}
+	r.evidence(t, kind, caseID, payload)
+	if summary != "" {
+		r.appendFile("summary.md", "- "+mdEscape(summary)+"\n")
+	}
+}
+
 // Statement records one statement sent to a member, its duration and its outcome.
 func (r *Report) Statement(t testing.TB, caseID, member, what string, d time.Duration, err error) {
 	t.Helper()

@@ -336,6 +336,8 @@ type recordingExec struct {
 	log      []stmtRecord
 	ins      []*sqltest.Instance
 	observed bool
+	// after runs after each operator statement (class, member): the T01 capture right after FORCE.
+	after func(kind, member string)
 }
 
 type stmtRecord struct {
@@ -359,6 +361,9 @@ func (x *recordingExec) Exec(ctx context.Context, t instanceset.Target, batch st
 	x.k.Env.Report.Statement(x.k.T, x.k.ID, member, "operator: "+k, d, err)
 	if x.observed && (k == kOffline || k == kForce || k == "SETROLE") {
 		x.k.Step("right after operator "+k+" on "+member, x.ins...)
+	}
+	if x.after != nil {
+		x.after(k, member)
 	}
 	return err
 }
@@ -481,6 +486,8 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 		}
 		return fmt.Sprintf("phase %s primary %s required %d (generation %d)", cur.Status.Phase, cur.Status.Primary, cur.Status.RequiredSynchronizedSecondaries, cur.Status.Generation)
 	}
+	// onBlocked, when set (during a move), is called with a Blocked condition before drive stops.
+	var onBlocked func(c *metav1.Condition)
 	// drive reconciles every 500 ms (as watch events and requeues would) until done holds, and
 	// records every member's DMVs whenever the recorded transition step changes.
 	drive := func(what string, timeout time.Duration, every func(), done func(*sqlv1alpha1.SQLDatabaseGroup) bool) time.Duration {
@@ -500,6 +507,9 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 					k.ExpectedFailure("Standard mode, #15 finding 14.1 item 5",
 						"Standard edition refuses REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT (msg 41199), the group stays Blocked SetRequiredFailed")
 					t.SkipNow()
+				}
+				if onBlocked != nil {
+					onBlocked(c)
 				}
 				k.Stop(fmt.Sprintf("%s: group Blocked %s: %s", what, c.Reason, c.Message))
 			}
@@ -535,6 +545,36 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 	w := sqltest.NewWriter(database, 0, resolve)
 	w.Start()
 	defer w.Stop()
+	// The writer's summary is written into the result whichever way the case ends (also when it
+	// stops early): acknowledged writes, the longest gap, and the seconds without an acknowledged
+	// write around the move in progress or last made.
+	var curMove string
+	var curMoveStart time.Time
+	k.BeforeFinish = func() {
+		acks := w.Acks()
+		k.Number("writer: acknowledged writes", "%d", len(acks))
+		k.Number("writer: failed attempts", "%d", len(w.Failures()))
+		if len(acks) > 0 {
+			k.Number("writer: longest gap between acknowledged writes", "%s", w.OutageIn(acks[0].At, time.Now()).MaxGap.Round(time.Millisecond))
+			k.Number("writer: since the last acknowledged write", "%s", time.Since(acks[len(acks)-1].At).Round(time.Millisecond))
+		}
+		if curMoveStart.IsZero() {
+			return
+		}
+		before, after := curMoveStart, time.Time{}
+		for _, a := range acks {
+			if a.At.Before(curMoveStart) {
+				before = a.At
+			} else if after.IsZero() {
+				after = a.At
+			}
+		}
+		open := ""
+		if after.IsZero() {
+			after, open = time.Now(), " (no acknowledged write since the move started; still open when the case ended)"
+		}
+		k.Number("writer: seconds without acknowledged writes around move "+curMove, "%.1f%s", after.Sub(before).Seconds(), open)
+	}
 
 	// Bootstrap and joins. While a join seeds, read the seeding DMVs on every member and the
 	// operator's snapshot on the primary (its fourth result set reports the seeding target).
@@ -616,6 +656,91 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 	}
 	rec.observed = true
 
+	// Capture (review of run 44284994153): before each move, right after FORCE, and every 5 s until
+	// the test ends: the group's status as the operator wrote it (phase, primary, transition with
+	// its step and observations, status.resync with rungs and history, conditions), what the
+	// operator's own snapshot says each member is seeding to, the operator's statements since the
+	// previous capture (class, member, time, result; never statement text), and SQL Server's own
+	// seeding views and seeding modes on every instance. It answers: did the operator believe a
+	// replica was seeding after FORCE, and what did SQL Server say at that time.
+	var capMu sync.Mutex
+	capSeen := 0
+	capture := func(moment string) {
+		capMu.Lock()
+		defer capMu.Unlock()
+		payload := map[string]any{"moment": moment}
+		phase := "?"
+		cur := &sqlv1alpha1.SQLDatabaseGroup{}
+		if err := k8sClient.Get(ctx, key, cur); err != nil {
+			payload["groupError"] = err.Error()
+		} else {
+			st := cur.Status.DeepCopy()
+			st.Login = nil // not needed here
+			payload["status"] = st
+			phase = st.Phase
+		}
+		believed := map[string]any{}
+		seeding := []string{}
+		for _, in := range ins {
+			s, err := pool.Snapshot(ctx, tgt(in))
+			switch {
+			case err != nil:
+				believed[in.Member] = "snapshot error: " + sqltest.Describe(err)
+			case s.Groups[ag] == nil:
+				believed[in.Member] = "group not present"
+			default:
+				to := []string{}
+				for server := range s.Groups[ag].SeedingTo {
+					to = append(to, e.ByServer(server))
+				}
+				slices.Sort(to)
+				believed[in.Member] = map[string]any{"role": s.Groups[ag].LocalRole, "seedingTo": to}
+				if len(to) > 0 {
+					seeding = append(seeding, in.Member+"->"+strings.Join(to, ","))
+				}
+			}
+		}
+		payload["operatorSnapshot"] = believed
+		recs := rec.records()
+		stmts := []map[string]any{}
+		for _, s := range recs[min(capSeen, len(recs)):] {
+			stmts = append(stmts, map[string]any{"at": s.At.UTC().Format(time.RFC3339Nano), "class": s.Kind, "member": s.Member,
+				"tookMs": s.Took.Milliseconds(), "error": s.Err})
+		}
+		capSeen = len(recs)
+		payload["operatorStatements"] = stmts
+		sqlSide := map[string]any{}
+		for _, in := range ins {
+			auto, phys, et := e.Seeding(in, ag)
+			modes, mt := e.SeedingModes(in, ag)
+			sqlSide[in.Member] = map[string]any{"automaticSeeding": auto, "physicalSeedingStats": phys, "seedingModes": modes,
+				"seedingError": et, "modesError": mt}
+		}
+		payload["sqlServer"] = sqlSide
+		k.Data("capture", fmt.Sprintf("capture %s: phase %s; operator snapshot seeding %v; %d operator statement(s) since the previous capture",
+			moment, phase, seeding, len(stmts)), payload)
+	}
+	rec.after = func(kind, member string) {
+		if kind == kForce {
+			capture("right after operator FORCE on " + member)
+		}
+	}
+	stopCap, capDone := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(capDone)
+		tk := time.NewTicker(5 * time.Second)
+		defer tk.Stop()
+		for {
+			select {
+			case <-stopCap:
+				return
+			case <-tk.C:
+				capture("every 5 s")
+			}
+		}
+	}()
+	defer func() { close(stopCap); <-capDone }()
+
 	// T01: planned move to each other member in turn and back to the first. After each move:
 	// (1) the new primary must acknowledge a write within the T01 outage limit (15 s) of the move
 	//     starting; otherwise the test FAILS with full evidence (a write outage is not the known
@@ -646,6 +771,7 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 	}
 	moveTo := func(to string) {
 		k.Note("---- planned move %s -> %s ----", get().Status.Primary, to)
+		capture(fmt.Sprintf("before move %s -> %s", get().Status.Primary, to))
 		cur := get()
 		if cur.Annotations == nil {
 			cur.Annotations = map[string]string{}
@@ -657,6 +783,35 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 		from := cur.Status.Primary
 		time.Sleep(time.Second) // a second of steady writes before the move
 		start := time.Now()
+		curMove, curMoveStart = from+"->"+to, start
+		// "WRITES REFUSED AFTER MOVE": the operator itself reports the new primary refusing writes
+		// (Blocked WritesRefused) instead of finishing the move. A failure.
+		onBlocked = func(c *metav1.Condition) {
+			if c.Reason != ReasonWritesRefused {
+				return
+			}
+			recs := rec.records()
+			forceAt := time.Time{}
+			for _, s := range recs {
+				if s.At.After(start) && s.Kind == kForce {
+					forceAt = s.At
+				}
+			}
+			n, secs := 0, "no FORCE recorded"
+			if !forceAt.IsZero() {
+				for _, s := range recs {
+					if s.At.After(forceAt) {
+						n++
+					}
+				}
+				secs = fmt.Sprintf("%.0f", time.Since(forceAt).Seconds())
+			}
+			capture(fmt.Sprintf("writes refused after move %s -> %s", from, to))
+			k.Number("operator's condition", "Blocked %s: %s", c.Reason, c.Message)
+			k.Failf("WRITES REFUSED AFTER MOVE (operator reported it; statements sent after FORCE: %d; seconds since FORCE: %s)", n, secs)
+			t.FailNow()
+		}
+		defer func() { onBlocked = nil }()
 		took := drive("move "+from+"->"+to, 3*time.Minute, nil, func(cur *sqlv1alpha1.SQLDatabaseGroup) bool {
 			c := cond(cur, CondMove)
 			return cur.Status.Primary == to && cur.Status.Transition == nil && c != nil && c.Reason == "Done"
