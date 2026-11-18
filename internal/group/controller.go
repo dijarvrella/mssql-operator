@@ -1293,7 +1293,7 @@ func (r *Reconciler) summarize(st *state) {
 	reps, allSynced, notSynced := st.replicaStatuses()
 	g.Status.Replicas = reps
 	if snap := st.snaps[g.Status.Primary]; snap != nil && snap.Groups[st.ag] != nil {
-		st.epochWatch(snap.Groups[st.ag].Sequence)
+		st.epochWatch(snap.Groups[st.ag].Sequence, r.now())
 		g.Status.SequenceNumber = snap.Groups[st.ag].Sequence
 	}
 	st.writesBlocked()
@@ -1394,7 +1394,7 @@ func (st *state) replicaStatuses() ([]sqlv1alpha1.GroupReplicaStatus, bool, []st
 // epochWatch reports an epoch change (high 32 bits of sequence_number) on the primary that no
 // operator step made: no transition and no new generation in this reconcile (run 44239666531: the
 // sequence number moved twice after Done, from SQL Server's own role synchronisation).
-func (st *state) epochWatch(seq string) {
+func (st *state) epochWatch(seq string, now time.Time) {
 	g := st.g
 	prev := st.orig.Status.SequenceNumber
 	if prev == "" || seq == "" {
@@ -1411,6 +1411,14 @@ func (st *state) epochWatch(seq string) {
 	setCond(g, CondEpochChanged, metav1.ConditionTrue, "UnexpectedEpochChange", fmt.Sprintf(
 		"the epoch of %s on the primary %s changed from %d to %d (sequence_number %s -> %s) without an operator step: something changed roles; "+
 			"see status.replicas (own and primary views)", st.ag, g.Status.Primary, pe, ne, prev, seq))
+	// The primary history can no longer be complete: any member may have been primary in between
+	// (a manual failover A -> B and back while the operator was down or Blocked leaves no other
+	// trace). It is never set back by observation, only for a group this version creates.
+	if g.Status.PrimaryHistoryKnown || g.Status.PrimaryHistoryLost == "" {
+		g.Status.PrimaryHistoryKnown = false
+		g.Status.PrimaryHistoryLost = fmt.Sprintf("epoch %d -> %d on %s (sequence_number %s -> %s) observed at %s without an operator step",
+			pe, ne, g.Status.Primary, prev, seq, now.UTC().Format(time.RFC3339))
+	}
 }
 
 // writesBlocked sets WritesBlocked when the primary's REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT

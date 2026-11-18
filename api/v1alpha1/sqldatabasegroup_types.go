@@ -461,11 +461,16 @@ type SQLDatabaseGroupStatus struct {
 	// rise the operator did not make: fork unknown).
 	// +optional
 	PrimaryHistory []PrimaryRecord `json:"primaryHistory,omitempty"`
-	// PrimaryHistoryKnown is true when primaryHistory covers the group's whole life (it was created or
-	// first adopted by this version). False (groups created before): every member may have been
-	// primary, fork unknown.
+	// PrimaryHistoryKnown is true when primaryHistory covers the group's whole life: set only when
+	// this version creates the group, and cleared for good by an unexplained epoch change. False:
+	// every member may have been primary, fork unknown.
 	// +optional
 	PrimaryHistoryKnown bool `json:"primaryHistoryKnown,omitempty"`
+	// PrimaryHistoryLost says why and when the history stopped counting as complete: an epoch change
+	// no operator step explains (a person's failover, possibly and back while the operator was down
+	// or Blocked). primaryHistoryKnown then stays false for this group.
+	// +optional
+	PrimaryHistoryLost string `json:"primaryHistoryLost,omitempty"`
 	// StaleDecisionID is the decision id of the last honoured discard-stale-writes decision, recorded
 	// (with staleDecision) in the locked status write before its SET ROLE is sent.
 	// +optional
