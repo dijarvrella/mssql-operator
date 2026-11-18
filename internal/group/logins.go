@@ -19,6 +19,8 @@ package group
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -287,9 +289,11 @@ func (r *Reconciler) reconcileLogins(ctx context.Context, st *state) error {
 	}
 	preparing := c.preparing != "" && c.preparing == want
 	other := logins.Other(c.active)
-	if c.slots[other] != nil && ls.SwitchedAt == nil && c.token != "" && !preparing {
+	if c.slots[other] != nil && c.token != "" && !preparing && (ls.SwitchedAt == nil || ls.ConfirmToken == "") {
+		// Status lost: the switch time and the confirmation token start again (a new token, so
+		// no confirmation given before can match).
 		now := metav1.NewTime(r.now())
-		ls.SwitchedAt = &now // status lost: "enabled since" restarts from now
+		ls.SwitchedAt, ls.ConfirmToken = &now, newConfirmToken()
 	}
 	disableOther := r.disableOther(g, c, base, preparing, snaps, missing)
 	slots := []string{c.active}
@@ -331,7 +335,7 @@ func (r *Reconciler) reconcileLogins(ctx context.Context, st *state) error {
 			return err
 		}
 		now := metav1.NewTime(r.now())
-		ls.SwitchedAt, ls.PreviousSlotDisabled = &now, false
+		ls.SwitchedAt, ls.PreviousSlotDisabled, ls.ConfirmToken = &now, false, newConfirmToken()
 		r.event(g, corev1.EventTypeNormal, "LoginRotated", fmt.Sprintf("tenant Secret %s now uses slot %s (%s)", ls.Secret, c.active, logins.SlotName(base, c.active)))
 	}
 	ls.ActiveSlot, ls.ActiveLogin = c.active, logins.SlotName(base, c.active)
@@ -396,10 +400,12 @@ func (r *Reconciler) prepareRotation(ctx context.Context, g *sqlv1alpha1.SQLData
 	return nil
 }
 
-// disableOther decides whether the inactive slot is to be disabled. Never on a timer: only when a
-// person confirms (annotation AnnotationDisablePreviousLogin set to the rotation's token, after
-// every pod reading the tenant Secret has restarted), and then only while every member is readable
-// and none shows a session of it. Once disabled everywhere it stays disabled.
+// disableOther decides whether the inactive slot is to be disabled. Never on a timer alone: a person
+// confirms with annotation AnnotationDisablePreviousLogin carrying the token the operator generated
+// at the switch (shown only in the PreviousLoginEnabled condition, so a confirmation prepared before
+// the switch can never match), and only once spec.login.confirmAfterMinutes (default 15: time for the
+// tenant's pods to be restarted) have passed since the switch; then only while every member is
+// readable and none shows a session of it. Once disabled everywhere it stays disabled.
 func (r *Reconciler) disableOther(g *sqlv1alpha1.SQLDatabaseGroup, c *creds, base string, preparing bool, snaps map[string]*MemberSnapshot, missing []string) bool {
 	ls := g.Status.Login
 	other := logins.Other(c.active)
@@ -409,7 +415,10 @@ func (r *Reconciler) disableOther(g *sqlv1alpha1.SQLDatabaseGroup, c *creds, bas
 	if ls.PreviousSlotDisabled {
 		return true
 	}
-	if c.token == "" || g.Annotations[AnnotationDisablePreviousLogin] != c.token || len(missing) > 0 {
+	if ls.ConfirmToken == "" || ls.SwitchedAt == nil || g.Annotations[AnnotationDisablePreviousLogin] != ls.ConfirmToken || len(missing) > 0 {
+		return false
+	}
+	if r.now().Before(confirmNotBefore(g)) {
 		return false
 	}
 	for _, s := range snaps {
@@ -420,22 +429,35 @@ func (r *Reconciler) disableOther(g *sqlv1alpha1.SQLDatabaseGroup, c *creds, bas
 	return true
 }
 
+// confirmNotBefore is the earliest time a confirmation is accepted.
+func confirmNotBefore(g *sqlv1alpha1.SQLDatabaseGroup) time.Time {
+	mins := int32(15)
+	if p := g.Spec.Login.ConfirmAfterMinutes; p != nil {
+		mins = *p
+	}
+	return g.Status.Login.SwitchedAt.Add(time.Duration(mins) * time.Minute)
+}
+
+// newConfirmToken returns a random token for confirming the previous login's disable.
+func newConfirmToken() string {
+	b := make([]byte, 8)
+	_, _ = rand.Read(b)
+	return hex.EncodeToString(b)
+}
+
 // previousSlotCondition reports an inactive slot that is still enabled and what a person does.
 func (r *Reconciler) previousSlotCondition(g *sqlv1alpha1.SQLDatabaseGroup, c *creds, base string) {
 	ls := g.Status.Login
 	other := logins.Other(c.active)
-	if c.slots[other] == nil || ls.PreviousSlotDisabled || c.preparing != "" {
+	if c.slots[other] == nil || ls.PreviousSlotDisabled || c.preparing != "" || ls.SwitchedAt == nil {
 		setCond(g, CondPreviousLogin, metav1.ConditionFalse, "None", "")
 		return
 	}
-	since := "the switch"
-	if ls.SwitchedAt != nil {
-		since = ls.SwitchedAt.UTC().Format(time.RFC3339)
-	}
 	setCond(g, CondPreviousLogin, metav1.ConditionTrue, "AwaitingConfirmation", fmt.Sprintf(
 		"login %s (slot %s) is still enabled since %s. Once every pod that reads Secret %s has restarted after that time, "+
-			"set annotation %s=%s on this group; it is then disabled on every member as soon as no session of it remains",
-		logins.SlotName(base, other), other, since, ls.Secret, AnnotationDisablePreviousLogin, c.token))
+			"set annotation %s=%s on this group (accepted from %s on); it is then disabled on every member as soon as no session of it remains",
+		logins.SlotName(base, other), other, ls.SwitchedAt.UTC().Format(time.RFC3339), ls.Secret, AnnotationDisablePreviousLogin, ls.ConfirmToken,
+		confirmNotBefore(g).UTC().Format(time.RFC3339)))
 }
 
 // applyLogins brings every slot's login to the desired state on every readable member, comparing
@@ -561,6 +583,18 @@ func (r *Reconciler) ensureUsers(ctx context.Context, st *state, base string, c 
 	if mapped {
 		if users, msg = read(); msg != "" {
 			return false, msg, nil
+		}
+		// Verify the mapping before anything else: the user named after each slot's login must now
+		// carry our SID. If not, nothing is granted and the condition stays until a person acts.
+		for _, slot := range slots {
+			name := logins.SlotName(base, slot)
+			for _, u := range users {
+				if strings.EqualFold(u.Name, name) && !bytes.Equal(u.SID, c.slots[slot].sid) {
+					return false, fmt.Sprintf("database user %s in %s is mapped to login %q, not to this group's login (SID differs); nothing is granted. "+
+						"The operator never drops a user: a person checks whom it belongs to and either drops it (DROP USER) or gives this group another spec.login.name",
+						u.Name, g.Spec.DatabaseName, u.LoginName), nil
+				}
+			}
 		}
 	}
 	for _, slot := range slots {

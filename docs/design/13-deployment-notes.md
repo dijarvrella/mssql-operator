@@ -106,6 +106,21 @@ safety net only; it stays in the code because a volume created from another clas
 the old operator's PVCs during migration, would otherwise keep `Delete`. Recommendation: create the
 dedicated class before the first tier is built (cluster change, owner decision), keep the patch.
 
+## 13.5a Changing the availability group name after bootstrap
+
+The availability group name is pinned when CREATE AVAILABILITY GROUP is first attempted
+(`status.bootstrapAvailabilityGroupName`, then `status.availabilityGroupName`); the CRD refuses later
+edits of `spec.availabilityGroupName`. If it really must change, the way is to delete the group object
+and create a new one: annotate `sqlop.squiderp.net/confirm-delete=<group name>`, delete the
+SQLDatabaseGroup, then create it again with the new name. The deletion touches only the Kubernetes
+object: the availability group, the database on every member, the client Service and EndpointSlice, the
+tenant login and its Secrets all stay in place, and no statement runs. Consequently the new object
+does not rename anything in SQL Server: with the database still in the old group, its bootstrap is
+refused (`InAnotherGroup`) until a person has removed the old group in SQL Server
+(`ALTER AVAILABILITY GROUP [old] REMOVE DATABASE`, or `DROP AVAILABILITY GROUP [old]` on every member),
+which is an outage decision for the owner. The new object takes over the existing Service,
+EndpointSlice and credential Secret only if it has the same name.
+
 ## 13.6 Tenant logins (SQLOP-7) onboarding and runbook
 
 Onboarding a tenant to its own login:
@@ -119,8 +134,14 @@ Onboarding a tenant to its own login:
 
 Rotation: annotate the group `sqlop.squiderp.net/rotate-login=<new value>`; wait for the tenant Secret
 to change (`LoginsReady` names the new login); roll the tenant's workloads; when every pod reading the
-Secret has restarted, annotate `sqlop.squiderp.net/disable-previous-login=<the same value>` (the
-`PreviousLoginEnabled` condition shows the exact annotation).
+Secret has restarted, set the annotation the `PreviousLoginEnabled` condition shows
+(`sqlop.squiderp.net/disable-previous-login=<token the operator generated at the switch>`). It is
+accepted at the earliest `spec.login.confirmAfterMinutes` (default 15) after the switch, and the old
+login is disabled only once no member shows a session of it.
+
+A database user named after the login but bound to another login (`LoginsReady` names both): the
+operator never drops a user. Find out whom it belongs to; drop it (`DROP USER`) if nobody needs it, or
+give the group another `spec.login.name`.
 
 Credential Secret lost (`LoginsReady` reason `CredentialsMissing`): restore `sqlop-login-<group>` from
 the backup of the SQL namespace; the logins then match again and nothing else changes. Only if the

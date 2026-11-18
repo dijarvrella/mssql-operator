@@ -385,21 +385,23 @@ func TestEnvLoginRotation(t *testing.T) {
 	if l := h.fake.loginOn(ipA, loginName); l.Disabled {
 		t.Fatalf("slot A must stay enabled until a person confirms")
 	}
+	token := h.group("g").Status.Login.ConfirmToken
 	c := cond(h.group("g"), CondPreviousLogin)
-	if c == nil || c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, AnnotationDisablePreviousLogin+"=2026-11-18T10:00") || !strings.Contains(c.Message, "since") {
-		t.Fatalf("PreviousLoginEnabled with the confirmation step expected: %+v", c)
+	if token == "" || token == "2026-11-18T10:00" || c == nil || c.Status != metav1.ConditionTrue ||
+		!strings.Contains(c.Message, AnnotationDisablePreviousLogin+"="+token) || !strings.Contains(c.Message, "since") {
+		t.Fatalf("PreviousLoginEnabled with the operator's token expected: %q %+v", token, c)
 	}
-	// A confirmation with another token is ignored.
-	h.annotate(AnnotationDisablePreviousLogin, "old-token")
+	// A confirmation with another value (here: the rotation value) is ignored.
+	h.annotate(AnnotationDisablePreviousLogin, "2026-11-18T10:00")
 	h.reconcileN("g", 2)
 	if l := h.fake.loginOn(ipA, loginName); l.Disabled {
-		t.Fatalf("a stale confirmation must not disable")
+		t.Fatalf("a confirmation without the operator's token must not disable")
 	}
 	// The right confirmation, but a session of A remains on c: still enabled.
 	h.fake.mu.Lock()
 	h.fake.byHost[ipC].sessions[loginName] = 3
 	h.fake.mu.Unlock()
-	h.annotate(AnnotationDisablePreviousLogin, "2026-11-18T10:00")
+	h.annotate(AnnotationDisablePreviousLogin, token)
 	h.reconcileN("g", 2)
 	if l := h.fake.loginOn(ipA, loginName); l.Disabled {
 		t.Fatalf("slot A must stay enabled while a session of it exists")

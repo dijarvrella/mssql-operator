@@ -110,7 +110,11 @@ func (c *fakeCluster) execUser(m *fakeMember, line string) error {
 		if c.users[db][strings.ToLower(mm[1])] != nil {
 			return errors.New("sql error 15023: user already exists")
 		}
-		c.users[db][strings.ToLower(mm[1])] = &fakeUser{sid: loginSID(mm[2])}
+		sid := loginSID(mm[2])
+		if c.createUserSID != nil {
+			sid = c.createUserSID
+		}
+		c.users[db][strings.ToLower(mm[1])] = &fakeUser{sid: sid}
 	case reAlterUser.MatchString(line):
 		mm := reAlterUser.FindStringSubmatch(line)
 		c.users[db][strings.ToLower(mm[1])].sid = loginSID(mm[2])

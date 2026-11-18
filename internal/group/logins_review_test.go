@@ -237,3 +237,89 @@ func TestReviewAGNameFixedFromCreate(t *testing.T) {
 		t.Fatalf("healthy under the attempted name: %+v", g.Status)
 	}
 }
+
+// R2-4 (reviewer): both annotations set together, before the switch: the old slot stays enabled.
+func TestR2MineConfirmationPresetDisablesAtSwitch(t *testing.T) {
+	h := newHarness(t, "")
+	h.loginGroup(nil)
+	h.reconcileN("g", 10)
+	h.annotate(AnnotationRotateLogin, "rot-1")
+	h.annotate(AnnotationDisablePreviousLogin, "rot-1")
+	h.reconcileN("g", 8)
+	g := h.group("g")
+	if g.Status.Login.ActiveSlot != logins.SlotB {
+		t.Fatalf("setup: not switched: %+v", g.Status.Login)
+	}
+	h.now = h.now.Add(time.Hour)
+	h.reconcileN("g", 3)
+	if l := h.fake.loginOn(ipA, loginName); l == nil || l.Disabled {
+		t.Fatalf("a confirmation prepared before the switch must never disable the old slot")
+	}
+}
+
+// R2-4: the operator's token before the minimum age, then after it with a live session, then with
+// no session.
+func TestR2ConfirmationTokenAndMinimumAge(t *testing.T) {
+	h := newHarness(t, "")
+	h.loginGroup(nil)
+	h.reconcileN("g", 10)
+	h.annotate(AnnotationRotateLogin, "rot-1")
+	h.reconcileN("g", 6)
+	ls := h.group("g").Status.Login
+	if ls.ActiveSlot != logins.SlotB || ls.ConfirmToken == "" {
+		t.Fatalf("switched with a token expected: %+v", ls)
+	}
+	h.annotate(AnnotationDisablePreviousLogin, ls.ConfirmToken)
+	h.now = h.now.Add(5 * time.Minute) // before the default 15 minutes
+	h.reconcileN("g", 3)
+	if l := h.fake.loginOn(ipA, loginName); l.Disabled {
+		t.Fatalf("the right token before the minimum age must not disable")
+	}
+	if c := cond(h.group("g"), CondPreviousLogin); c == nil || !strings.Contains(c.Message, "accepted from") {
+		t.Fatalf("the condition says from when: %+v", c)
+	}
+	h.fake.mu.Lock()
+	h.fake.byHost[ipB].sessions[loginName] = 1
+	h.fake.mu.Unlock()
+	h.now = h.now.Add(20 * time.Minute)
+	h.reconcileN("g", 3)
+	if l := h.fake.loginOn(ipA, loginName); l.Disabled {
+		t.Fatalf("the right token after the minimum age with a live session must not disable")
+	}
+	h.fake.mu.Lock()
+	h.fake.byHost[ipB].sessions[loginName] = 0
+	h.fake.mu.Unlock()
+	h.reconcileN("g", 3)
+	for _, host := range []string{ipA, ipB, ipC} {
+		if l := h.fake.loginOn(host, loginName); !l.Disabled {
+			t.Fatalf("the right token, after the minimum age, no session: disabled on %s expected", host)
+		}
+	}
+}
+
+// (a): CREATE USER bound to a foreign login: verified right after creation, nothing granted, a
+// condition naming the user and the login that persists.
+func TestReviewUserMappingVerifiedAfterCreate(t *testing.T) {
+	h := newHarness(t, "")
+	h.fake.mu.Lock()
+	h.fake.byHost[ipB].logins["someone"] = &logins.Observed{Name: "someone", SID: []byte{7, 7}}
+	h.fake.createUserSID = []byte{7, 7}
+	h.fake.mu.Unlock()
+	h.loginGroup(nil)
+	h.reconcileN("g", 10)
+	u := h.fake.users[db][loginName]
+	if u == nil || u.owner {
+		t.Fatalf("the user exists but must not be granted db_owner: %+v", u)
+	}
+	for range 2 {
+		c := cond(h.group("g"), CondLogins)
+		if c == nil || c.Status != metav1.ConditionFalse || !strings.Contains(c.Message, loginName) || !strings.Contains(c.Message, "someone") {
+			t.Fatalf("condition naming the user and the foreign login expected: %+v", c)
+		}
+		h.now = h.now.Add(10 * time.Minute)
+		h.reconcileN("g", 2)
+	}
+	if h.fake.users[db][loginName].owner {
+		t.Fatalf("never granted later either")
+	}
+}

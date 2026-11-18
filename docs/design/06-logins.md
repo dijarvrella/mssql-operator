@@ -93,7 +93,7 @@ users in `db_owner`:
 connecting as before): `name` (default below, immutable once set), `secret.namespace` and
 `secret.name` (default `oms-sql-login`), `hideOtherDatabases` (default **false**, see below).
 Annotations: `sqlop.squiderp.net/rotate-login=<new value>` starts a rotation;
-`sqlop.squiderp.net/disable-previous-login=<that value>` confirms the old slot may be disabled. Status
+`sqlop.squiderp.net/disable-previous-login=<token from the PreviousLoginEnabled condition>` confirms the old slot may be disabled; `confirmAfterMinutes` (default 15) is the minimum time after the switch before that is accepted. Status
 `status.login` (name, active slot and login, Secret, switch time, per-member readiness, user check);
 conditions `LoginsReady` and `PreviousLoginEnabled`.
 
@@ -193,12 +193,22 @@ group then finds no matching Role and nothing is written.
 credential Secret first; its login is created or altered and enabled on every member and its user
 mapped on the primary; only when every member is ready does the credential Secret's active slot move
 and the tenant Secret follow (one update). The old slot then stays **enabled until a person confirms**
-that every pod reading the tenant Secret has restarted: `PreviousLoginEnabled=True` says since when and
-the exact annotation to set (`disable-previous-login=<the rotation's value>`; any other value is
-ignored). After the confirmation it is disabled on every member as soon as no member shows a session
-of it and every member can be read. No timer: the operator cannot see which pods use the Secret
-(it gets no right to list pods in tenant namespaces), and a workload that has not restarted would
-lose its next connection.
+that every pod reading the tenant Secret has restarted. At the switch the operator generates a random
+confirmation token, records it with the switch time in `status.login`, and shows it only in the
+`PreviousLoginEnabled` condition together with the exact annotation to set
+(`disable-previous-login=<token>`); a value set before the switch (for example together with the
+rotation request) can never match. A second guard: the confirmation is ignored until
+`spec.login.confirmAfterMinutes` (default 15: time for the tenant's pods to be restarted) have passed
+since the switch. Then the old slot is disabled on every member as soon as every member can be read
+and none shows a session of it. No timer alone: the operator cannot see which pods use the Secret (it
+gets no right to list pods in tenant namespaces), and a workload that has not restarted would lose its
+next connection.
+
+**Users are never dropped.** If a database user named after the login turns out to be bound to another
+login (right after `CREATE USER` the mapping is read back and checked), or such a user already exists,
+nothing is granted and `LoginsReady` names the user and the login it belongs to, and stays so. A person
+finds out whom the user belongs to and either drops it (`DROP USER`) if nobody needs it, or gives the
+group another `spec.login.name`.
 
 **RBAC.** Writing a Secret in a tenant namespace cannot be limited to one name for `create` (RBAC
 `resourceNames` do not apply to create). Chosen: the operator's ClusterRole keeps only `get` and
@@ -216,7 +226,9 @@ the existing cluster-wide `get`/`create` to namespaced Roles is the RBAC follow-
   member being rebuilt and is not ONLINE on secondaries; the connection string names the database.
 - `hideOtherDatabases` defaults to false (design: true) until the real-SQL test and the OMS migrate
   and refresh paths have been checked.
-- The old slot is disabled only after a person confirms (design: after `graceMinutes` and no session).
+- The old slot is disabled only after a person confirms with an operator-generated token, at least
+  `confirmAfterMinutes` after the switch, and with no session left (design: after `graceMinutes` and no
+  session).
 - The password is checked with the stored hash (computed by the operator) instead of a periodic
   `PWDCOMPARE` drift query; `PWDCOMPARE` runs once before each tenant Secret write.
 - One credential Secret per group with both slots instead of one per slot.

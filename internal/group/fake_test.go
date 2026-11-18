@@ -69,6 +69,8 @@ type fakeCluster struct {
 	users map[string]map[string]*fakeUser
 	// brokenHash makes PWDCOMPARE fail (a wrong hash format).
 	brokenHash bool
+	// createUserSID, when set, is the SID CREATE USER binds to (simulates a mapping that went wrong).
+	createUserSID []byte
 }
 
 func newFakeCluster() *fakeCluster {
