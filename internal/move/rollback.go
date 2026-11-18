@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -30,25 +31,25 @@ import (
 	"github.com/dijarvrella/mssql-operator/internal/group"
 )
 
-// The way back (design 8.6). The path is chosen once, from what is observed when the rollback
-// starts, and recorded:
+// The way back (design 8.6). The path is chosen once, from the persisted record and what the
+// instances report when the rollback starts:
 //
-//   - BeforeTail: the source copy was never stopped. If it was removed from its group, it is added
-//     back (ADD DATABASE). Nothing else.
-//   - AfterTail: the source copy is RESTORING after the tail-log backup and no member copy was
-//     recovered: RESTORE DATABASE ... WITH RECOVERY on the source, then ADD DATABASE. No data loss:
-//     nothing was written anywhere after the tail.
-//   - AfterRecovery: a member copy was recovered (writable). After the person has deleted the
-//     SQLDatabaseGroup (the move cannot and does not delete it) and with the tenant stopped and no
-//     session in the database, the new copy is removed from its availability group and its own
-//     tail-log backup is taken WITH NORECOVERY (the new copy becomes RESTORING: never two writable
-//     copies). Then every log backup of the new tier since the cutover (from the members' msdb) and
-//     that tail are restored onto the source WITH NORECOVERY in LSN order, and the source is
-//     recovered and added back. Whether the tenant had started on the new tier or not only changes
-//     how many new-tier log backups there are (none when it had not).
+//   - No RECOVER was ever recorded by this move (the record is written before the statement): no
+//     member copy can be writable; unreadable members do not block. BeforeTail when the source was
+//     never stopped, AfterTail when it is RESTORING after this move's own tail (RESTORE DATABASE
+//     ... WITH RECOVERY on the source).
+//   - A RECOVER was recorded: the new tier may hold newer data on ANY member (a failover may have
+//     moved the primary). Every member is read; the current primary is the member that reports a
+//     writable copy now. Its own tail is taken WITH NORECOVERY, every new-tier log backup since the
+//     cutover and that tail are restored onto the source, and the source is recovered only after
+//     every member reads not writable with the group gone. A member that cannot be read blocks,
+//     unless a person declared it lost (spec.rollback.lostMembers), asserting its copy is destroyed
+//     or will never start again and giving up any write only it held.
 //
-// Statements on the source are sent only with spec.rollback.allowSourceRecovery; statements on the
-// new tier only with spec.rollback.requested.
+// The move never adds the database back to the old availability group: the way back ends with the
+// source ONLINE and writable on the old primary, outside its group, with no standby, and a person
+// restores the standby (runbook 8.14). Statements on the source are sent only with
+// spec.rollback.allowSourceRecovery; statements on the new tier only with spec.rollback.requested.
 
 func (r *Reconciler) rbBlocked(st *state, reason, msg string) {
 	st.mv.Status.Phase = PhaseRollingBack
@@ -115,12 +116,18 @@ func (r *Reconciler) rollback(ctx context.Context, st *state) error {
 		mv.Status.Rollback = &sqlv1alpha1.MoveRollbackStatus{Path: path, StartedAt: mt(st.now), NewTierPrimary: newPrim}
 		switch path {
 		case PathBeforeTail:
-			r.setRStep(st, RStepReaddSourceGroup)
+			r.setRStep(st, RStepReportOldGroup)
 		case PathAfterTail:
 			r.setRStep(st, RStepRecoverSource)
 		default:
-			r.setRStep(st, RStepWaitGroupDeleted)
+			if newPrim == "" {
+				// No member reports a writable copy: nothing to take back; ship what was backed up.
+				r.setRStep(st, RStepShipBack)
+			} else {
+				r.setRStep(st, RStepWaitGroupDeleted)
+			}
 		}
+		mv.Status.Rollback.LostMembers = st.lostHonoured
 		r.event(mv, corev1.EventTypeWarning, "RollbackStarted", fmt.Sprintf("rollback (%s) requested: %s", path, mv.Spec.Rollback.Reason))
 		if err := r.persist(ctx, st); err != nil {
 			return err
@@ -150,8 +157,8 @@ func (r *Reconciler) rollback(ctx context.Context, st *state) error {
 			r.rShipBack(ctx, st)
 		case RStepRecoverSource:
 			r.rRecoverSource(ctx, st)
-		case RStepReaddSourceGroup:
-			r.rReadd(ctx, st)
+		case RStepReportOldGroup:
+			r.rReportOldGroup(ctx, st)
 		case RStepDone:
 			mv.Status.Phase = PhaseRolledBack
 			if rb.CompletedAt == nil {
@@ -159,9 +166,11 @@ func (r *Reconciler) rollback(ctx context.Context, st *state) error {
 				r.event(mv, corev1.EventTypeNormal, "RolledBack", "the source copy is ONLINE again; start the tenant with its old values")
 			}
 			msg := "rolled back: the tenant's database is ONLINE on the old tier (" + mv.Status.SourceServer + "); start the tenant with its old values. Set spec.finalize to list the clean-up"
-			if c := mv.Status.Cutover; mv.Spec.Source.AvailabilityGroup != "" && c != nil && (c.RemoveSentAt != nil || c.RemovedFromSourceGroupAt != nil) {
-				msg = "rolled back: back on the old tier (" + mv.Status.SourceServer + ") WITHOUT a standby until a person completes the rejoin of the old secondary (" +
-					rb.ReaddReport + "). Start the tenant with its old values; see runbook 8.14 for the rejoin. Set spec.finalize to list the clean-up"
+			if removedFromOldGroup(mv) {
+				msg = fmt.Sprintf("rolled back: the source database is ONLINE and writable on the old primary %s, OUTSIDE its availability group %s, with NO standby. "+
+					"The tenant may be restarted on the old tier with its old values. The move does not add it back: a person restores the standby with the manual procedure of runbook 8.14 "+
+					"(ADD DATABASE on the old primary; if seeding fails because the old secondary holds a RESTORING copy, REMOVE, drop that copy on the old secondary after checking it, ADD again after a log-backup slot). "+
+					"What the rejoin will meet: %s. Set spec.finalize to list the clean-up", mv.Status.SourceServer, mv.Spec.Source.AvailabilityGroup, rb.OldGroupReport)
 			}
 			setCond(mv, CondRollback, metav1.ConditionFalse, "Done", msg)
 			return nil
@@ -179,55 +188,112 @@ func (r *Reconciler) rollback(ctx context.Context, st *state) error {
 	return nil
 }
 
-// choosePath observes where the data is.
-// rollbackMembers reads the members for the way back. A member that cannot be read blocks only if
-// it could hold a writable copy made by this move: it is the recorded RECOVER target, or this
-// move saw its copy ONLINE at some time. A member never sent RECOVER and never seen ONLINE cannot
-// (a dead member of that kind does not stop the way back).
-func (r *Reconciler) rollbackMembers(ctx context.Context, st *state) (writableOn, blocking []string) {
-	w, unreadable := r.writableMembers(ctx, st)
-	c := st.mv.Status.Cutover
-	for _, u := range unreadable {
-		m, _, _ := strings.Cut(u, " ")
-		mayBeWritable := (c != nil && c.RecoverSentTo == m) || memberStatus(st.mv, m).SeenOnline
-		if mayBeWritable {
-			blocking = append(blocking, u)
-		}
-	}
-	return w, blocking
+func recoverRecorded(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+	return mv.Status.Cutover != nil && mv.Status.Cutover.RecoverSentTo != ""
 }
 
+func removedFromOldGroup(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+	c := mv.Status.Cutover
+	return mv.Spec.Source.AvailabilityGroup != "" && c != nil && (c.RemoveSentAt != nil || c.RemovedFromSourceGroupAt != nil)
+}
+
+// lostDeclared returns the person's statement for member m, if any.
+func lostDeclared(mv *sqlv1alpha1.SQLDatabaseMove, m string) (sqlv1alpha1.MoveLostMember, bool) {
+	for _, l := range mv.Spec.Rollback.LostMembers {
+		if l.Member == m {
+			return l, true
+		}
+	}
+	return sqlv1alpha1.MoveLostMember{}, false
+}
+
+// lostAssertion is what a person asserts by declaring m lost, in plain words.
+func lostAssertion(m string) string {
+	return fmt.Sprintf("%s's copy is destroyed or will never be started again, and any write that only %s held is given up", m, m)
+}
+
+// rollbackView reads every recorded member. Without a recorded RECOVER no copy can be writable
+// and unreadable members do not block. With one, an unreadable member blocks unless a person
+// declared it lost (honoured only while the operator observes it unreadable).
+func (r *Reconciler) rollbackView(ctx context.Context, st *state) (writableOn, blocking, lost []string, warn string) {
+	w, unreadable := r.writableMembers(ctx, st)
+	if !recoverRecorded(st.mv) {
+		return w, nil, nil, ""
+	}
+	for _, u := range unreadable {
+		m, _, _ := strings.Cut(u, " ")
+		if l, ok := lostDeclared(st.mv, m); ok {
+			lost = append(lost, m)
+			if rb := st.mv.Status.Rollback; rb == nil || !slices.Contains(rb.LostMembers, m) {
+				if rb != nil {
+					rb.LostMembers = append(rb.LostMembers, m)
+				}
+				r.event(st.mv, corev1.EventTypeWarning, "MemberDeclaredLost", fmt.Sprintf("%s declared lost by %s (%s): %s", m, l.By, l.Reason, lostAssertion(m)))
+			}
+			continue
+		}
+		blocking = append(blocking, u)
+	}
+	if (len(blocking) > 0 || len(lost) > 0) && len(w) == 0 {
+		var names []string
+		for _, u := range blocking {
+			n, _, _ := strings.Cut(u, " ")
+			names = append(names, n)
+		}
+		names = append(names, lost...)
+		warn = fmt.Sprintf(" No readable member reports itself PRIMARY: the newest data may be only on %s; the right action is a failover on the new tier, not a way back.", strings.Join(names, ", "))
+	}
+	return w, blocking, lost, warn
+}
+
+func lostWayOut(blocking []string) string {
+	var names []string
+	for _, u := range blocking {
+		n, _, _ := strings.Cut(u, " ")
+		names = append(names, n)
+	}
+	var asserts []string
+	for _, n := range names {
+		asserts = append(asserts, lostAssertion(n))
+	}
+	return fmt.Sprintf(" The only way out without them: spec.rollback.lostMembers [{member, by, reason}] for %s, by which a person asserts that %s.",
+		strings.Join(names, ", "), strings.Join(asserts, "; and that "))
+}
+
+// choosePath decides from the persisted record and what the instances report now.
 func (r *Reconciler) choosePath(ctx context.Context, st *state) (string, string, error) {
 	mv := st.mv
 	c := mv.Status.Cutover
-	writableOn, unreadable := r.rollbackMembers(ctx, st)
+	writableOn, blocking, lost, warn := r.rollbackView(ctx, st)
 	if len(writableOn) > 1 {
 		return "", "", fmt.Errorf("more than one member copy is writable (%s); a person must look first", strings.Join(writableOn, ", "))
 	}
-	// The persisted record decides first: once RECOVER was recorded for a member, its copy may be
-	// writable whatever is observed now (or cannot be read), so only the way back that takes it back
-	// first is allowed, unless every member is read, none is writable and the group is gone.
-	if c != nil && c.RecoverSentTo != "" {
-		if len(writableOn) == 1 && writableOn[0] != c.RecoverSentTo {
-			return "", "", fmt.Errorf("the copy on %s is writable but RECOVER was recorded for %s; a person must look first", writableOn[0], c.RecoverSentTo)
+	if recoverRecorded(mv) {
+		if len(blocking) > 0 {
+			return "", "", fmt.Errorf("RECOVER was recorded, so the new tier may hold newer data on any member, and members cannot be read (%s).%s%s",
+				strings.Join(blocking, ", "), warn, lostWayOut(blocking))
 		}
-		if len(unreadable) > 0 || len(writableOn) == 1 {
-			return PathAfterRecovery, c.RecoverSentTo, nil
+		st.lostHonoured = lost
+		if len(writableOn) == 1 {
+			// The current primary, from what the instances report now (not recoverSentTo).
+			return PathAfterRecovery, writableOn[0], nil
 		}
 		g, err := r.getGroup(ctx, st)
 		if err != nil {
 			return "", "", err
 		}
 		if g != nil {
-			return "", "", fmt.Errorf("RECOVER was recorded for %s and SQLDatabaseGroup %s exists; delete the group first (annotation %s) so the move can see the new tier quiet", c.RecoverSentTo, g.Name, group.AnnotationConfirmDelete)
+			return "", "", fmt.Errorf("RECOVER was recorded and SQLDatabaseGroup %s exists; delete the group first (annotation %s)", g.Name, group.AnnotationConfirmDelete)
 		}
-	} else {
-		if len(unreadable) > 0 {
-			return "", "", fmt.Errorf("members cannot be read (%s); the way back is chosen only when every member is read", strings.Join(unreadable, ", "))
+		if warn != "" {
+			r.event(mv, corev1.EventTypeWarning, "WayBackWithoutPrimary", strings.TrimSpace(warn)+" Proceeding on the person's statement: the new tier's backups that exist are shipped back")
 		}
-		if len(writableOn) > 0 {
-			return "", "", fmt.Errorf("a member copy is writable (%s) although this move recorded no recovery; a person must look first", strings.Join(writableOn, ", "))
-		}
+		// No member is writable now: every newer write is in a new-tier log backup (taking a copy back
+		// to RESTORING makes one) or on a member declared lost.
+		return PathAfterRecovery, "", nil
+	}
+	if len(writableOn) > 0 {
+		return "", "", fmt.Errorf("a member copy is writable (%s) although this move recorded no recovery; a person must look first", strings.Join(writableOn, ", "))
 	}
 	sdb, err := r.readSource(ctx, st)
 	if err != nil {
@@ -268,18 +334,17 @@ func (r *Reconciler) tailInSourceHistory(ctx context.Context, st *state) (bool, 
 	return false, nil
 }
 
-// newTierQuiet is checked before any statement that makes the source writable or moves it: no
-// new-tier copy may be writable, every member must be readable, and the group object must be gone
-// whenever a recovery was recorded.
+// newTierQuiet is checked before the source is recovered: no new-tier copy writable; with a
+// recorded RECOVER every member read (or declared lost) and the group gone.
 func (r *Reconciler) newTierQuiet(ctx context.Context, st *state) (string, error) {
-	writableOn, unreadable := r.rollbackMembers(ctx, st)
-	if len(unreadable) > 0 {
-		return "members cannot be read (" + strings.Join(unreadable, ", ") + "); the source is not recovered until every member is read", nil
+	writableOn, blocking, _, warn := r.rollbackView(ctx, st)
+	if len(blocking) > 0 {
+		return "members cannot be read (" + strings.Join(blocking, ", ") + "); the source is not recovered until every member is read." + warn + lostWayOut(blocking), nil
 	}
 	if len(writableOn) > 0 {
 		return "a new-tier copy is writable (" + strings.Join(writableOn, ", ") + "); the source is never recovered while one is", nil
 	}
-	if c := st.mv.Status.Cutover; c != nil && c.RecoverSentTo != "" {
+	if recoverRecorded(st.mv) {
 		g, err := r.getGroup(ctx, st)
 		if err != nil {
 			return "", err
@@ -507,29 +572,29 @@ func (r *Reconciler) rShipBack(ctx context.Context, st *state) {
 		return
 	}
 	rb.SourceAt = &sqlv1alpha1.MoveBackupRef{Type: TypeLog, LastLSN: pos}
-	if group.CompareLSN(pos, rb.NewTierTail.LastLSN) == 0 {
+	if rb.NewTierTail != nil && group.CompareLSN(pos, rb.NewTierTail.LastLSN) == 0 {
 		r.setRStep(st, RStepRecoverSource)
 		return
 	}
 	var hs []*History
-	for _, m := range st.members {
+	for _, m := range recordedMembers(st) {
 		t, ok := st.targets[m]
-		if !ok {
-			if mv.Status.Cutover.RecoverSentTo != m && !memberStatus(mv, m).SeenOnline {
-				continue
-			}
-			r.rbBlocked(st, "MemberUnreachable", m+" has no pod IP; its msdb may hold new-tier log backups")
-			return
+		var h *History
+		err := fmt.Errorf("no pod IP")
+		if ok {
+			h, err = r.SQL.History(ctx, t, mv.Spec.DatabaseName, pos, 30, historyLimit)
 		}
-		h, err := r.SQL.History(ctx, t, mv.Spec.DatabaseName, pos, 30, historyLimit)
 		if err != nil {
-			// A member never sent RECOVER and never seen ONLINE was never the new primary, so it
-			// took no log backup of the new tier (backups run on the primary); a backup missing for
-			// any other reason shows as a chain break below, never as silent loss.
-			if mv.Status.Cutover.RecoverSentTo != m && !memberStatus(mv, m).SeenOnline {
+			// Any member may have been the new tier's primary and taken log backups; only a
+			// person's statement that it is lost lets the way back go on without its msdb.
+			if _, declared := lostDeclared(mv, m); declared && recoverRecorded(mv) {
+				if !slices.Contains(rb.LostMembers, m) {
+					rb.LostMembers = append(rb.LostMembers, m)
+				}
 				continue
 			}
-			r.rbBlocked(st, "MemberUnreachable", m+": "+err.Error())
+			u := []string{m + " (" + err.Error() + ")"}
+			r.rbBlocked(st, "MemberUnreachable", m+"'s msdb may hold new-tier log backups and cannot be read ("+err.Error()+")."+lostWayOut(u))
 			return
 		}
 		hs = append(hs, h)
@@ -541,6 +606,11 @@ func (r *Reconciler) rShipBack(ctx context.Context, st *state) {
 		return
 	}
 	if next == nil {
+		if rb.NewTierTail == nil {
+			// No new-tier primary was found: everything that was backed up has been applied.
+			r.setRStep(st, RStepRecoverSource)
+			return
+		}
 		r.rbBlocked(st, "MissingNewTierBackup", fmt.Sprintf("the source is at LSN %s but no new-tier log backup continues it up to the new tier's tail (%s)", pos, rb.NewTierTail.LastLSN))
 		return
 	}
@@ -575,7 +645,7 @@ func (r *Reconciler) rRecoverSource(ctx context.Context, st *state) {
 	if sdb.Exists && sdb.State == stateONLINE {
 		rb.SourceRecoveredAt = mt(st.now)
 		r.event(mv, corev1.EventTypeNormal, "SourceRecovered", mv.Spec.DatabaseName+" is ONLINE on the source again")
-		r.setRStep(st, RStepReaddSourceGroup)
+		r.setRStep(st, RStepReportOldGroup)
 		return
 	}
 	if !mv.Spec.Rollback.AllowSourceRecovery {
@@ -601,57 +671,21 @@ func (r *Reconciler) rRecoverSource(ctx context.Context, st *state) {
 	st.want(3 * time.Second)
 }
 
-func (r *Reconciler) rReadd(ctx context.Context, st *state) {
+// rReportOldGroup ends the way back. The move never adds the database back to the old group (an
+// ADD after REMOVE meets the old secondary's RESTORING copy, automatic seeding fails, and with
+// REQUIRED >= 1 the old primary then refuses commits). When the database was removed from it, the
+// old group is read so the person knows what the manual rejoin will meet.
+func (r *Reconciler) rReportOldGroup(ctx context.Context, st *state) {
 	mv := st.mv
 	rb := mv.Status.Rollback
-	ag := mv.Spec.Source.AvailabilityGroup
-	if c := mv.Status.Cutover; ag == "" || c == nil || (c.RemoveSentAt == nil && c.RemovedFromSourceGroupAt == nil) {
-		// The move never removed the database from a group: nothing to add back.
-		r.setRStep(st, RStepDone)
-		return
-	}
-	sdb, err := r.readSource(ctx, st)
-	if err != nil {
-		r.rbBlocked(st, sourceReason(err), err.Error())
-		return
-	}
-	if strings.EqualFold(sdb.Group, ag) {
-		if rb.ReaddedToSourceGroupAt == nil {
-			rb.ReaddedToSourceGroupAt = mt(st.now)
+	if removedFromOldGroup(mv) && rb.OldGroupReport == "" {
+		report, err := r.oldGroupReport(ctx, st, mv.Spec.Source.AvailabilityGroup)
+		if err != nil {
+			report = "the old group could not be read (" + err.Error() + "); check it by hand before the rejoin"
 		}
-		r.setRStep(st, RStepDone)
-		return
+		rb.OldGroupReport = report
+		r.event(mv, corev1.EventTypeWarning, "OldGroupReport", report)
 	}
-	if sdb.Group != "" {
-		r.rbBlocked(st, "SourceInOtherGroup", "the source database is in "+sdb.Group)
-		return
-	}
-	if !sdb.Exists || sdb.State != stateONLINE {
-		r.rbBlocked(st, "SourceNotOnline", fmt.Sprintf("the source copy is %q", sdb.State))
-		return
-	}
-	if !mv.Spec.Rollback.AllowSourceRecovery {
-		r.rbBlocked(st, "SourceRecoveryNotAllowed", fmt.Sprintf("set spec.rollback.allowSourceRecovery to let the move run ALTER AVAILABILITY GROUP %s ADD DATABASE %s on the source", quoteName(ag), quoteName(mv.Spec.DatabaseName)))
-		return
-	}
-	if rb.Attempts >= maxAttempts {
-		r.rbExhausted(st, "ADD DATABASE on the source")
-		return
-	}
-	// Check and report before the statement; nothing on the old tier is ever dropped.
-	report, err := r.readdReport(ctx, st, ag)
-	if err != nil {
-		r.rbBlocked(st, sourceReason(err), "reading the old group before ADD DATABASE: "+err.Error())
-		return
-	}
-	rb.ReaddReport = report
-	r.event(mv, corev1.EventTypeWarning, "ReaddCheck", report)
-	if err := r.sourceRecoveryWrite(ctx, st, GuardOnlineNoGroup, AddToGroupSQL(ag, mv.Spec.DatabaseName), statementTimeout); err != nil {
-		r.rbFailed(st, fmt.Sprintf("ALTER AVAILABILITY GROUP %s ADD DATABASE on %s", ag, sdb.Server), err)
-		return
-	}
-	rb.ReaddedToSourceGroupAt = mt(st.now)
-	r.event(mv, corev1.EventTypeNormal, "ReaddedToSourceGroup", fmt.Sprintf("%s added back to %s on %s; its old secondary must rejoin (see status.cleanup after finalize)", mv.Spec.DatabaseName, ag, sdb.Server))
 	r.setRStep(st, RStepDone)
 }
 
@@ -661,10 +695,9 @@ func writable(d *SourceDB) bool {
 	return d.Exists && d.State == stateONLINE && (d.Group == "" || d.GroupRole == rolePRIMARY)
 }
 
-// readdReport reads, before ADD DATABASE on the old primary: the old group's REQUIRED value and
-// seeding modes, and the old secondaries' copies of the database (from the allowlist's history
-// hosts). Read only; it never changes the old tier.
-func (r *Reconciler) readdReport(ctx context.Context, st *state, ag string) (string, error) {
+// oldGroupReport reads the old group's REQUIRED value and seeding modes, and the old secondaries'
+// copies of the database (from the allowlist's history hosts). Read only.
+func (r *Reconciler) oldGroupReport(ctx context.Context, st *state, ag string) (string, error) {
 	mv := st.mv
 	gi, err := r.SQL.GroupInfo(ctx, st.source, ag)
 	if err != nil {
@@ -690,7 +723,7 @@ func (r *Reconciler) readdReport(ctx context.Context, st *state, ag string) (str
 		}
 	}
 	if gi.Required >= 1 {
-		parts = append(parts, fmt.Sprintf("WARNING: with REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT=%d the database will refuse commits once in %s until a secondary is synchronized again", gi.Required, ag))
+		parts = append(parts, fmt.Sprintf("WARNING: with REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT=%d the database will refuse commits once it is added back to %s until a secondary is synchronized again", gi.Required, ag))
 	}
 	return strings.Join(parts, "; "), nil
 }

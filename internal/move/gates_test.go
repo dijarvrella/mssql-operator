@@ -21,6 +21,7 @@ package move
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -163,25 +164,99 @@ func TestG2RollbackDoesNotRecoverAForeignRestoringSource(t *testing.T) {
 	}
 }
 
-// Round 2, finding 3: a member that was never sent RECOVER and never seen ONLINE cannot hold a
-// writable copy of this move: its death does not stop the way back.
-func TestR2DeadNeverRecoveredMemberDoesNotBlockTheWayBack(t *testing.T) {
+// Round 3, A: no RECOVER was ever recorded (the cutover stopped while applying the tail): no
+// member copy can be writable, a dead member does not block, the way back is at the tail.
+func TestR3NoRecoverRecordedDeadMemberDoesNotBlock(t *testing.T) {
 	h := newHarness(t, nil)
-	h.cutOver()
+	h.fake.setFail("RESTORE LOG [OMS_SkoolKraft] FROM DISK = N'"+diskPfx+"OMS_SkoolKraft_tail_", &SQLError{Number: 50000, Message: "injected"})
+	h.startCutover()
+	h.until("stuck applying the tail", 80, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+		return mv.Status.Cutover != nil && mv.Status.Cutover.Step == StepApplyTail && blockedReason(mv) == "MemberBlocked"
+	})
 	h.fake.mu.Lock()
 	h.fake.failRead[ipC] = errors.New("node lost")
 	h.fake.mu.Unlock()
 	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) {
 		mv.Spec.Rollback = sqlv1alpha1.MoveRollbackSpec{Requested: true, AllowSourceRecovery: true}
 	})
-	h.until("waiting for group deletion", 3, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
-		return mv.Status.Rollback != nil && mv.Status.Rollback.Step == RStepWaitGroupDeleted
+	mv := h.until("rolled back", 10, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })
+	if mv.Status.Rollback.Path != PathAfterTail || mv.Status.Cutover.RecoverSentTo != "" {
+		t.Fatalf("path %s, recover %q", mv.Status.Rollback.Path, mv.Status.Cutover.RecoverSentTo)
+	}
+}
+
+// promote plays a failover on the new tier after the cutover: c becomes the primary, b a secondary.
+func (h *harness) promote() {
+	h.fake.mu.Lock()
+	defer h.fake.mu.Unlock()
+	b, c := h.fake.host(ipB).dbs[tdb], h.fake.host(ipC).dbs[tdb]
+	c.state, c.role, c.lsn, c.logStart, c.rows, c.recovery, c.applied = stateONLINE, rolePRIMARY, b.lsn, b.logStart, b.rows, b.recovery, b.applied
+	b.state, b.role = stateRESTORING, "SECONDARY"
+	c.rows += 4 // writes after the failover, only on c
+	c.lsn += 4
+}
+
+// Round 3, A: after a failover the primary is c, which this move never sent RECOVER: the way back
+// takes the tail from c (the instances' own report), not from recoverSentTo (b).
+func TestR3WayBackFindsThePromotedMember(t *testing.T) {
+	h := newHarness(t, nil)
+	h.cutOver()
+	h.promote()
+	want := h.fake.db(ipC).rows
+	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) {
+		mv.Spec.Rollback = sqlv1alpha1.MoveRollbackSpec{Requested: true, AllowSourceRecovery: true}
 	})
+	mv := h.until("path chosen", 3, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Rollback != nil })
+	if mv.Status.Rollback.Path != PathAfterRecovery || mv.Status.Rollback.NewTierPrimary != "c" {
+		t.Fatalf("%+v", mv.Status.Rollback)
+	}
 	g := &sqlv1alpha1.SQLDatabaseGroup{ObjectMeta: metav1.ObjectMeta{Name: groupName, Namespace: h.ns}}
 	if err := k8sClient.Delete(context.Background(), g); err != nil {
 		t.Fatal(err)
 	}
-	h.until("rolled back with c dead", 20, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })
+	h.until("rolled back", 30, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })
+	if d := h.fake.db(srcHost); d.rows != want || d.state != stateONLINE {
+		t.Fatalf("source %+v, want %d rows (the writes made on c)", d, want)
+	}
+}
+
+// Round 3, A (the reproduced defect): the promoted member c dies. Nothing is recovered on the
+// source until a person declares c lost; the condition says the newest data may be only on c.
+func TestR3DeadPromotedMemberBlocksUntilDeclaredLost(t *testing.T) {
+	h := newHarness(t, nil)
+	h.cutOver()
+	h.promote()
+	h.fake.mu.Lock()
+	h.fake.failRead[ipC] = errors.New("node lost")
+	h.fake.mu.Unlock()
+	g := &sqlv1alpha1.SQLDatabaseGroup{ObjectMeta: metav1.ObjectMeta{Name: groupName, Namespace: h.ns}}
+	if err := k8sClient.Delete(context.Background(), g); err != nil {
+		t.Fatal(err)
+	}
+	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) {
+		mv.Spec.Rollback = sqlv1alpha1.MoveRollbackSpec{Requested: true, AllowSourceRecovery: true}
+	})
+	for range 5 {
+		h.step()
+	}
+	mv := h.get()
+	c := cond(mv, CondBlocked)
+	if mv.Status.Rollback != nil || c == nil || !strings.Contains(c.Message, "newest data may be only on c") ||
+		!strings.Contains(c.Message, "failover on the new tier") || !strings.Contains(c.Message, "lostMembers") {
+		t.Fatalf("rollback %+v condition %+v", mv.Status.Rollback, c)
+	}
+	for _, s := range sourceWrites(h.fake) {
+		if strings.HasPrefix(s, "RESTORE DATABASE") {
+			t.Fatal("the source was recovered while the promoted member could not be read")
+		}
+	}
+	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) {
+		mv.Spec.Rollback.LostMembers = []sqlv1alpha1.MoveLostMember{{Member: "c", By: "wave owner", Reason: "node c destroyed by the provider, disk gone"}}
+	})
+	mv = h.until("rolled back on the person's statement", 20, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })
+	if !slices.Contains(mv.Status.Rollback.LostMembers, "c") || !strings.Contains(h.rec.all(), "MemberDeclaredLost") {
+		t.Fatalf("lost member not recorded: %+v", mv.Status.Rollback)
+	}
 }
 
 // Round 2, finding 3: the recorded RECOVER target must be read not writable before the source is
@@ -357,9 +432,9 @@ func TestG5TailNotTakenInTimeStopsWithoutReadd(t *testing.T) {
 	h.until("tail taken", 10, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Cutover.StoppedAt != nil })
 }
 
-// G5 (round 2): the window ends between REMOVE and the tail: stopped, no tail, no ADD; the way
-// back by a person's rollback adds it back after checking and reporting the old group.
-func TestG5WindowOverAfterRemoveStopsThenRollbackReadds(t *testing.T) {
+// G5 (round 2/3): the window ends between REMOVE and the tail: stopped, no tail, no ADD; the way
+// back by a person's rollback ends outside the old group, with the old group's report.
+func TestG5WindowOverAfterRemoveStopsThenRollbackReports(t *testing.T) {
 	h := newHarness(t, nil)
 	h.fake.after = func(host, stmt string) {
 		if host == srcHost && strings.Contains(stmt, "REMOVE DATABASE") {
@@ -387,15 +462,15 @@ func TestG5WindowOverAfterRemoveStopsThenRollbackReadds(t *testing.T) {
 		mv.Spec.Rollback = sqlv1alpha1.MoveRollbackSpec{Requested: true, AllowSourceRecovery: true, Reason: "window over"}
 	})
 	mv := h.until("rolled back", 10, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })
-	if mv.Status.Rollback.Path != PathBeforeTail || !strings.Contains(mv.Status.Rollback.ReaddReport, "REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT=1") ||
-		!strings.Contains(mv.Status.Rollback.ReaddReport, "WARNING") {
+	if mv.Status.Rollback.Path != PathBeforeTail || !strings.Contains(mv.Status.Rollback.OldGroupReport, "REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT=1") ||
+		!strings.Contains(mv.Status.Rollback.OldGroupReport, "WARNING") {
 		t.Fatalf("rollback %+v", mv.Status.Rollback)
 	}
-	if c := cond(mv, CondRollback); c == nil || !strings.Contains(c.Message, "WITHOUT a standby") {
+	if c := cond(mv, CondRollback); c == nil || !strings.Contains(c.Message, "OUTSIDE its availability group") || !strings.Contains(c.Message, "NO standby") {
 		t.Fatalf("rollback condition %+v", c)
 	}
-	if d := h.fake.db(srcHost); d.group != srcAG {
-		t.Fatalf("not added back: %+v", d)
+	if d := h.fake.db(srcHost); d.group != "" || d.state != stateONLINE {
+		t.Fatalf("the move added the database back or left it unusable: %+v", d)
 	}
 }
 

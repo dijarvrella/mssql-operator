@@ -19,6 +19,7 @@ package move
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net"
 	"slices"
 	"strconv"
@@ -64,7 +65,10 @@ type Reconciler struct {
 	current    map[string]SourceEndpoint
 	sourcesErr string
 	sourcesSum string
-	pins       *PinSet
+	loaded     bool
+	// entries holds, per move with a started cutover, the allowlist entry it held at the cutover
+	// gate (in memory only): an invalid or missing file is not an instruction to stop a tail.
+	entries map[types.UID]SourceEndpoint
 
 	mu      sync.Mutex
 	history map[types.UID]cachedHistory
@@ -98,10 +102,16 @@ type state struct {
 	source   Target
 	others   []Target // HistoryHosts
 	endpoint SourceEndpoint
-	hist     *History
-	histOK   bool // every history host answered this read
-	now      time.Time
-	requeue  time.Duration
+	// ledgerOK: the operator's record exists and matches the status this pass.
+	ledgerOK bool
+	// lostHonoured are the members a person declared lost that the way back honoured.
+	lostHonoured []string
+	// sourceLost says why a cutover that sent REMOVE cannot reach its source this pass.
+	sourceLost string
+	hist       *History
+	histOK     bool // every history host answered this read
+	now        time.Time
+	requeue    time.Duration
 }
 
 func (st *state) want(d time.Duration) {
@@ -249,8 +259,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 		return ctrl.Result{}, err
 	}
-	if err := r.writeLedger(ctx, mv); err != nil {
-		return ctrl.Result{}, err
+	if st.ledgerOK {
+		if err := r.writeLedger(ctx, mv, entryNote(st.endpoint)); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	return res, nil
 }
@@ -266,7 +278,7 @@ func (r *Reconciler) persist(ctx context.Context, st *state) error {
 	st.mv.ResourceVersion = obj.ResourceVersion
 	st.orig = st.mv.DeepCopy()
 	// The operator's own record follows before any statement is sent.
-	return r.writeLedger(ctx, st.mv)
+	return r.writeLedger(ctx, st.mv, entryNote(st.endpoint))
 }
 
 func (r *Reconciler) drive(ctx context.Context, st *state) (ctrl.Result, error) {
@@ -295,18 +307,32 @@ func (r *Reconciler) drive(ctx context.Context, st *state) (ctrl.Result, error) 
 	if mv.Status.Phase == PhaseFinalized {
 		return ctrl.Result{}, nil
 	}
-	if msg, err := r.checkLedger(ctx, mv); err != nil {
+	if reason, msg, err := r.ensureLedger(ctx, mv); err != nil {
 		return ctrl.Result{}, err
-	} else if msg != "" {
-		setCond(mv, CondBlocked, metav1.ConditionTrue, "StatusMismatch", msg)
+	} else if reason != "" {
+		setCond(mv, CondBlocked, metav1.ConditionTrue, reason, msg)
 		return ctrl.Result{RequeueAfter: time.Minute}, nil
 	}
+	st.ledgerOK = true
 	if err := r.targets(ctx, st); err != nil {
 		return ctrl.Result{}, err
 	}
+	if !r.allowlistLoaded() {
+		// After a restart the loader's first read comes within seconds; no condition is changed.
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+	}
 	if ok, err := r.sourceTarget(ctx, st); err != nil {
+		if outsideGroup(mv) {
+			st.sourceLost = "the source credential cannot be read: " + err.Error()
+			r.outsideAlarm(st, st.sourceLost)
+			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+		}
 		return ctrl.Result{}, err
 	} else if !ok {
+		if st.sourceLost != "" {
+			r.outsideAlarm(st, st.sourceLost)
+			return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
+		}
 		return ctrl.Result{RequeueAfter: time.Minute}, nil
 	}
 	r.honourAnnotations(st)
@@ -360,10 +386,11 @@ func (r *Reconciler) conflict(ctx context.Context, mv *sqlv1alpha1.SQLDatabaseMo
 	srcs, _ := r.sources()
 	sameSource := func(o *sqlv1alpha1.SQLDatabaseMove) bool {
 		a, b := o.Status.SourceIdentity, mv.Status.SourceIdentity
-		// The same database family, or the same group id, is the same source database whatever
-		// the name or entry it is reached through.
-		if a != nil && b != nil && (strings.EqualFold(a.FamilyGUID, b.FamilyGUID) || (a.GroupID != "" && strings.EqualFold(a.GroupID, b.GroupID) &&
-			strings.EqualFold(o.Spec.DatabaseName, mv.Spec.DatabaseName))) {
+		// The same availability database (group id + group_database_id) is the same source whatever
+		// the name or entry it is reached through. The family GUID alone is not: a copy restored
+		// under another name (the -test replicas) shares it.
+		if a != nil && b != nil && a.GroupID != "" && a.GroupDatabaseID != "" &&
+			strings.EqualFold(a.GroupID, b.GroupID) && strings.EqualFold(a.GroupDatabaseID, b.GroupDatabaseID) {
 			return true
 		}
 		if !strings.EqualFold(o.Spec.DatabaseName, mv.Spec.DatabaseName) {
@@ -447,6 +474,29 @@ func splitHostPort(hp string, def int) (string, int) {
 // only the entry.
 func (r *Reconciler) sourceTarget(ctx context.Context, st *state) (bool, error) {
 	srcs, bad := r.sources()
+	ep, ok := srcs[st.mv.Spec.Source.Endpoint]
+	if bad != "" {
+		ok = false
+	}
+	if outsideGroup(st.mv) {
+		// A cutover that sent REMOVE keeps the entry it held at the gate. An invalid or missing
+		// file is not an instruction: the snapshot of this process is used. A valid file that
+		// removed or changed the entry is a person's stop.
+		snap, held := r.entrySnapshot(st.mv)
+		switch {
+		case bad != "" && held:
+			ep, ok = snap, true
+		case bad != "":
+			st.sourceLost = "the source allowlist is invalid or missing and this operator process holds no snapshot of the entry (it restarted): the source cannot be reached"
+			return false, nil
+		case !ok:
+			st.sourceLost = "the source's entry was removed from the allowlist (a person's stop): nothing more is sent"
+			return false, nil
+		case held && !sameEntry(snap, ep):
+			st.sourceLost = "the source's allowlist entry changed during the cutover (a person's stop): nothing more is sent"
+			return false, nil
+		}
+	}
 	if bad != "" {
 		st.mv.Status.Phase = blockedUnlessActive(st.mv)
 		if c := apimeta.FindStatusCondition(st.mv.Status.Conditions, CondBlocked); c == nil || c.Reason != "SourceAllowlistInvalid" {
@@ -455,7 +505,6 @@ func (r *Reconciler) sourceTarget(ctx context.Context, st *state) (bool, error) 
 		setCond(st.mv, CondBlocked, metav1.ConditionTrue, "SourceAllowlistInvalid", bad+"; the move controller has no source access until a valid file is in place (nothing is read from or sent to any old-tier instance)")
 		return false, nil
 	}
-	ep, ok := srcs[st.mv.Spec.Source.Endpoint]
 	if !ok {
 		st.mv.Status.Phase = blockedUnlessActive(st.mv)
 		why := "the operator's source allowlist (--move-sources-file) is empty: the move controller has no source access"
@@ -484,11 +533,14 @@ func (r *Reconciler) sourceTarget(ctx context.Context, st *state) (bool, error) 
 		return false, nil
 	}
 	st.endpoint = ep
-	st.source = Target{Host: ep.Host, Port: ep.Port, User: user, Password: pw}
+	if st.mv.Status.Cutover != nil {
+		r.holdEntry(st.mv, ep)
+	}
+	st.source = ep.Target(ep.Host, ep.Port, user, pw)
 	st.others = nil
 	for _, hp := range ep.HistoryHosts {
 		h, p := splitHostPort(hp, 1433)
-		st.others = append(st.others, Target{Host: h, Port: p, User: user, Password: pw})
+		st.others = append(st.others, ep.Target(h, p, user, pw))
 	}
 	return true, nil
 }
@@ -681,4 +733,49 @@ func moveActive(mv *sqlv1alpha1.SQLDatabaseMove) bool {
 	}
 	c := mv.Status.Cutover
 	return c != nil && (c.RemoveSentAt != nil || c.TailURL != "" || c.RecoverSentTo != "")
+}
+
+// outsideGroup: the cutover sent REMOVE and has no tail yet; the source may be ONLINE outside its
+// group, and the alarm is driven by the recorded REMOVE time alone.
+func outsideGroup(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+	c := mv.Status.Cutover
+	return c != nil && c.RemoveSentAt != nil && c.Tail == nil && mv.Status.Rollback == nil
+}
+
+// outsideAlarm raises SourceOutsideGroup for a pass that cannot run the tail (source unreachable,
+// allowlist invalid or entry removed, operator restarted).
+func (r *Reconciler) outsideAlarm(st *state, why string) {
+	mv := st.mv
+	mv.Status.Phase = PhaseCuttingOver
+	setCond(mv, CondBlocked, metav1.ConditionTrue, ReasonOutsideGroup, outsideGroupMessage(st, why))
+	setCond(mv, CondCutover, metav1.ConditionFalse, ReasonOutsideGroup, "the tail cannot be taken; see condition Blocked")
+}
+
+func (r *Reconciler) entrySnapshot(mv *sqlv1alpha1.SQLDatabaseMove) (SourceEndpoint, bool) {
+	r.srcMu.RLock()
+	defer r.srcMu.RUnlock()
+	e, ok := r.entries[mv.UID]
+	return e, ok
+}
+
+func (r *Reconciler) holdEntry(mv *sqlv1alpha1.SQLDatabaseMove, e SourceEndpoint) {
+	r.srcMu.Lock()
+	defer r.srcMu.Unlock()
+	if r.entries == nil {
+		r.entries = map[types.UID]SourceEndpoint{}
+	}
+	if _, ok := r.entries[mv.UID]; !ok {
+		r.entries[mv.UID] = e
+	}
+}
+
+func sameEntry(a, b SourceEndpoint) bool {
+	return a.Name == b.Name && a.Address() == b.Address() && a.CredentialsSecret == b.CredentialsSecret &&
+		slices.Equal(a.Addresses(), b.Addresses()) && maps.Equal(a.Pins(), b.Pins())
+}
+
+func (r *Reconciler) dropEntry(mv *sqlv1alpha1.SQLDatabaseMove) {
+	r.srcMu.Lock()
+	defer r.srcMu.Unlock()
+	delete(r.entries, mv.UID)
 }

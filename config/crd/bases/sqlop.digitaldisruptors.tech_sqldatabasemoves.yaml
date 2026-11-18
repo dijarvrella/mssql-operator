@@ -105,12 +105,18 @@ spec:
                         maxLength: 200
                         minLength: 1
                         type: string
+                      mismatchID:
+                        description: MismatchID must quote status.verification.mismatchID
+                          of the mismatch being accepted.
+                        minLength: 1
+                        type: string
                       reason:
                         maxLength: 1000
                         minLength: 10
                         type: string
                     required:
                     - by
+                    - mismatchID
                     - reason
                     type: object
                   groupReadyTimeoutSeconds:
@@ -299,6 +305,34 @@ spec:
                       LOG / RESTORE DATABASE ... WITH RECOVERY and ALTER AVAILABILITY GROUP ... ADD DATABASE on the
                       source primary). Without it the rollback stops before the first of them.
                     type: boolean
+                  lostMembers:
+                    description: |-
+                      LostMembers are a person's recorded statements that a member's copy is destroyed or will never
+                      be started again, so that any write only it held is given up. Honoured only for a member the
+                      operator currently observes unreadable, and only when a RECOVER was recorded (otherwise no
+                      member can hold a writable copy and unreadable members do not block).
+                    items:
+                      description: MoveLostMember is a person's statement that a member's
+                        copy is gone for good.
+                      properties:
+                        by:
+                          maxLength: 200
+                          minLength: 1
+                          type: string
+                        member:
+                          minLength: 1
+                          type: string
+                        reason:
+                          maxLength: 1000
+                          minLength: 10
+                          type: string
+                      required:
+                      - by
+                      - member
+                      - reason
+                      type: object
+                    maxItems: 3
+                    type: array
                   newTierBackupURLPrefix:
                     description: |-
                       NewTierBackupURLPrefix is where the new tier's log backups since the cutover are (the backup
@@ -606,6 +640,12 @@ spec:
                     format: int64
                     type: integer
                 type: object
+              cutoverAttempt:
+                description: |-
+                  CutoverAttempt counts the cutover attempts that ended without touching the source; the
+                  operator's record compares against the current attempt.
+                format: int32
+                type: integer
               differential:
                 description: 'MoveBackupRef identifies one backup of the chain (no
                   secrets: device names and LSNs).'
@@ -750,11 +790,6 @@ spec:
                     runningSince:
                       format: date-time
                       type: string
-                    seenOnline:
-                      description: |-
-                        SeenOnline: this move observed the member's copy ONLINE at least once. A member never seen
-                        ONLINE and never sent RECOVER cannot hold a writable copy made by this move.
-                      type: boolean
                     state:
                       description: 'State: Pending, Restoring, Following, AtTail,
                         Recovered, Blocked.'
@@ -786,6 +821,12 @@ spec:
                   completedAt:
                     format: date-time
                     type: string
+                  lostMembers:
+                    description: LostMembers are the members a person declared lost
+                      that this rollback honoured.
+                    items:
+                      type: string
+                    type: array
                   newTierPrimary:
                     description: NewTierPrimary is the member that held the writable
                       new copy when the rollback started.
@@ -823,18 +864,16 @@ spec:
                     description: 'NewTierTailURL: device of the tail-log backup taken
                       WITH NORECOVERY on the new primary.'
                     type: string
+                  oldGroupReport:
+                    description: |-
+                      OldGroupReport is what the rejoin of the old group will meet (REQUIRED, seeding modes, the
+                      old secondaries' copies), read at the end of the way back. The move never adds the database
+                      back to the old group: a person does (runbook 8.14).
+                    type: string
                   path:
                     description: |-
                       Path: BeforeTail (source never stopped), AfterTail (source RESTORING, new copy not recovered),
                       AfterRecovery (new copy was writable: its log is shipped back).
-                    type: string
-                  readdReport:
-                    description: |-
-                      ReaddReport is what was checked on the old tier before ADD DATABASE (REQUIRED, seeding mode,
-                      the old secondary's copy).
-                    type: string
-                  readdedToSourceGroupAt:
-                    format: date-time
                     type: string
                   sourceAt:
                     description: SourceAt is the last backup applied to the source
@@ -893,6 +932,10 @@ spec:
                     type: string
                   familyGUID:
                     description: FamilyGUID of the database (sys.database_recovery_status).
+                    type: string
+                  groupDatabaseID:
+                    description: GroupDatabaseID is the database\'s group_database_id
+                      in that group.
                     type: string
                   groupID:
                     type: string
@@ -974,11 +1017,26 @@ spec:
                     description: LoginTest is the result of connecting as the tenant
                       login to the new primary.
                     type: string
+                  mismatchAt:
+                    format: date-time
+                    type: string
+                  mismatchID:
+                    description: |-
+                      MismatchID identifies the observed mismatch (hash of the differing tables and counts and the
+                      time it was observed); an acceptance must quote it.
+                    type: string
                   reference:
                     description: |-
                       Reference says how the source counts were read (in the tail's own batch, or the fallback read
                       in the same pass just before it).
                     type: string
+                  refusedAcceptances:
+                    description: |-
+                      RefusedAcceptances are mismatch ids quoted by acceptances that did not match the observed
+                      mismatch; they are never honoured.
+                    items:
+                      type: string
+                    type: array
                   tables:
                     items:
                       description: MoveTableCheck is one verified table.

@@ -50,38 +50,7 @@ const readTimeout = 20 * time.Second
 // login phase (SQLOP-8 regression). A RESTORE, BACKUP or RECOVER runs on its own connection whose
 // cap is its explicit bound (minutes to hours), watched for progress from a second connection with
 // an ordinary cap.
-type TDS struct {
-	// Pins maps host:port to the hex SHA-256 of the certificate the server must present (from the
-	// source allowlist, swapped in when the allowlist is reloaded). The TLS handshake, which
-	// precedes the login, fails on any other certificate, so no credential reaches an impostor.
-	Pins *PinSet
-}
-
-// PinSet is the current address -> certificate pin map.
-type PinSet struct {
-	mu sync.RWMutex
-	m  map[string]string
-}
-
-// NewPinSet returns a pin set holding m.
-func NewPinSet(m map[string]string) *PinSet { p := &PinSet{}; p.Set(m); return p }
-
-// Set replaces the pins.
-func (p *PinSet) Set(m map[string]string) {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	p.m = m
-}
-
-// Get returns the pin of addr ("" = none).
-func (p *PinSet) Get(addr string) string {
-	if p == nil {
-		return ""
-	}
-	p.mu.RLock()
-	defer p.mu.RUnlock()
-	return p.m[addr]
-}
+type TDS struct{}
 
 const (
 	// readCapMargin is added to each call's bound to form its per-read cap.
@@ -153,7 +122,10 @@ func (c TDS) openWith(t Target, database string, bound time.Duration, dialer *de
 	if err != nil {
 		return nil, err
 	}
-	if pin := c.Pins.Get(addr); pin != "" {
+	if t.Production && t.Pin == "" {
+		return nil, fmt.Errorf("refused: %s is a production source without a certificate pin; no connection is made", addr)
+	}
+	if pin := t.Pin; pin != "" {
 		tc := &tls.Config{MinVersion: tls.VersionTLS12}
 		if cfg.TLSConfig != nil {
 			tc = cfg.TLSConfig.Clone()
@@ -330,7 +302,7 @@ func (c TDS) History(ctx context.Context, t Target, dbName, fromLSN string, days
 const sourceDBSQL = `SET NOCOUNT ON; SET LOCK_TIMEOUT 5000;
 SELECT CAST(CASE WHEN d.database_id IS NULL THEN 0 ELSE 1 END AS bit), ISNULL(d.state_desc, N''), ISNULL(d.recovery_model_desc, N''),
   ISNULL(CAST(DATABASEPROPERTYEX(d.name, 'Updateability') AS nvarchar(20)), N''),
-  ISNULL(ag.name, N''), ISNULL(CONVERT(nvarchar(36), ag.group_id), N''), ISNULL(ars.role_desc, N''), ISNULL(CONVERT(nvarchar(36), rs.family_guid), N''),
+  ISNULL(ag.name, N''), ISNULL(CONVERT(nvarchar(36), ag.group_id), N''), ISNULL(CONVERT(nvarchar(36), d.group_database_id), N''), ISNULL(ars.role_desc, N''), ISNULL(CONVERT(nvarchar(36), rs.family_guid), N''),
   (SELECT COUNT(*) FROM (
      SELECT s.session_id FROM sys.dm_exec_sessions s WHERE s.database_id = d.database_id AND s.is_user_process = 1 AND s.session_id <> @@SPID
      UNION SELECT l.request_session_id FROM sys.dm_tran_locks l WHERE l.resource_database_id = d.database_id AND l.request_session_id <> @@SPID AND l.request_session_id > 0) x),
@@ -353,7 +325,7 @@ func (c TDS) SourceDatabase(ctx context.Context, t Target, dbName string) (*Sour
 	ctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
 	s := &SourceDB{}
-	if err := db.QueryRowContext(ctx, sourceDBSQL, dbName).Scan(&s.Exists, &s.State, &s.RecoveryModel, &s.Updateability, &s.Group, &s.GroupID, &s.GroupRole, &s.FamilyGUID, &s.Sessions, &s.Server, &s.BrokerGUID); err != nil {
+	if err := db.QueryRowContext(ctx, sourceDBSQL, dbName).Scan(&s.Exists, &s.State, &s.RecoveryModel, &s.Updateability, &s.Group, &s.GroupID, &s.GroupDatabaseID, &s.GroupRole, &s.FamilyGUID, &s.Sessions, &s.Server, &s.BrokerGUID); err != nil {
 		return nil, sanitize(err)
 	}
 	return s, nil

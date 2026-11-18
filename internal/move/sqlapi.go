@@ -19,12 +19,21 @@ package move
 import (
 	"context"
 	"time"
-
-	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 )
 
-// Target is one SQL Server (a member, the source primary or another source instance).
-type Target = instanceset.Target
+// Target is one SQL Server (a member, the source primary or another source instance). For a
+// source it carries its own certificate pin, resolved once from the allowlist snapshot: nothing
+// looks a pin up at connect time, and a production target without a pin cannot connect.
+type Target struct {
+	Host     string
+	Port     int
+	User     string
+	Password string
+	// Pin is the hex SHA-256 of the DER certificate the server must present ("" = none).
+	Pin string
+	// Production: the allowlist entry is a production one; connecting without a pin is refused.
+	Production bool
+}
 
 // SourceDB is the source database as its primary reports it.
 type SourceDB struct {
@@ -34,8 +43,11 @@ type SourceDB struct {
 	Updateability string
 	Group         string // availability group the database is in ("" = none)
 	GroupID       string // its group_id
-	GroupRole     string // the instance's role in that group (PRIMARY, SECONDARY)
-	FamilyGUID    string
+	// GroupDatabaseID is the database's id within the group (sys.databases.group_database_id): with
+	// GroupID it identifies one availability database, whatever name a copy carries.
+	GroupDatabaseID string
+	GroupRole       string // the instance's role in that group (PRIMARY, SECONDARY)
+	FamilyGUID      string
 	// Sessions counts other user sessions whose current database is this one, or that hold a
 	// lock in it (excluding the move's own session).
 	Sessions int

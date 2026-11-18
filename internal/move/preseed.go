@@ -60,7 +60,7 @@ func (r *Reconciler) readSource(ctx context.Context, st *state) (*SourceDB, erro
 	}
 	id := mv.Status.SourceIdentity
 	if id == nil && moveProgressed(mv) {
-		return sdb, &IdentityError{Msg: "status.sourceIdentity is missing although the move has made progress; the source is never pinned again (restore the status from ConfigMap " + ledgerName(mv) + ")"}
+		return sdb, &IdentityError{Msg: "status.sourceIdentity is missing although the move has made progress; the source is never pinned again. A person must look at the move"}
 	}
 	if id == nil {
 		if sdb.State != stateONLINE || sdb.BrokerGUID == "" || sdb.FamilyGUID == "" || sdb.Server == "" {
@@ -69,7 +69,7 @@ func (r *Reconciler) readSource(ctx context.Context, st *state) (*SourceDB, erro
 		id = &sqlv1alpha1.MoveSourceIdentity{Endpoint: mv.Spec.Source.Endpoint, Address: st.endpoint.Address(), Server: sdb.Server,
 			BrokerGUID: sdb.BrokerGUID, FamilyGUID: sdb.FamilyGUID, PinnedAt: metav1.NewTime(st.now)}
 		if sdb.Group != "" && strings.EqualFold(sdb.Group, mv.Spec.Source.AvailabilityGroup) {
-			id.GroupName, id.GroupID = sdb.Group, sdb.GroupID
+			id.GroupName, id.GroupID, id.GroupDatabaseID = sdb.Group, sdb.GroupID, sdb.GroupDatabaseID
 		}
 		mv.Status.SourceIdentity = id
 		if mv.Status.SourceFamilyGUID == "" {
@@ -249,9 +249,6 @@ func (r *Reconciler) advance(ctx context.Context, st *state, m string, apply boo
 		return nil
 	}
 	ms.DatabaseState = tdb.State
-	if tdb.Exists && tdb.State == stateONLINE {
-		ms.SeenOnline = true
-	}
 	if !tdb.Exists {
 		ms.DatabaseState = "absent"
 	}
@@ -553,7 +550,7 @@ func sourceReason(err error) string {
 
 // moveProgressed: the move has done something that depended on the pinned source.
 func moveProgressed(mv *sqlv1alpha1.SQLDatabaseMove) bool {
-	if mv.Status.SourceFamilyGUID != "" || mv.Status.Cutover != nil || mv.Status.Rollback != nil {
+	if mv.Status.SourceIdentity != nil || mv.Status.SourceFamilyGUID != "" || mv.Status.Cutover != nil || mv.Status.Rollback != nil || mv.Status.CutoverAttempt > 0 {
 		return true
 	}
 	for _, m := range mv.Status.Members {

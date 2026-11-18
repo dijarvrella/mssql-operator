@@ -77,10 +77,12 @@ func TestG7CertificatePin(t *testing.T) {
 	if err := pinVerifier("h:1433", pin)(nil, nil); err == nil {
 		t.Fatal("no certificate was accepted")
 	}
-	// The pin is attached to the address it was listed for only.
-	c := TDS{Pins: NewPinSet(map[string]string{"10.0.0.1:1433": pin})}
-	if _, err := c.open(Target{Host: "10.0.0.1", Port: 1433, User: "u", Password: "p"}, "", time.Second); err != nil {
+	// The pin travels in the target; a production target without one is refused before dialling.
+	if _, err := (TDS{}).open(Target{Host: "10.0.0.1", Port: 1433, User: "u", Password: "p", Pin: pin, Production: true}, "", time.Second); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := (TDS{}).open(Target{Host: "10.0.0.1", Port: 1433, User: "u", Password: "p", Production: true}, "", time.Second); err == nil {
+		t.Fatal("a production target without a pin was accepted")
 	}
 }
 

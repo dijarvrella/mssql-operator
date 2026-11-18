@@ -21,7 +21,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
-	"maps"
 	"net"
 	"os"
 	"regexp"
@@ -56,7 +55,8 @@ type SourceEndpoint struct {
 	// no pin (the old tier's certificate is self-signed and unverified; the residual risk is in
 	// docs/design/08-migration.md).
 	CertificateSHA256 string `json:"certificateSHA256,omitempty"`
-	// HistoryCertificateSHA256 maps a history host (as written in HistoryHosts) to its pin.
+	// HistoryCertificateSHA256 maps a history host (as written in HistoryHosts) to its own pin
+	// (required for a production entry; the listener's pin is never inherited).
 	HistoryCertificateSHA256 map[string]string `json:"historyCertificateSHA256,omitempty"`
 	// Production must be stated. A production entry needs certificateSHA256 (and a pin for every
 	// history host); an entry without pins is accepted only with production: false (CI, tests).
@@ -174,7 +174,8 @@ func (s SourceEndpoint) Addresses() []string {
 // Address is host:port of the entry.
 func (s SourceEndpoint) Address() string { return net.JoinHostPort(s.Host, strconv.Itoa(s.Port)) }
 
-// Pins maps every address of the entry to its certificate pin ("" entries are left out).
+// Pins maps every address of the entry to its own certificate pin ("" entries are left out). A
+// history host never inherits the listener's pin: each instance has its own certificate.
 func (s SourceEndpoint) Pins() map[string]string {
 	out := map[string]string{}
 	if s.CertificateSHA256 != "" {
@@ -182,14 +183,18 @@ func (s SourceEndpoint) Pins() map[string]string {
 	}
 	for _, hp := range s.HistoryHosts {
 		h, p := splitHostPort(hp, 1433)
-		addr := net.JoinHostPort(h, strconv.Itoa(p))
 		if pin := s.HistoryCertificateSHA256[hp]; pin != "" {
-			out[addr] = strings.ToLower(pin)
-		} else if s.CertificateSHA256 != "" {
-			out[addr] = strings.ToLower(s.CertificateSHA256)
+			out[net.JoinHostPort(h, strconv.Itoa(p))] = strings.ToLower(pin)
 		}
 	}
 	return out
+}
+
+// Target resolves the entry's listener (or a history host) into a connection target carrying its
+// own pin and the entry's production flag.
+func (s SourceEndpoint) Target(host string, port int, user, password string) Target {
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
+	return Target{Host: host, Port: port, User: user, Password: password, Pin: s.Pins()[addr], Production: s.Production != nil && *s.Production}
 }
 
 // allowlistLoader re-reads the allowlist file every allowlistEvery and swaps it in only when it
@@ -255,26 +260,26 @@ func (r *Reconciler) reloadSources(ctx context.Context) {
 	log.Info("move source allowlist loaded", "entries", len(m))
 }
 
-// setSources swaps the allowlist and the certificate pins; it reports whether anything changed.
+// setSources swaps the allowlist snapshot (never mutated after loading); it reports whether
+// anything changed.
 func (r *Reconciler) setSources(m map[string]SourceEndpoint, errMsg, sum string) bool {
-	pins := map[string]string{}
-	for _, s := range m {
-		maps.Copy(pins, s.Pins())
-	}
 	r.srcMu.Lock()
 	changed := errMsg != r.sourcesErr || sum != r.sourcesSum || len(m) != len(r.current)
-	r.current, r.sourcesErr, r.sourcesSum = m, errMsg, sum
+	r.current, r.sourcesErr, r.sourcesSum, r.loaded = m, errMsg, sum, true
 	r.srcMu.Unlock()
-	if r.pins == nil {
-		r.pins = NewPinSet(nil)
-	}
-	r.pins.Set(pins)
 	if errMsg == "" {
 		allowlistValid.Set(1)
 	} else {
 		allowlistValid.Set(0)
 	}
 	return changed
+}
+
+// allowlistLoaded reports whether the loader has read the file at least once.
+func (r *Reconciler) allowlistLoaded() bool {
+	r.srcMu.RLock()
+	defer r.srcMu.RUnlock()
+	return r.loaded || r.Sources != nil || r.SourcesFile == ""
 }
 
 // sources returns the allowlist in force and the reason it is disabled ("" = valid).

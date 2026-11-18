@@ -85,6 +85,8 @@ const (
 	CondCutover         = "Cutover"
 	CondTenantMayStart  = "TenantMayStart"
 	CondRollback        = "Rollback"
+	// CondVerificationDecision reports a refused acceptance of a verification mismatch.
+	CondVerificationDecision = "VerificationDecision"
 )
 
 // Cutover steps, in order.
@@ -116,7 +118,7 @@ const (
 	RStepNewTierTail        = "NewTierTail"
 	RStepShipBack           = "ShipBack"
 	RStepRecoverSource      = "RecoverSource"
-	RStepReaddSourceGroup   = "ReaddToSourceGroup"
+	RStepReportOldGroup     = "ReportOldGroup"
 	RStepDone               = "Done"
 )
 

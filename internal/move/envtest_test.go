@@ -773,18 +773,20 @@ func TestRollbackAfterTailNeedsItsSwitch(t *testing.T) {
 		c := cond(mv, CondBlocked)
 		return c != nil && c.Reason == "SourceRecoveryNotAllowed"
 	})
-	if mv.Status.Rollback.Path != PathAfterTail || len(sourceWrites(h.fake)) != n {
+	// RECOVER was recorded (the statement failed): the way back reads every member, finds none
+	// writable and ships back what was backed up (nothing), then recovers the source.
+	if mv.Status.Rollback.Path != PathAfterRecovery || mv.Status.Rollback.NewTierPrimary != "" || len(sourceWrites(h.fake)) != n {
 		t.Fatalf("path %s, source statements %v", mv.Status.Rollback.Path, sourceWrites(h.fake)[n:])
 	}
 	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) { mv.Spec.Rollback.AllowSourceRecovery = true })
 	h.until("rolled back", 10, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })
 	w := sourceWrites(h.fake)[n:]
-	if len(w) != 2 || w[0] != "RESTORE DATABASE [OMS_SkoolKraft] WITH RECOVERY;" || w[1] != "ALTER AVAILABILITY GROUP [OMS_AG] ADD DATABASE [OMS_SkoolKraft];" {
+	if len(w) != 1 || w[0] != "RESTORE DATABASE [OMS_SkoolKraft] WITH RECOVERY;" {
 		b, _ := json.MarshalIndent(h.get().Status.Cutover, "", " ")
 		t.Fatalf("rollback statements on the source: %v; all source statements %v; cutover %s", w, sourceWrites(h.fake), b)
 	}
 	d := h.fake.db(srcHost)
-	if d.state != stateONLINE || d.group != srcAG {
+	if d.state != stateONLINE || d.group != "" || !strings.Contains(cond(h.get(), CondRollback).Message, "OUTSIDE its availability group") {
 		t.Fatalf("source %+v", d)
 	}
 	for _, host := range []string{ipA, ipB, ipC} {
@@ -830,7 +832,7 @@ func TestRollbackAfterRecoveryShipsLogBack(t *testing.T) {
 			}
 			h.until("rolled back", 30, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })
 			d := h.fake.db(srcHost)
-			if d.state != stateONLINE || d.group != srcAG || d.rows != want {
+			if d.state != stateONLINE || d.group != "" || d.rows != want {
 				t.Fatalf("source after rollback: %s in %q with %d rows, want %d", d.state, d.group, d.rows, want)
 			}
 			if s := h.fake.db(ipB).state; s != stateRESTORING {

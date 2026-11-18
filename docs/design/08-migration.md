@@ -115,7 +115,7 @@ What could make it long:
   N'OMS_X';` must show no row with `ONLINE` and (no group or role `PRIMARY`). If a member copy was recovered, it is taken
   back first (remove it from its group, `BACKUP LOG ... WITH NORECOVERY` on it, apply that backup to the old copy); the
   move's rollback does this in that order and refuses otherwise (8.12, 8.14). Only then `RESTORE DATABASE [OMS_X] WITH
-  RECOVERY` on the old primary, `ALTER AVAILABILITY GROUP [OMS_AG] ADD DATABASE [OMS_X]` (old secondary re-seeds or
+  RECOVERY` on the old primary; a person (never the operator) then runs `ALTER AVAILABILITY GROUP [OMS_AG] ADD DATABASE [OMS_X]` (old secondary re-seeds or
   rejoins), scale up with the old values. No data loss.
 - **After step 11, within `rollbackWindow`:** the move controller has been applying the new tier's log backups
   onto the old copy (RESTORING) since cutover. Rollback: stop the tenant, tail-log backup on the new primary
@@ -227,15 +227,26 @@ old pods, `/var/opt/mssql/secrets` or the error log].
 (compared by SHA-256). A missing or invalid file disables the move controller's source access (condition
 `SourceAllowlistInvalid` on every move, an event, metric `sqlop_move_source_allowlist_valid` = 0); the operator
 keeps running. Every entry states `production: true|false`; a production entry needs `certificateSHA256` (and a pin
-for every history host), and one address may carry only one pin. SQL Server on Linux generates a new self-signed
+for every history host: each instance has its own certificate, and the listener's pin is never inherited), and one
+address may carry only one pin. The loaded allowlist is an immutable snapshot swapped atomically; the pin travels inside
+the resolved source target (address, pin, production flag) for the whole step, so nothing looks a pin up at connect
+time, and a production target without a pin refuses to connect. SQL Server on Linux generates a new self-signed
 certificate at each start unless one is configured (`network.tlscert` / `network.tlskey` in mssql.conf); the old tier
 therefore needs a persistent certificate before a production entry can be pinned, or every restart of an old pod
 breaks the pin (fails closed, but can stall a cutover). Entries without a pin are for CI (`production: false`).
 
-**The operator's record.** `ConfigMap sqlop-move-<name>` (operator-owned, no secret) keeps the facts the safety
-rules depend on: the pinned identity, the recorded preferred primary and members, that REMOVE, the tail and RECOVER
-were sent. Facts are only added. A status that lost or changed one of them (an edit of the status subresource)
-makes the move `Blocked StatusMismatch`; it never unlocks a step, and a move with progress is never pinned again.
+**The operator's record.** `ConfigMap sqlop-move-<name>` (operator-owned, no secret) is created with the move before any
+progress, carries the move's UID and an owner reference to it, and keeps the facts the safety rules depend on: the
+pinned identity and, per cutover attempt, the recorded preferred primary and members, that REMOVE, the tail and RECOVER
+were sent, the members a person declared lost, and the non-secret part of the allowlist entry held at the gate. Facts
+are only added within an attempt; an attempt that touched nothing on the source is closed with a note ("attempt N ended
+untouched") and the next window starts clean, with no manual step. A status that lost or changed a recorded fact makes
+the move `Blocked StatusMismatch`; a missing record while the move has progress is `Blocked RecordMissing` (never
+rebuilt from the status); a record of a deleted move of the same name is replaced only while the new move has no
+progress (`RecordMismatch` otherwise). Nothing is unlocked by any of these, and a move with progress is never pinned
+again. The record is a guard against accidents and status edits, not against a namespace admin: whoever may edit or
+delete ConfigMaps in the move's namespace (namespace admins, cluster admins, the operator's own service account) can
+still do harm, and that is who must be trusted with the namespace.
 
 **Source identity (G3).** The first read pins `@@SERVERNAME`, msdb's `service_broker_guid` (unique per
 installation), the database's family GUID and its availability group id, with the allowlist address
@@ -320,7 +331,7 @@ first source statement, withdrawing `cutover.requested` or the window ending abo
 before `BACKUP LOG` (the source cannot be read again afterwards: it is RESTORING). When the operator could not
 receive that read (restart in between), the fallback is the read in the same pass just before, and
 `status.verification.reference` says which. On a mismatch the move stops (`VerificationFailed`) and lists the tables
-and counts; a person decides within 30 minutes: `spec.cutover.acceptVerificationMismatch {by, reason}` (recorded in
+and counts and a mismatch id; a person decides within 30 minutes: `spec.cutover.acceptVerificationMismatch {mismatchID, by, reason}` quoting that id (recorded in
 status and an event) to go on, or a rollback.
 
 **What the verification proves (G6).** Only metadata is read on the shared primary: row counts from
@@ -351,16 +362,18 @@ change).
 | 2 | `BACKUP LOG [db] TO URL/DISK = N'<prefix>/<db>_tail_<ts>_<n>.trn' WITH NORECOVERY, CHECKSUM, COMPRESSION;` | source primary, cutover | `allowSourceTailLogBackup` + window + marker | the source copy becomes RESTORING: nothing can write it; needs exclusive access, so it also fails while any session uses it |
 | 3 | `RESTORE LOG [db] FROM URL/DISK = N'<new-tier log>' WITH NORECOVERY, CHECKSUM;` (repeated) | source primary, rollback after recovery | `rollback.allowSourceRecovery` | the source copy follows the new tier's log; stays RESTORING |
 | 4 | `RESTORE DATABASE [db] WITH RECOVERY;` | source primary, rollback | `rollback.allowSourceRecovery` | the source copy is ONLINE and writable again |
-| 5 | `ALTER AVAILABILITY GROUP [OMS_AG] ADD DATABASE [db];` | source primary, rollback only (only if the move recorded REMOVE), after reading and reporting the old group's REQUIRED value and seeding modes and the old secondaries' copies (warning when REQUIRED >= 1) | `rollback.allowSourceRecovery` | back in OMS_AG on the primary; the old secondary must rejoin by hand (restore the backups since the removal there, `SET HADR AVAILABILITY GROUP`) or be re-seeded |
 
 Every statement in this table is sent with the identity guard in the same batch (above), and the cutover's
 statements only while the gate holds at that moment (switch, instruction, window, marker).
 
 **Automatically** (on the cutover instruction, inside the window, with every gate): statements 1 and 2 only, back to
 back in one pass. **Only on a person's rollback instruction** (`rollback.requested` + `allowSourceRecovery`):
-statements 3, 4 and 5. Nothing on the old tier is ever dropped, and the move never adds the database back by
-itself (an ADD can leave the old group worse off: the old secondary's RESTORING copy makes automatic seeding fail,
-"Database With Name Already Exists", and the fix is a DROP on the old secondary, which only a person may do).
+statements 3 and 4. Nothing else ever reaches the old tier: nothing is dropped, and the operator never sends
+`ADD DATABASE` (after REMOVE the old secondary always holds a RESTORING copy, the old group's automatic seeding then
+fails with "Database With Name Already Exists", and with REQUIRED >= 1 the old primary refuses commits until a
+secondary rejoins; the fix is a DROP on the old secondary, which only a person may do). The way back ends with the
+source ONLINE and writable on the old primary, outside its group, with no standby, and a person restores the standby
+(8.14).
 
 Every other source access is a read (`msdb.dbo.backupset` / `backupmediafamily`, `sys.databases`,
 `sys.dm_exec_sessions`, `sys.dm_tran_locks`, `msdb.dbo.restorehistory` during a rollback, and the
@@ -417,11 +430,20 @@ or its primary).
     window and marker at every source statement (G5), metadata-only verification (G6).
 11. Review round 2: no automatic re-add (the cutover stops in `SourceOutsideGroup`); REMOVE and the tail back to
     back in one pass; the login of a long statement bounded separately (15 s) from the statement; a dead member
-    that was never sent RECOVER and never seen ONLINE does not stop the way back; a bad allowlist disables only
-    the move's source access and is reloaded on change; an active cutover or rollback has precedence over any
-    other move of that source; same source also by family GUID and group id; the operator's record
+    that was never sent RECOVER and never seen ONLINE does not stop the way back (replaced in round 3, below); a bad
+    allowlist disables only the move's source access and is reloaded on change; an active cutover or rollback has
+    precedence over any other move of that source; same source also by family GUID and group id (replaced in round
+    3); the operator's record
     (`ConfigMap sqlop-move-<name>`) makes an edited status Blocked, never unlocked; production allowlist entries
     need a certificate pin; a verification mismatch needs a person's recorded decision.
+
+12. Review round 3: the way back reads the current primary from the instances (not from `recoverSentTo` or a
+    "seen ONLINE" flag); with a recorded RECOVER any unreadable member blocks unless a person declares it lost
+    (`spec.rollback.lostMembers`); the pin travels in the resolved target and each history host has its own; an
+    invalid allowlist is not an instruction to a started cutover (held entry; alarm from the REMOVE time); the record
+    is per attempt, created with the move, UID-bound and owned by it; a verification acceptance must quote the
+    observed mismatch id; the operator never sends `ADD DATABASE`; same source = group id + group_database_id or a
+    shared address (the family GUID alone is shared by restored copies such as the -test replicas).
 
 **Unverified (G8), each with the test that settles it:** that `last_log_backup_lsn` is set right after `RESTORE
 ... WITH RECOVERY` so the group's `NoLogChain` check passes (`TestSQLServerMove`, both cases); that a restored
@@ -479,12 +501,19 @@ When the cutover stops in `SourceOutsideGroup` (the tail was not taken within 5 
   primary (`SELECT role_desc FROM sys.dm_hadr_availability_replica_states WHERE is_local = 1`), then
   `DROP DATABASE [db];` there; then `ADD DATABASE` again on the old primary right after a log-backup slot (:00, :15,
   :30, :45 plus the job's run time) so that no log backup runs during seeding (error 1412). These are the steps that
-  worked in the incident of 2026-10-12. Or roll back (step 12): the move then runs the ADD after reporting the old
-  group's REQUIRED value, its seeding modes and the old secondary's copy, and the database stays without a standby
-  until the rejoin is completed by hand.
+  worked in the incident of 2026-10-12. Or roll back (step 12): the database stays outside its group without a
+  standby, and the rollback reports the old group's REQUIRED value, its seeding modes and the old secondary's copy so
+  the person knows what the rejoin will meet.
+- If the allowlist file turns invalid or goes missing during the cutover, the move keeps the entry it held at the
+  gate (in memory) and goes on. After an operator restart with an invalid file it cannot reach the source and shows
+  `SourceOutsideGroup` with the time; a valid file that removed or changed the entry is a person's stop and shows the
+  same. The "outside its group since" alarm runs from the recorded REMOVE time, also when the source cannot be read.
 
-On `VerificationFailed`: the condition lists the tables and counts. Decide within 30 minutes (8.6): accept with
-`spec.cutover.acceptVerificationMismatch {by, reason}`, or roll back.
+On `VerificationFailed`: the condition lists the tables and counts and publishes a mismatch id
+(`status.verification.mismatchID`, from the differing counts and the time they were observed). Decide within 30
+minutes (8.6): accept with `spec.cutover.acceptVerificationMismatch {mismatchID: <that id>, by, reason}`, or roll back.
+An acceptance set before a mismatch was observed, or quoting another id, is refused (`VerificationDecision=False
+AcceptanceRefused`) and never honoured later.
 
 The way back (until finalize). Each step names what to check first; the old copy is never made writable while a
 new-tier copy is writable.
@@ -493,22 +522,28 @@ new-tier copy is writable.
     sys.availability_databases_cluster adc ON adc.group_database_id = d.group_database_id LEFT JOIN
     sys.dm_hadr_availability_replica_states ars ON ars.group_id = adc.group_id AND ars.is_local = 1 WHERE d.name = N'<db>';`
     A copy is writable when `state_desc = ONLINE` and (`group_database_id` is NULL or the role is `PRIMARY`).
-    A member that cannot be queried counts as writable, unless it was never sent RECOVER (not
-    `status.cutover.recoverSentTo`) and the move never saw its copy ONLINE (`status.members[].seenOnline` false): such
-    a member cannot hold a writable copy made by this move, and its death does not stop the way back. The member
-    named in `recoverSentTo` must always be read and found not writable.
+    - `recoverSentTo` empty: no member copy can be writable from this move; a member that cannot be queried does not
+      matter.
+    - `recoverSentTo` set: the new tier may hold newer data on ANY member (a failover may have moved the primary).
+      The current primary is the member that reports a writable copy NOW, whatever `recoverSentTo` says. A member
+      that cannot be queried counts as possibly holding the newest data. If no queried member reports itself
+      PRIMARY, the newest data may be only on the unreadable one: the right action is a failover on the new tier, not
+      a way back.
 12. Scale the tenant to 0 and keep `cutover.tenantStopped: true`. Set `rollback.requested: true` and
     `rollback.allowSourceRecovery: true`.
-    - If `recoverSentTo` is empty and step 11 shows no writable copy: the move restores the source WITH
-      RECOVERY only after checking, in the same batch, that the source is RESTORING after this move's own
-      tail-log backup (`status.cutover.tailURL` in the source's msdb), and adds it back to OMS_AG.
-    - If `recoverSentTo` is set (or a copy is writable): first set `confirm-delete` on the SQLDatabaseGroup and
-      delete it; the move then removes the new copy from its group, takes its tail WITH NORECOVERY (step 11 must
-      now show no writable copy), ships the new tier's log to the source, and recovers the source only after
-      reading every member again and finding none writable.
+    - `recoverSentTo` empty: the move restores the source WITH RECOVERY only after checking, in the same batch, that
+      the source is RESTORING after this move's own tail-log backup (`status.cutover.tailURL` in the source's msdb).
+    - `recoverSentTo` set: first set `confirm-delete` on the SQLDatabaseGroup and delete it. The move then takes the
+      current primary's copy out of its group, takes its tail WITH NORECOVERY, ships the new tier's log to the source,
+      and recovers the source only after reading every member again and finding none writable. A member that cannot
+      be read stops it; the only way out is `spec.rollback.lostMembers: [{member, by, reason}]`, by which a person
+      asserts that this member's copy is destroyed or will never be started again and that any write only it held
+      is given up (honoured only while the member is unreadable; recorded in status, the record and an event).
     - By hand (move unavailable): the same order, never `RESTORE ... WITH RECOVERY` on the old copy while step 11
-      shows a writable copy.
-13. At `RolledBack`, start the tenant with the old values; re-join or re-seed the old secondary of OMS_AG.
+      shows a writable copy or a member that cannot be queried.
+13. At `RolledBack` the source is ONLINE and writable on the old primary, OUTSIDE OMS_AG, with no standby: start
+    the tenant with the old values, then restore the standby by hand with the procedure above
+    (`status.rollback.oldGroupReport` says what the rejoin will meet). The move never adds it back.
 
 After the rollback window:
 14. Set `finalize: true`; `status.cleanup` lists the copies a person may drop (the RESTORING source copy

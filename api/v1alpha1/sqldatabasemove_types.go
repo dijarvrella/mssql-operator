@@ -125,8 +125,23 @@ type MoveCutoverSpec struct {
 	GroupReadyTimeoutSeconds int32 `json:"groupReadyTimeoutSeconds,omitempty"`
 }
 
-// MoveDecision is a person's recorded decision.
+// MoveDecision is a person's recorded decision about one observed verification mismatch.
 type MoveDecision struct {
+	// MismatchID must quote status.verification.mismatchID of the mismatch being accepted.
+	// +kubebuilder:validation:MinLength=1
+	MismatchID string `json:"mismatchID"`
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=200
+	By string `json:"by"`
+	// +kubebuilder:validation:MinLength=10
+	// +kubebuilder:validation:MaxLength=1000
+	Reason string `json:"reason"`
+}
+
+// MoveLostMember is a person's statement that a member's copy is gone for good.
+type MoveLostMember struct {
+	// +kubebuilder:validation:MinLength=1
+	Member string `json:"member"`
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=200
 	By string `json:"by"`
@@ -147,6 +162,13 @@ type MoveRollbackSpec struct {
 	// +kubebuilder:validation:MaxLength=500
 	// +optional
 	Reason string `json:"reason,omitempty"`
+	// LostMembers are a person's recorded statements that a member's copy is destroyed or will never
+	// be started again, so that any write only it held is given up. Honoured only for a member the
+	// operator currently observes unreadable, and only when a RECOVER was recorded (otherwise no
+	// member can hold a writable copy and unreadable members do not block).
+	// +kubebuilder:validation:MaxItems=3
+	// +optional
+	LostMembers []MoveLostMember `json:"lostMembers,omitempty"`
 	// NewTierBackupURLPrefix is where the new tier's log backups since the cutover are (the backup
 	// job of the groups); they are shipped back to the source in a rollback after recovery. The
 	// source must hold a credential for it. Defaults to backup.urlPrefix.
@@ -284,10 +306,6 @@ type MoveMemberStatus struct {
 	Running string `json:"running,omitempty"`
 	// +optional
 	RunningSince *metav1.Time `json:"runningSince,omitempty"`
-	// SeenOnline: this move observed the member's copy ONLINE at least once. A member never seen
-	// ONLINE and never sent RECOVER cannot hold a writable copy made by this move.
-	// +optional
-	SeenOnline bool `json:"seenOnline,omitempty"`
 	// Failures counts consecutive failed restores (reset by success).
 	// +optional
 	Failures int32 `json:"failures,omitempty"`
@@ -312,6 +330,16 @@ type MoveVerificationStatus struct {
 	// CapturedAt: counts read on the source (tenant stopped, no sessions) before the tail backup.
 	// +optional
 	CapturedAt *metav1.Time `json:"capturedAt,omitempty"`
+	// MismatchID identifies the observed mismatch (hash of the differing tables and counts and the
+	// time it was observed); an acceptance must quote it.
+	// +optional
+	MismatchID string `json:"mismatchID,omitempty"`
+	// +optional
+	MismatchAt *metav1.Time `json:"mismatchAt,omitempty"`
+	// RefusedAcceptances are mismatch ids quoted by acceptances that did not match the observed
+	// mismatch; they are never honoured.
+	// +optional
+	RefusedAcceptances []string `json:"refusedAcceptances,omitempty"`
 	// Reference says how the source counts were read (in the tail's own batch, or the fallback read
 	// in the same pass just before it).
 	// +optional
@@ -452,12 +480,14 @@ type MoveRollbackStatus struct {
 	SourceAt *MoveBackupRef `json:"sourceAt,omitempty"`
 	// +optional
 	SourceRecoveredAt *metav1.Time `json:"sourceRecoveredAt,omitempty"`
+	// OldGroupReport is what the rejoin of the old group will meet (REQUIRED, seeding modes, the
+	// old secondaries' copies), read at the end of the way back. The move never adds the database
+	// back to the old group: a person does (runbook 8.14).
 	// +optional
-	ReaddedToSourceGroupAt *metav1.Time `json:"readdedToSourceGroupAt,omitempty"`
-	// ReaddReport is what was checked on the old tier before ADD DATABASE (REQUIRED, seeding mode,
-	// the old secondary's copy).
+	OldGroupReport string `json:"oldGroupReport,omitempty"`
+	// LostMembers are the members a person declared lost that this rollback honoured.
 	// +optional
-	ReaddReport string `json:"readdReport,omitempty"`
+	LostMembers []string `json:"lostMembers,omitempty"`
 	// +optional
 	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
 }
@@ -476,8 +506,11 @@ type MoveSourceIdentity struct {
 	// +optional
 	GroupName string `json:"groupName,omitempty"`
 	// +optional
-	GroupID  string      `json:"groupID,omitempty"`
-	PinnedAt metav1.Time `json:"pinnedAt"`
+	GroupID string `json:"groupID,omitempty"`
+	// GroupDatabaseID is the database\'s group_database_id in that group.
+	// +optional
+	GroupDatabaseID string      `json:"groupDatabaseID,omitempty"`
+	PinnedAt        metav1.Time `json:"pinnedAt"`
 }
 
 // SQLDatabaseMoveStatus is the observed state.
@@ -499,6 +532,10 @@ type SQLDatabaseMoveStatus struct {
 	// in its own batch and refuses on any difference.
 	// +optional
 	SourceIdentity *MoveSourceIdentity `json:"sourceIdentity,omitempty"`
+	// CutoverAttempt counts the cutover attempts that ended without touching the source; the
+	// operator's record compares against the current attempt.
+	// +optional
+	CutoverAttempt int32 `json:"cutoverAttempt,omitempty"`
 	// AbortedWindowStart: a cutover in this window was aborted after REMOVE (the database was
 	// re-added); a new cutover needs a new window.
 	// +optional

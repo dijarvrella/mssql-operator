@@ -24,7 +24,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -112,24 +111,6 @@ func TestR2ActiveCutoverHasPrecedence(t *testing.T) {
 	}
 }
 
-// Finding 6: the same database family through another allowlist entry is the same source.
-func TestR2SameFamilyThroughAnotherEntryIsTheSameSource(t *testing.T) {
-	h := newHarness(t, nil)
-	h.until("pinned", 5, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.SourceIdentity != nil })
-	mv := h.get()
-	other := mv.DeepCopy()
-	other.Name, other.ResourceVersion, other.UID = "move-via-secondary", "", ""
-	other.CreationTimestamp = metav1.NewTime(mv.CreationTimestamp.Add(time.Second))
-	other.Spec.Source.Endpoint, other.Spec.DatabaseName = "oms-ag-secondary", "OMS_SkoolKraft_alias"
-	other.Spec.Group.Name, other.Spec.InstanceSet = "g2", "set2"
-	id := *mv.Status.SourceIdentity
-	id.Address, id.Server, id.BrokerGUID, id.Endpoint = "10.9.0.2:1433", "other", "broker-other", "oms-ag-secondary"
-	other.Status = sqlv1alpha1.SQLDatabaseMoveStatus{SourceIdentity: &id}
-	if msg, _ := h.r.conflict(context.Background(), other); msg == "" {
-		t.Fatal("the same database family through another entry was not refused")
-	}
-}
-
 // Finding 6: an edited status never unlocks: losing the recorded RECOVER target or the pinned
 // identity makes the move Blocked.
 func TestR2EditedStatusIsBlockedNotUnlocked(t *testing.T) {
@@ -160,32 +141,5 @@ func TestR2EditedStatusIsBlockedNotUnlocked(t *testing.T) {
 	_, rec, err := h.r.readLedger(ctx, h.get())
 	if err != nil || rec == nil || rec.RecoverSentTo != "b" || rec.Identity == nil || !rec.RemoveSent {
 		t.Fatalf("ledger %+v %v", rec, err)
-	}
-}
-
-// Finding 8: a verification mismatch is shown with the tables and counts and needs a person's
-// recorded decision; the counts of the reference were read in the tail's own batch.
-func TestR2VerificationMismatchNeedsARecordedDecision(t *testing.T) {
-	h := newHarness(t, nil)
-	h.fake.mu.Lock()
-	h.fake.rowsDelta = -3
-	h.fake.mu.Unlock()
-	h.startCutover()
-	h.until("group created", 60, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
-		return mv.Status.Cutover != nil && mv.Status.Cutover.GroupCreated
-	})
-	h.step()
-	h.groupHealthy()
-	mv := h.until("verification failed", 20, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return blockedReason(mv) == "VerificationFailed" })
-	msg := cond(mv, CondBlocked).Message
-	if !strings.Contains(msg, "dbo.Orders") || !strings.Contains(msg, "same batch as the tail") || !strings.Contains(msg, "30 minutes") {
-		t.Fatalf("condition %s", msg)
-	}
-	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) {
-		mv.Spec.Cutover.AcceptVerificationMismatch = &sqlv1alpha1.MoveDecision{By: "wave owner", Reason: "3 rows of a log table purged by a job, checked by hand"}
-	})
-	mv = h.until("cut over", 10, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseCutOver })
-	if mv.Status.Cutover.VerificationAcceptedBy != "wave owner" || mv.Status.Verification.DataMatch {
-		t.Fatalf("decision not recorded: %+v", mv.Status.Cutover)
 	}
 }

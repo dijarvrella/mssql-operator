@@ -250,11 +250,11 @@ func (f *fakeSQL) SourceDatabase(_ context.Context, t Target, db string) (*Sourc
 		return &SourceDB{Server: server, BrokerGUID: broker}, nil
 	}
 	server, broker := f.ident(t.Host)
-	gid := ""
+	gid, gdb := "", ""
 	if d.group != "" {
-		gid = "gid-" + d.group
+		gid, gdb = "gid-"+d.group, "gdb-"+d.family
 	}
-	return &SourceDB{Exists: true, State: d.state, RecoveryModel: "FULL", Updateability: "READ_WRITE", Group: d.group, GroupID: gid, GroupRole: d.role,
+	return &SourceDB{Exists: true, State: d.state, RecoveryModel: "FULL", Updateability: "READ_WRITE", Group: d.group, GroupID: gid, GroupDatabaseID: gdb, GroupRole: d.role,
 		FamilyGUID: d.family, Sessions: d.sessions, Server: server, BrokerGUID: broker}, nil
 }
 
@@ -443,6 +443,11 @@ func (f *fakeSQL) Exec(_ context.Context, t Target, dbName, stmt string, _ time.
 	guard := ""
 	if g, rest, ok := strings.Cut(stmt, GuardEnd); ok {
 		guard, stmt = g, rest
+	}
+	if strings.Contains(stmt, "ADD DATABASE") {
+		// G (round 3): the operator never adds a database to an availability group of the old
+		// tier. Every envtest test runs through this fake, so any code path that sends it fails.
+		panic("ADD DATABASE reached the SQL side: " + stmt)
 	}
 	f.calls = append(f.calls, fakeCall{Host: t.Host, DB: dbName, Stmt: stmt, Guarded: guard != ""})
 	for k, err := range f.fail {

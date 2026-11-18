@@ -18,8 +18,11 @@ package move
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -191,6 +194,7 @@ func (r *Reconciler) cutover(ctx context.Context, st *state) error {
 			return nil
 		}
 		cs := mv.Spec.Cutover
+		r.holdEntry(mv, st.endpoint)
 		mv.Status.Cutover = &sqlv1alpha1.MoveCutoverStatus{StartedAt: mt(st.now), RequestedBy: cs.RequestedBy, WindowStart: cs.WindowStart, WindowEnd: cs.WindowEnd,
 			PreferredPrimary: mv.Spec.Group.PreferredPrimary, Members: slices.Clone(st.members)}
 		r.setStep(st, StepWaitTenantStopped)
@@ -205,12 +209,18 @@ func (r *Reconciler) cutover(ctx context.Context, st *state) error {
 	mv.Status.Phase = PhaseCuttingOver
 	setCond(mv, CondBlocked, metav1.ConditionFalse, "None", "")
 	setCond(mv, CondCutover, metav1.ConditionTrue, "InProgress", "step "+c.Step)
+	if c.Step != StepVerify {
+		// An acceptance can only answer a mismatch the move has observed and published.
+		r.refuseAcceptance(st)
+	}
 	// Abort before anything on the source changed: the request was withdrawn or the window ended.
 	if !sourceTouched(c) {
 		cs := mv.Spec.Cutover
 		if !cs.Requested || (cs.WindowEnd != nil && !st.now.Before(cs.WindowEnd.Time)) {
 			r.event(mv, corev1.EventTypeNormal, "CutoverAborted", "the request was withdrawn or the window ended before any source statement; back to following")
 			mv.Status.Cutover = nil
+			mv.Status.CutoverAttempt++ // an untouched attempt is closed; the record starts the next one clean
+			r.dropEntry(mv)
 			setCond(mv, CondCutover, metav1.ConditionFalse, "Aborted", "aborted at step "+c.Step+" before any statement on the source; the tenant is on the old tier, unchanged")
 			return r.preseed(ctx, st, false)
 		}
@@ -593,6 +603,11 @@ func (r *Reconciler) stepTail(ctx context.Context, st *state) error {
 	}
 	sdb, err := r.readSource(ctx, st)
 	if err != nil {
+		if removed {
+			r.outsideAlarm(st, "the source cannot be read ("+err.Error()+")")
+			st.want(30 * time.Second)
+			return nil
+		}
 		r.cutoverBlocked(st, sourceReason(err), err.Error())
 		return nil
 	}
@@ -692,6 +707,8 @@ func (r *Reconciler) abortUntouched(st *state, why string) error {
 	r.event(mv, corev1.EventTypeNormal, "CutoverAborted", msg)
 	mv.Status.AbortedWindowStart = mv.Status.Cutover.WindowStart
 	mv.Status.Cutover = nil
+	mv.Status.CutoverAttempt++ // an untouched attempt is closed; the record starts the next one clean
+	r.dropEntry(mv)
 	setCond(mv, CondCutover, metav1.ConditionFalse, "Aborted", msg)
 	setCond(mv, CondBlocked, metav1.ConditionFalse, "None", "")
 	return nil
@@ -760,9 +777,6 @@ func (r *Reconciler) writableMembers(ctx context.Context, st *state) (writableOn
 		if err != nil {
 			unreadable = append(unreadable, m+" ("+err.Error()+")")
 			continue
-		}
-		if d.Exists && d.State == stateONLINE {
-			memberStatus(st.mv, m).SeenOnline = true
 		}
 		if writable(d) {
 			writableOn = append(writableOn, m)
@@ -1117,13 +1131,20 @@ func (r *Reconciler) stepVerify(ctx context.Context, st *state) error {
 	vs.CheckedAt = mt(st.now)
 	vs.DataMatch = len(bad) == 0
 	if !vs.DataMatch {
+		sort.Strings(bad)
+		sig := strings.Join(bad, "; ")
+		if vs.MismatchAt == nil || mismatchID(sig, vs.MismatchAt.Time) != vs.MismatchID {
+			vs.MismatchAt = mt(st.now)
+			vs.MismatchID = mismatchID(sig, st.now)
+		}
 		acc := mv.Spec.Cutover.AcceptVerificationMismatch
 		c := mv.Status.Cutover
-		if acc == nil {
-			r.cutoverBlocked(st, "VerificationFailed", fmt.Sprintf("the new primary's metadata row counts differ from the reference (%s): %s. "+
+		if acc == nil || acc.MismatchID != vs.MismatchID || slices.Contains(vs.RefusedAcceptances, acc.MismatchID) {
+			r.refuseAcceptance(st)
+			r.cutoverBlocked(st, "VerificationFailed", fmt.Sprintf("the new primary's metadata row counts differ from the reference (%s): %s. Mismatch id %s (observed %s). "+
 				"The source cannot be read again (it is RESTORING since the tail); the reference is the read of that batch. A person decides, within 30 minutes (runbook 8.14): "+
-				"set spec.cutover.acceptVerificationMismatch {by, reason} to go on, or roll back (spec.rollback.requested). Never fix forward by writing to both copies",
-				vs.Reference, strings.Join(bad, "; ")))
+				"set spec.cutover.acceptVerificationMismatch {mismatchID: %s, by, reason} to go on, or roll back (spec.rollback.requested). Never fix forward by writing to both copies",
+				vs.Reference, sig, vs.MismatchID, vs.MismatchAt.UTC().Format(time.RFC3339), vs.MismatchID))
 			return nil
 		}
 		if c.VerificationAcceptedBy == "" {
@@ -1173,4 +1194,37 @@ func (r *Reconciler) stepPublish(ctx context.Context, st *state) error {
 	setCond(mv, CondCutover, metav1.ConditionFalse, "Done", "cutover complete")
 	r.event(mv, corev1.EventTypeNormal, "CutoverDone", fmt.Sprintf("published %s; tail at %s, SQL-side stop %ds", c.PublishedAddress, c.StoppedAt.UTC().Format(time.RFC3339), c.WriteOutageSeconds))
 	return nil
+}
+
+// mismatchID identifies one observed verification mismatch: the differing tables and counts and
+// the time it was first observed.
+func mismatchID(sig string, at time.Time) string {
+	sum := sha256.Sum256([]byte(sig + "|" + at.UTC().Format(time.RFC3339)))
+	return hex.EncodeToString(sum[:8])
+}
+
+// refuseAcceptance records an acceptance that does not quote the mismatch observed now (set in
+// advance, or for another mismatch): it is never honoured, also not later.
+func (r *Reconciler) refuseAcceptance(st *state) {
+	mv := st.mv
+	acc := mv.Spec.Cutover.AcceptVerificationMismatch
+	if acc == nil {
+		return
+	}
+	vs := mv.Status.Verification
+	if vs == nil {
+		vs = &sqlv1alpha1.MoveVerificationStatus{}
+		mv.Status.Verification = vs
+	}
+	if vs.MismatchID != "" && acc.MismatchID == vs.MismatchID && !slices.Contains(vs.RefusedAcceptances, acc.MismatchID) {
+		return
+	}
+	if !slices.Contains(vs.RefusedAcceptances, acc.MismatchID) {
+		vs.RefusedAcceptances = append(vs.RefusedAcceptances, acc.MismatchID)
+		r.event(mv, corev1.EventTypeWarning, "AcceptanceRefused", fmt.Sprintf("spec.cutover.acceptVerificationMismatch quotes %q, which is not the mismatch observed now (%q); it is never honoured",
+			acc.MismatchID, vs.MismatchID))
+	}
+	setCond(mv, CondVerificationDecision, metav1.ConditionFalse, "AcceptanceRefused", fmt.Sprintf(
+		"spec.cutover.acceptVerificationMismatch quotes %q, which is not a mismatch observed and published in status.verification.mismatchID (now %q); it is refused and never honoured. Remove it",
+		acc.MismatchID, vs.MismatchID))
 }

@@ -146,11 +146,6 @@ func RemoveFromGroupSQL(ag, db string) string {
 	return fmt.Sprintf("ALTER AVAILABILITY GROUP %s REMOVE DATABASE %s;", quoteName(ag), quoteName(db))
 }
 
-// AddToGroupSQL adds the database back to the source group on the source primary (rollback).
-func AddToGroupSQL(ag, db string) string {
-	return fmt.Sprintf("ALTER AVAILABILITY GROUP %s ADD DATABASE %s;", quoteName(ag), quoteName(db))
-}
-
 // TailLogBackupSQL takes the tail of the log WITH NORECOVERY: the copy becomes RESTORING and can no
 // longer be written. It needs exclusive access, so it also fails while any session uses the
 // database.

@@ -38,7 +38,8 @@ package move
 //     RECOVER statement is lost once (the statement runs, the move sees an error) and the move must
 //     observe the recovered copy instead of recovering another; every acknowledged row is checked on
 //     the new primary; then the way back after recovery before the tenant started (new copy taken
-//     back WITH NORECOVERY, its log shipped to the old tier, the old tier recovered and ADDed back).
+//     back WITH NORECOVERY, its log shipped to the old tier, the old tier recovered, left outside its
+//     group with the old group's report; the move never adds it back).
 //   - OMS_MoveT2 is in no group: RECOVER fails (not executed) until the attempts are used up, then
 //     the way back after the tail (RESTORE WITH RECOVERY on the old tier only) and every row checked.
 
@@ -206,11 +207,12 @@ func configureEndpoints(t *testing.T, set string, ins []itInstance) {
 					peers[n] = der
 				}
 			}
-			info, err := c.Probe(ctx, in.t)
+			it := instanceset.Target{Host: in.t.Host, Port: in.t.Port, User: in.t.User, Password: in.t.Password}
+			info, err := c.Probe(ctx, it)
 			if err != nil {
 				t.Fatalf("probe %s: %v", in.member, err)
 			}
-			res, err := instanceset.ConfigureMember(ctx, c, in.t, instanceset.MemberConfig{
+			res, err := instanceset.ConfigureMember(ctx, c, it, instanceset.MemberConfig{
 				Member: in.member, SetName: set, MasterKeyPassword: "Dmk-Itest-Passw0rd-1", EndpointPort: 5022,
 				CertValidity: 365 * 24 * time.Hour, PeerCerts: peers, Primaries: info.Primaries, Replicas: info.Replicas,
 				EndpointRepairAllowed: true,
@@ -602,9 +604,11 @@ func (e *itEnv) moveInGroup(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if src.Group != oldAG {
-		t.Fatalf("the old tier's database is in %q after the rollback, want %s", src.Group, oldAG)
+	// The move never adds the database back to the old group: it ends ONLINE outside it.
+	if src.Group != "" || src.State != stateONLINE {
+		t.Fatalf("the old tier's database is %s in %q after the rollback, want ONLINE outside any group", src.State, src.Group)
 	}
+	t.Logf("old group report: %s", m.get().Status.Rollback.OldGroupReport)
 	nd, err := (TDS{}).SourceDatabase(context.Background(), e.target(e.preferred), database)
 	if err != nil {
 		t.Fatal(err)
@@ -632,8 +636,10 @@ func (e *itEnv) moveRollbackAfterTail(t *testing.T) {
 		mv.Spec.Rollback = sqlv1alpha1.MoveRollbackSpec{Requested: true, AllowSourceRecovery: true, Reason: "itest: way back after the tail"}
 	})
 	m.drive("rollback after the tail", 5*time.Minute, nil, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })
-	if p := m.get().Status.Rollback.Path; p != PathAfterTail {
-		t.Fatalf("rollback path %s, want %s", p, PathAfterTail)
+	// RECOVER was recorded (then refused): every member is read, none is writable, nothing newer
+	// than the tail was backed up, so the source is recovered at the tail.
+	if rb := m.get().Status.Rollback; rb.Path != PathAfterRecovery || rb.NewTierPrimary != "" {
+		t.Fatalf("rollback %+v, want %s without a new-tier primary", rb, PathAfterRecovery)
 	}
 	checkRows(t, "the old tier after the rollback", e.old.t, database, acked)
 	for _, in := range e.members {
