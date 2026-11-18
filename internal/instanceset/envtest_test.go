@@ -1593,3 +1593,27 @@ func TestEnvPVPatchedOnlyWhenBoundToOurPVC(t *testing.T) {
 		t.Fatalf("the mismatched PV must be reported: %+v", c)
 	}
 }
+
+// Review of PR #13: spec.failover.plannedMoves=true takes effect only with --allow-planned-moves;
+// without it the set reports the refusal, pointing at T01, and nothing else changes.
+func TestEnvPlannedMovesNeedOperatorFlag(t *testing.T) {
+	h := newHarness(t)
+	set := h.fresh()
+	set.Spec.Failover.PlannedMoves = true
+	if err := k8sClient.Update(context.Background(), set); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	c := apimeta.FindStatusCondition(h.fresh().Status.Conditions, CondPlannedMoves)
+	if c == nil || c.Status != metav1.ConditionFalse || c.Reason != "RefusedWithoutFlag" || !strings.Contains(c.Message, "T01") {
+		t.Fatalf("refusal expected: %+v", c)
+	}
+	if v := apimeta.FindStatusCondition(h.fresh().Status.Conditions, CondValid); v == nil || v.Status != metav1.ConditionTrue {
+		t.Fatalf("the set stays valid and managed: %+v", v)
+	}
+	h.r.AllowPlannedMoves = true
+	h.reconcile()
+	if c := apimeta.FindStatusCondition(h.fresh().Status.Conditions, CondPlannedMoves); c == nil || c.Status != metav1.ConditionTrue {
+		t.Fatalf("allowed with the flag: %+v", c)
+	}
+}

@@ -35,6 +35,8 @@ type fakeAG struct {
 	required int32
 	seq      int64
 	servers  []string
+	lsn      int64 // local last hardened LSN of the group's database
+	db       string
 }
 
 // fakeMember is one SQL Server instance.
@@ -77,6 +79,7 @@ func (c *fakeCluster) addDB(host, state string) {
 
 const (
 	kJoinDB  = "JOINDB"
+	kJoin    = "JOIN"
 	kOffline = "OFFLINE"
 	kForce   = "FORCE"
 )
@@ -93,7 +96,7 @@ func kind(batch string) string {
 	case strings.Contains(batch, "CREATE AVAILABILITY GROUP"):
 		return "CREATE"
 	case strings.Contains(batch, " JOIN WITH"):
-		return "JOIN"
+		return kJoin
 	case strings.Contains(batch, "SET HADR AVAILABILITY GROUP"):
 		return kJoinDB
 	case strings.Contains(batch, "SET (ROLE = SECONDARY)"):
@@ -138,19 +141,16 @@ func (c *fakeCluster) Exec(_ context.Context, t instanceset.Target, batch string
 		for _, r := range reReplica.FindAllStringSubmatch(batch, -1) {
 			servers = append(servers, r[1])
 		}
-		m.ags[ag] = &fakeAG{role: rolePRIMARY, seq: 1, servers: servers}
-	case "JOIN":
+		m.ags[ag] = &fakeAG{role: rolePRIMARY, seq: 1, servers: servers, lsn: 1000, db: db}
+	case kJoin:
 		ag := reAG.FindStringSubmatch(batch)[1]
 		prim := c.primaryOf(ag)
 		if prim == nil {
 			return errors.New("no primary")
 		}
-		m.ags[ag] = &fakeAG{role: roleSECONDARY, seq: prim.ags[ag].seq, servers: prim.ags[ag].servers}
-		for name, d := range prim.dbs {
-			if d.InGroup {
-				m.dbs[name] = DatabaseInfo{Name: name, State: "RESTORING", RecoveryModel: "FULL", Updateability: "READ_WRITE", InGroup: true, LogChain: true}
-			}
-		}
+		pa := prim.ags[ag]
+		m.ags[ag] = &fakeAG{role: roleSECONDARY, seq: pa.seq, servers: pa.servers, lsn: pa.lsn, db: pa.db}
+		m.dbs[pa.db] = DatabaseInfo{Name: pa.db, State: "RESTORING", RecoveryModel: "FULL", Updateability: "READ_WRITE", InGroup: true, LogChain: true}
 	case kJoinDB:
 	case "SETROLE":
 		ag := reAG.FindStringSubmatch(batch)[1]
@@ -175,19 +175,15 @@ func (c *fakeCluster) Exec(_ context.Context, t instanceset.Target, batch string
 		a := m.ags[ag]
 		a.role = rolePRIMARY
 		a.seq += 1 << 32
-		for name, d := range m.dbs {
-			if d.InGroup {
-				d.State = stateONLINE
-				m.dbs[name] = d
-			}
+		if d, ok := m.dbs[a.db]; ok {
+			d.State = stateONLINE
+			m.dbs[a.db] = d
 		}
 		for _, other := range c.byHost {
-			if other != m {
-				for name, d := range other.dbs {
-					if d.InGroup && other.ags[ag] != nil {
-						d.State = "RESTORING"
-						other.dbs[name] = d
-					}
+			if other != m && other.ags[ag] != nil {
+				if d, ok := other.dbs[a.db]; ok {
+					d.State = "RESTORING"
+					other.dbs[a.db] = d
 				}
 			}
 		}
@@ -216,7 +212,7 @@ func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*Member
 	maps.Copy(snap.Databases, m.dbs)
 	for name, a := range m.ags {
 		gi := &GroupInfo{Name: name, Sequence: fmt.Sprint(a.seq), Required: a.required, LocalRole: a.role, Replicas: map[string]ReplicaInfo{}}
-		gi.Replicas[m.server] = ReplicaInfo{Server: m.server, IsLocal: true, Role: a.role, Connected: connCONNECTED}
+		gi.Replicas[m.server] = ReplicaInfo{Server: m.server, IsLocal: true, Role: a.role, Connected: connCONNECTED, LastHardened: fmt.Sprint(a.lsn)}
 		if a.role == rolePRIMARY {
 			for _, s := range a.servers {
 				if s == m.server {
@@ -227,8 +223,14 @@ func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*Member
 				if o != nil && o.ags[name] != nil && !o.down && !c.disconnect[s] {
 					ri.Role, ri.Connected = o.ags[name].role, connCONNECTED
 					ri.SyncState = "SYNCHRONIZING"
+					ri.LastHardened = fmt.Sprint(o.ags[name].lsn)
 					if c.seedDone && o.ags[name].role == roleSECONDARY {
 						ri.SyncState = stateSYNCED
+					} else if !c.seedDone {
+						if gi.SeedingTo == nil {
+							gi.SeedingTo = map[string]bool{}
+						}
+						gi.SeedingTo[s] = true
 					}
 				} else {
 					ri.Connected = "DISCONNECTED"
@@ -258,4 +260,25 @@ func (c *fakeCluster) all() []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return append([]string(nil), c.log...)
+}
+
+// write commits n log units on the primary of ag; connected secondaries harden them too.
+func (c *fakeCluster) write(ag string, n int64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	p := c.primaryOf(ag)
+	if p == nil {
+		return
+	}
+	p.ags[ag].lsn += n
+	for _, o := range c.byHost {
+		if o != p && o.ags[ag] != nil && !o.down && !c.disconnect[o.server] {
+			o.ags[ag].lsn = p.ags[ag].lsn
+		}
+	}
+}
+
+// addDBNamed puts a named database on a member.
+func (c *fakeCluster) addDBNamed(host, name, state string) {
+	c.byHost[host].dbs[name] = DatabaseInfo{Name: name, State: state, RecoveryModel: "FULL", Updateability: "READ_WRITE", LogChain: true}
 }

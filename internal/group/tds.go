@@ -34,7 +34,7 @@ import (
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 )
 
-// SnapshotSQL reads everything about databases and groups in one batch with three result sets.
+// SnapshotSQL reads everything about databases and groups in one batch with four result sets.
 const SnapshotSQL = `SET NOCOUNT ON;
 SELECT d.name, d.state_desc, d.recovery_model_desc,
        CAST(CASE WHEN d.group_database_id IS NULL THEN 0 ELSE 1 END AS bit),
@@ -55,7 +55,16 @@ SELECT ag.name, ar.replica_server_name, CAST(ISNULL(ars.is_local, 0) AS bit),
 FROM sys.availability_groups ag
 JOIN sys.availability_replicas ar ON ar.group_id = ag.group_id
 LEFT JOIN sys.dm_hadr_availability_replica_states ars ON ars.replica_id = ar.replica_id
-LEFT JOIN sys.dm_hadr_database_replica_states drs ON drs.replica_id = ar.replica_id;`
+LEFT JOIN sys.dm_hadr_database_replica_states drs ON drs.replica_id = ar.replica_id;
+SELECT ag.name, ar.replica_server_name
+FROM sys.dm_hadr_automatic_seeding s
+JOIN sys.availability_groups ag ON ag.group_id = s.ag_id
+JOIN sys.availability_replicas ar ON ar.replica_id = s.ag_remote_replica_id
+WHERE s.is_source = 1 AND s.completion_time IS NULL AND s.start_time > DATEADD(hour, -24, SYSDATETIME());`
+
+// MaxSeedHold is the upper bound for treating an automatic seeding operation without a completion
+// time as running (the 24 h in the fourth result set of SnapshotSQL).
+const MaxSeedHold = 24 * time.Hour
 
 // Pool keeps one small connection pool per member (at most 2 open connections each), shared by
 // the snapshot reads and the statements of every group.
@@ -172,6 +181,20 @@ func (p *Pool) Snapshot(ctx context.Context, t instanceset.Target) (*MemberSnaps
 		}
 		if g, ok := snap.Groups[ag]; ok {
 			g.Replicas[r.Server] = r
+		}
+	}
+	if rows.NextResultSet() {
+		for rows.Next() {
+			var ag, server string
+			if err := rows.Scan(&ag, &server); err != nil {
+				return nil, sanitize(err)
+			}
+			if g, ok := snap.Groups[ag]; ok {
+				if g.SeedingTo == nil {
+					g.SeedingTo = map[string]bool{}
+				}
+				g.SeedingTo[server] = true
+			}
 		}
 	}
 	return snap, sanitize(rows.Err())

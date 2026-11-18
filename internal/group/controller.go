@@ -59,7 +59,24 @@ const (
 	CondBlocked      = "Blocked"
 	CondSeedingQueue = "SeedingQueued"
 	CondMove         = "PlannedMove"
+	// CondConflict: another group of the same set already claims this database or AG name.
+	CondConflict = "Conflict"
+	// CondAdoption: a same-named Service or EndpointSlice exists that is not ours; nothing is written to it.
+	CondAdoption = "AdoptionRequired"
+	// CondPrimaryUnobserved: the recorded primary could not be read; its address is kept.
+	CondPrimaryUnobserved = "PrimaryUnobserved"
+	// CondWritesBlocked: REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT cannot be met, commits wait.
+	CondWritesBlocked = "WritesBlocked"
 )
+
+// stickyReasons are Blocked reasons for states in which nobody may be primary. They are not
+// cleared by a later reconcile until exactly one member is observed PRIMARY.
+var stickyReasons = map[string]bool{
+	"PlannedMoveStalled":   true,
+	"OldPrimaryUnobserved": true,
+	"TargetBehind":         true,
+	"NoPrimary":            true,
+}
 
 // Transition kinds.
 const (
@@ -90,6 +107,8 @@ type Reconciler struct {
 	Exec      Executor
 	Recorder  events.EventRecorder
 	Now       func() time.Time
+	// AllowPlannedMoves is the operator flag --allow-planned-moves; without it no planned move runs.
+	AllowPlannedMoves bool
 }
 
 // +kubebuilder:rbac:groups=sqlop.squiderp.net,resources=sqldatabasegroups,verbs=get;list;watch;update;patch
@@ -98,7 +117,7 @@ type Reconciler struct {
 // +kubebuilder:rbac:groups=sqlop.squiderp.net,resources=sqlinstancesets,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=discovery.k8s.io,resources=endpointslices,verbs=get;list;watch;create;update;patch
-// +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;create;update;delete
+// +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;list;create;update;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 
@@ -109,6 +128,12 @@ type state struct {
 	targets map[string]instanceset.Target
 	snaps   map[string]*MemberSnapshot
 	ag      string
+	// configured: the instance set reports the member Reachable and Configured (endpoint and peer
+	// certificates in place). Needed for JOIN and bootstrap, not for observing.
+	configured map[string]bool
+	// serviceOurs: the client Service carries our label and the UID we recorded.
+	serviceOurs bool
+	adoption    []string
 }
 
 func (r *Reconciler) now() time.Time {
@@ -151,7 +176,6 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 	}
 	st := &state{orig: g.DeepCopy(), g: g, ag: AGName(g)}
-	g.Status.AvailabilityGroupName = st.ag
 
 	set := &sqlv1alpha1.SQLInstanceSet{}
 	if err := r.reader().Get(ctx, types.NamespacedName{Name: g.Spec.InstanceSet, Namespace: g.Namespace}, set); err != nil {
@@ -166,10 +190,27 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return r.invalid(ctx, st, strings.Join(problems, "; "))
 	}
 	setCond(g, CondValid, metav1.ConditionTrue, "SpecValid", "")
+	if g.Status.AvailabilityGroupName != "" && SpecAGName(g) != g.Status.AvailabilityGroupName {
+		setCond(g, CondValid, metav1.ConditionTrue, "RecordedNameUsed", fmt.Sprintf(
+			"the spec asks for availability group %s but the group was bootstrapped as %s; the recorded name is used",
+			SpecAGName(g), g.Status.AvailabilityGroupName))
+	}
+	if msg, err := r.conflict(ctx, g); err != nil {
+		return ctrl.Result{}, err
+	} else if msg != "" {
+		// The newer object does nothing: no Service, no slice, no statement.
+		g.Status.Phase = PhaseBlocked
+		setCond(g, CondConflict, metav1.ConditionTrue, "Conflict", msg)
+		setCond(g, CondReady, metav1.ConditionFalse, "Conflict", msg)
+		return ctrl.Result{RequeueAfter: time.Minute}, r.Status().Patch(ctx, g, client.MergeFromWithOptions(st.orig, client.MergeFromWithOptimisticLock{}))
+	}
+	setCond(g, CondConflict, metav1.ConditionFalse, "None", "")
 
-	if err := r.ensureService(ctx, g); err != nil {
+	ours, err := r.ensureService(ctx, st)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
+	st.serviceOurs = ours
 	if err := r.observe(ctx, st); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -182,6 +223,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	if err := r.syncEndpoint(ctx, st); err != nil {
 		return ctrl.Result{}, err
+	}
+	if len(st.adoption) > 0 {
+		setCond(g, CondAdoption, metav1.ConditionTrue, "AdoptionRequired", strings.Join(st.adoption, "; ")+
+			"; the operator writes no address for it. Remove or rename the object, or label it for this group")
+	} else {
+		setCond(g, CondAdoption, metav1.ConditionFalse, "None", "")
 	}
 	r.summarize(st)
 	g.Status.ObservedGeneration = g.Generation
@@ -276,6 +323,7 @@ func (r *Reconciler) observe(ctx context.Context, st *state) error {
 	pw := string(s.Data[ref.Key])
 	st.targets = map[string]instanceset.Target{}
 	st.snaps = map[string]*MemberSnapshot{}
+	st.configured = map[string]bool{}
 	byName := map[string]sqlv1alpha1.MemberStatus{}
 	for _, ms := range st.set.Status.Members {
 		byName[ms.Name] = ms
@@ -283,9 +331,11 @@ func (r *Reconciler) observe(ctx context.Context, st *state) error {
 	all := true
 	for _, m := range st.members {
 		ms := byName[m]
-		// Only a member the instance set reports reachable and configured (endpoint, peer
-		// certificates) takes part; its IP comes from the set's status.
-		if ms.PodIP == "" || !ms.Reachable || !ms.Configured {
+		// Any member with a pod IP is observed: a member that answers SQL is read even when the
+		// instance set's last probe failed or its endpoint configuration is pending. Configured
+		// gates only JOIN and bootstrap.
+		st.configured[m] = ms.Reachable && ms.Configured
+		if ms.PodIP == "" {
 			all = false
 			continue
 		}
@@ -331,53 +381,83 @@ func (st *state) primaries() []string {
 
 // bump writes generation+1 and the transition with an optimistic lock BEFORE any role- or
 // membership-changing statement (design 3.1). A conflict means someone else wrote: act on nothing.
+// A Bootstrap transition also records the availability group name, which is fixed from then on.
 func (r *Reconciler) bump(ctx context.Context, st *state, t sqlv1alpha1.GroupTransition) error {
 	base := st.orig.DeepCopy()
 	next := st.orig.DeepCopy()
 	now := metav1.NewTime(r.now())
 	t.Generation = next.Status.Generation + 1
 	t.StartedAt = &now
+	t.StepStartedAt = &now
 	next.Status.Generation = t.Generation
 	next.Status.Transition = t.DeepCopy()
+	if t.Kind == KindBootstrap {
+		next.Status.AvailabilityGroupName = st.ag
+	}
 	if err := r.Status().Patch(ctx, next, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 		return err
 	}
 	for _, o := range []*sqlv1alpha1.SQLDatabaseGroup{st.orig, st.g} {
 		o.Status.Generation = t.Generation
 		o.Status.Transition = t.DeepCopy()
+		o.Status.AvailabilityGroupName = next.Status.AvailabilityGroupName
 		o.ResourceVersion = next.ResourceVersion
 	}
 	return nil
 }
 
-// persistTransition records a step change (or clears the transition) with the lock.
-func (r *Reconciler) persistTransition(ctx context.Context, st *state, t *sqlv1alpha1.GroupTransition) error {
+// persistTransition records a step change (or clears the transition) with the lock. A new step
+// gets a new StepStartedAt. conds are written in the same patch (an abort marker must not be lost
+// to a later conflict).
+func (r *Reconciler) persistTransition(ctx context.Context, st *state, t *sqlv1alpha1.GroupTransition, conds ...metav1.Condition) error {
 	base := st.orig.DeepCopy()
 	next := st.orig.DeepCopy()
-	next.Status.Transition = t.DeepCopy()
+	if t != nil {
+		t = t.DeepCopy()
+		if prev := st.orig.Status.Transition; prev == nil || prev.Step != t.Step || t.StepStartedAt == nil {
+			now := metav1.NewTime(r.now())
+			t.StepStartedAt = &now
+		}
+	}
+	next.Status.Transition = t
+	if t == nil {
+		next.Status.Primary, next.Status.PrimaryPod = st.g.Status.Primary, st.g.Status.PrimaryPod
+	}
+	for _, c := range conds {
+		c.ObservedGeneration = st.g.Generation
+		apimeta.SetStatusCondition(&next.Status.Conditions, c)
+	}
 	if err := r.Status().Patch(ctx, next, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 		return err
 	}
 	for _, o := range []*sqlv1alpha1.SQLDatabaseGroup{st.orig, st.g} {
 		o.Status.Transition = t.DeepCopy()
+		o.Status.Primary, o.Status.PrimaryPod = next.Status.Primary, next.Status.PrimaryPod
+		for _, c := range conds {
+			c.ObservedGeneration = st.g.Generation
+			apimeta.SetStatusCondition(&o.Status.Conditions, c)
+		}
 		o.ResourceVersion = next.ResourceVersion
 	}
 	return nil
 }
 
+// exec runs a statement on a member and invalidates its cached snapshot. Its error never decides
+// a role question: the next observation does.
 func (r *Reconciler) exec(ctx context.Context, st *state, member, batch string) error {
 	t, ok := st.targets[member]
 	if !ok {
-		return fmt.Errorf("member %s is not reachable", member)
+		return fmt.Errorf("member %s has no address", member)
 	}
 	err := r.Exec.Exec(ctx, t, batch)
 	r.Snapshots.Invalidate(t.Host)
 	return err
 }
 
+// block sets Blocked; an Event is emitted only when the stored condition differs.
 func (r *Reconciler) block(st *state, reason, msg string) (time.Duration, error) {
 	st.g.Status.Phase = PhaseBlocked
-	prev := apimeta.FindStatusCondition(st.g.Status.Conditions, CondBlocked)
+	prev := findCond(st.orig, CondBlocked)
 	if prev == nil || prev.Status != metav1.ConditionTrue || prev.Message != msg {
 		r.event(st.g, corev1.EventTypeWarning, reason, msg)
 	}
@@ -385,19 +465,48 @@ func (r *Reconciler) block(st *state, reason, msg string) (time.Duration, error)
 	return time.Minute, nil
 }
 
+// acceptPrimary records a sole PRIMARY that differs from the recorded primary, but only when the
+// recorded primary itself answers and is not PRIMARY (or nothing was recorded, or it is the target
+// of our own planned move). Otherwise it returns the Blocked message: an unobserved recorded
+// primary may still be writable.
+func (st *state) acceptPrimary(prims []string) string {
+	g := st.g
+	rec := g.Status.Primary
+	if len(prims) != 1 || prims[0] == rec {
+		return ""
+	}
+	recSnap, recObserved := st.snaps[rec]
+	recNotPrimary := rec == "" || (recObserved && (recSnap.Groups[st.ag] == nil || recSnap.Groups[st.ag].LocalRole != rolePRIMARY))
+	moving := g.Status.Transition != nil && g.Status.Transition.Kind == KindPlannedMove
+	ourTarget := moving && g.Status.Transition.To == prims[0]
+	if !recNotPrimary && !ourTarget {
+		return fmt.Sprintf("member %s reports PRIMARY for %s but the recorded primary %s cannot be read; the client address is withdrawn and nothing is changed. "+
+			"Check %s: if it is still PRIMARY this is a split; a person decides", prims[0], st.ag, rec, rec)
+	}
+	if !moving {
+		g.Status.Primary, g.Status.PrimaryPod = prims[0], instanceset.PodName(st.set, prims[0])
+	}
+	return ""
+}
+
 // drive runs at most one changing step per reconcile.
 func (r *Reconciler) drive(ctx context.Context, st *state) (time.Duration, error) {
 	g := st.g
-	setCond(g, CondBlocked, metav1.ConditionFalse, "None", "")
 	prims := st.primaries()
+	// A Blocked state in which nobody may be primary stays until exactly one member is observed
+	// PRIMARY; everything else is re-derived on every reconcile.
+	if prev := findCond(g, CondBlocked); prev == nil || prev.Status != metav1.ConditionTrue || !stickyReasons[prev.Reason] || len(prims) == 1 {
+		setCond(g, CondBlocked, metav1.ConditionFalse, "None", "")
+	} else {
+		g.Status.Phase = PhaseBlocked
+	}
 	if len(prims) > 1 {
 		// Two members claim PRIMARY: never route clients, never act. A person decides (design 3.7).
 		return r.block(st, "TwoPrimaries", fmt.Sprintf("members %s all report PRIMARY for %s; the client address is emptied and nothing is changed",
 			strings.Join(prims, ", "), st.ag))
 	}
-	if len(prims) == 1 {
-		g.Status.Primary = prims[0]
-		g.Status.PrimaryPod = instanceset.PodName(st.set, prims[0])
+	if msg := st.acceptPrimary(prims); msg != "" {
+		return r.block(st, "PrimaryClaimedElsewhere", msg)
 	}
 
 	if t := g.Status.Transition; t != nil {
@@ -416,14 +525,20 @@ func (r *Reconciler) drive(ctx context.Context, st *state) (time.Duration, error
 			exists = true
 		}
 	}
-	if !exists {
+	bootstrapped := g.Status.AvailabilityGroupName != ""
+	unobserved := len(st.snaps) < len(st.members)
+	switch {
+	case !exists && !bootstrapped:
 		return r.bootstrap(ctx, st)
-	}
-	if len(prims) == 0 {
-		g.Status.Phase = PhasePending
-		setCond(g, CondReady, metav1.ConditionFalse, "PrimaryUnknown",
-			"no reachable member reports PRIMARY; recorded primary "+g.Status.Primary+" is kept; automatic failover is SQLOP-6")
-		return 15 * time.Second, nil
+	case !exists && unobserved:
+		return r.primaryUnobserved(st)
+	case !exists:
+		return r.block(st, "GroupMissing", fmt.Sprintf("availability group %s was bootstrapped but no member reports it; the operator never re-creates it. A person checks what happened", st.ag))
+	case len(prims) == 0:
+		if _, recObserved := st.snaps[g.Status.Primary]; !recObserved && g.Status.Primary != "" {
+			return r.primaryUnobserved(st)
+		}
+		return r.block(st, "NoPrimary", "no member reports PRIMARY for "+st.ag+". "+manualRecovery(st, ""))
 	}
 	if msg := st.membershipDrift(); msg != "" {
 		return r.block(st, "MembershipChangeNotSupported", msg)
@@ -434,10 +549,30 @@ func (r *Reconciler) drive(ctx context.Context, st *state) (time.Duration, error
 	if d, done, err := r.adjustRequired(ctx, st); done || err != nil {
 		return d, err
 	}
-	if err := r.syncSeedLease(ctx, st); err != nil {
+	if err := r.syncSeeding(ctx, st); err != nil {
 		return 0, err
 	}
 	return r.maybeStartMove(ctx, st)
+}
+
+func (r *Reconciler) primaryUnobserved(st *state) (time.Duration, error) {
+	st.g.Status.Phase = PhasePending
+	setCond(st.g, CondReady, metav1.ConditionUnknown, "PrimaryUnobserved",
+		"the recorded primary "+st.g.Status.Primary+" cannot be read; nothing is changed and the address is kept; automatic failover is SQLOP-6")
+	return 15 * time.Second, nil
+}
+
+// manualRecovery names the statements a person runs when nobody is primary. target "" means the
+// person picks the member with the highest last hardened LSN.
+func manualRecovery(st *state, target string) string {
+	pick := target
+	if pick == "" {
+		pick = "the member whose database has the highest last_hardened_lsn (sys.dm_hadr_database_replica_states, is_local = 1, on each member)"
+	}
+	return fmt.Sprintf("Manual recovery: on %s run %sALTER AVAILABILITY GROUP %s FORCE_FAILOVER_ALLOW_DATA_LOSS; "+
+		"then on every other member run %sALTER AVAILABILITY GROUP %s SET (ROLE = SECONDARY); ALTER DATABASE %s SET HADR RESUME; "+
+		"the operator resumes once exactly one member reports PRIMARY",
+		pick, strings.ReplaceAll(externalCluster, "\n", " "), quoteName(st.ag), strings.ReplaceAll(externalCluster, "\n", " "), quoteName(st.ag), quoteName(st.g.Spec.DatabaseName))
 }
 
 // bootstrap creates the group around the existing database on the preferred primary.
@@ -451,7 +586,7 @@ func (r *Reconciler) bootstrap(ctx context.Context, st *state) (time.Duration, e
 		return 15 * time.Second, nil
 	}
 	for _, m := range st.members {
-		if _, ok := st.snaps[m]; !ok {
+		if _, ok := st.snaps[m]; !ok || !st.configured[m] {
 			setCond(g, CondReady, metav1.ConditionFalse, "WaitingForMember", "member "+m+" is not reachable and configured yet")
 			return 15 * time.Second, nil
 		}
@@ -549,6 +684,9 @@ func (r *Reconciler) joinNext(ctx context.Context, st *state) (time.Duration, bo
 			}
 			return 2 * time.Second, true, r.persistTransition(ctx, st, nil)
 		case "":
+			if !st.configured[m] {
+				continue // endpoint or peer certificates not in place yet (instance set)
+			}
 			if msg := r.staleCopies(st, g.Status.Primary); msg != "" {
 				d, e := r.block(st, "StaleCopy", msg)
 				return d, true, e
@@ -682,18 +820,24 @@ func (r *Reconciler) adjustRequired(ctx context.Context, st *state) (time.Durati
 	return 2 * time.Second, true, r.persistTransition(ctx, st, nil)
 }
 
-// ensureService creates the selector-less client Service.
-func (r *Reconciler) ensureService(ctx context.Context, g *sqlv1alpha1.SQLDatabaseGroup) error {
+// ensureService creates the selector-less client Service and reports whether the existing one is
+// ours: our label and, once recorded, our UID. A foreign Service is never written to and gets no
+// EndpointSlice from us.
+func (r *Reconciler) ensureService(ctx context.Context, st *state) (bool, error) {
+	g := st.g
 	svc := &corev1.Service{}
 	err := r.Get(ctx, types.NamespacedName{Name: ServiceName(g), Namespace: g.Namespace}, svc)
 	if err == nil {
-		if svc.Labels[LabelGroup] != g.Name {
-			setCond(g, CondBlocked, metav1.ConditionTrue, "AdoptionRequired", "Service "+svc.Name+" exists without this group's label; it is not used")
+		ours := svc.Labels[LabelGroup] == g.Name && (g.Status.ServiceUID == "" || string(svc.UID) == g.Status.ServiceUID)
+		if !ours {
+			st.adoption = append(st.adoption, "Service "+svc.Name+" exists and is not this group's (label "+LabelGroup+" or recorded UID differs)")
+			return false, nil
 		}
-		return nil
+		g.Status.ServiceUID = string(svc.UID)
+		return true, nil
 	}
 	if !apierrors.IsNotFound(err) {
-		return err
+		return false, err
 	}
 	svc = &corev1.Service{
 		ObjectMeta: metav1.ObjectMeta{Name: ServiceName(g), Namespace: g.Namespace,
@@ -703,39 +847,108 @@ func (r *Reconciler) ensureService(ctx context.Context, g *sqlv1alpha1.SQLDataba
 			Ports: []corev1.ServicePort{{Name: "mssql", Port: SQLPort, TargetPort: intstr.FromInt32(SQLPort), Protocol: corev1.ProtocolTCP}},
 		},
 	}
-	if err := r.Create(ctx, svc); err != nil && !apierrors.IsAlreadyExists(err) {
-		return err
+	if err := r.Create(ctx, svc); err != nil {
+		return false, err // AlreadyExists included: decide on the next pass with the object in hand
 	}
-	return nil
+	g.Status.ServiceUID = string(svc.UID)
+	return true, nil
 }
 
-// desiredEndpoint returns the address the client slice must hold: the primary's pod IP only when
-// exactly one member reports PRIMARY, it is the recorded primary, its database is ONLINE and
-// READ_WRITE, and no transition is in progress. Otherwise "" (empty slice).
-func (st *state) desiredEndpoint() string {
+// conflict returns a message when another group of the same instance set claims the same database
+// or the same availability group name (names compared case-insensitively, as SQL Server does) and
+// wins: a bootstrapped group wins over one that is not, then the older object, then the name.
+func (r *Reconciler) conflict(ctx context.Context, g *sqlv1alpha1.SQLDatabaseGroup) (string, error) {
+	list := &sqlv1alpha1.SQLDatabaseGroupList{}
+	if err := r.reader().List(ctx, list, client.InNamespace(g.Namespace)); err != nil {
+		return "", err
+	}
+	before := func(a, b *sqlv1alpha1.SQLDatabaseGroup) bool {
+		ab, bb := a.Status.AvailabilityGroupName != "", b.Status.AvailabilityGroupName != ""
+		if ab != bb {
+			return ab
+		}
+		if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
+			return a.CreationTimestamp.Before(&b.CreationTimestamp)
+		}
+		return a.Name < b.Name
+	}
+	var msgs []string
+	for i := range list.Items {
+		o := &list.Items[i]
+		if o.Name == g.Name || o.Spec.InstanceSet != g.Spec.InstanceSet || !before(o, g) {
+			continue
+		}
+		if strings.EqualFold(o.Spec.DatabaseName, g.Spec.DatabaseName) {
+			msgs = append(msgs, fmt.Sprintf("SQLDatabaseGroup %s already protects database %s", o.Name, o.Spec.DatabaseName))
+		} else if strings.EqualFold(AGName(o), AGName(g)) {
+			msgs = append(msgs, fmt.Sprintf("SQLDatabaseGroup %s already uses availability group name %s", o.Name, AGName(o)))
+		}
+	}
+	if len(msgs) == 0 {
+		return "", nil
+	}
+	sort.Strings(msgs)
+	return strings.Join(msgs, "; ") + "; this group does nothing until that is resolved (set spec.availabilityGroupName to a distinct name, or delete one of them)", nil
+}
+
+// desiredEndpoint decides the client address. The address is withdrawn ("" , keep=false) only on
+// positive evidence: this group's planned move is in progress (its first step withdraws it), two
+// members report PRIMARY, a member other than the recorded primary reports PRIMARY, or the recorded
+// primary itself answers and is not PRIMARY or its database is not ONLINE and READ_WRITE. Failing
+// to observe the recorded primary is not evidence: keep=true leaves the published address as it is
+// (until SQLOP-6 a dead primary keeps its address; clients fail fast against it and a person acts).
+func (st *state) desiredEndpoint() (ip string, keep bool) {
 	g := st.g
-	if g.Status.Transition != nil {
-		return ""
+	if t := g.Status.Transition; t != nil && t.Kind == KindPlannedMove {
+		return "", false
 	}
 	prims := st.primaries()
-	if len(prims) != 1 || prims[0] != g.Status.Primary {
-		return ""
+	rec := g.Status.Primary
+	if len(prims) > 1 || rec == "" {
+		return "", false
 	}
-	snap := st.snaps[prims[0]]
+	if len(prims) == 1 && prims[0] != rec {
+		return "", false
+	}
+	snap, observed := st.snaps[rec]
+	if !observed {
+		return "", true
+	}
+	gi := snap.Groups[st.ag]
+	if gi == nil || gi.LocalRole != rolePRIMARY {
+		return "", false
+	}
 	db, ok := snap.Databases[g.Spec.DatabaseName]
 	if !ok || db.State != stateONLINE || db.Updateability != "READ_WRITE" {
-		return ""
+		return "", false
 	}
-	return st.targets[prims[0]].Host
+	return st.targets[rec].Host, false
 }
 
-// syncEndpoint writes the EndpointSlice: one address or none, never two.
+// syncEndpoint writes the EndpointSlice: one address or none, never two; kept unchanged while the
+// recorded primary cannot be observed.
 func (r *Reconciler) syncEndpoint(ctx context.Context, st *state) error {
-	return r.setEndpoint(ctx, st, st.desiredEndpoint())
+	g := st.g
+	ip, keep := st.desiredEndpoint()
+	if keep {
+		since := r.now()
+		if c := findCond(g, CondPrimaryUnobserved); c != nil && c.Status == metav1.ConditionTrue {
+			since = c.LastTransitionTime.Time
+		}
+		setCond(g, CondPrimaryUnobserved, metav1.ConditionTrue, "NotObserved", fmt.Sprintf(
+			"recorded primary %s has not answered since %s; the published address %q is kept (no evidence that it changed). "+
+				"Automatic failover is SQLOP-6: if %s is down, a person decides", g.Status.Primary, since.UTC().Format(time.RFC3339), g.Status.EndpointTarget, g.Status.Primary))
+		return nil
+	}
+	setCond(g, CondPrimaryUnobserved, metav1.ConditionFalse, "Observed", "")
+	return r.setEndpoint(ctx, st, ip)
 }
 
 func (r *Reconciler) setEndpoint(ctx context.Context, st *state, ip string) error {
 	g := st.g
+	if !st.serviceOurs {
+		return nil // never publish an address for a Service that is not ours
+	}
 	es := &discoveryv1.EndpointSlice{}
 	key := types.NamespacedName{Name: EndpointSliceName(g), Namespace: g.Namespace}
 	err := r.Get(ctx, key, es)
@@ -743,8 +956,8 @@ func (r *Reconciler) setEndpoint(ctx context.Context, st *state, ip string) erro
 	if err != nil && !create {
 		return err
 	}
-	if !create && es.Labels[LabelGroup] != g.Name {
-		setCond(g, CondBlocked, metav1.ConditionTrue, "AdoptionRequired", "EndpointSlice "+es.Name+" exists without this group's label; it is not used")
+	if !create && (es.Labels[LabelGroup] != g.Name || es.Labels[discoveryv1.LabelManagedBy] != EndpointSliceManager) {
+		st.adoption = append(st.adoption, "EndpointSlice "+es.Name+" exists and is not this group's")
 		return nil
 	}
 	port := int32(SQLPort)
@@ -824,8 +1037,13 @@ func (r *Reconciler) summarize(st *state) {
 	if snap := st.snaps[g.Status.Primary]; snap != nil && snap.Groups[st.ag] != nil {
 		g.Status.SequenceNumber = snap.Groups[st.ag].Sequence
 	}
+	st.writesBlocked()
 	if g.Status.Phase == PhaseBlocked || g.Status.Phase == PhaseInvalid {
 		setCond(g, CondReady, metav1.ConditionFalse, g.Status.Phase, "see condition Blocked")
+		return
+	}
+	if len(st.adoption) > 0 {
+		setCond(g, CondReady, metav1.ConditionFalse, "AdoptionRequired", "see condition AdoptionRequired")
 		return
 	}
 	if g.Status.Transition != nil && g.Status.Transition.Kind == KindPlannedMove {
@@ -849,4 +1067,31 @@ func (r *Reconciler) summarize(st *state) {
 	} else {
 		setCond(g, CondProtected, metav1.ConditionFalse, "NotProtected", fmt.Sprintf("REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT=%d; not every secondary is SYNCHRONIZED", g.Status.RequiredSynchronizedSecondaries))
 	}
+}
+
+// writesBlocked sets WritesBlocked when the primary's REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT
+// is more than the secondaries it sees SYNCHRONIZED: every commit waits. Lowering REQUIRED after a
+// loss is SQLOP-6; until then a person decides.
+func (st *state) writesBlocked() {
+	g := st.g
+	snap := st.snaps[g.Status.Primary]
+	if snap == nil || snap.Groups[st.ag] == nil || snap.Groups[st.ag].LocalRole != rolePRIMARY {
+		return // unknown: leave the condition as it is
+	}
+	req := snap.Groups[st.ag].Required
+	synced := int32(0)
+	for _, ri := range st.secondaryStates() {
+		if synchronized(ri) {
+			synced++
+		}
+	}
+	if req >= 1 && synced < req {
+		setCond(g, CondWritesBlocked, metav1.ConditionTrue, "RequiredNotMet", fmt.Sprintf(
+			"REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT=%d but %d secondary(ies) are SYNCHRONIZED: commits on %s wait. "+
+				"If the secondaries cannot return soon, a person may accept a single copy on %s: %sALTER AVAILABILITY GROUP %s SET (REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT = 0); "+
+				"the operator raises it again once a secondary is SYNCHRONIZED",
+			req, synced, g.Spec.DatabaseName, g.Status.Primary, strings.ReplaceAll(externalCluster, "\n", " "), quoteName(st.ag)))
+		return
+	}
+	setCond(g, CondWritesBlocked, metav1.ConditionFalse, "RequiredMet", "")
 }

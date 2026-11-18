@@ -39,6 +39,8 @@ type Coordinator struct {
 	// Writer sets the move-primary-off annotation when planned moves are enabled.
 	Writer client.Writer
 	Now    func() time.Time
+	// AllowPlannedMoves is the operator flag --allow-planned-moves.
+	AllowPlannedMoves bool
 }
 
 var _ instanceset.GroupCoordinator = Coordinator{}
@@ -93,8 +95,9 @@ func (c Coordinator) primariesOn(set *sqlv1alpha1.SQLInstanceSet, groups []sqlv1
 }
 
 // PrepareRestart allows a restart only when the member holds no primary by the groups' recorded
-// state AND by its own probe. With spec.failover.plannedMoves it asks each affected group to move
-// its primary (annotation) and waits; without it, it refuses.
+// state AND by its own probe. With spec.failover.plannedMoves and --allow-planned-moves it asks
+// the affected groups to move their primary (annotation), at most maxParallelRoleChanges moves in
+// flight across the set, and waits; otherwise it refuses.
 func (c Coordinator) PrepareRestart(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet, m instanceset.MemberView) (bool, string, error) {
 	groups, err := c.groups(ctx, set)
 	if err != nil {
@@ -118,9 +121,13 @@ func (c Coordinator) PrepareRestart(ctx context.Context, set *sqlv1alpha1.SQLIns
 	for _, g := range held {
 		names = append(names, g.Name)
 	}
-	if !set.Spec.Failover.PlannedMoves {
-		return false, fmt.Sprintf("member %s holds %d primary replica(s) (%s); planned moves are disabled (spec.failover.plannedMoves=false), not restarting",
-			m.Name, len(held), strings.Join(names, ", ")), nil
+	if !set.Spec.Failover.PlannedMoves || !c.AllowPlannedMoves {
+		why := "planned moves are disabled (spec.failover.plannedMoves=false)"
+		if set.Spec.Failover.PlannedMoves {
+			why = instanceset.PlannedMovesRefusedMessage
+		}
+		return false, fmt.Sprintf("member %s holds %d primary replica(s) (%s); %s; not restarting",
+			m.Name, len(held), strings.Join(names, ", "), why), nil
 	}
 	var aborted []string
 	for _, g := range held {
@@ -132,10 +139,28 @@ func (c Coordinator) PrepareRestart(ctx context.Context, set *sqlv1alpha1.SQLIns
 		return false, fmt.Sprintf("member %s: the planned move of %s was aborted; a person must re-request it (annotation %s) before this member restarts",
 			m.Name, strings.Join(aborted, ", "), AnnotationMovePrimaryTo), nil
 	}
+	// maxParallelRoleChanges bounds the moves in flight across the set: transitions running plus
+	// requests already made.
+	limit := int(set.Spec.Failover.MaxParallelRoleChanges)
+	if limit <= 0 {
+		limit = 8
+	}
+	inFlight := 0
+	for i := range groups {
+		g := &groups[i]
+		if (g.Status.Transition != nil && g.Status.Transition.Kind == KindPlannedMove) ||
+			(g.Annotations[AnnotationMovePrimaryOff] != "" && g.Annotations[AnnotationMovePrimaryOff] == g.Status.Primary) ||
+			g.Annotations[AnnotationMovePrimaryTo] != "" {
+			inFlight++
+		}
+	}
 	if c.Writer != nil {
 		for _, g := range held {
 			if g.Annotations[AnnotationMovePrimaryOff] == m.Name {
 				continue
+			}
+			if inFlight >= limit {
+				break
 			}
 			cp := g.DeepCopy()
 			if cp.Annotations == nil {
@@ -145,9 +170,11 @@ func (c Coordinator) PrepareRestart(ctx context.Context, set *sqlv1alpha1.SQLIns
 			if err := c.Writer.Patch(ctx, cp, client.MergeFrom(g)); err != nil {
 				return false, "", err
 			}
+			inFlight++
 		}
 	}
-	return false, fmt.Sprintf("moving %d primary replica(s) off member %s (%s)", len(held), m.Name, strings.Join(names, ", ")), nil
+	return false, fmt.Sprintf("moving %d primary replica(s) off member %s (%s); %d move(s) in flight, spec.failover.maxParallelRoleChanges=%d",
+		len(held), m.Name, strings.Join(names, ", "), inFlight, limit), nil
 }
 
 // RestartComplete is done when every group with a replica on the member reports that replica

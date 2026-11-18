@@ -63,6 +63,16 @@ Rules:
 - During a role change the slice is emptied first (`endpoints: []`), then filled with the new primary.
   It is never briefly filled with two addresses. (v0.46 labels the new primary before un-labelling the old,
   `sqlserveravailabilitygroup_controller.go:563-575`, which can put two pods behind the listener.)
+- **As built (SQLOP-5, after review):** the address is withdrawn only on positive evidence: this
+  group's planned move is in progress, two members report PRIMARY, a member other than the recorded
+  primary reports PRIMARY, or the recorded primary itself answers and is not PRIMARY or its database is
+  not ONLINE / READ_WRITE. Failing to read the recorded primary (a failed probe, a peer-certificate
+  reconfigure, endpoint drift, a dead pod) is not evidence: the published address is kept and the group
+  shows `PrimaryUnobserved` with the time since when. **Consequence until SQLOP-6:** a primary that is
+  really dead keeps its address published; clients fail fast against it (connection refused or
+  timeout) and a person acts. The operator never moves clients on its own outside a planned move.
+- Only a Service carrying the group's label and the UID recorded at creation receives an
+  EndpointSlice; a same-named foreign Service gets nothing (`AdoptionRequired`).
 - The client address is `sql-<group>.sqlop.svc.cluster.local,1433`. It never changes after creation.
 - A Service of type ExternalName in the tenant namespace is not used: SQL clients would still resolve to
   the sqlop Service and nothing is gained.

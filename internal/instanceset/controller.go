@@ -59,7 +59,13 @@ const (
 	CondEndpointDrift        = "EndpointDrift"
 	CondAdoptionRequired     = "AdoptionRequired"
 	CondRolloutBlocked       = "RolloutBlocked"
+	CondPlannedMoves         = "PlannedMovesAllowed"
 )
+
+// PlannedMovesRefusedMessage explains why spec.failover.plannedMoves=true is not acted on.
+const PlannedMovesRefusedMessage = "spec.failover.plannedMoves=true is refused: the operator runs without --allow-planned-moves. " +
+	"The planned move has not run on two real SQL Servers yet; the flag is set only after design tests T01 and T03 pass " +
+	"in the test environment (docs/design/13-deployment-notes.md)"
 
 // AnnotationEndpointFenced lists members (comma separated) whose database mirroring endpoint is
 // stopped on purpose (fencing, SQLOP-6). The operator never starts or alters their endpoint.
@@ -110,6 +116,10 @@ type Reconciler struct {
 	Recorder events.EventRecorder
 	// Now is the clock; time.Now when nil.
 	Now func() time.Time
+	// AllowPlannedMoves is the operator flag --allow-planned-moves. Without it
+	// spec.failover.plannedMoves=true is refused (condition PlannedMovesAllowed=False) and never
+	// acted on: the planned move has not run on real SQL Server yet (design tests T01, T03).
+	AllowPlannedMoves bool
 
 	// conflicts counts consecutive optimistic-lock conflicts per set for a capped backoff.
 	conflicts sync.Map
@@ -172,6 +182,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return r.finish(ctx, st, 0)
 	}
 	r.setCondition(set, CondValid, metav1.ConditionTrue, "SpecValid", "")
+	switch {
+	case set.Spec.Failover.PlannedMoves && !r.AllowPlannedMoves:
+		r.setCondition(set, CondPlannedMoves, metav1.ConditionFalse, "RefusedWithoutFlag", PlannedMovesRefusedMessage)
+	case set.Spec.Failover.PlannedMoves:
+		r.setCondition(set, CondPlannedMoves, metav1.ConditionTrue, "Allowed", "planned moves enabled by spec and by --allow-planned-moves")
+	default:
+		r.setCondition(set, CondPlannedMoves, metav1.ConditionFalse, "Disabled", "spec.failover.plannedMoves is false")
+	}
 
 	if err := r.reconcileChildren(ctx, st); err != nil {
 		return ctrl.Result{}, err

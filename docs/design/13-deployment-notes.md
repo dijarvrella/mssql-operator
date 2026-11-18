@@ -38,7 +38,41 @@ automated; the person applying checks it.
 - In Argo CD, set `Prune=false` and `Delete=false` sync options on the CRDs and on the operator's
   namespace.
 
-## 13.3 Storage reclaim policy (review point H3)
+## 13.3 The planned-move flag
+
+`SQLInstanceSet.spec.failover.plannedMoves: true` takes effect only when the operator runs with
+`--allow-planned-moves`. The flag defaults to false and no manifest in this repository sets it. Without
+it the set reports `PlannedMovesAllowed=False` (reason `RefusedWithoutFlag`, pointing at T01), every
+move request is refused on the group (`PlannedMove` condition, Event), and the restart coordinator
+refuses to restart a member that holds primaries. The planned move has never run on two real SQL
+Servers: **add the flag only after T01 (planned move under load) and T03 (primary pod killed) pass in
+the test environment**, and record the run in the work item.
+
+## 13.4 Until SQLOP-6: what a person sees and does
+
+The group controller does no unplanned failover. The client address is withdrawn only on positive
+evidence (section 2.3); a recorded primary that cannot be read keeps its address and shows
+`PrimaryUnobserved` (since when). States in which nobody is primary, what the group shows, and what a
+person does (every Blocked message names the statements, including the `external_cluster` session
+context):
+
+| State | Group shows | Address | Cleared when |
+|---|---|---|---|
+| Recorded primary answers but is not PRIMARY (RESOLVING after a restart, someone ran OFFLINE) and no other member is PRIMARY | Blocked `NoPrimary` with the manual recovery statements (pick the member with the highest last hardened LSN, FORCE_FAILOVER there, SET ROLE = SECONDARY and RESUME elsewhere) | withdrawn | exactly one member is PRIMARY |
+| Planned move: OFFLINE sent, old primary can no longer be read (60 s from the step start) | Blocked `OldPrimaryUnobserved`; nothing promoted (its LSN is unknown) | withdrawn | the old primary answers (the move resumes from the observed roles) or a person promotes a member |
+| Planned move: after OFFLINE the target is behind the old primary or another candidate copy (local last hardened LSNs), or one of them cannot be compared, for 60 s | Blocked `TargetBehind` with the LSNs read and the manual statements | withdrawn | exactly one member is PRIMARY |
+| Planned move: FORCE_FAILOVER sent, target not PRIMARY after 60 s | Blocked `PlannedMoveStalled` naming the target's manual statements; nothing is resent | withdrawn | the target (move completes) or another member (move ends) is PRIMARY |
+| Group bootstrapped but no member reports it while all answer | Blocked `GroupMissing`; never re-created | withdrawn | a person restores the group |
+| Recorded primary cannot be read and another member reports PRIMARY | Blocked `PrimaryClaimedElsewhere` (possible split) | withdrawn | the recorded primary answers as not PRIMARY, or a person decides |
+| Recorded primary cannot be read, nobody else PRIMARY | Pending, `PrimaryUnobserved` (since when); no statement runs | **kept** (clients fail fast against a dead primary) | the primary answers |
+| Two members report PRIMARY | Blocked `TwoPrimaries` | withdrawn | one remains |
+
+The Blocked reasons `NoPrimary`, `OldPrimaryUnobserved`, `TargetBehind` and `PlannedMoveStalled` stay
+set until exactly one member is observed PRIMARY; a later reconcile does not clear them. Separately,
+`WritesBlocked` reports a primary whose REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT exceeds the
+SYNCHRONIZED secondaries it sees (commits wait), with the statement to accept a single copy.
+
+## 13.5 Storage reclaim policy (review point H3)
 
 The instance set patches each member's PersistentVolume to `Retain` when `storage.reclaimPolicy` is
 `Retain`, and since SQLOP-5 only after checking that the PV's `claimRef` names this set's PVC (and
@@ -53,7 +87,7 @@ safety net only; it stays in the code because a volume created from another clas
 the old operator's PVCs during migration, would otherwise keep `Delete`. Recommendation: create the
 dedicated class before the first tier is built (cluster change, owner decision), keep the patch.
 
-## 13.4 Tests on this side of the line
+## 13.6 Tests on this side of the line
 
 All SQL Server tests of this repository run in local containers or envtest. Nothing in the test suite,
 the Makefile or CI reaches a real cluster; the failure-test suite (SQLOP-8) runs on a dedicated test

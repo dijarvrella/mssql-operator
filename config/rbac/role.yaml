@@ -67,6 +67,7 @@ rules:
   - create
   - delete
   - get
+  - list
   - update
 - apiGroups:
   - discovery.k8s.io

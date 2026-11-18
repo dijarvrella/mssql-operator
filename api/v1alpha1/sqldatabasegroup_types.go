@@ -154,6 +154,17 @@ type GroupTransition struct {
 	StartedAt *metav1.Time `json:"startedAt,omitempty"`
 	// +optional
 	Reason string `json:"reason,omitempty"`
+	// StepStartedAt is when the current step was recorded; every step timeout is measured from it.
+	// +optional
+	StepStartedAt *metav1.Time `json:"stepStartedAt,omitempty"`
+	// Candidates are the members other than the source that were connected, SYNCHRONIZED
+	// secondaries when the move was last checked before OFFLINE; the target must not be behind any
+	// of them before it is promoted.
+	// +optional
+	Candidates []string `json:"candidates,omitempty"`
+	// Evidence records the hardened LSNs read before OFFLINE and before promotion.
+	// +optional
+	Evidence string `json:"evidence,omitempty"`
 }
 
 // SQLDatabaseGroupStatus is the observed state.
@@ -167,9 +178,14 @@ type SQLDatabaseGroupStatus struct {
 	// role-changing or membership-changing statement.
 	// +optional
 	Generation int64 `json:"generation,omitempty"`
-	// AvailabilityGroupName in use.
+	// AvailabilityGroupName is recorded when the group is bootstrapped and used from then on; the
+	// spec field can no longer change once it is set.
 	// +optional
 	AvailabilityGroupName string `json:"availabilityGroupName,omitempty"`
+	// ServiceUID is the UID of the client Service this operator created; an EndpointSlice is written
+	// only for that Service.
+	// +optional
+	ServiceUID string `json:"serviceUID,omitempty"`
 	// Primary is the member recorded as primary (the generation holder).
 	// +optional
 	Primary string `json:"primary,omitempty"`
@@ -199,6 +215,7 @@ type SQLDatabaseGroupStatus struct {
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:shortName=sqldg
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.availabilityGroupName) || size(oldSelf.status.availabilityGroupName) == 0 || (has(self.spec.availabilityGroupName) == has(oldSelf.spec.availabilityGroupName) && (!has(self.spec.availabilityGroupName) || self.spec.availabilityGroupName == oldSelf.spec.availabilityGroupName))",message="spec.availabilityGroupName cannot change after the group was bootstrapped (status.availabilityGroupName is set)"
 // +kubebuilder:printcolumn:name="Database",type=string,JSONPath=`.spec.databaseName`
 // +kubebuilder:printcolumn:name="Primary",type=string,JSONPath=`.status.primary`
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`

@@ -207,6 +207,29 @@ Divergences from the plan above (each a follow-up, none silently assumed):
 - The inherited `SQLServerAvailabilityGroup` kind is not removed here: since SQLOP-5 PR A it is not
   installed or registered by default (`config/legacy`); deleting its code is a later clean-up.
 
+After the review of PR #13 (same item):
+- Client address withdrawn only on positive evidence; an unobserved primary keeps it
+  (`PrimaryUnobserved`); members are observed whenever they have a pod IP, `Configured` gates only
+  JOIN and bootstrap (section 2.3, 13.4).
+- Planned move: target re-checked from a fresh read immediately before every OFFLINE (also on
+  resume); after OFFLINE the members' local last hardened LSNs are compared and the target is promoted
+  only if it is not behind the old primary or any other candidate copy; LSNs before and after are kept
+  in `status.transition.evidence` and in Events. Every step is judged by observed roles, resumable, and
+  timed from `transition.stepStartedAt`; nobody-primary states raise sticky Blocked reasons with the
+  manual statements (13.4). Gated by `--allow-planned-moves` (13.3).
+- One group per (set, database) and per (set, AG name), checked in the controller (the bootstrapped or
+  older object wins; the newer shows `Conflict` and does nothing). **Not enforced at admission:** CEL
+  cannot see other objects and webhooks are not installed; a ValidatingAdmissionPolicy cannot list
+  objects either. Follow-up if needed: a webhook.
+- `status.availabilityGroupName` recorded at bootstrap and used from then on; the spec field cannot
+  change afterwards (CEL on the object root).
+- Seeding bound by per-member slot Leases taken before JOIN; seed Lease only while a seed actually runs.
+- Coordinator honours `maxParallelRoleChanges`; instance set events requeue groups only on spec or pod
+  IP changes.
+- Follow-up (not in SQLOP-5): narrow the group controller's RBAC to a namespaced Role in the SQL
+  namespace (Services, EndpointSlices, Leases, the sa Secret), instead of the ClusterRole rules
+  generated today.
+
 ## 9.6 SQLOP-6: failover and fencing
 
 Carried over from the SQLOP-4 review (see 04-operations.md section 4.9): automatic recovery of an outdated

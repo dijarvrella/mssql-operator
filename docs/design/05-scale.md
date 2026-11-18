@@ -151,10 +151,12 @@ U2 variant (remove the dead replica first) applies and adds ~2-5 s per group [es
 
 ## 5.7 Operator query cost (as built in SQLOP-5)
 
-The group controller reads SQL Server state through a shared per-member snapshot: one batch of three
+The group controller reads SQL Server state through a shared per-member snapshot: one batch of four
 result sets (`sys.databases` with recovery model, updateability and last log backup LSN;
 `sys.availability_groups` with sequence number, REQUIRED and the local role; one row per replica and
-database from `sys.dm_hadr_availability_replica_states` and `sys.dm_hadr_database_replica_states`). The
+database from `sys.dm_hadr_availability_replica_states` and `sys.dm_hadr_database_replica_states`,
+including each member's own last hardened LSN; running automatic seeding operations from
+`sys.dm_hadr_automatic_seeding` without a completion time, started within 24 h). The
 snapshot is cached per member for 5 s and shared by every group, at most 3 snapshot batches run at once,
 and each member has one connection pool of at most 2 connections shared by snapshots and statements
 (`internal/group/observe.go`, `tds.go`).
@@ -166,7 +168,12 @@ Cost of one reconcile of the whole tier (85 groups, 3 members), steady state:
 | Snapshot batches | 0-3 (cache hits after the first group) | **3** (one per member), regardless of group count |
 | Changing statements | 0 | 0 |
 | Connections | shared | at most 2 per member, 6 in the tier |
-| Kubernetes reads | group + instance set from the API server; Service and EndpointSlice from a label-scoped cache | 2 GETs per group per reconcile (30 s requeue in steady state: ~6 GETs/s for 85 groups) |
+| Kubernetes reads | group, instance set, sa Secret, seed Lease by GET and the group list (uniqueness) and the group's seeding-slot Leases by LIST, from the API server; Service and EndpointSlice from a label-scoped cache | ~4 GETs + 2 LISTs per group per reconcile (30 s requeue in steady state: ~8 GETs/s and ~6 LISTs/s for 85 groups; the group LIST returns 85 small objects) |
+
+Requeue triggers of a group: its own object, its EndpointSlice (label-scoped), its own requeue timer
+(30 s healthy, 10-15 s otherwise, 1-2 s during a transition), and SQLInstanceSet events only when the
+set's spec (generation) or a member's pod IP changes or the set is deleted. Probe results, rollout
+progress and condition updates of the set no longer requeue all ~85 groups.
 
 The instance set controller's probe is separate and per member (unchanged from SQLOP-4). Measured by unit
 test: 85 groups x 3 members in parallel cost exactly 3 snapshot reads with at most the configured number
@@ -175,8 +182,14 @@ group the batch ran in single-digit milliseconds; its cost at 85 groups x 3 repl
 of T27 (pass: DMV sweep < 1 s).
 
 Seeding concurrency: `SQLInstanceSet.spec.seeding.maxConcurrentPerInstance` (default 2, 1-5) bounds
-automatic seeds onto one member; a group waiting for a slot shows `SeedingQueued`. Seeding and log
-backups cooperate through two Leases per group (section 5.4): the operator holds `sqlop-seed-<group>`
-(2 min, renewed) while a replica seeds and waits while the backup job holds `sqlop-backup-<group>`. The
+automatic seeds onto one member. The bound is authoritative: before a JOIN a group must take one of the
+member's slot Leases `sqlop-seedslot-<set>-<member>-<0..n-1>` (create, or take over an expired one with
+the resourceVersion lock; the API server serialises concurrent takers), renewed while the seed runs and
+deleted after; a group waiting for a slot shows `SeedingQueued` (envtest: 85 groups queueing for one
+member with bound 2 produce exactly 2 JOINs). Seeding and log backups cooperate through two Leases per
+group (section 5.4): the operator holds `sqlop-seed-<group>` (2 min, renewed) only while a seed of that
+database is actually running (`sys.dm_hadr_automatic_seeding` on the primary, or within 2 min of the
+JOIN) - a member that is down or behind does not hold it - and waits while the backup job holds
+`sqlop-backup-<group>`. The
 backup job side (take the Lease, skip a group whose seed Lease is held) is SQLOP-9.
 

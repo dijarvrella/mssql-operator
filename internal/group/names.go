@@ -17,6 +17,8 @@ limitations under the License.
 package group
 
 import (
+	"fmt"
+
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 )
 
@@ -39,8 +41,17 @@ const (
 	SQLPort = 1433
 )
 
-// AGName returns the availability group name in use.
+// AGName returns the availability group name in use: the name recorded at bootstrap, else the
+// spec value, else the default derived from the database name.
 func AGName(g *sqlv1alpha1.SQLDatabaseGroup) string {
+	if g.Status.AvailabilityGroupName != "" {
+		return g.Status.AvailabilityGroupName
+	}
+	return SpecAGName(g)
+}
+
+// SpecAGName is the name the spec asks for (spec value or default).
+func SpecAGName(g *sqlv1alpha1.SQLDatabaseGroup) string {
 	if g.Spec.AvailabilityGroupName != "" {
 		return g.Spec.AvailabilityGroupName
 	}
@@ -65,6 +76,12 @@ func SeedLeaseName(g *sqlv1alpha1.SQLDatabaseGroup) string { return "sqlop-seed-
 // BackupLeaseName is held by the backup job while it backs the database up; the operator does not
 // start seeding while it is held.
 func BackupLeaseName(g *sqlv1alpha1.SQLDatabaseGroup) string { return "sqlop-backup-" + g.Name }
+
+// SeedSlotLeaseName is one of the per-member seeding slots of an instance set: a group takes a
+// slot (creates or takes over an expired Lease) before it JOINs a member with automatic seeding.
+func SeedSlotLeaseName(set, member string, slot int) string {
+	return fmt.Sprintf("sqlop-seedslot-%s-%s-%d", set, member, slot)
+}
 
 // Members returns the placement members, defaulting to every member of the set.
 func Members(g *sqlv1alpha1.SQLDatabaseGroup, set *sqlv1alpha1.SQLInstanceSet) []string {

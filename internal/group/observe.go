@@ -18,6 +18,7 @@ package group
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 
@@ -53,6 +54,36 @@ type GroupInfo struct {
 	Required  int32
 	LocalRole string // PRIMARY, SECONDARY, RESOLVING
 	Replicas  map[string]ReplicaInfo
+	// SeedingTo holds the replica servers this member is seeding to right now (automatic seeding
+	// with no completion time, started within MaxSeedHold; source side).
+	SeedingTo map[string]bool
+}
+
+// LocalHardenedLSN is the member's own last hardened LSN of the group's database ("" unknown).
+func (g *GroupInfo) LocalHardenedLSN() string {
+	for _, r := range g.Replicas {
+		if r.IsLocal {
+			return r.LastHardened
+		}
+	}
+	return ""
+}
+
+// CompareLSN compares two decimal LSN strings: -1, 0, 1. Both must be non-empty.
+func CompareLSN(a, b string) int {
+	a, b = strings.TrimLeft(a, "0"), strings.TrimLeft(b, "0")
+	switch {
+	case len(a) != len(b):
+		if len(a) < len(b) {
+			return -1
+		}
+		return 1
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	}
+	return 0
 }
 
 // MemberSnapshot is everything the group controller reads from one member in ONE batch: every

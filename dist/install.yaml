@@ -158,7 +158,9 @@ spec:
             description: SQLDatabaseGroupStatus is the observed state.
             properties:
               availabilityGroupName:
-                description: AvailabilityGroupName in use.
+                description: |-
+                  AvailabilityGroupName is recorded when the group is bootstrapped and used from then on; the
+                  spec field can no longer change once it is set.
                 type: string
               conditions:
                 items:
@@ -287,10 +289,27 @@ spec:
                 type: integer
               sequenceNumber:
                 type: string
+              serviceUID:
+                description: |-
+                  ServiceUID is the UID of the client Service this operator created; an EndpointSlice is written
+                  only for that Service.
+                type: string
               transition:
                 description: GroupTransition records a role or membership change in
                   progress (design section 3.1, point 3).
                 properties:
+                  candidates:
+                    description: |-
+                      Candidates are the members other than the source that were connected, SYNCHRONIZED
+                      secondaries when the move was last checked before OFFLINE; the target must not be behind any
+                      of them before it is promoted.
+                    items:
+                      type: string
+                    type: array
+                  evidence:
+                    description: Evidence records the hardened LSNs read before OFFLINE
+                      and before promotion.
+                    type: string
                   from:
                     type: string
                   generation:
@@ -308,6 +327,11 @@ spec:
                   step:
                     description: Step last started (resumable).
                     type: string
+                  stepStartedAt:
+                    description: StepStartedAt is when the current step was recorded;
+                      every step timeout is measured from it.
+                    format: date-time
+                    type: string
                   to:
                     type: string
                 required:
@@ -318,6 +342,13 @@ spec:
         required:
         - spec
         type: object
+        x-kubernetes-validations:
+        - message: spec.availabilityGroupName cannot change after the group was bootstrapped
+            (status.availabilityGroupName is set)
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.availabilityGroupName)
+            || size(oldSelf.status.availabilityGroupName) == 0 || (has(self.spec.availabilityGroupName)
+            == has(oldSelf.spec.availabilityGroupName) && (!has(self.spec.availabilityGroupName)
+            || self.spec.availabilityGroupName == oldSelf.spec.availabilityGroupName))'
     served: true
     storage: true
     subresources:
@@ -1295,6 +1326,7 @@ rules:
   - create
   - delete
   - get
+  - list
   - update
 - apiGroups:
   - discovery.k8s.io

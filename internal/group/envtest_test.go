@@ -144,7 +144,7 @@ func newHarness(t *testing.T, edition sqlv1alpha1.SQLEdition) *harness {
 	return h
 }
 
-func (h *harness) newGroup(name, preferred string, mutate func(*sqlv1alpha1.SQLDatabaseGroup)) *sqlv1alpha1.SQLDatabaseGroup {
+func (h *harness) newGroup(name, preferred string, mutate func(*sqlv1alpha1.SQLDatabaseGroup)) {
 	h.t.Helper()
 	g := &sqlv1alpha1.SQLDatabaseGroup{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: h.ns},
@@ -157,7 +157,6 @@ func (h *harness) newGroup(name, preferred string, mutate func(*sqlv1alpha1.SQLD
 	if err := k8sClient.Create(context.Background(), g); err != nil {
 		h.t.Fatal(err)
 	}
-	return g
 }
 
 func (h *harness) reconcile(name string) ctrl.Result {
@@ -202,7 +201,8 @@ func addresses(es *discoveryv1.EndpointSlice) []string {
 	return out
 }
 
-func (h *harness) setPlannedMoves(on bool) {
+func (h *harness) setPlannedMoves() {
+	on := true
 	h.t.Helper()
 	set := &sqlv1alpha1.SQLInstanceSet{}
 	_ = k8sClient.Get(context.Background(), types.NamespacedName{Name: "tier1", Namespace: h.ns}, set)
@@ -210,6 +210,7 @@ func (h *harness) setPlannedMoves(on bool) {
 	if err := k8sClient.Update(context.Background(), set); err != nil {
 		h.t.Fatal(err)
 	}
+	h.r.AllowPlannedMoves = on // the operator flag --allow-planned-moves
 }
 
 func (h *harness) annotate(key, value string) {
@@ -429,11 +430,16 @@ func TestEnvSeedingBoundAndBackupLease(t *testing.T) {
 	if err := k8sClient.Update(context.Background(), set); err != nil {
 		t.Fatal(err)
 	}
-	// Another group is already seeding onto member a (recorded state).
-	other := h.newGroup("other", "c", func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Spec.DatabaseName = "OMS_Other" })
-	other.Status.Primary = "c"
-	other.Status.Replicas = []sqlv1alpha1.GroupReplicaStatus{{Member: "a", Joined: true, SynchronizationState: "SYNCHRONIZING"}}
-	if err := k8sClient.Status().Update(context.Background(), other); err != nil {
+	// Another group holds the only seeding slot of member a.
+	otherHolder := "other"
+	slotDur := int32(120)
+	slotRenew := metav1.NewMicroTime(h.now)
+	slot := &coordinationv1.Lease{
+		ObjectMeta: metav1.ObjectMeta{Name: SeedSlotLeaseName("tier1", "a", 0), Namespace: h.ns,
+			Labels: map[string]string{LabelGroup: otherHolder, labelMember: "a", labelSeedSlot: "true"}},
+		Spec: coordinationv1.LeaseSpec{HolderIdentity: &otherHolder, LeaseDurationSeconds: &slotDur, RenewTime: &slotRenew},
+	}
+	if err := k8sClient.Create(context.Background(), slot); err != nil {
 		t.Fatal(err)
 	}
 	h.fake.addDB(ipB, stateONLINE)
@@ -442,13 +448,11 @@ func TestEnvSeedingBoundAndBackupLease(t *testing.T) {
 	if slices.Contains(h.fake.kinds(ipA), "JOIN") {
 		t.Fatalf("the seeding bound must hold the join of a")
 	}
-	if c := cond(h.group("g"), CondSeedingQueue); c == nil || c.Status != metav1.ConditionTrue {
+	if c := cond(h.group("g"), CondSeedingQueue); c == nil || c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, "held by other") {
 		t.Fatalf("SeedingQueued expected: %+v", c)
 	}
-	// The other seed finishes; now the backup job holds its Lease: still no join.
-	other = h.group("other")
-	other.Status.Replicas[0].SynchronizationState = stateSYNCED
-	if err := k8sClient.Status().Update(context.Background(), other); err != nil {
+	// The other seed finishes (its slot is released); now the backup job holds its Lease: still no join.
+	if err := k8sClient.Delete(context.Background(), slot); err != nil {
 		t.Fatal(err)
 	}
 	holder := "backup-job"
@@ -504,7 +508,7 @@ func TestEnvPlannedMoveSequence(t *testing.T) {
 	h.fake.addDB(ipB, stateONLINE)
 	h.newGroup("g", "b", nil)
 	h.reconcileN("g", 8)
-	h.setPlannedMoves(true)
+	h.setPlannedMoves()
 	h.annotate(AnnotationMovePrimaryTo, "c")
 	n := len(h.fake.all())
 	// During the move the slice is empty.
@@ -547,13 +551,18 @@ func TestEnvPlannedMoveAbortsWhenOfflineFails(t *testing.T) {
 	h.fake.addDB(ipB, stateONLINE)
 	h.newGroup("g", "b", nil)
 	h.reconcileN("g", 8)
-	h.setPlannedMoves(true)
+	h.setPlannedMoves()
 	h.annotate(AnnotationMovePrimaryTo, "c")
 	h.fake.failOn = " OFFLINE;"
-	h.reconcileN("g", 2)
+	h.reconcileN("g", 4) // OFFLINE fails, b stays PRIMARY: resent while the step is young
 	if slices.Contains(h.fake.kinds(ipC), "FORCE") {
 		t.Fatalf("nothing may be promoted when OFFLINE failed")
 	}
+	if c := cond(h.group("g"), CondBlocked); c != nil && c.Status == metav1.ConditionTrue {
+		t.Fatalf("no abort before the step timeout: %+v", c)
+	}
+	h.now = h.now.Add(2 * offlineTimeout) // measured from the Offline step's own start
+	h.reconcile("g")
 	g := h.group("g")
 	if c := cond(g, CondBlocked); c == nil || c.Reason != "PlannedMoveAborted" {
 		t.Fatalf("abort expected: %+v", c)
@@ -563,8 +572,10 @@ func TestEnvPlannedMoveAbortsWhenOfflineFails(t *testing.T) {
 	}
 	h.fake.failOn = ""
 	h.reconcileN("g", 3)
-	if n := strings.Count(strings.Join(h.fake.all(), "\n"), ": OFFLINE"); n != 1 {
-		t.Fatalf("an aborted move must not be retried: %d OFFLINE statements", n)
+	n := strings.Count(strings.Join(h.fake.all(), "\n"), ": OFFLINE")
+	h.reconcileN("g", 3)
+	if n2 := strings.Count(strings.Join(h.fake.all(), "\n"), ": OFFLINE"); n2 != n {
+		t.Fatalf("an aborted move must not be retried: %d -> %d OFFLINE statements", n, n2)
 	}
 	if a := addresses(h.slice("g")); !slices.Equal(a, []string{ipB}) {
 		t.Fatalf("the endpoint returns to the old primary: %v", a)
@@ -575,7 +586,7 @@ func TestEnvPlannedMoveAbortsWhenOfflineFails(t *testing.T) {
 	// The coordinator does not ask again for a group whose move was aborted.
 	set := &sqlv1alpha1.SQLInstanceSet{}
 	_ = k8sClient.Get(context.Background(), types.NamespacedName{Name: "tier1", Namespace: h.ns}, set)
-	co := Coordinator{Reader: k8sClient, Writer: k8sClient, Now: func() time.Time { return h.now }}
+	co := Coordinator{Reader: k8sClient, Writer: k8sClient, Now: func() time.Time { return h.now }, AllowPlannedMoves: true}
 	if ready, why, _ := co.PrepareRestart(context.Background(), set, instanceset.MemberView{Name: "b", Primaries: 1}); ready || !strings.Contains(why, "aborted") {
 		t.Fatalf("coordinator must refuse after an aborted move: %q", why)
 	}
@@ -594,7 +605,7 @@ func TestEnvCoordinator(t *testing.T) {
 	h.reconcileN("g", 8)
 	set := &sqlv1alpha1.SQLInstanceSet{}
 	_ = k8sClient.Get(context.Background(), types.NamespacedName{Name: "tier1", Namespace: h.ns}, set)
-	c := Coordinator{Reader: k8sClient, Writer: k8sClient, Now: func() time.Time { return h.now }}
+	c := Coordinator{Reader: k8sClient, Writer: k8sClient, Now: func() time.Time { return h.now }, AllowPlannedMoves: true}
 	ctx := context.Background()
 	ready, why, err := c.PrepareRestart(ctx, set, instanceset.MemberView{Name: "b", Primaries: 1})
 	if err != nil || ready || !strings.Contains(why, "planned moves are disabled") {
@@ -625,7 +636,7 @@ func TestEnvCoordinator(t *testing.T) {
 	if h.group("g").Annotations[AnnotationMovePrimaryOff] != "b" {
 		t.Fatalf("move-primary-off annotation expected")
 	}
-	h.setPlannedMoves(true)
+	h.setPlannedMoves()
 	h.reconcileN("g", 12)
 	g := h.group("g")
 	if g.Status.Primary == "b" || g.Status.Primary == "" {

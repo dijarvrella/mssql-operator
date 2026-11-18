@@ -18,6 +18,7 @@ package group
 
 import (
 	"context"
+	"maps"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -26,14 +27,44 @@ import (
 	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 )
+
+// setChangeConcernsGroups lets an SQLInstanceSet event requeue its groups only when it changes
+// something a group decides on: the spec (generation), a member's pod IP, or the set's deletion.
+// Probe results, rollout progress and condition updates do not fan out to ~85 groups; the groups
+// see them on their own requeue (30 s healthy, 10-15 s otherwise).
+func setChangeConcernsGroups() predicate.Predicate {
+	return predicate.Funcs{
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			o, ok1 := e.ObjectOld.(*sqlv1alpha1.SQLInstanceSet)
+			n, ok2 := e.ObjectNew.(*sqlv1alpha1.SQLInstanceSet)
+			if !ok1 || !ok2 {
+				return true
+			}
+			if o.Generation != n.Generation || !n.DeletionTimestamp.IsZero() {
+				return true
+			}
+			ips := func(s *sqlv1alpha1.SQLInstanceSet) map[string]string {
+				m := map[string]string{}
+				for _, ms := range s.Status.Members {
+					m[ms.Name] = ms.PodIP
+				}
+				return m
+			}
+			return !maps.Equal(ips(o), ips(n))
+		},
+	}
+}
 
 // SetupWithManager registers the controller with its own cache holding only Services and
 // EndpointSlices labelled with a group; groups, sets, Secrets and Leases are read from the API
@@ -95,7 +126,7 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&sqlv1alpha1.SQLDatabaseGroup{}).
 		Named("sqldatabasegroup").
-		Watches(&sqlv1alpha1.SQLInstanceSet{}, setToGroups).
+		Watches(&sqlv1alpha1.SQLInstanceSet{}, setToGroups, builder.WithPredicates(setChangeConcernsGroups())).
 		WatchesRawSource(source.Kind(c, client.Object(&discoveryv1.EndpointSlice{}), byLabel)).
 		Complete(r)
 }

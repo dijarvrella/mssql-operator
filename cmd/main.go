@@ -62,6 +62,7 @@ func main() {
 	var secureMetrics bool
 	var enableHTTP2 bool
 	var enableLegacy bool
+	var allowPlannedMoves bool
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -82,6 +83,10 @@ func main() {
 	flag.BoolVar(&enableLegacy, "enable-legacy-controllers", false,
 		"Register the two controllers inherited from v0.46 (SQLServerInstance, SQLServerAvailabilityGroup) and, "+
 			"unless ENABLE_WEBHOOKS=false, their webhooks. Off by default; their CRDs and RBAC are in config/legacy.")
+	flag.BoolVar(&allowPlannedMoves, "allow-planned-moves", false,
+		"Allow SQLInstanceSet spec.failover.plannedMoves=true to take effect. Off by default and set by no manifest: "+
+			"the planned move (OFFLINE, FORCE_FAILOVER_ALLOW_DATA_LOSS, SET ROLE, RESUME) is enabled only after design "+
+			"tests T01 and T03 pass in the test environment.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
 	// Zap logger defaults to production (structured JSON). Pass --zap-devel=true on
@@ -192,6 +197,7 @@ func main() {
 		OperatorNamespace:       operatorNamespace,
 		EnableLegacyControllers: enableLegacy,
 		EnableLegacyWebhooks:    enableLegacy && os.Getenv("ENABLE_WEBHOOKS") != "false",
+		AllowPlannedMoves:       allowPlannedMoves,
 	}); err != nil {
 		setupLog.Error(err, "Failed to set up controllers")
 		os.Exit(1)

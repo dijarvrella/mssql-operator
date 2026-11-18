@@ -43,6 +43,9 @@ type Options struct {
 	// EnableLegacyWebhooks registers the legacy kinds' validating webhooks (only with the legacy
 	// controllers; needs the webhook certificates of config/legacy).
 	EnableLegacyWebhooks bool
+	// AllowPlannedMoves is --allow-planned-moves (default false; no manifest sets it). Without it
+	// SQLInstanceSet spec.failover.plannedMoves=true is refused and never acted on.
+	AllowPlannedMoves bool
 	// InstanceSet lets tests replace the SQL client and resolver; nil uses the production ones.
 	InstanceSet *instanceset.Reconciler
 	// DatabaseGroup lets tests replace the group controller's SQL access; nil uses the real one.
@@ -59,8 +62,9 @@ func Controllers(mgr ctrl.Manager, opts Options) error {
 	if r.Coordinator == nil {
 		// The real coordinator: primaries from the groups' recorded state; planned moves only with
 		// SQLInstanceSet spec.failover.plannedMoves.
-		r.Coordinator = group.Coordinator{Reader: mgr.GetAPIReader(), Writer: mgr.GetClient()}
+		r.Coordinator = group.Coordinator{Reader: mgr.GetAPIReader(), Writer: mgr.GetClient(), AllowPlannedMoves: opts.AllowPlannedMoves}
 	}
+	r.AllowPlannedMoves = opts.AllowPlannedMoves
 	r.OperatorNamespace = opts.OperatorNamespace
 	if r.Recorder == nil {
 		r.Recorder = mgr.GetEventRecorder("sqlinstanceset-controller")
@@ -72,6 +76,7 @@ func Controllers(mgr ctrl.Manager, opts Options) error {
 	if gr == nil {
 		gr = &group.Reconciler{}
 	}
+	gr.AllowPlannedMoves = opts.AllowPlannedMoves
 	if err := gr.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("SQLDatabaseGroup controller: %w", err)
 	}
