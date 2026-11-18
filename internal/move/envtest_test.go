@@ -321,7 +321,8 @@ func (h *harness) groupHealthy() {
 	ctx := context.Background()
 	g := &sqlv1alpha1.SQLDatabaseGroup{}
 	if err := k8sClient.Get(ctx, types.NamespacedName{Name: groupName, Namespace: h.ns}, g); err != nil {
-		h.t.Fatal(err)
+		b, _ := json.MarshalIndent(h.get().Status, "", " ")
+		h.t.Fatalf("%v; move status: %s", err, b)
 	}
 	ag := group.SpecAGName(g)
 	h.fake.mu.Lock()
@@ -756,7 +757,8 @@ func TestRollbackAfterTailNeedsItsSwitch(t *testing.T) {
 	h.until("rolled back", 10, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })
 	w := sourceWrites(h.fake)[n:]
 	if len(w) != 2 || w[0] != "RESTORE DATABASE [OMS_SkoolKraft] WITH RECOVERY;" || w[1] != "ALTER AVAILABILITY GROUP [OMS_AG] ADD DATABASE [OMS_SkoolKraft];" {
-		t.Fatalf("rollback statements on the source: %v", w)
+		b, _ := json.MarshalIndent(h.get().Status.Cutover, "", " ")
+		t.Fatalf("rollback statements on the source: %v; all source statements %v; cutover %s", w, sourceWrites(h.fake), b)
 	}
 	d := h.fake.db(srcHost)
 	if d.state != stateONLINE || d.group != srcAG {

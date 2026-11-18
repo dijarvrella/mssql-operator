@@ -678,6 +678,10 @@ func (r *Reconciler) stepGroup(ctx context.Context, st *state) error {
 		return err
 	}
 	if g == nil {
+		if !st.mayTry() {
+			r.exhausted(st, "creating SQLDatabaseGroup "+mv.Spec.Group.Name)
+			return nil
+		}
 		if !createGroup(mv) {
 			r.cutoverBlocked(st, "GroupMissing", "SQLDatabaseGroup "+mv.Spec.Group.Name+" (group.create=false) does not exist")
 			return nil
@@ -745,6 +749,10 @@ func (r *Reconciler) stepFullText(ctx context.Context, st *state) error {
 	}
 	if prim == "" {
 		r.cutoverBlocked(st, "NoPrimary", "the group has no recorded primary with a pod IP")
+		return nil
+	}
+	if !st.mayTry() {
+		r.exhausted(st, "the full-text step")
 		return nil
 	}
 	cats, err := r.SQL.FullTextCatalogs(ctx, t, mv.Spec.DatabaseName)
