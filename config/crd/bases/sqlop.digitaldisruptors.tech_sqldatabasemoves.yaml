@@ -1,0 +1,927 @@
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  annotations:
+    controller-gen.kubebuilder.io/version: v0.20.1
+  name: sqldatabasemoves.sqlop.digitaldisruptors.tech
+spec:
+  group: sqlop.digitaldisruptors.tech
+  names:
+    kind: SQLDatabaseMove
+    listKind: SQLDatabaseMoveList
+    plural: sqldatabasemoves
+    shortNames:
+    - sqlmove
+    singular: sqldatabasemove
+  scope: Namespaced
+  versions:
+  - additionalPrinterColumns:
+    - jsonPath: .spec.databaseName
+      name: Database
+      type: string
+    - jsonPath: .spec.group.name
+      name: Group
+      type: string
+    - jsonPath: .status.phase
+      name: Phase
+      type: string
+    - jsonPath: .status.cutover.step
+      name: Step
+      type: string
+    - jsonPath: .metadata.creationTimestamp
+      name: Age
+      type: date
+    name: v1alpha1
+    schema:
+      openAPIV3Schema:
+        description: |-
+          SQLDatabaseMove moves one database from the old tier (OMS_AG) into an SQLDatabaseGroup:
+          pre-seed from the source's backups, a cutover only on a person's instruction, and a way back.
+        properties:
+          apiVersion:
+            description: |-
+              APIVersion defines the versioned schema of this representation of an object.
+              Servers should convert recognized schemas to the latest internal value, and
+              may reject unrecognized values.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources
+            type: string
+          kind:
+            description: |-
+              Kind is a string value representing the REST resource this object represents.
+              Servers may infer this from the endpoint the client submits requests to.
+              Cannot be updated.
+              In CamelCase.
+              More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds
+            type: string
+          metadata:
+            type: object
+          spec:
+            description: SQLDatabaseMoveSpec moves one database from the old tier
+              into an SQLDatabaseGroup.
+            properties:
+              allowSourceTailLogBackup:
+                description: |-
+                  AllowSourceTailLogBackup permits the statements of the cutover that change the source:
+                  ALTER AVAILABILITY GROUP <source group> REMOVE DATABASE and BACKUP LOG ... WITH NORECOVERY on
+                  the source primary. Without it no statement that changes the source is ever sent.
+                type: boolean
+              backup:
+                description: MoveBackupSpec is where the source's backups are and
+                  where the tail-log backup goes.
+                properties:
+                  historyDays:
+                    default: 15
+                    description: |-
+                      HistoryDays bounds the source history read (msdb.dbo.backupset rows finished in the last N
+                      days, index on backup_finish_date). Must cover the newest full backup.
+                    format: int32
+                    maximum: 60
+                    minimum: 1
+                    type: integer
+                  urlPrefix:
+                    description: |-
+                      URLPrefix: an S3 URL prefix (s3://host/bucket/path/), restored with FROM URL using the server
+                      credential the instance set already holds (spec.backupCredential), or an absolute directory
+                      shared by the source and the members (FROM DISK). Every backup of the chain must lie under it;
+                      a backup elsewhere is a chain break.
+                    pattern: ^(s3://[^\s']+|/[^\s']*)$
+                    type: string
+                required:
+                - urlPrefix
+                type: object
+              cutover:
+                description: |-
+                  MoveCutoverSpec is the person's instruction for the stop. The controller never starts a cutover
+                  by itself.
+                properties:
+                  groupReadyTimeoutSeconds:
+                    default: 900
+                    description: |-
+                      GroupReadyTimeoutSeconds bounds the wait for the new group to be Healthy and Protected before
+                      the move reports GroupNotReady (it never acts on the timeout by itself).
+                    format: int32
+                    minimum: 60
+                    type: integer
+                  maxLagSeconds:
+                    default: 1200
+                    description: |-
+                      MaxLagSeconds is the lag bound: every member must be at most this far behind the source's
+                      last log backup (backup finish times) for the cutover to start.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  requested:
+                    description: Requested starts the cutover, inside the planned
+                      window only.
+                    type: boolean
+                  requestedBy:
+                    description: RequestedBy records who decided the stop.
+                    maxLength: 200
+                    type: string
+                  tenantStopped:
+                    description: |-
+                      TenantStopped is the marker set by the migration tooling or a person once every tenant
+                      workload is scaled to zero. The move does not stop the tenant; it waits for this marker and
+                      then refuses to continue while the source still shows sessions in the database.
+                    type: boolean
+                  windowEnd:
+                    format: date-time
+                    type: string
+                  windowStart:
+                    description: |-
+                      WindowStart and WindowEnd: the planned stop. The cutover starts only inside it; once the
+                      first source statement has run it is finished even after WindowEnd.
+                    format: date-time
+                    type: string
+                type: object
+                x-kubernetes-validations:
+                - message: a cutover request needs windowStart, windowEnd and requestedBy
+                  rule: '!has(self.requested) || !self.requested || (has(self.windowStart)
+                    && has(self.windowEnd) && has(self.requestedBy) && size(self.requestedBy)
+                    > 0)'
+                - message: windowStart must be before windowEnd
+                  rule: '!has(self.windowStart) || !has(self.windowEnd) || self.windowStart
+                    < self.windowEnd'
+              databaseName:
+                description: DatabaseName on the source; the new copies have the same
+                  name.
+                pattern: ^[A-Za-z0-9_][A-Za-z0-9_.-]{0,100}$
+                type: string
+              finalize:
+                description: |-
+                  Finalize marks the move complete (only after a cutover or a rollback). Nothing is dropped; the
+                  status lists what a person may now clean up.
+                type: boolean
+              fullTextRebuild:
+                default: Auto
+                description: FullTextRebuild selects the full-text step of the cutover.
+                enum:
+                - Auto
+                - Always
+                - Never
+                type: string
+              group:
+                description: |-
+                  MoveGroupSpec is the target SQLDatabaseGroup. With create=true (default) the move creates it at
+                  cutover, after the database is recovered on the preferred primary (bootstrap Adopt, seeding
+                  Manual: the other members join their restored copies without seeding). With create=false the
+                  group must exist with the same instance set, database, preferred primary, Adopt and Manual.
+                properties:
+                  availabilityGroupName:
+                    pattern: ^[A-Za-z_][A-Za-z0-9_]{0,99}$
+                    type: string
+                  create:
+                    default: true
+                    type: boolean
+                  login:
+                    description: Login of the tenant (design section 6); the group
+                      writes the tenant Secret.
+                    properties:
+                      confirmAfterMinutes:
+                        default: 15
+                        description: |-
+                          ConfirmAfterMinutes is the minimum time after a rotation switch before a confirmation to
+                          disable the previous login is accepted: time for the tenant's pods to be restarted.
+                        format: int32
+                        minimum: 0
+                        type: integer
+                      hideOtherDatabases:
+                        default: false
+                        description: |-
+                          HideOtherDatabases applies DENY VIEW ANY DATABASE so the login does not see other tenants'
+                          database names. Off by default until the real-SQL test has shown what the tenant login sees of
+                          its own database and the OMS migrate and refresh paths have been checked under it.
+                        type: boolean
+                      name:
+                        description: |-
+                          Name is the slot A login; slot B is Name + "__b". Defaults to "oms_" + the database name in
+                          lower case with every other character mapped to '_' (OMS_SkoolKraft -> oms_skoolkraft). It is
+                          the stable per-tenant key (SQLOP-14 classifies sessions by it), recorded in status and fixed.
+                        maxLength: 100
+                        pattern: ^[a-z][a-z0-9]*(_[a-z0-9]+)*$
+                        type: string
+                      secret:
+                        description: Secret in the tenant namespace that receives
+                          DB_CONNECTION and the MSSQL_* keys.
+                        properties:
+                          name:
+                            default: oms-sql-login
+                            pattern: ^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$
+                            type: string
+                          namespace:
+                            minLength: 1
+                            type: string
+                        required:
+                        - namespace
+                        type: object
+                    required:
+                    - secret
+                    type: object
+                    x-kubernetes-validations:
+                    - message: login.name is immutable once set
+                      rule: '!has(oldSelf.name) || (has(self.name) && self.name ==
+                        oldSelf.name)'
+                  members:
+                    description: |-
+                      Members that are pre-seeded and hold a replica (2 or 3 Enterprise, exactly 2 Standard).
+                      Empty means every member of the instance set.
+                    items:
+                      type: string
+                    maxItems: 3
+                    type: array
+                  name:
+                    maxLength: 63
+                    minLength: 1
+                    type: string
+                  preferredPrimary:
+                    description: PreferredPrimary is the member the database is recovered
+                      on.
+                    minLength: 1
+                    type: string
+                  requiredSynchronizedSecondaries:
+                    format: int32
+                    type: integer
+                  service:
+                    description: GroupServiceSpec names the client Service.
+                    properties:
+                      name:
+                        description: Name of the selector-less client Service; defaults
+                          to sql-<group name>.
+                        type: string
+                    type: object
+                required:
+                - name
+                - preferredPrimary
+                type: object
+              instanceSet:
+                description: InstanceSet (same namespace) whose members receive the
+                  database.
+                minLength: 1
+                type: string
+              minFreeGiB:
+                default: 5
+                description: MinFreeGiB is kept free on a member's volume after a
+                  full restore's data and log files.
+                format: int32
+                minimum: 0
+                type: integer
+              preSeed:
+                description: |-
+                  PreSeed starts (true) or pauses (false) restoring and following the source's backups on the
+                  members. Nothing on the source changes during pre-seed; it is only read.
+                type: boolean
+              rollback:
+                description: MoveRollbackSpec is the person's instruction to go back
+                  to the old tier.
+                properties:
+                  allowSourceRecovery:
+                    description: |-
+                      AllowSourceRecovery permits the statements that make the source copy writable again (RESTORE
+                      LOG / RESTORE DATABASE ... WITH RECOVERY and ALTER AVAILABILITY GROUP ... ADD DATABASE on the
+                      source primary). Without it the rollback stops before the first of them.
+                    type: boolean
+                  newTierBackupURLPrefix:
+                    description: |-
+                      NewTierBackupURLPrefix is where the new tier's log backups since the cutover are (the backup
+                      job of the groups); they are shipped back to the source in a rollback after recovery. The
+                      source must hold a credential for it. Defaults to backup.urlPrefix.
+                    pattern: ^(s3://[^\s']+|/[^\s']*)$
+                    type: string
+                  reason:
+                    maxLength: 500
+                    type: string
+                  requested:
+                    type: boolean
+                type: object
+              source:
+                description: MoveSource describes how to reach the database on the
+                  old tier.
+                properties:
+                  availabilityGroup:
+                    description: |-
+                      AvailabilityGroup the source database belongs to (OMS_AG); empty when it is in none. At cutover
+                      the database is removed from it on the source primary (behind allowSourceTailLogBackup).
+                    pattern: ^[A-Za-z_][A-Za-z0-9_-]{0,127}$
+                    type: string
+                  credentialsSecretRef:
+                    description: |-
+                      CredentialsSecretRef: the login used for every source statement. Reads need VIEW SERVER STATE
+                      and msdb read; the switched statements (see allowSourceTailLogBackup and
+                      rollback.allowSourceRecovery) need ALTER AVAILABILITY GROUP, BACKUP LOG and RESTORE rights.
+                    properties:
+                      name:
+                        minLength: 1
+                        type: string
+                      passwordKey:
+                        default: password
+                        type: string
+                      usernameKey:
+                        default: username
+                        type: string
+                    required:
+                    - name
+                    type: object
+                  historyHosts:
+                    description: |-
+                      HistoryHosts are the other instances of the source group (host:port or host). Backups are
+                      recorded in the msdb of the instance that took them, so after a failover of the old group the
+                      chain is split between instances; their histories are merged (read only).
+                    items:
+                      type: string
+                    maxItems: 4
+                    type: array
+                  host:
+                    description: 'Host of the source primary (for OMS_AG: the listener,
+                      or the primary pod''s address).'
+                    minLength: 1
+                    type: string
+                  port:
+                    default: 1433
+                    format: int32
+                    maximum: 65535
+                    minimum: 1
+                    type: integer
+                required:
+                - credentialsSecretRef
+                - host
+                type: object
+              verification:
+                description: MoveVerificationSpec bounds the data check at cutover.
+                properties:
+                  checksumMaxRows:
+                    default: 200000
+                    description: |-
+                      ChecksumMaxRows: tables up to this many rows also get CHECKSUM_AGG(BINARY_CHECKSUM(*)); larger
+                      ones are compared by COUNT_BIG(*) only.
+                    format: int64
+                    minimum: 0
+                    type: integer
+                  sampleTables:
+                    default: 20
+                    format: int32
+                    maximum: 100
+                    minimum: 1
+                    type: integer
+                  tables:
+                    description: Tables (schema.table) compared; empty means the sampleTables
+                      largest user tables by rows.
+                    items:
+                      type: string
+                    maxItems: 50
+                    type: array
+                type: object
+            required:
+            - backup
+            - databaseName
+            - group
+            - instanceSet
+            - source
+            type: object
+            x-kubernetes-validations:
+            - message: instanceSet is immutable
+              rule: self.instanceSet == oldSelf.instanceSet
+            - message: databaseName is immutable
+              rule: self.databaseName == oldSelf.databaseName
+            - message: group.name is immutable
+              rule: self.group.name == oldSelf.group.name
+            - message: backup.urlPrefix is immutable
+              rule: self.backup.urlPrefix == oldSelf.backup.urlPrefix
+            - message: finalize and rollback.requested are exclusive
+              rule: '!has(self.finalize) || !self.finalize || !has(self.rollback)
+                || !has(self.rollback.requested) || !self.rollback.requested'
+          status:
+            description: SQLDatabaseMoveStatus is the observed state.
+            properties:
+              chainBreak:
+                description: |-
+                  ChainBreak, once set, stops pre-seed until a person resets it (annotation
+                  sqlop.digitaldisruptors.tech/reset-chain).
+                type: string
+              cleanup:
+                items:
+                  type: string
+                type: array
+              conditions:
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
+              cutover:
+                description: MoveCutoverStatus records the stop step by step (each
+                  step is recorded before it runs).
+                properties:
+                  attempts:
+                    description: |-
+                      Attempts of the current step that failed (statements are retried at most 3 times, then the
+                      move is Blocked until the retry annotation changes).
+                    format: int32
+                    type: integer
+                  groupCreated:
+                    description: 'GroupCreated: the move created the SQLDatabaseGroup
+                      (it never deletes it).'
+                    type: boolean
+                  groupReadyAt:
+                    format: date-time
+                    type: string
+                  publishedAddress:
+                    type: string
+                  publishedAt:
+                    description: 'PublishedAt: the group''s client address points
+                      at the new primary and every check passed.'
+                    format: date-time
+                    type: string
+                  recoveredAt:
+                    description: |-
+                      RecoveredAt: RESTORE ... WITH RECOVERY on the preferred primary; from here the new copy is the
+                      only writable one.
+                    format: date-time
+                    type: string
+                  removedFromSourceGroupAt:
+                    description: 'RemovedFromSourceGroupAt: ALTER AVAILABILITY GROUP
+                      ... REMOVE DATABASE ran on the source.'
+                    format: date-time
+                    type: string
+                  requestedBy:
+                    type: string
+                  startedAt:
+                    format: date-time
+                    type: string
+                  step:
+                    description: |-
+                      Step last started: Gate, WaitTenantStopped, CatchUp, Capture, RemoveFromSourceGroup,
+                      TailLogBackup, ApplyTail, Recover, Group, FullText, Login, Verify, Publish, Done.
+                    type: string
+                  stepStartedAt:
+                    format: date-time
+                    type: string
+                  stoppedAt:
+                    description: 'StoppedAt: the tail-log backup finished; from here
+                      the source copy is RESTORING.'
+                    format: date-time
+                    type: string
+                  tail:
+                    description: Tail is the tail-log backup as recorded in the source's
+                      msdb.
+                    properties:
+                      bytes:
+                        format: int64
+                        type: integer
+                      devices:
+                        items:
+                          type: string
+                        type: array
+                      finished:
+                        description: Finished is the backup's finish time (UTC, from
+                          the source).
+                        format: date-time
+                        type: string
+                      firstLSN:
+                        type: string
+                      lastLSN:
+                        type: string
+                      type:
+                        description: 'Type: D (full), I (differential), L (log).'
+                        type: string
+                    required:
+                    - type
+                    type: object
+                  tailAppliedAt:
+                    format: date-time
+                    type: string
+                  tailAttempt:
+                    format: int32
+                    type: integer
+                  tailURL:
+                    description: TailURL is the device of the tail-log backup attempt
+                      in progress (recorded before it runs).
+                    type: string
+                  tenantStoppedAt:
+                    description: 'TenantStoppedAt: the marker was seen and the source
+                      showed no session in the database.'
+                    format: date-time
+                    type: string
+                  verifiedAt:
+                    format: date-time
+                    type: string
+                  windowEnd:
+                    format: date-time
+                    type: string
+                  windowStart:
+                    format: date-time
+                    type: string
+                  writeOutageSeconds:
+                    description: |-
+                      WriteOutageSeconds = PublishedAt - StoppedAt (SQL side of the stop; the tenant's own stop and
+                      start come on top).
+                    format: int64
+                    type: integer
+                type: object
+              differential:
+                description: 'MoveBackupRef identifies one backup of the chain (no
+                  secrets: device names and LSNs).'
+                properties:
+                  bytes:
+                    format: int64
+                    type: integer
+                  devices:
+                    items:
+                      type: string
+                    type: array
+                  finished:
+                    description: Finished is the backup's finish time (UTC, from the
+                      source).
+                    format: date-time
+                    type: string
+                  firstLSN:
+                    type: string
+                  lastLSN:
+                    type: string
+                  type:
+                    description: 'Type: D (full), I (differential), L (log).'
+                    type: string
+                required:
+                - type
+                type: object
+              finalizedAt:
+                description: 'FinalizedAt and Cleanup: what a person may clean up
+                  by hand (nothing is dropped).'
+                format: date-time
+                type: string
+              full:
+                description: Full and Differential are the base of the restore chain.
+                properties:
+                  bytes:
+                    format: int64
+                    type: integer
+                  devices:
+                    items:
+                      type: string
+                    type: array
+                  finished:
+                    description: Finished is the backup's finish time (UTC, from the
+                      source).
+                    format: date-time
+                    type: string
+                  firstLSN:
+                    type: string
+                  lastLSN:
+                    type: string
+                  type:
+                    description: 'Type: D (full), I (differential), L (log).'
+                    type: string
+                required:
+                - type
+                type: object
+              historyReadAt:
+                format: date-time
+                type: string
+              members:
+                items:
+                  description: MoveMemberStatus is the pre-seed state of one member.
+                  properties:
+                    chainStartedAt:
+                      description: |-
+                        ChainStartedAt is the member's clock when the current chain's full restore started; the
+                        restore history is read from this time on.
+                      format: date-time
+                      type: string
+                    databaseState:
+                      description: DatabaseState as the member reports it (RESTORING,
+                        ONLINE, absent).
+                      type: string
+                    expectedCatchUpSeconds:
+                      description: ExpectedCatchUpSeconds from PendingBytes and the
+                        restore rate measured on this member.
+                      format: int64
+                      type: integer
+                    failures:
+                      description: Failures counts consecutive failed restores (reset
+                        by success).
+                      format: int32
+                      type: integer
+                    lagSeconds:
+                      description: 'LagSeconds: source''s last log backup finish minus
+                        the last applied backup''s finish.'
+                      format: int64
+                      type: integer
+                    lastApplied:
+                      description: LastApplied is the newest backup restored on the
+                        member (from its msdb restore history).
+                      properties:
+                        bytes:
+                          format: int64
+                          type: integer
+                        devices:
+                          items:
+                            type: string
+                          type: array
+                        finished:
+                          description: Finished is the backup's finish time (UTC,
+                            from the source).
+                          format: date-time
+                          type: string
+                        firstLSN:
+                          type: string
+                        lastLSN:
+                          type: string
+                        type:
+                          description: 'Type: D (full), I (differential), L (log).'
+                          type: string
+                      required:
+                      - type
+                      type: object
+                    member:
+                      type: string
+                    message:
+                      type: string
+                    pendingBackups:
+                      description: PendingBackups and PendingBytes still to apply
+                        (as far as the bounded history read shows).
+                      format: int32
+                      type: integer
+                    pendingBytes:
+                      format: int64
+                      type: integer
+                    restoreBytesPerSecond:
+                      description: RestoreBytesPerSecond measured from the move's
+                        own restores on this member.
+                      format: int64
+                      type: integer
+                    restoreStartedAt:
+                      description: |-
+                        RestoreStartedAt is the member's own clock (UTC) when the move checked that no database of the
+                        name existed and started the full restore. A copy created after it is the move's own.
+                      format: date-time
+                      type: string
+                    running:
+                      description: Running describes the restore in progress ("" =
+                        none).
+                      type: string
+                    runningSince:
+                      format: date-time
+                      type: string
+                    state:
+                      description: 'State: Pending, Restoring, Following, AtTail,
+                        Recovered, Blocked.'
+                      type: string
+                  required:
+                  - member
+                  type: object
+                type: array
+              observedGeneration:
+                format: int64
+                type: integer
+              phase:
+                description: |-
+                  Phase: Pending, Restoring, Following, ReadyForCutover, CuttingOver, CutOver, RollingBack,
+                  RolledBack, Finalized, Blocked, Invalid.
+                type: string
+              resetToken:
+                type: string
+              retryToken:
+                description: RetryToken is the value of the retry annotation last
+                  honoured (resets failure counters).
+                type: string
+              rollback:
+                description: MoveRollbackStatus records the way back.
+                properties:
+                  attempts:
+                    format: int32
+                    type: integer
+                  completedAt:
+                    format: date-time
+                    type: string
+                  newTierPrimary:
+                    description: NewTierPrimary is the member that held the writable
+                      new copy when the rollback started.
+                    type: string
+                  newTierStoppedAt:
+                    format: date-time
+                    type: string
+                  newTierTail:
+                    description: 'MoveBackupRef identifies one backup of the chain
+                      (no secrets: device names and LSNs).'
+                    properties:
+                      bytes:
+                        format: int64
+                        type: integer
+                      devices:
+                        items:
+                          type: string
+                        type: array
+                      finished:
+                        description: Finished is the backup's finish time (UTC, from
+                          the source).
+                        format: date-time
+                        type: string
+                      firstLSN:
+                        type: string
+                      lastLSN:
+                        type: string
+                      type:
+                        description: 'Type: D (full), I (differential), L (log).'
+                        type: string
+                    required:
+                    - type
+                    type: object
+                  newTierTailURL:
+                    description: 'NewTierTailURL: device of the tail-log backup taken
+                      WITH NORECOVERY on the new primary.'
+                    type: string
+                  path:
+                    description: |-
+                      Path: BeforeTail (source never stopped), AfterTail (source RESTORING, new copy not recovered),
+                      AfterRecovery (new copy was writable: its log is shipped back).
+                    type: string
+                  readdedToSourceGroupAt:
+                    format: date-time
+                    type: string
+                  sourceAt:
+                    description: SourceAt is the last backup applied to the source
+                      copy during the rollback.
+                    properties:
+                      bytes:
+                        format: int64
+                        type: integer
+                      devices:
+                        items:
+                          type: string
+                        type: array
+                      finished:
+                        description: Finished is the backup's finish time (UTC, from
+                          the source).
+                        format: date-time
+                        type: string
+                      firstLSN:
+                        type: string
+                      lastLSN:
+                        type: string
+                      type:
+                        description: 'Type: D (full), I (differential), L (log).'
+                        type: string
+                    required:
+                    - type
+                    type: object
+                  sourceRecoveredAt:
+                    format: date-time
+                    type: string
+                  startedAt:
+                    format: date-time
+                    type: string
+                  step:
+                    type: string
+                type: object
+              sourceDatabaseState:
+                type: string
+              sourceFamilyGUID:
+                description: |-
+                  SourceFamilyGUID identifies the source database's backup family; every backup applied must
+                  carry it.
+                type: string
+              sourceLastLogBackup:
+                description: SourceLastLogBackup is the newest log backup in the source's
+                  history.
+                properties:
+                  bytes:
+                    format: int64
+                    type: integer
+                  devices:
+                    items:
+                      type: string
+                    type: array
+                  finished:
+                    description: Finished is the backup's finish time (UTC, from the
+                      source).
+                    format: date-time
+                    type: string
+                  firstLSN:
+                    type: string
+                  lastLSN:
+                    type: string
+                  type:
+                    description: 'Type: D (full), I (differential), L (log).'
+                    type: string
+                required:
+                - type
+                type: object
+              sourceServer:
+                description: SourceServer is @@SERVERNAME of the source primary as
+                  last read.
+                type: string
+              sourceSessions:
+                format: int32
+                type: integer
+              verification:
+                description: MoveVerificationStatus is the data and login check of
+                  the cutover.
+                properties:
+                  capturedAt:
+                    description: 'CapturedAt: counts read on the source (tenant stopped,
+                      no sessions) before the tail backup.'
+                    format: date-time
+                    type: string
+                  checkedAt:
+                    format: date-time
+                    type: string
+                  dataMatch:
+                    type: boolean
+                  fullTextChecked:
+                    items:
+                      type: string
+                    type: array
+                  fullTextRebuilt:
+                    items:
+                      type: string
+                    type: array
+                  loginTest:
+                    description: LoginTest is the result of connecting as the tenant
+                      login to the new primary.
+                    type: string
+                  tables:
+                    items:
+                      description: MoveTableCheck is one verified table.
+                      properties:
+                        match:
+                          type: boolean
+                        sourceChecksum:
+                          format: int64
+                          type: integer
+                        sourceRows:
+                          format: int64
+                          type: integer
+                        table:
+                          type: string
+                        targetChecksum:
+                          format: int64
+                          type: integer
+                        targetRows:
+                          format: int64
+                          type: integer
+                      required:
+                      - table
+                      type: object
+                    type: array
+                type: object
+            type: object
+        required:
+        - spec
+        type: object
+    served: true
+    storage: true
+    subresources:
+      status: {}

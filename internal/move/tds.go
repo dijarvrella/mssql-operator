@@ -1,0 +1,543 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package move
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	mssql "github.com/microsoft/go-mssqldb"
+)
+
+// readTimeout bounds every read; reads on the source also set LOCK_TIMEOUT so they never wait
+// behind a backup writing msdb.
+const readTimeout = 20 * time.Second
+
+// TDS implements SQL over direct TDS connections (one short-lived connection per call; a move
+// makes a few calls a minute).
+type TDS struct{}
+
+func (TDS) open(t Target, database string) (*sql.DB, error) {
+	if database == "" {
+		database = "master"
+	}
+	u := &url.URL{Scheme: "sqlserver", User: url.UserPassword(t.User, t.Password), Host: net.JoinHostPort(t.Host, strconv.Itoa(t.Port))}
+	q := url.Values{}
+	q.Set("database", database)
+	q.Set("encrypt", "true")
+	q.Set("TrustServerCertificate", "true")
+	q.Set("connection timeout", "10")
+	q.Set("dial timeout", "5")
+	q.Set("app name", "mssql-operator-move")
+	u.RawQuery = q.Encode()
+	db, err := sql.Open("sqlserver", u.String())
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	return db, nil
+}
+
+// sanitize keeps the SQL error number and message and drops anything that could carry the
+// connection string (and therefore a password).
+func sanitize(err error) error {
+	if err == nil {
+		return nil
+	}
+	var me mssql.Error
+	if errors.As(err, &me) {
+		se := &SQLError{Number: me.Number, Message: me.Message}
+		for _, e := range me.All {
+			se.Numbers = append(se.Numbers, e.Number)
+			if e.Number != 3013 && e.Number != me.Number && len(se.Message) < 400 {
+				se.Message += " | " + e.Message
+			}
+		}
+		return se
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return errors.New("timeout")
+	}
+	msg := err.Error()
+	if i := strings.Index(msg, "sqlserver://"); i >= 0 {
+		msg = msg[:i] + "<connection string removed>"
+	}
+	return errors.New(msg)
+}
+
+// SQLError is a SQL Server error with its number.
+type SQLError struct {
+	Number int32
+	// Numbers holds every error number of the batch (RESTORE reports the cause, e.g. 4305, before
+	// the closing 3013).
+	Numbers []int32
+	Message string
+}
+
+// Has reports whether the error carries the number.
+func (e *SQLError) Has(n int32) bool {
+	if e.Number == n {
+		return true
+	}
+	for _, x := range e.Numbers {
+		if x == n {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *SQLError) Error() string { return fmt.Sprintf("sql error %d: %s", e.Number, e.Message) }
+
+// HasErrorNumber reports whether err is a SQL error carrying the number.
+func HasErrorNumber(err error, n int32) bool {
+	var se *SQLError
+	return errors.As(err, &se) && se.Has(n)
+}
+
+func parseUTC(s string) time.Time {
+	if s == "" {
+		return time.Time{}
+	}
+	for _, f := range []string{"2006-01-02T15:04:05.9999999", "2006-01-02T15:04:05", time.RFC3339Nano} {
+		if t, err := time.ParseInLocation(f, s, time.UTC); err == nil {
+			return t
+		}
+	}
+	return time.Time{}
+}
+
+func splitDevices(s string) []string {
+	if s == "" {
+		return nil
+	}
+	return strings.Split(s, "|")
+}
+
+// historySQL: one bounded read of msdb on one instance. @p1 database, @p2 lower LSN bound for logs
+// ('0' = the full's last LSN), @p3 days, @p4 log row limit. Uses the backup_finish_date index.
+const historySQL = `SET NOCOUNT ON; SET LOCK_TIMEOUT 5000;
+DECLARE @off int = DATEDIFF(minute, GETDATE(), GETUTCDATE());
+DECLARE @since datetime = DATEADD(day, -CAST(@p3 AS int), GETDATE());
+DECLARE @full uniqueidentifier, @fullLast numeric(25,0);
+SELECT TOP (1) @full = backup_set_uuid, @fullLast = last_lsn FROM msdb.dbo.backupset
+ WHERE database_name = @p1 AND type = 'D' AND is_copy_only = 0 AND backup_finish_date >= @since
+ ORDER BY backup_finish_date DESC, backup_set_id DESC;
+DECLARE @from numeric(25,0) = CAST(@p2 AS numeric(25,0));
+IF @from = 0 SET @from = ISNULL(@fullLast, 0);
+SELECT TOP (CAST(@p4 AS int) + 64)
+  CASE WHEN bs.backup_set_uuid = @full THEN 'F' WHEN bs.type = 'I' THEN 'I' ELSE 'L' END,
+  CONVERT(nvarchar(36), bs.backup_set_uuid), bs.type,
+  CAST(bs.first_lsn AS nvarchar(40)), CAST(bs.last_lsn AS nvarchar(40)), CAST(bs.checkpoint_lsn AS nvarchar(40)),
+  ISNULL(CONVERT(nvarchar(36), bs.differential_base_guid), N''), CONVERT(nvarchar(36), bs.family_guid),
+  CONVERT(varchar(33), DATEADD(minute, @off, bs.backup_finish_date), 126),
+  CAST(ISNULL(bs.compressed_backup_size, bs.backup_size) AS bigint),
+  (SELECT STRING_AGG(CAST(mf.physical_device_name AS nvarchar(max)), N'|') WITHIN GROUP (ORDER BY mf.family_sequence_number)
+     FROM msdb.dbo.backupmediafamily mf WHERE mf.media_set_id = bs.media_set_id AND mf.mirror = 0)
+FROM msdb.dbo.backupset bs
+WHERE bs.database_name = @p1 AND bs.is_copy_only = 0 AND bs.backup_finish_date >= @since AND (
+      bs.backup_set_uuid = @full
+   OR (bs.type = 'I' AND bs.differential_base_guid = @full)
+   OR (bs.type = 'L' AND bs.last_lsn > @from))
+ORDER BY CASE WHEN bs.backup_set_uuid = @full THEN 0 WHEN bs.type = 'I' THEN 1 ELSE 2 END, bs.first_lsn, bs.backup_set_id;`
+
+// History implements SQL.
+func (c TDS) History(ctx context.Context, t Target, dbName, fromLSN string, days int32, limit int) (*History, error) {
+	db, err := c.open(t, "")
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	if fromLSN == "" {
+		fromLSN = "0"
+	}
+	rows, err := db.QueryContext(ctx, historySQL, dbName, fromLSN, strconv.Itoa(int(days)), strconv.Itoa(limit))
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	defer func() { _ = rows.Close() }()
+	h := &History{}
+	logs := 0
+	for rows.Next() {
+		var kind, finished, devices string
+		var b BackupSet
+		if err := rows.Scan(&kind, &b.UUID, &b.Type, &b.FirstLSN, &b.LastLSN, &b.CheckpointLSN, &b.DiffBaseGUID, &b.FamilyGUID, &finished, &b.Bytes, &devices); err != nil {
+			return nil, sanitize(err)
+		}
+		b.Finished = parseUTC(finished)
+		b.Devices = splitDevices(devices)
+		b.Host = t.Host
+		switch kind {
+		case "F":
+			f := b
+			h.Full = &f
+		case "I":
+			h.Diffs = append(h.Diffs, b)
+		default:
+			if logs >= limit {
+				h.Truncated = true
+				continue
+			}
+			logs++
+			h.Logs = append(h.Logs, b)
+		}
+	}
+	return h, sanitize(rows.Err())
+}
+
+const sourceDBSQL = `SET NOCOUNT ON; SET LOCK_TIMEOUT 5000;
+SELECT CAST(CASE WHEN d.database_id IS NULL THEN 0 ELSE 1 END AS bit), ISNULL(d.state_desc, N''), ISNULL(d.recovery_model_desc, N''),
+  ISNULL(CAST(DATABASEPROPERTYEX(d.name, 'Updateability') AS nvarchar(20)), N''),
+  ISNULL(ag.name, N''), ISNULL(ars.role_desc, N''), ISNULL(CONVERT(nvarchar(36), rs.family_guid), N''),
+  (SELECT COUNT(*) FROM (
+     SELECT s.session_id FROM sys.dm_exec_sessions s WHERE s.database_id = d.database_id AND s.is_user_process = 1 AND s.session_id <> @@SPID
+     UNION SELECT l.request_session_id FROM sys.dm_tran_locks l WHERE l.resource_database_id = d.database_id AND l.request_session_id <> @@SPID AND l.request_session_id > 0) x),
+  CAST(@@SERVERNAME AS nvarchar(128))
+FROM (SELECT 1 AS one) o
+LEFT JOIN sys.databases d ON d.name = @p1
+LEFT JOIN sys.database_recovery_status rs ON rs.database_id = d.database_id
+LEFT JOIN sys.availability_databases_cluster adc ON adc.group_database_id = d.group_database_id
+LEFT JOIN sys.availability_groups ag ON ag.group_id = adc.group_id
+LEFT JOIN sys.dm_hadr_availability_replica_states ars ON ars.group_id = ag.group_id AND ars.is_local = 1;`
+
+// SourceDatabase implements SQL.
+func (c TDS) SourceDatabase(ctx context.Context, t Target, dbName string) (*SourceDB, error) {
+	db, err := c.open(t, "")
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	s := &SourceDB{}
+	if err := db.QueryRowContext(ctx, sourceDBSQL, dbName).Scan(&s.Exists, &s.State, &s.RecoveryModel, &s.Updateability, &s.Group, &s.GroupRole, &s.FamilyGUID, &s.Sessions, &s.Server); err != nil {
+		return nil, sanitize(err)
+	}
+	return s, nil
+}
+
+const targetDBSQL = `SET NOCOUNT ON;
+DECLARE @off int = DATEDIFF(minute, GETDATE(), GETUTCDATE());
+SELECT CONVERT(varchar(33), SYSUTCDATETIME(), 126), CAST(CASE WHEN d.database_id IS NULL THEN 0 ELSE 1 END AS bit), ISNULL(d.state_desc, N''),
+  ISNULL(CONVERT(varchar(33), DATEADD(minute, @off, d.create_date), 126), ''), CAST(CASE WHEN d.group_database_id IS NULL THEN 0 ELSE 1 END AS bit)
+FROM (SELECT 1 AS one) o LEFT JOIN sys.databases d ON d.name = @p1;
+SELECT TOP (1) CONVERT(nvarchar(36), bs.backup_set_uuid), bs.type, CAST(bs.first_lsn AS nvarchar(40)), CAST(bs.last_lsn AS nvarchar(40)),
+  (SELECT STRING_AGG(CAST(mf.physical_device_name AS nvarchar(max)), N'|') WITHIN GROUP (ORDER BY mf.family_sequence_number)
+     FROM msdb.dbo.backupmediafamily mf WHERE mf.media_set_id = bs.media_set_id AND mf.mirror = 0)
+FROM msdb.dbo.restorehistory rh JOIN msdb.dbo.backupset bs ON bs.backup_set_id = rh.backup_set_id
+WHERE rh.destination_database_name = @p1 AND @p2 <> N'' AND bs.family_guid = TRY_CONVERT(uniqueidentifier, @p2)
+  AND rh.restore_date >= DATEADD(minute, -@off, CONVERT(datetime2, @p3, 126)) AND rh.restore_type IN ('D', 'I', 'L') AND bs.last_lsn IS NOT NULL
+ORDER BY bs.last_lsn DESC, rh.restore_history_id DESC;`
+
+// TargetDatabase implements SQL.
+func (c TDS) TargetDatabase(ctx context.Context, t Target, dbName, family string, since time.Time) (*TargetDB, error) {
+	db, err := c.open(t, "")
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	rows, err := db.QueryContext(ctx, targetDBSQL, dbName, family, since.UTC().Format("2006-01-02T15:04:05"))
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := &TargetDB{}
+	if rows.Next() {
+		var now, created string
+		if err := rows.Scan(&now, &out.Exists, &out.State, &created, &out.InGroup); err != nil {
+			return nil, sanitize(err)
+		}
+		out.NowUTC, out.CreatedUTC = parseUTC(now), parseUTC(created)
+	}
+	if rows.NextResultSet() && rows.Next() {
+		a := &Applied{}
+		var devices string
+		if err := rows.Scan(&a.UUID, &a.Type, &a.FirstLSN, &a.LastLSN, &devices); err != nil {
+			return nil, sanitize(err)
+		}
+		a.Devices = splitDevices(devices)
+		out.Applied = a
+	}
+	return out, sanitize(rows.Err())
+}
+
+// FileList implements SQL (RESTORE FILELISTONLY reads the backup header from the store).
+func (c TDS) FileList(ctx context.Context, t Target, devices []string, disk bool) ([]FileInfo, error) {
+	db, err := c.open(t, "")
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	rows, err := db.QueryContext(ctx, FileListSQL(devices, disk))
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	defer func() { _ = rows.Close() }()
+	cols, err := rows.Columns()
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	idx := map[string]int{}
+	for i, c := range cols {
+		idx[strings.ToLower(c)] = i
+	}
+	for _, need := range []string{"logicalname", "physicalname", "type", "fileid", "size"} {
+		if _, ok := idx[need]; !ok {
+			return nil, fmt.Errorf("RESTORE FILELISTONLY returned no column %s", need)
+		}
+	}
+	var out []FileInfo
+	for rows.Next() {
+		vals := make([]any, len(cols))
+		ptrs := make([]any, len(cols))
+		for i := range vals {
+			ptrs[i] = &vals[i]
+		}
+		if err := rows.Scan(ptrs...); err != nil {
+			return nil, sanitize(err)
+		}
+		f := FileInfo{
+			LogicalName:  asString(vals[idx["logicalname"]]),
+			PhysicalName: asString(vals[idx["physicalname"]]),
+			Type:         asString(vals[idx["type"]]),
+		}
+		f.FileID, _ = strconv.ParseInt(asString(vals[idx["fileid"]]), 10, 64)
+		f.Size, _ = strconv.ParseInt(asString(vals[idx["size"]]), 10, 64)
+		out = append(out, f)
+	}
+	return out, sanitize(rows.Err())
+}
+
+func asString(v any) string {
+	switch x := v.(type) {
+	case nil:
+		return ""
+	case []byte:
+		return string(x)
+	case string:
+		return x
+	case int64:
+		return strconv.FormatInt(x, 10)
+	case float64:
+		return strconv.FormatFloat(x, 'f', 0, 64)
+	default:
+		return fmt.Sprint(x)
+	}
+}
+
+const spaceSQL = `SET NOCOUNT ON;
+SELECT CAST(SERVERPROPERTY('InstanceDefaultDataPath') AS nvarchar(260)), CAST(SERVERPROPERTY('InstanceDefaultLogPath') AS nvarchar(260));
+SELECT DISTINCT vs.volume_mount_point, CAST(vs.available_bytes AS bigint)
+FROM sys.master_files mf CROSS APPLY sys.dm_os_volume_stats(mf.database_id, mf.file_id) vs WHERE mf.database_id <= 4;`
+
+// Space implements SQL: free bytes of the volumes holding the default data and log directories
+// (longest volume mount point that prefixes the directory).
+func (c TDS) Space(ctx context.Context, t Target) (*Space, error) {
+	db, err := c.open(t, "")
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	rows, err := db.QueryContext(ctx, spaceSQL)
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	defer func() { _ = rows.Close() }()
+	s := &Space{}
+	if rows.Next() {
+		if err := rows.Scan(&s.DataDir, &s.LogDir); err != nil {
+			return nil, sanitize(err)
+		}
+	}
+	type vol struct {
+		mount string
+		free  int64
+	}
+	var vols []vol
+	if rows.NextResultSet() {
+		for rows.Next() {
+			var v vol
+			if err := rows.Scan(&v.mount, &v.free); err != nil {
+				return nil, sanitize(err)
+			}
+			vols = append(vols, v)
+		}
+	}
+	pick := func(dir string) (string, int64) {
+		best, free := "", int64(-1)
+		for _, v := range vols {
+			if strings.HasPrefix(dir, v.mount) && len(v.mount) > len(best) {
+				best, free = v.mount, v.free
+			}
+		}
+		return best, free
+	}
+	dv, df := pick(s.DataDir)
+	lv, lf := pick(s.LogDir)
+	if df < 0 || lf < 0 {
+		return nil, errors.New("free space of the data or log directory could not be determined")
+	}
+	s.DataFree, s.LogFree, s.SameVolume = df, lf, dv == lv
+	return s, sanitize(rows.Err())
+}
+
+const sampleTablesSQL = `SET NOCOUNT ON;
+SELECT TOP (CAST(@p1 AS int)) s.name, t.name, SUM(p.rows)
+FROM sys.tables t JOIN sys.schemas s ON s.schema_id = t.schema_id
+JOIN sys.partitions p ON p.object_id = t.object_id AND p.index_id IN (0, 1)
+WHERE t.is_ms_shipped = 0
+GROUP BY s.name, t.name ORDER BY SUM(p.rows) DESC, s.name, t.name;`
+
+// TableChecks implements SQL.
+func (c TDS) TableChecks(ctx context.Context, t Target, dbName string, tables []string, sample int32, checksumMaxRows int64) ([]TableCheck, error) {
+	db, err := c.open(t, dbName)
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	defer func() { _ = db.Close() }()
+	if len(tables) == 0 {
+		qctx, cancel := context.WithTimeout(ctx, readTimeout)
+		rows, err := db.QueryContext(qctx, sampleTablesSQL, strconv.Itoa(int(sample)))
+		if err != nil {
+			cancel()
+			return nil, sanitize(err)
+		}
+		for rows.Next() {
+			var s, n string
+			var r int64
+			if err := rows.Scan(&s, &n, &r); err != nil {
+				_ = rows.Close()
+				cancel()
+				return nil, sanitize(err)
+			}
+			tables = append(tables, s+"."+n)
+		}
+		_ = rows.Close()
+		cancel()
+	}
+	out := make([]TableCheck, 0, len(tables))
+	for _, tb := range tables {
+		schema, name, ok := strings.Cut(tb, ".")
+		if !ok {
+			schema, name = "dbo", tb
+		}
+		obj := quoteName(schema) + "." + quoteName(name)
+		qctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		tc := TableCheck{Table: schema + "." + name}
+		err := db.QueryRowContext(qctx, "SELECT COUNT_BIG(*) FROM "+obj+";").Scan(&tc.Rows)
+		if err == nil && tc.Rows <= checksumMaxRows {
+			var cs sql.NullInt64
+			if err = db.QueryRowContext(qctx, "SELECT CHECKSUM_AGG(BINARY_CHECKSUM(*)) FROM "+obj+";").Scan(&cs); err == nil {
+				v := cs.Int64
+				tc.Checksum = &v
+			}
+		}
+		cancel()
+		if err != nil {
+			return nil, fmt.Errorf("table %s: %w", tc.Table, sanitize(err))
+		}
+		out = append(out, tc)
+	}
+	return out, nil
+}
+
+const fullTextSQL = `SET NOCOUNT ON;
+SELECT c.name, ISNULL(s.name, N''), ISNULL(t.name, N''), ISNULL(col.name, N'')
+FROM sys.fulltext_catalogs c
+OUTER APPLY (SELECT TOP (1) i.object_id, ic.column_id FROM sys.fulltext_indexes i
+             JOIN sys.fulltext_index_columns ic ON ic.object_id = i.object_id
+             WHERE i.fulltext_catalog_id = c.fulltext_catalog_id ORDER BY i.object_id, ic.column_id) x
+LEFT JOIN sys.tables t ON t.object_id = x.object_id
+LEFT JOIN sys.schemas s ON s.schema_id = t.schema_id
+LEFT JOIN sys.columns col ON col.object_id = x.object_id AND col.column_id = x.column_id
+ORDER BY c.name;`
+
+// FullTextCatalogs implements SQL.
+func (c TDS) FullTextCatalogs(ctx context.Context, t Target, dbName string) ([]FullTextCatalog, error) {
+	db, err := c.open(t, dbName)
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	rows, err := db.QueryContext(ctx, fullTextSQL)
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []FullTextCatalog
+	for rows.Next() {
+		var f FullTextCatalog
+		if err := rows.Scan(&f.Catalog, &f.Schema, &f.Table, &f.Column); err != nil {
+			return nil, sanitize(err)
+		}
+		out = append(out, f)
+	}
+	return out, sanitize(rows.Err())
+}
+
+// Exec implements SQL.
+func (c TDS) Exec(ctx context.Context, t Target, dbName, stmt string, timeout time.Duration) error {
+	db, err := c.open(t, dbName)
+	if err != nil {
+		return sanitize(err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	_, err = db.ExecContext(ctx, stmt)
+	return sanitize(err)
+}
+
+// LoginTest implements SQL.
+func (c TDS) LoginTest(ctx context.Context, t Target, dbName string) (string, error) {
+	db, err := c.open(t, dbName)
+	if err != nil {
+		return "", sanitize(err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	var name string
+	var owner sql.NullInt64
+	if err := db.QueryRowContext(ctx, "SELECT DB_NAME(), IS_ROLEMEMBER(N'db_owner');").Scan(&name, &owner); err != nil {
+		return "", sanitize(err)
+	}
+	if !strings.EqualFold(name, dbName) {
+		return "", fmt.Errorf("connected to database %s instead of %s", name, dbName)
+	}
+	if !owner.Valid || owner.Int64 != 1 {
+		return "", fmt.Errorf("the login is not in db_owner of %s", dbName)
+	}
+	return fmt.Sprintf("connected as %s to %s, db_owner", t.User, dbName), nil
+}

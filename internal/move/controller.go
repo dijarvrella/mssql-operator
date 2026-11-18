@@ -1,0 +1,580 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package move
+
+import (
+	"context"
+	"fmt"
+	"net"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/events"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+
+	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
+	"github.com/dijarvrella/mssql-operator/internal/group"
+	"github.com/dijarvrella/mssql-operator/internal/instanceset"
+)
+
+// Reconciler reconciles SQLDatabaseMove objects.
+type Reconciler struct {
+	client.Client
+	// APIReader reads the instance set, groups, Secrets (by name) and Leases from the API server.
+	APIReader client.Reader
+	SQL       SQL
+	Runner    *Runner
+	Recorder  events.EventRecorder
+	Now       func() time.Time
+
+	mu      sync.Mutex
+	history map[types.UID]cachedHistory
+}
+
+type cachedHistory struct {
+	h        *History
+	complete bool // every history host answered
+	at       time.Time
+}
+
+// +kubebuilder:rbac:groups=sqlop.digitaldisruptors.tech,resources=sqldatabasemoves,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups=sqlop.digitaldisruptors.tech,resources=sqldatabasemoves/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=sqlop.digitaldisruptors.tech,resources=sqldatabasemoves/finalizers,verbs=update
+// +kubebuilder:rbac:groups=sqlop.digitaldisruptors.tech,resources=sqldatabasegroups,verbs=get;list;watch;create
+// +kubebuilder:rbac:groups=sqlop.digitaldisruptors.tech,resources=sqlinstancesets,verbs=get;list;watch
+// +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;list;create;update;delete
+// +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+
+// Secrets: the source credential Secret is read by name through the namespaced Role in
+// config/sql-namespace-rbac (no cluster-wide rule is added for it); the sa Secret of the instance
+// set and the group's login credential Secret are read with the get the operator already has.
+
+type state struct {
+	orig, mv *sqlv1alpha1.SQLDatabaseMove
+	set      *sqlv1alpha1.SQLInstanceSet
+	members  []string
+	targets  map[string]Target // members with a pod IP, as sa
+	podIP    map[string]string
+	source   Target
+	others   []Target // HistoryHosts
+	hist     *History
+	histOK   bool // every history host answered this read
+	now      time.Time
+	requeue  time.Duration
+}
+
+func (st *state) want(d time.Duration) {
+	if d > 0 && (st.requeue == 0 || d < st.requeue) {
+		st.requeue = d
+	}
+}
+
+func (r *Reconciler) now() time.Time {
+	if r.Now != nil {
+		return r.Now()
+	}
+	return time.Now()
+}
+
+func (r *Reconciler) reader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
+func (r *Reconciler) event(mv *sqlv1alpha1.SQLDatabaseMove, typ, reason, msg string) {
+	if r.Recorder != nil {
+		r.Recorder.Eventf(mv, nil, typ, reason, "Reconcile", "%s", msg)
+	}
+}
+
+func setCond(mv *sqlv1alpha1.SQLDatabaseMove, typ string, s metav1.ConditionStatus, reason, msg string) {
+	if len(msg) > 2000 {
+		msg = msg[:2000]
+	}
+	apimeta.SetStatusCondition(&mv.Status.Conditions, metav1.Condition{Type: typ, Status: s, Reason: reason, Message: msg, ObservedGeneration: mv.Generation})
+}
+
+func mt(t time.Time) *metav1.Time { m := metav1.NewTime(t); return &m }
+
+func jobPrefix(mv *sqlv1alpha1.SQLDatabaseMove) string {
+	return mv.Namespace + "/" + mv.Name + "@"
+}
+
+func memberKey(mv *sqlv1alpha1.SQLDatabaseMove, member string) string {
+	return jobPrefix(mv) + mv.Spec.InstanceSet + "/" + member
+}
+
+func sourceKey(mv *sqlv1alpha1.SQLDatabaseMove) string { return jobPrefix(mv) + "source" }
+
+// Members are the members the move restores onto (and the group's placement members).
+func Members(mv *sqlv1alpha1.SQLDatabaseMove, set *sqlv1alpha1.SQLInstanceSet) []string {
+	if len(mv.Spec.Group.Members) > 0 {
+		return mv.Spec.Group.Members
+	}
+	out := make([]string, 0, len(set.Spec.Members))
+	for _, m := range set.Spec.Members {
+		out = append(out, m.Name)
+	}
+	return out
+}
+
+func createGroup(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+	return mv.Spec.Group.Create == nil || *mv.Spec.Group.Create
+}
+
+func prefixes(mv *sqlv1alpha1.SQLDatabaseMove) []string {
+	out := []string{mv.Spec.Backup.URLPrefix}
+	if p := mv.Spec.Rollback.NewTierBackupURLPrefix; p != "" && p != mv.Spec.Backup.URLPrefix {
+		out = append(out, p)
+	}
+	return out
+}
+
+// Validate checks the move against its instance set.
+func Validate(mv *sqlv1alpha1.SQLDatabaseMove, set *sqlv1alpha1.SQLInstanceSet) []string {
+	var p []string
+	inSet := map[string]bool{}
+	for _, m := range set.Spec.Members {
+		inSet[m.Name] = true
+	}
+	members := Members(mv, set)
+	seen := map[string]bool{}
+	for _, m := range members {
+		if !inSet[m] {
+			p = append(p, fmt.Sprintf("member %q is not a member of SQLInstanceSet %s", m, set.Name))
+		}
+		if seen[m] {
+			p = append(p, fmt.Sprintf("member %q is listed twice", m))
+		}
+		seen[m] = true
+	}
+	if !slices.Contains(members, mv.Spec.Group.PreferredPrimary) {
+		p = append(p, fmt.Sprintf("group.preferredPrimary %q is not one of the members", mv.Spec.Group.PreferredPrimary))
+	}
+	standard := instanceset.Edition(set).IsStandard()
+	switch {
+	case standard && len(members) != 2:
+		p = append(p, fmt.Sprintf("Standard edition needs exactly 2 members, got %d", len(members)))
+	case !standard && (len(members) < 2 || len(members) > 3):
+		p = append(p, fmt.Sprintf("Enterprise needs 2 or 3 members, got %d", len(members)))
+	}
+	for _, pre := range prefixes(mv) {
+		if IsDisk(pre) {
+			continue
+		}
+		bc := set.Spec.BackupCredential
+		if bc == nil || !strings.HasPrefix(pre, strings.TrimSuffix(bc.URL, "/")) {
+			p = append(p, fmt.Sprintf("backup location %s is not covered by the instance set's backup credential (spec.backupCredential.url); the members cannot read it", pre))
+		}
+	}
+	if (mv.Spec.Cutover.Requested || mv.Spec.AllowSourceTailLogBackup) && mv.Spec.Source.CredentialsSecretRef.Name == "" {
+		p = append(p, "source.credentialsSecretRef.name is required")
+	}
+	return p
+}
+
+// Reconcile drives one move.
+func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	mv := &sqlv1alpha1.SQLDatabaseMove{}
+	if err := r.reader().Get(ctx, req.NamespacedName, mv); err != nil {
+		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if !mv.DeletionTimestamp.IsZero() {
+		return ctrl.Result{}, r.handleDeletion(ctx, mv)
+	}
+	if !controllerutil.ContainsFinalizer(mv, Finalizer) {
+		controllerutil.AddFinalizer(mv, Finalizer)
+		if err := r.Update(ctx, mv); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	st := &state{orig: mv.DeepCopy(), mv: mv, now: r.now()}
+	res, err := r.drive(ctx, st)
+	if err != nil {
+		if apierrors.IsConflict(err) {
+			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+		}
+		return ctrl.Result{}, err
+	}
+	mv.Status.ObservedGeneration = mv.Generation
+	if err := r.Status().Patch(ctx, mv, client.MergeFromWithOptions(st.orig, client.MergeFromWithOptimisticLock{})); err != nil {
+		if apierrors.IsConflict(err) {
+			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+		}
+		return ctrl.Result{}, err
+	}
+	return res, nil
+}
+
+// persist writes the status now (before a statement whose start must be on record).
+func (r *Reconciler) persist(ctx context.Context, st *state) error {
+	if err := r.Status().Patch(ctx, st.mv, client.MergeFromWithOptions(st.orig, client.MergeFromWithOptimisticLock{})); err != nil {
+		return err
+	}
+	st.orig = st.mv.DeepCopy()
+	return nil
+}
+
+func (r *Reconciler) drive(ctx context.Context, st *state) (ctrl.Result, error) {
+	mv := st.mv
+	set := &sqlv1alpha1.SQLInstanceSet{}
+	if err := r.reader().Get(ctx, types.NamespacedName{Name: mv.Spec.InstanceSet, Namespace: mv.Namespace}, set); err != nil {
+		if apierrors.IsNotFound(err) {
+			return r.invalid(st, fmt.Sprintf("SQLInstanceSet %s not found", mv.Spec.InstanceSet))
+		}
+		return ctrl.Result{}, err
+	}
+	st.set = set
+	st.members = Members(mv, set)
+	if problems := Validate(mv, set); len(problems) > 0 {
+		return r.invalid(st, strings.Join(problems, "; "))
+	}
+	if msg, err := r.conflict(ctx, mv); err != nil {
+		return ctrl.Result{}, err
+	} else if msg != "" {
+		return r.invalid(st, msg)
+	}
+	setCond(mv, CondValid, metav1.ConditionTrue, "SpecValid", "")
+	if mv.Status.Phase == PhaseFinalized {
+		return ctrl.Result{}, nil
+	}
+	if err := r.targets(ctx, st); err != nil {
+		return ctrl.Result{}, err
+	}
+	if ok, err := r.sourceTarget(ctx, st); err != nil {
+		return ctrl.Result{}, err
+	} else if !ok {
+		return ctrl.Result{RequeueAfter: time.Minute}, nil
+	}
+	r.honourAnnotations(st)
+
+	switch {
+	case mv.Spec.Finalize && (mv.Status.Phase == PhaseCutOver || mv.Status.Phase == PhaseRolledBack):
+		r.finalize(st)
+		return ctrl.Result{}, nil
+	case mv.Spec.Finalize:
+		setCond(mv, CondBlocked, metav1.ConditionTrue, "FinalizeTooEarly", "finalize is accepted only after a completed cutover (phase CutOver) or rollback (phase RolledBack); phase is "+mv.Status.Phase)
+	case mv.Status.Phase == PhaseRolledBack:
+		return ctrl.Result{}, nil
+	}
+	if mv.Spec.Rollback.Requested || mv.Status.Rollback != nil {
+		if err := r.rollback(ctx, st); err != nil {
+			return ctrl.Result{}, err
+		}
+	} else if mv.Status.Cutover != nil || mv.Spec.Cutover.Requested {
+		if err := r.cutover(ctx, st); err != nil {
+			return ctrl.Result{}, err
+		}
+	} else {
+		if err := r.preseed(ctx, st, false); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	if st.requeue == 0 {
+		st.requeue = 30 * time.Second
+	}
+	return ctrl.Result{RequeueAfter: st.requeue}, nil
+}
+
+func (r *Reconciler) invalid(st *state, msg string) (ctrl.Result, error) {
+	// A move in the middle of a cutover or rollback keeps its phase; only the condition says why
+	// nothing happens.
+	if st.mv.Status.Cutover == nil && st.mv.Status.Rollback == nil {
+		st.mv.Status.Phase = PhaseInvalid
+	}
+	setCond(st.mv, CondValid, metav1.ConditionFalse, "SpecInvalid", msg)
+	return ctrl.Result{RequeueAfter: time.Minute}, nil
+}
+
+// conflict refuses a second move of the same database into the same instance set, or into the
+// same group (the older object wins).
+func (r *Reconciler) conflict(ctx context.Context, mv *sqlv1alpha1.SQLDatabaseMove) (string, error) {
+	list := &sqlv1alpha1.SQLDatabaseMoveList{}
+	if err := r.List(ctx, list, client.InNamespace(mv.Namespace)); err != nil {
+		return "", err
+	}
+	for i := range list.Items {
+		o := &list.Items[i]
+		if o.Name == mv.Name || o.Status.Phase == PhaseFinalized || o.Status.Phase == PhaseRolledBack {
+			continue
+		}
+		same := (o.Spec.InstanceSet == mv.Spec.InstanceSet && strings.EqualFold(o.Spec.DatabaseName, mv.Spec.DatabaseName)) || o.Spec.Group.Name == mv.Spec.Group.Name
+		if !same {
+			continue
+		}
+		older := o.CreationTimestamp.Before(&mv.CreationTimestamp) || (o.CreationTimestamp.Equal(&mv.CreationTimestamp) && o.Name < mv.Name)
+		if older {
+			return fmt.Sprintf("SQLDatabaseMove %s already moves database %s or into group %s; this move does nothing", o.Name, o.Spec.DatabaseName, o.Spec.Group.Name), nil
+		}
+	}
+	return "", nil
+}
+
+// targets builds the sa connection of every member with a pod IP.
+func (r *Reconciler) targets(ctx context.Context, st *state) error {
+	st.targets, st.podIP = map[string]Target{}, map[string]string{}
+	ref := st.set.Spec.SAPasswordSecretRef
+	s := &corev1.Secret{}
+	if err := r.reader().Get(ctx, types.NamespacedName{Name: ref.Name, Namespace: st.set.Namespace}, s); err != nil {
+		if apierrors.IsNotFound(err) {
+			setCond(st.mv, CondBlocked, metav1.ConditionTrue, "NoMemberCredentials", "the instance set's sa password Secret "+ref.Name+" was not found")
+			return nil
+		}
+		return err
+	}
+	pw := string(s.Data[ref.Key])
+	for _, ms := range st.set.Status.Members {
+		if ms.PodIP == "" || !slices.Contains(st.members, ms.Name) {
+			continue
+		}
+		st.podIP[ms.Name] = ms.PodIP
+		st.targets[ms.Name] = Target{Host: ms.PodIP, Port: group.SQLPort, User: "sa", Password: pw}
+	}
+	return nil
+}
+
+func splitHostPort(hp string, def int) (string, int) {
+	if h, p, err := net.SplitHostPort(hp); err == nil {
+		if n, err := strconv.Atoi(p); err == nil {
+			return h, n
+		}
+	}
+	return hp, def
+}
+
+// sourceTarget reads the source credential Secret (by name, in the move's namespace).
+func (r *Reconciler) sourceTarget(ctx context.Context, st *state) (bool, error) {
+	ref := st.mv.Spec.Source.CredentialsSecretRef
+	s := &corev1.Secret{}
+	if err := r.reader().Get(ctx, types.NamespacedName{Name: ref.Name, Namespace: st.mv.Namespace}, s); err != nil {
+		if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
+			st.mv.Status.Phase = phaseUnlessActive(st.mv, PhaseBlocked)
+			setCond(st.mv, CondBlocked, metav1.ConditionTrue, "SourceCredentials", fmt.Sprintf(
+				"the source credential Secret %s/%s cannot be read (%s); create it and the Role of config/sql-namespace-rbac that names it",
+				st.mv.Namespace, ref.Name, apierrors.ReasonForError(err)))
+			return false, nil
+		}
+		return false, err
+	}
+	uk, pk := ref.UsernameKey, ref.PasswordKey
+	if uk == "" {
+		uk = "username"
+	}
+	if pk == "" {
+		pk = "password"
+	}
+	user, pw := string(s.Data[uk]), string(s.Data[pk])
+	if user == "" || pw == "" {
+		st.mv.Status.Phase = phaseUnlessActive(st.mv, PhaseBlocked)
+		setCond(st.mv, CondBlocked, metav1.ConditionTrue, "SourceCredentials", fmt.Sprintf("the source credential Secret %s/%s has no %s or %s key", st.mv.Namespace, ref.Name, uk, pk))
+		return false, nil
+	}
+	port := int(st.mv.Spec.Source.Port)
+	if port == 0 {
+		port = 1433
+	}
+	st.source = Target{Host: st.mv.Spec.Source.Host, Port: port, User: user, Password: pw}
+	st.others = nil
+	for _, hp := range st.mv.Spec.Source.HistoryHosts {
+		h, p := splitHostPort(hp, 1433)
+		st.others = append(st.others, Target{Host: h, Port: p, User: user, Password: pw})
+	}
+	return true, nil
+}
+
+// phaseUnlessActive keeps CuttingOver / RollingBack / CutOver while a problem is reported.
+func phaseUnlessActive(mv *sqlv1alpha1.SQLDatabaseMove, p string) string {
+	switch mv.Status.Phase {
+	case PhaseCuttingOver, PhaseRollingBack, PhaseCutOver, PhaseRolledBack:
+		return mv.Status.Phase
+	}
+	return p
+}
+
+// honourAnnotations applies the retry and reset-chain annotations once per new value.
+func (r *Reconciler) honourAnnotations(st *state) {
+	mv := st.mv
+	if v := mv.Annotations[AnnotationRetry]; v != "" && v != mv.Status.RetryToken {
+		mv.Status.RetryToken = v
+		if c := mv.Status.Cutover; c != nil {
+			c.Attempts = 0
+		}
+		if rb := mv.Status.Rollback; rb != nil {
+			rb.Attempts = 0
+		}
+		for i := range mv.Status.Members {
+			mv.Status.Members[i].Failures = 0
+		}
+	}
+	if v := mv.Annotations[AnnotationResetChain]; v != "" && v != mv.Status.ResetToken && mv.Status.Cutover == nil {
+		mv.Status.ResetToken = v
+		mv.Status.ChainBreak = ""
+		for i := range mv.Status.Members {
+			m := &mv.Status.Members[i]
+			// RestoreStartedAt is kept: a copy the move created can be restored over; any other
+			// copy still blocks (StaleCopy).
+			m.LastApplied, m.Failures, m.Message, m.State = nil, 0, "", MemberReset
+		}
+		r.event(mv, corev1.EventTypeNormal, "ChainReset", "chain break and member progress cleared by annotation; pre-seed restarts from the newest full backup")
+	}
+}
+
+// readHistory reads (or reuses, at most historyEvery old) the merged history of the source group.
+func (r *Reconciler) readHistory(ctx context.Context, st *state, force bool) error {
+	mv := st.mv
+	r.mu.Lock()
+	if r.history == nil {
+		r.history = map[types.UID]cachedHistory{}
+	}
+	c, ok := r.history[mv.UID]
+	r.mu.Unlock()
+	if ok && !force && st.now.Sub(c.at) < historyEvery {
+		st.hist, st.histOK = c.h, c.complete
+		return nil
+	}
+	from := ""
+	all := true
+	var lsns []string
+	for _, ms := range mv.Status.Members {
+		if ms.LastApplied == nil {
+			all = false
+			continue
+		}
+		lsns = append(lsns, ms.LastApplied.LastLSN)
+	}
+	if all && len(lsns) > 0 {
+		from = MinLSN(lsns...)
+	}
+	days := mv.Spec.Backup.HistoryDays
+	if days == 0 {
+		days = 15
+	}
+	h, err := r.SQL.History(ctx, st.source, mv.Spec.DatabaseName, from, days, historyLimit)
+	if err != nil {
+		return fmt.Errorf("source history: %w", err)
+	}
+	hs := []*History{h}
+	complete := true
+	for _, o := range st.others {
+		oh, err := r.SQL.History(ctx, o, mv.Spec.DatabaseName, from, days, historyLimit)
+		if err != nil {
+			complete = false
+			continue
+		}
+		hs = append(hs, oh)
+	}
+	st.hist, st.histOK = Merge(hs...), complete
+	mv.Status.HistoryReadAt = mt(st.now)
+	r.mu.Lock()
+	r.history[mv.UID] = cachedHistory{h: st.hist, complete: complete, at: st.now}
+	r.mu.Unlock()
+	return nil
+}
+
+func ref(b *BackupSet) *sqlv1alpha1.MoveBackupRef {
+	if b == nil {
+		return nil
+	}
+	out := &sqlv1alpha1.MoveBackupRef{Type: b.Type, Devices: b.Devices, FirstLSN: b.FirstLSN, LastLSN: b.LastLSN, Bytes: b.Bytes}
+	if !b.Finished.IsZero() {
+		out.Finished = mt(b.Finished)
+	}
+	return out
+}
+
+func memberStatus(mv *sqlv1alpha1.SQLDatabaseMove, m string) *sqlv1alpha1.MoveMemberStatus {
+	for i := range mv.Status.Members {
+		if mv.Status.Members[i].Member == m {
+			return &mv.Status.Members[i]
+		}
+	}
+	mv.Status.Members = append(mv.Status.Members, sqlv1alpha1.MoveMemberStatus{Member: m, State: MemberPending})
+	return &mv.Status.Members[len(mv.Status.Members)-1]
+}
+
+// handleDeletion: a move is deleted freely unless it is in the middle of a cutover or rollback (or a
+// statement is running), where the confirm annotation is needed. Nothing in SQL is dropped; the
+// move's restore slot Leases are released.
+func (r *Reconciler) handleDeletion(ctx context.Context, mv *sqlv1alpha1.SQLDatabaseMove) error {
+	if !controllerutil.ContainsFinalizer(mv, Finalizer) {
+		return nil
+	}
+	active := mv.Status.Phase == PhaseCuttingOver || mv.Status.Phase == PhaseRollingBack || (r.Runner != nil && r.Runner.Busy(jobPrefix(mv)))
+	if active && mv.Annotations[AnnotationConfirmDelete] != mv.Name {
+		orig := mv.DeepCopy()
+		setCond(mv, CondBlocked, metav1.ConditionTrue, "DeletionNotConfirmed", fmt.Sprintf(
+			"the move is %s; deleting it loses the record of the steps taken. Set annotation %s=%s to delete anyway (nothing in SQL is dropped)",
+			mv.Status.Phase, AnnotationConfirmDelete, mv.Name))
+		return r.Status().Patch(ctx, mv, client.MergeFrom(orig))
+	}
+	if err := r.releaseSlots(ctx, mv, ""); err != nil {
+		return err
+	}
+	controllerutil.RemoveFinalizer(mv, Finalizer)
+	return r.Update(ctx, mv)
+}
+
+// finalize records what a person may clean up. Nothing is dropped.
+func (r *Reconciler) finalize(st *state) {
+	mv := st.mv
+	db := mv.Spec.DatabaseName
+	var notes []string
+	server := mv.Status.SourceServer
+	if server == "" {
+		server = mv.Spec.Source.Host
+	}
+	if mv.Status.Phase == PhaseCutOver {
+		notes = append(notes,
+			fmt.Sprintf("source %s: database %s is RESTORING since the tail-log backup (%s); no tenant can write it. After the rollback window, a person may run DROP DATABASE %s there.", server, db, deviceList(mv.Status.Cutover.Tail), quoteName(db)))
+		if ag := mv.Spec.Source.AvailabilityGroup; ag != "" {
+			notes = append(notes, fmt.Sprintf("the old secondary of %s still has a RESTORING copy of %s (removed from the group at cutover); drop it there by hand the same way.", ag, db))
+		}
+		notes = append(notes, "the tail-log backup and the source's earlier backups stay in the backup store under "+mv.Spec.Backup.URLPrefix+"; keep them for the retention period.")
+	} else {
+		notes = append(notes, fmt.Sprintf("members %s: the copies of %s made by the move (RESTORING, or recovered and taken back WITH NORECOVERY) stay; drop them by hand before a new move of this database (the move never restores over a copy it did not create).", strings.Join(st.members, ", "), db))
+		if mv.Status.Rollback != nil && mv.Status.Rollback.Path == PathAfterRecovery {
+			notes = append(notes, fmt.Sprintf("the availability group of SQLDatabaseGroup %s stays on the members without the database; drop it with DROP AVAILABILITY GROUP on each member once nothing refers to it.", mv.Spec.Group.Name))
+		}
+		if ag := mv.Spec.Source.AvailabilityGroup; ag != "" {
+			notes = append(notes, fmt.Sprintf("the old secondary of %s must rejoin %s: restore the backups taken since the removal on it WITH NORECOVERY and run ALTER DATABASE %s SET HADR AVAILABILITY GROUP = %s, or let it be re-seeded; check it before the next move.", ag, db, quoteName(db), quoteName(ag)))
+		}
+	}
+	mv.Status.Cleanup = notes
+	mv.Status.FinalizedAt = mt(st.now)
+	mv.Status.Phase = PhaseFinalized
+	setCond(mv, CondBlocked, metav1.ConditionFalse, "None", "")
+	r.event(mv, corev1.EventTypeNormal, "Finalized", "move marked complete; status.cleanup lists what a person may clean up (nothing was dropped)")
+}
+
+func deviceList(b *sqlv1alpha1.MoveBackupRef) string {
+	if b == nil {
+		return "unknown"
+	}
+	return strings.Join(b.Devices, ", ")
+}

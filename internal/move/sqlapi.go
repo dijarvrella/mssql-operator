@@ -1,0 +1,95 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package move
+
+import (
+	"context"
+	"time"
+
+	"github.com/dijarvrella/mssql-operator/internal/instanceset"
+)
+
+// Target is one SQL Server (a member, the source primary or another source instance).
+type Target = instanceset.Target
+
+// SourceDB is the source database as its primary reports it.
+type SourceDB struct {
+	Exists        bool
+	State         string // ONLINE, RESTORING, ...
+	RecoveryModel string
+	Updateability string
+	Group         string // availability group the database is in ("" = none)
+	GroupRole     string // the instance's role in that group (PRIMARY, SECONDARY)
+	FamilyGUID    string
+	// Sessions counts other user sessions whose current database is this one, or that hold a
+	// lock in it (excluding the move's own session).
+	Sessions int
+	Server   string // @@SERVERNAME
+}
+
+// TargetDB is the database on a member (or on the source in a rollback).
+type TargetDB struct {
+	Exists     bool
+	State      string
+	InGroup    bool
+	CreatedUTC time.Time
+	NowUTC     time.Time // the instance's clock
+	// Applied is the restore with the highest last LSN of the family since the given time (from
+	// msdb restorehistory), nil when none.
+	Applied *Applied
+}
+
+// Space is the free space for a full restore on a member.
+type Space struct {
+	DataDir, LogDir   string
+	DataFree, LogFree int64
+	SameVolume        bool
+}
+
+// TableCheck is a row count (and checksum for small tables) of one table.
+type TableCheck struct {
+	Table    string // schema.table
+	Rows     int64
+	Checksum *int64
+}
+
+// FullTextCatalog is a catalog with one indexed column to probe ("" when it indexes nothing).
+type FullTextCatalog struct {
+	Catalog, Schema, Table, Column string
+}
+
+// SQL is everything the move reads from or sends to SQL Server. Writes go through Exec with the
+// statement text from sql.go, so tests see the exact statements per host.
+type SQL interface {
+	// History reads the backup history of db from msdb on t: the newest full and its
+	// differentials, and log backups with last LSN above fromLSN ("" = above the full's last LSN),
+	// finished in the last days days, at most limit logs.
+	History(ctx context.Context, t Target, db, fromLSN string, days int32, limit int) (*History, error)
+	SourceDatabase(ctx context.Context, t Target, db string) (*SourceDB, error)
+	// TargetDatabase reports the database and the newest restore of family since the given time.
+	TargetDatabase(ctx context.Context, t Target, db, family string, since time.Time) (*TargetDB, error)
+	FileList(ctx context.Context, t Target, devices []string, disk bool) ([]FileInfo, error)
+	Space(ctx context.Context, t Target) (*Space, error)
+	// TableChecks counts the given tables (schema.table), or the sample largest user tables when
+	// tables is empty; tables up to checksumMaxRows rows also get CHECKSUM_AGG(BINARY_CHECKSUM(*)).
+	TableChecks(ctx context.Context, t Target, db string, tables []string, sample int32, checksumMaxRows int64) ([]TableCheck, error)
+	FullTextCatalogs(ctx context.Context, t Target, db string) ([]FullTextCatalog, error)
+	// Exec runs one statement in database db ("" = master) with the given timeout.
+	Exec(ctx context.Context, t Target, db, stmt string, timeout time.Duration) error
+	// LoginTest connects as t's login to db and reports db_owner membership.
+	LoginTest(ctx context.Context, t Target, db string) (string, error)
+}

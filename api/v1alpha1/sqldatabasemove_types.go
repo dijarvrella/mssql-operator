@@ -1,0 +1,527 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package v1alpha1
+
+import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+// MoveCredentialsRef names a Secret in the move's namespace (the SQL namespace) holding the login
+// for the source. It is read by name only (namespaced Role, config/sql-namespace-rbac); its values
+// never appear in status, events or logs.
+type MoveCredentialsRef struct {
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+	// +kubebuilder:default=username
+	// +optional
+	UsernameKey string `json:"usernameKey,omitempty"`
+	// +kubebuilder:default=password
+	// +optional
+	PasswordKey string `json:"passwordKey,omitempty"`
+}
+
+// MoveSource describes how to reach the database on the old tier.
+type MoveSource struct {
+	// Host of the source primary (for OMS_AG: the listener, or the primary pod's address).
+	// +kubebuilder:validation:MinLength=1
+	Host string `json:"host"`
+	// +kubebuilder:default=1433
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=65535
+	// +optional
+	Port int32 `json:"port,omitempty"`
+	// CredentialsSecretRef: the login used for every source statement. Reads need VIEW SERVER STATE
+	// and msdb read; the switched statements (see allowSourceTailLogBackup and
+	// rollback.allowSourceRecovery) need ALTER AVAILABILITY GROUP, BACKUP LOG and RESTORE rights.
+	CredentialsSecretRef MoveCredentialsRef `json:"credentialsSecretRef"`
+	// AvailabilityGroup the source database belongs to (OMS_AG); empty when it is in none. At cutover
+	// the database is removed from it on the source primary (behind allowSourceTailLogBackup).
+	// +kubebuilder:validation:Pattern=`^[A-Za-z_][A-Za-z0-9_-]{0,127}$`
+	// +optional
+	AvailabilityGroup string `json:"availabilityGroup,omitempty"`
+	// HistoryHosts are the other instances of the source group (host:port or host). Backups are
+	// recorded in the msdb of the instance that took them, so after a failover of the old group the
+	// chain is split between instances; their histories are merged (read only).
+	// +kubebuilder:validation:MaxItems=4
+	// +optional
+	HistoryHosts []string `json:"historyHosts,omitempty"`
+}
+
+// MoveBackupSpec is where the source's backups are and where the tail-log backup goes.
+type MoveBackupSpec struct {
+	// URLPrefix: an S3 URL prefix (s3://host/bucket/path/), restored with FROM URL using the server
+	// credential the instance set already holds (spec.backupCredential), or an absolute directory
+	// shared by the source and the members (FROM DISK). Every backup of the chain must lie under it;
+	// a backup elsewhere is a chain break.
+	// +kubebuilder:validation:Pattern=`^(s3://[^\s']+|/[^\s']*)$`
+	URLPrefix string `json:"urlPrefix"`
+	// HistoryDays bounds the source history read (msdb.dbo.backupset rows finished in the last N
+	// days, index on backup_finish_date). Must cover the newest full backup.
+	// +kubebuilder:default=15
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=60
+	// +optional
+	HistoryDays int32 `json:"historyDays,omitempty"`
+}
+
+// MoveGroupSpec is the target SQLDatabaseGroup. With create=true (default) the move creates it at
+// cutover, after the database is recovered on the preferred primary (bootstrap Adopt, seeding
+// Manual: the other members join their restored copies without seeding). With create=false the
+// group must exist with the same instance set, database, preferred primary, Adopt and Manual.
+type MoveGroupSpec struct {
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=63
+	Name string `json:"name"`
+	// +kubebuilder:default=true
+	// +optional
+	Create *bool `json:"create,omitempty"`
+	// Members that are pre-seeded and hold a replica (2 or 3 Enterprise, exactly 2 Standard).
+	// Empty means every member of the instance set.
+	// +kubebuilder:validation:MaxItems=3
+	// +optional
+	Members []string `json:"members,omitempty"`
+	// PreferredPrimary is the member the database is recovered on.
+	// +kubebuilder:validation:MinLength=1
+	PreferredPrimary string `json:"preferredPrimary"`
+	// +kubebuilder:validation:Pattern=`^[A-Za-z_][A-Za-z0-9_]{0,99}$`
+	// +optional
+	AvailabilityGroupName string `json:"availabilityGroupName,omitempty"`
+	// +optional
+	RequiredSynchronizedSecondaries *int32 `json:"requiredSynchronizedSecondaries,omitempty"`
+	// +optional
+	Service GroupServiceSpec `json:"service,omitempty"`
+	// Login of the tenant (design section 6); the group writes the tenant Secret.
+	// +optional
+	Login *GroupLoginSpec `json:"login,omitempty"`
+}
+
+// MoveCutoverSpec is the person's instruction for the stop. The controller never starts a cutover
+// by itself.
+// +kubebuilder:validation:XValidation:rule="!has(self.requested) || !self.requested || (has(self.windowStart) && has(self.windowEnd) && has(self.requestedBy) && size(self.requestedBy) > 0)",message="a cutover request needs windowStart, windowEnd and requestedBy"
+// +kubebuilder:validation:XValidation:rule="!has(self.windowStart) || !has(self.windowEnd) || self.windowStart < self.windowEnd",message="windowStart must be before windowEnd"
+type MoveCutoverSpec struct {
+	// Requested starts the cutover, inside the planned window only.
+	// +optional
+	Requested bool `json:"requested,omitempty"`
+	// WindowStart and WindowEnd: the planned stop. The cutover starts only inside it; once the
+	// first source statement has run it is finished even after WindowEnd.
+	// +optional
+	WindowStart *metav1.Time `json:"windowStart,omitempty"`
+	// +optional
+	WindowEnd *metav1.Time `json:"windowEnd,omitempty"`
+	// RequestedBy records who decided the stop.
+	// +kubebuilder:validation:MaxLength=200
+	// +optional
+	RequestedBy string `json:"requestedBy,omitempty"`
+	// TenantStopped is the marker set by the migration tooling or a person once every tenant
+	// workload is scaled to zero. The move does not stop the tenant; it waits for this marker and
+	// then refuses to continue while the source still shows sessions in the database.
+	// +optional
+	TenantStopped bool `json:"tenantStopped,omitempty"`
+	// MaxLagSeconds is the lag bound: every member must be at most this far behind the source's
+	// last log backup (backup finish times) for the cutover to start.
+	// +kubebuilder:default=1200
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	MaxLagSeconds int32 `json:"maxLagSeconds,omitempty"`
+	// GroupReadyTimeoutSeconds bounds the wait for the new group to be Healthy and Protected before
+	// the move reports GroupNotReady (it never acts on the timeout by itself).
+	// +kubebuilder:default=900
+	// +kubebuilder:validation:Minimum=60
+	// +optional
+	GroupReadyTimeoutSeconds int32 `json:"groupReadyTimeoutSeconds,omitempty"`
+}
+
+// MoveRollbackSpec is the person's instruction to go back to the old tier.
+type MoveRollbackSpec struct {
+	// +optional
+	Requested bool `json:"requested,omitempty"`
+	// AllowSourceRecovery permits the statements that make the source copy writable again (RESTORE
+	// LOG / RESTORE DATABASE ... WITH RECOVERY and ALTER AVAILABILITY GROUP ... ADD DATABASE on the
+	// source primary). Without it the rollback stops before the first of them.
+	// +optional
+	AllowSourceRecovery bool `json:"allowSourceRecovery,omitempty"`
+	// +kubebuilder:validation:MaxLength=500
+	// +optional
+	Reason string `json:"reason,omitempty"`
+	// NewTierBackupURLPrefix is where the new tier's log backups since the cutover are (the backup
+	// job of the groups); they are shipped back to the source in a rollback after recovery. The
+	// source must hold a credential for it. Defaults to backup.urlPrefix.
+	// +kubebuilder:validation:Pattern=`^(s3://[^\s']+|/[^\s']*)$`
+	// +optional
+	NewTierBackupURLPrefix string `json:"newTierBackupURLPrefix,omitempty"`
+}
+
+// MoveVerificationSpec bounds the data check at cutover.
+type MoveVerificationSpec struct {
+	// Tables (schema.table) compared; empty means the sampleTables largest user tables by rows.
+	// +kubebuilder:validation:MaxItems=50
+	// +optional
+	Tables []string `json:"tables,omitempty"`
+	// +kubebuilder:default=20
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=100
+	// +optional
+	SampleTables int32 `json:"sampleTables,omitempty"`
+	// ChecksumMaxRows: tables up to this many rows also get CHECKSUM_AGG(BINARY_CHECKSUM(*)); larger
+	// ones are compared by COUNT_BIG(*) only.
+	// +kubebuilder:default=200000
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	ChecksumMaxRows int64 `json:"checksumMaxRows,omitempty"`
+}
+
+// FullTextRebuild selects the full-text step of the cutover.
+// +kubebuilder:validation:Enum=Auto;Always;Never
+type FullTextRebuild string
+
+const (
+	// FullTextAuto probes every catalog with a CONTAINS query and rebuilds those that fail.
+	FullTextAuto FullTextRebuild = "Auto"
+	// FullTextAlways rebuilds every catalog.
+	FullTextAlways FullTextRebuild = "Always"
+	// FullTextNever skips the step.
+	FullTextNever FullTextRebuild = "Never"
+)
+
+// SQLDatabaseMoveSpec moves one database from the old tier into an SQLDatabaseGroup.
+// +kubebuilder:validation:XValidation:rule="self.instanceSet == oldSelf.instanceSet",message="instanceSet is immutable"
+// +kubebuilder:validation:XValidation:rule="self.databaseName == oldSelf.databaseName",message="databaseName is immutable"
+// +kubebuilder:validation:XValidation:rule="self.group.name == oldSelf.group.name",message="group.name is immutable"
+// +kubebuilder:validation:XValidation:rule="self.backup.urlPrefix == oldSelf.backup.urlPrefix",message="backup.urlPrefix is immutable"
+// +kubebuilder:validation:XValidation:rule="!has(self.finalize) || !self.finalize || !has(self.rollback) || !has(self.rollback.requested) || !self.rollback.requested",message="finalize and rollback.requested are exclusive"
+type SQLDatabaseMoveSpec struct {
+	// InstanceSet (same namespace) whose members receive the database.
+	// +kubebuilder:validation:MinLength=1
+	InstanceSet string `json:"instanceSet"`
+	// DatabaseName on the source; the new copies have the same name.
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,100}$`
+	DatabaseName string `json:"databaseName"`
+	Source       MoveSource     `json:"source"`
+	Backup       MoveBackupSpec `json:"backup"`
+	Group        MoveGroupSpec  `json:"group"`
+	// PreSeed starts (true) or pauses (false) restoring and following the source's backups on the
+	// members. Nothing on the source changes during pre-seed; it is only read.
+	// +optional
+	PreSeed bool `json:"preSeed,omitempty"`
+	// +optional
+	Cutover MoveCutoverSpec `json:"cutover,omitempty"`
+	// AllowSourceTailLogBackup permits the statements of the cutover that change the source:
+	// ALTER AVAILABILITY GROUP <source group> REMOVE DATABASE and BACKUP LOG ... WITH NORECOVERY on
+	// the source primary. Without it no statement that changes the source is ever sent.
+	// +optional
+	AllowSourceTailLogBackup bool `json:"allowSourceTailLogBackup,omitempty"`
+	// +optional
+	Rollback MoveRollbackSpec `json:"rollback,omitempty"`
+	// Finalize marks the move complete (only after a cutover or a rollback). Nothing is dropped; the
+	// status lists what a person may now clean up.
+	// +optional
+	Finalize bool `json:"finalize,omitempty"`
+	// +kubebuilder:default=Auto
+	// +optional
+	FullTextRebuild FullTextRebuild `json:"fullTextRebuild,omitempty"`
+	// MinFreeGiB is kept free on a member's volume after a full restore's data and log files.
+	// +kubebuilder:default=5
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	MinFreeGiB int32 `json:"minFreeGiB,omitempty"`
+	// +optional
+	Verification MoveVerificationSpec `json:"verification,omitempty"`
+}
+
+// MoveBackupRef identifies one backup of the chain (no secrets: device names and LSNs).
+type MoveBackupRef struct {
+	// Type: D (full), I (differential), L (log).
+	Type string `json:"type"`
+	// +optional
+	Devices []string `json:"devices,omitempty"`
+	// +optional
+	FirstLSN string `json:"firstLSN,omitempty"`
+	// +optional
+	LastLSN string `json:"lastLSN,omitempty"`
+	// Finished is the backup's finish time (UTC, from the source).
+	// +optional
+	Finished *metav1.Time `json:"finished,omitempty"`
+	// +optional
+	Bytes int64 `json:"bytes,omitempty"`
+}
+
+// MoveMemberStatus is the pre-seed state of one member.
+type MoveMemberStatus struct {
+	Member string `json:"member"`
+	// State: Pending, Restoring, Following, AtTail, Recovered, Blocked.
+	// +optional
+	State string `json:"state,omitempty"`
+	// DatabaseState as the member reports it (RESTORING, ONLINE, absent).
+	// +optional
+	DatabaseState string `json:"databaseState,omitempty"`
+	// RestoreStartedAt is the member's own clock (UTC) when the move checked that no database of the
+	// name existed and started the full restore. A copy created after it is the move's own.
+	// +optional
+	RestoreStartedAt *metav1.Time `json:"restoreStartedAt,omitempty"`
+	// ChainStartedAt is the member's clock when the current chain's full restore started; the
+	// restore history is read from this time on.
+	// +optional
+	ChainStartedAt *metav1.Time `json:"chainStartedAt,omitempty"`
+	// LastApplied is the newest backup restored on the member (from its msdb restore history).
+	// +optional
+	LastApplied *MoveBackupRef `json:"lastApplied,omitempty"`
+	// LagSeconds: source's last log backup finish minus the last applied backup's finish.
+	// +optional
+	LagSeconds int64 `json:"lagSeconds,omitempty"`
+	// PendingBackups and PendingBytes still to apply (as far as the bounded history read shows).
+	// +optional
+	PendingBackups int32 `json:"pendingBackups,omitempty"`
+	// +optional
+	PendingBytes int64 `json:"pendingBytes,omitempty"`
+	// ExpectedCatchUpSeconds from PendingBytes and the restore rate measured on this member.
+	// +optional
+	ExpectedCatchUpSeconds int64 `json:"expectedCatchUpSeconds,omitempty"`
+	// RestoreBytesPerSecond measured from the move's own restores on this member.
+	// +optional
+	RestoreBytesPerSecond int64 `json:"restoreBytesPerSecond,omitempty"`
+	// Running describes the restore in progress ("" = none).
+	// +optional
+	Running string `json:"running,omitempty"`
+	// +optional
+	RunningSince *metav1.Time `json:"runningSince,omitempty"`
+	// Failures counts consecutive failed restores (reset by success).
+	// +optional
+	Failures int32 `json:"failures,omitempty"`
+	// +optional
+	Message string `json:"message,omitempty"`
+}
+
+// MoveTableCheck is one verified table.
+type MoveTableCheck struct {
+	Table string `json:"table"`
+	// +optional
+	SourceRows int64 `json:"sourceRows"`
+	// +optional
+	SourceChecksum *int64 `json:"sourceChecksum,omitempty"`
+	// +optional
+	TargetRows *int64 `json:"targetRows,omitempty"`
+	// +optional
+	TargetChecksum *int64 `json:"targetChecksum,omitempty"`
+	// +optional
+	Match bool `json:"match,omitempty"`
+}
+
+// MoveVerificationStatus is the data and login check of the cutover.
+type MoveVerificationStatus struct {
+	// CapturedAt: counts read on the source (tenant stopped, no sessions) before the tail backup.
+	// +optional
+	CapturedAt *metav1.Time `json:"capturedAt,omitempty"`
+	// +optional
+	CheckedAt *metav1.Time `json:"checkedAt,omitempty"`
+	// +optional
+	Tables []MoveTableCheck `json:"tables,omitempty"`
+	// +optional
+	DataMatch bool `json:"dataMatch,omitempty"`
+	// LoginTest is the result of connecting as the tenant login to the new primary.
+	// +optional
+	LoginTest string `json:"loginTest,omitempty"`
+	// +optional
+	FullTextRebuilt []string `json:"fullTextRebuilt,omitempty"`
+	// +optional
+	FullTextChecked []string `json:"fullTextChecked,omitempty"`
+}
+
+// MoveCutoverStatus records the stop step by step (each step is recorded before it runs).
+type MoveCutoverStatus struct {
+	// Step last started: Gate, WaitTenantStopped, CatchUp, Capture, RemoveFromSourceGroup,
+	// TailLogBackup, ApplyTail, Recover, Group, FullText, Login, Verify, Publish, Done.
+	// +optional
+	Step string `json:"step,omitempty"`
+	// +optional
+	StepStartedAt *metav1.Time `json:"stepStartedAt,omitempty"`
+	// Attempts of the current step that failed (statements are retried at most 3 times, then the
+	// move is Blocked until the retry annotation changes).
+	// +optional
+	Attempts int32 `json:"attempts,omitempty"`
+	// +optional
+	RequestedBy string `json:"requestedBy,omitempty"`
+	// +optional
+	WindowStart *metav1.Time `json:"windowStart,omitempty"`
+	// +optional
+	WindowEnd *metav1.Time `json:"windowEnd,omitempty"`
+	// +optional
+	StartedAt *metav1.Time `json:"startedAt,omitempty"`
+	// TenantStoppedAt: the marker was seen and the source showed no session in the database.
+	// +optional
+	TenantStoppedAt *metav1.Time `json:"tenantStoppedAt,omitempty"`
+	// RemovedFromSourceGroupAt: ALTER AVAILABILITY GROUP ... REMOVE DATABASE ran on the source.
+	// +optional
+	RemovedFromSourceGroupAt *metav1.Time `json:"removedFromSourceGroupAt,omitempty"`
+	// TailURL is the device of the tail-log backup attempt in progress (recorded before it runs).
+	// +optional
+	TailURL string `json:"tailURL,omitempty"`
+	// +optional
+	TailAttempt int32 `json:"tailAttempt,omitempty"`
+	// Tail is the tail-log backup as recorded in the source's msdb.
+	// +optional
+	Tail *MoveBackupRef `json:"tail,omitempty"`
+	// StoppedAt: the tail-log backup finished; from here the source copy is RESTORING.
+	// +optional
+	StoppedAt *metav1.Time `json:"stoppedAt,omitempty"`
+	// +optional
+	TailAppliedAt *metav1.Time `json:"tailAppliedAt,omitempty"`
+	// RecoveredAt: RESTORE ... WITH RECOVERY on the preferred primary; from here the new copy is the
+	// only writable one.
+	// +optional
+	RecoveredAt *metav1.Time `json:"recoveredAt,omitempty"`
+	// GroupCreated: the move created the SQLDatabaseGroup (it never deletes it).
+	// +optional
+	GroupCreated bool `json:"groupCreated,omitempty"`
+	// +optional
+	GroupReadyAt *metav1.Time `json:"groupReadyAt,omitempty"`
+	// +optional
+	VerifiedAt *metav1.Time `json:"verifiedAt,omitempty"`
+	// PublishedAt: the group's client address points at the new primary and every check passed.
+	// +optional
+	PublishedAt *metav1.Time `json:"publishedAt,omitempty"`
+	// +optional
+	PublishedAddress string `json:"publishedAddress,omitempty"`
+	// WriteOutageSeconds = PublishedAt - StoppedAt (SQL side of the stop; the tenant's own stop and
+	// start come on top).
+	// +optional
+	WriteOutageSeconds int64 `json:"writeOutageSeconds,omitempty"`
+}
+
+// MoveRollbackStatus records the way back.
+type MoveRollbackStatus struct {
+	// Path: BeforeTail (source never stopped), AfterTail (source RESTORING, new copy not recovered),
+	// AfterRecovery (new copy was writable: its log is shipped back).
+	// +optional
+	Path string `json:"path,omitempty"`
+	// +optional
+	Step string `json:"step,omitempty"`
+	// +optional
+	StartedAt *metav1.Time `json:"startedAt,omitempty"`
+	// +optional
+	Attempts int32 `json:"attempts,omitempty"`
+	// NewTierPrimary is the member that held the writable new copy when the rollback started.
+	// +optional
+	NewTierPrimary string `json:"newTierPrimary,omitempty"`
+	// NewTierTailURL: device of the tail-log backup taken WITH NORECOVERY on the new primary.
+	// +optional
+	NewTierTailURL string `json:"newTierTailURL,omitempty"`
+	// +optional
+	NewTierTail *MoveBackupRef `json:"newTierTail,omitempty"`
+	// +optional
+	NewTierStoppedAt *metav1.Time `json:"newTierStoppedAt,omitempty"`
+	// SourceAt is the last backup applied to the source copy during the rollback.
+	// +optional
+	SourceAt *MoveBackupRef `json:"sourceAt,omitempty"`
+	// +optional
+	SourceRecoveredAt *metav1.Time `json:"sourceRecoveredAt,omitempty"`
+	// +optional
+	ReaddedToSourceGroupAt *metav1.Time `json:"readdedToSourceGroupAt,omitempty"`
+	// +optional
+	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
+}
+
+// SQLDatabaseMoveStatus is the observed state.
+type SQLDatabaseMoveStatus struct {
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+	// Phase: Pending, Restoring, Following, ReadyForCutover, CuttingOver, CutOver, RollingBack,
+	// RolledBack, Finalized, Blocked, Invalid.
+	// +optional
+	Phase string `json:"phase,omitempty"`
+	// SourceFamilyGUID identifies the source database's backup family; every backup applied must
+	// carry it.
+	// +optional
+	SourceFamilyGUID string `json:"sourceFamilyGUID,omitempty"`
+	// SourceServer is @@SERVERNAME of the source primary as last read.
+	// +optional
+	SourceServer string `json:"sourceServer,omitempty"`
+	// +optional
+	SourceDatabaseState string `json:"sourceDatabaseState,omitempty"`
+	// +optional
+	SourceSessions int32 `json:"sourceSessions,omitempty"`
+	// SourceLastLogBackup is the newest log backup in the source's history.
+	// +optional
+	SourceLastLogBackup *MoveBackupRef `json:"sourceLastLogBackup,omitempty"`
+	// +optional
+	HistoryReadAt *metav1.Time `json:"historyReadAt,omitempty"`
+	// Full and Differential are the base of the restore chain.
+	// +optional
+	Full *MoveBackupRef `json:"full,omitempty"`
+	// +optional
+	Differential *MoveBackupRef `json:"differential,omitempty"`
+	// ChainBreak, once set, stops pre-seed until a person resets it (annotation
+	// sqlop.digitaldisruptors.tech/reset-chain).
+	// +optional
+	ChainBreak string `json:"chainBreak,omitempty"`
+	// +optional
+	ResetToken string `json:"resetToken,omitempty"`
+	// RetryToken is the value of the retry annotation last honoured (resets failure counters).
+	// +optional
+	RetryToken string `json:"retryToken,omitempty"`
+	// +optional
+	Members []MoveMemberStatus `json:"members,omitempty"`
+	// +optional
+	Cutover *MoveCutoverStatus `json:"cutover,omitempty"`
+	// +optional
+	Verification *MoveVerificationStatus `json:"verification,omitempty"`
+	// +optional
+	Rollback *MoveRollbackStatus `json:"rollback,omitempty"`
+	// FinalizedAt and Cleanup: what a person may clean up by hand (nothing is dropped).
+	// +optional
+	FinalizedAt *metav1.Time `json:"finalizedAt,omitempty"`
+	// +optional
+	Cleanup []string `json:"cleanup,omitempty"`
+	// +listType=map
+	// +listMapKey=type
+	// +optional
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:resource:shortName=sqlmove
+// +kubebuilder:printcolumn:name="Database",type=string,JSONPath=`.spec.databaseName`
+// +kubebuilder:printcolumn:name="Group",type=string,JSONPath=`.spec.group.name`
+// +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
+// +kubebuilder:printcolumn:name="Step",type=string,JSONPath=`.status.cutover.step`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+
+// SQLDatabaseMove moves one database from the old tier (OMS_AG) into an SQLDatabaseGroup:
+// pre-seed from the source's backups, a cutover only on a person's instruction, and a way back.
+type SQLDatabaseMove struct {
+	metav1.TypeMeta `json:",inline"`
+	// +optional
+	metav1.ObjectMeta `json:"metadata,omitzero"`
+	// +required
+	Spec SQLDatabaseMoveSpec `json:"spec"`
+	// +optional
+	Status SQLDatabaseMoveStatus `json:"status,omitzero"`
+}
+
+// +kubebuilder:object:root=true
+
+// SQLDatabaseMoveList contains a list of SQLDatabaseMove.
+type SQLDatabaseMoveList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitzero"`
+	Items           []SQLDatabaseMove `json:"items"`
+}
+
+func init() {
+	SchemeBuilder.Register(&SQLDatabaseMove{}, &SQLDatabaseMoveList{})
+}

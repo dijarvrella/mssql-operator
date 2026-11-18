@@ -1,0 +1,465 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package move
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
+	"github.com/dijarvrella/mssql-operator/internal/group"
+)
+
+const stateRESTORING = "RESTORING"
+const stateONLINE = "ONLINE"
+
+// readSource reads the source database on the source primary and records its identity. A change
+// of the database family (re-created or restored on the source) is a chain break.
+func (r *Reconciler) readSource(ctx context.Context, st *state) (*SourceDB, error) {
+	mv := st.mv
+	sdb, err := r.SQL.SourceDatabase(ctx, st.source, mv.Spec.DatabaseName)
+	if err != nil {
+		return nil, fmt.Errorf("source %s: %w", st.source.Host, err)
+	}
+	mv.Status.SourceServer = sdb.Server
+	mv.Status.SourceDatabaseState = sdb.State
+	mv.Status.SourceSessions = int32(sdb.Sessions)
+	if !sdb.Exists {
+		return sdb, nil
+	}
+	switch {
+	case mv.Status.SourceFamilyGUID == "":
+		mv.Status.SourceFamilyGUID = sdb.FamilyGUID
+	case sdb.FamilyGUID != "" && !strings.EqualFold(sdb.FamilyGUID, mv.Status.SourceFamilyGUID) && mv.Status.Cutover == nil:
+		mv.Status.ChainBreak = fmt.Sprintf("the source database's backup family changed from %s to %s (re-created or restored on the source); the members' copies cannot follow it",
+			mv.Status.SourceFamilyGUID, sdb.FamilyGUID)
+	}
+	return sdb, nil
+}
+
+// preseed restores and follows the source's backups on every member. With catchUp the spec's
+// preSeed switch is ignored (the cutover applies everything that exists).
+func (r *Reconciler) preseed(ctx context.Context, st *state, catchUp bool) error {
+	mv := st.mv
+	apply := mv.Spec.PreSeed || catchUp
+	if !apply && len(mv.Status.Members) == 0 {
+		mv.Status.Phase = PhasePending
+		setCond(mv, CondReadyForCutover, metav1.ConditionFalse, "PreSeedOff", "set spec.preSeed to start restoring the source's backups on the members")
+		st.want(time.Minute)
+		return nil
+	}
+	sdb, err := r.readSource(ctx, st)
+	if err != nil {
+		r.blockedSoft(st, "SourceUnreachable", err.Error())
+		return nil
+	}
+	if !sdb.Exists {
+		r.blockedSoft(st, "SourceMissing", fmt.Sprintf("database %s does not exist on the source %s", mv.Spec.DatabaseName, sdb.Server))
+		return nil
+	}
+	if !strings.EqualFold(sdb.RecoveryModel, "FULL") {
+		r.blockedSoft(st, "SourceNotFullRecovery", fmt.Sprintf("database %s on the source uses recovery model %s; a log chain needs FULL", mv.Spec.DatabaseName, sdb.RecoveryModel))
+		return nil
+	}
+	if err := r.readHistory(ctx, st, false); err != nil {
+		r.blockedSoft(st, "SourceUnreachable", err.Error())
+		return nil
+	}
+	r.recordHistory(st)
+	for _, m := range st.members {
+		if err := r.advance(ctx, st, m, apply); err != nil {
+			return err
+		}
+	}
+	r.summarizePreseed(st, apply)
+	return nil
+}
+
+func (r *Reconciler) recordHistory(st *state) {
+	mv, h := st.mv, st.hist
+	if h == nil {
+		return
+	}
+	mv.Status.Full = ref(h.Full)
+	mv.Status.Differential = ref(h.Diff())
+	if l := h.LastLog(); l != nil {
+		mv.Status.SourceLastLogBackup = ref(l)
+	}
+}
+
+// blockedSoft reports a problem that resolves by itself once the cause is gone (no sticky state).
+func (r *Reconciler) blockedSoft(st *state, reason, msg string) {
+	st.mv.Status.Phase = phaseUnlessActive(st.mv, PhaseBlocked)
+	setCond(st.mv, CondBlocked, metav1.ConditionTrue, reason, msg)
+	setCond(st.mv, CondReadyForCutover, metav1.ConditionFalse, reason, msg)
+	st.want(time.Minute)
+}
+
+func (r *Reconciler) summarizePreseed(st *state, apply bool) {
+	mv := st.mv
+	maxLag := int64(mv.Spec.Cutover.MaxLagSeconds)
+	if maxLag == 0 {
+		maxLag = 1200
+	}
+	if mv.Status.ChainBreak != "" {
+		mv.Status.Phase = PhaseBlocked
+		msg := mv.Status.ChainBreak + fmt.Sprintf(". Pre-seed stopped and skips nothing. Take a new full backup on the source (or restore the missing log backup to the store), drop the members' copies if they were not created by this move, then set annotation %s to a new value", AnnotationResetChain)
+		setCond(mv, CondBlocked, metav1.ConditionTrue, "ChainBroken", msg)
+		setCond(mv, CondReadyForCutover, metav1.ConditionFalse, "ChainBroken", "see condition Blocked")
+		st.want(5 * time.Minute)
+		return
+	}
+	var blocked, notFollowing, lagging []string
+	started := false
+	for _, m := range st.members {
+		ms := memberStatus(mv, m)
+		if ms.LastApplied != nil || ms.Running != "" {
+			started = true
+		}
+		switch ms.State {
+		case MemberBlocked:
+			blocked = append(blocked, m+": "+ms.Message)
+		case MemberFollowing:
+			if ms.LagSeconds > maxLag {
+				lagging = append(lagging, fmt.Sprintf("%s %ds behind", m, ms.LagSeconds))
+			}
+		default:
+			notFollowing = append(notFollowing, m+" "+ms.State)
+		}
+	}
+	switch {
+	case len(blocked) > 0:
+		mv.Status.Phase = PhaseBlocked
+		setCond(mv, CondBlocked, metav1.ConditionTrue, "MemberBlocked", strings.Join(blocked, "; "))
+		setCond(mv, CondReadyForCutover, metav1.ConditionFalse, "MemberBlocked", "see condition Blocked")
+		return
+	case len(notFollowing) > 0:
+		mv.Status.Phase = PhaseRestoring
+		if !started {
+			mv.Status.Phase = PhasePending
+		}
+		setCond(mv, CondReadyForCutover, metav1.ConditionFalse, "Restoring", "not following the source yet: "+strings.Join(notFollowing, ", "))
+	case len(lagging) > 0:
+		mv.Status.Phase = PhaseFollowing
+		setCond(mv, CondReadyForCutover, metav1.ConditionFalse, "Lagging", fmt.Sprintf("above the lag bound of %ds: %s", maxLag, strings.Join(lagging, ", ")))
+	default:
+		mv.Status.Phase = PhaseReadyForCutover
+		setCond(mv, CondReadyForCutover, metav1.ConditionTrue, "WithinLag", fmt.Sprintf("every member follows the source within %ds; a cutover starts only when spec.cutover.requested is set inside its window", maxLag))
+	}
+	setCond(mv, CondBlocked, metav1.ConditionFalse, "None", "")
+	if !apply {
+		setCond(mv, CondReadyForCutover, metav1.ConditionFalse, "PreSeedPaused", "spec.preSeed is false; no new backup is applied")
+	}
+	st.want(historyEvery)
+}
+
+// advance moves one member at most one restore further. It is the only place that sends RESTORE
+// to a member before the cutover's recovery.
+func (r *Reconciler) advance(ctx context.Context, st *state, m string, apply bool) error {
+	mv := st.mv
+	ms := memberStatus(mv, m)
+	key := memberKey(mv, m)
+	t, ok := st.targets[m]
+	if !ok {
+		ms.Message = "member has no pod IP (not running)"
+		st.want(30 * time.Second)
+		return nil
+	}
+	if job, ok := r.Runner.Get(key); ok && job.Running() {
+		ms.Running, ms.RunningSince = job.Desc, mt(job.Started)
+		if strings.HasPrefix(job.Desc, "full") || strings.HasPrefix(job.Desc, "differential") {
+			if err := r.renewSlot(ctx, st, m); err != nil {
+				return err
+			}
+		}
+		st.want(15 * time.Second)
+		return nil
+	}
+	if job, ok := r.Runner.Take(key); ok {
+		ms.Running, ms.RunningSince = "", nil
+		if err := r.releaseSlots(ctx, mv, m); err != nil {
+			return err
+		}
+		if job.Err != nil {
+			ms.Failures++
+			ms.Message = fmt.Sprintf("%s failed: %v", job.Desc, job.Err)
+			if HasErrorNumber(job.Err, 3257) {
+				ms.Message += " (not enough disk space)"
+			}
+			r.event(mv, corev1.EventTypeWarning, "RestoreFailed", m+": "+ms.Message)
+			r.forgetHistory(mv)
+		} else {
+			ms.Failures, ms.Message = 0, ""
+			if d := job.Finished.Sub(job.Started); d >= time.Second && job.Bytes > 0 {
+				ms.RestoreBytesPerSecond = int64(float64(job.Bytes) / d.Seconds())
+			}
+		}
+	}
+	since := time.Time{}
+	if ms.ChainStartedAt != nil {
+		since = ms.ChainStartedAt.Time
+	}
+	tdb, err := r.SQL.TargetDatabase(ctx, t, mv.Spec.DatabaseName, mv.Status.SourceFamilyGUID, since)
+	if err != nil {
+		ms.Message = "member not readable: " + err.Error()
+		st.want(30 * time.Second)
+		return nil
+	}
+	ms.DatabaseState = tdb.State
+	if !tdb.Exists {
+		ms.DatabaseState = "absent"
+	}
+	owned := tdb.Exists && ms.RestoreStartedAt != nil && !tdb.CreatedUTC.Before(ms.RestoreStartedAt.Add(-2*time.Second))
+	switch {
+	case !tdb.Exists:
+		if ms.LastApplied != nil && ms.State != MemberReset {
+			ms.State = MemberBlocked
+			ms.Message = fmt.Sprintf("the move's copy of %s on %s disappeared after it had restored up to LSN %s; set annotation %s to start again from the full backup",
+				mv.Spec.DatabaseName, m, ms.LastApplied.LastLSN, AnnotationResetChain)
+			return nil
+		}
+		ms.State = MemberPending
+		if !apply {
+			return nil
+		}
+		return r.startFull(ctx, st, m, ms, t, tdb, false)
+	case !owned:
+		ms.State = MemberBlocked
+		ms.Message = fmt.Sprintf("StaleCopy: a database named %s already exists on %s (%s, created %s) and was not created by this move; the move never restores over it. "+
+			"Check it, take a copy-only backup if it matters, drop or rename it by hand", mv.Spec.DatabaseName, m, tdb.State, tdb.CreatedUTC.Format(time.RFC3339))
+		return nil
+	case tdb.InGroup || tdb.State != stateRESTORING:
+		ms.State = MemberBlocked
+		ms.Message = fmt.Sprintf("the move's copy on %s is %s (in a group: %v), not RESTORING: it was recovered or joined outside the move. A writable second copy must not exist before the cutover; "+
+			"check who did it, then drop it by hand and reset the chain", m, tdb.State, tdb.InGroup)
+		return nil
+	case tdb.Applied == nil || ms.State == MemberReset:
+		// The move's own full restore never completed (cut off by a restart), or the chain was
+		// reset: restore the newest full over the move's own copy.
+		if !apply {
+			return nil
+		}
+		return r.startFull(ctx, st, m, ms, t, tdb, true)
+	}
+	if st.hist == nil {
+		return nil
+	}
+	ms.LastApplied = ref(&BackupSet{Type: tdb.Applied.Type, FirstLSN: tdb.Applied.FirstLSN, LastLSN: tdb.Applied.LastLSN, Devices: tdb.Applied.Devices})
+	if b := st.hist.FindByLastLSN(tdb.Applied.LastLSN); b != nil {
+		ms.LastApplied.Finished, ms.LastApplied.Bytes = mt(b.Finished), b.Bytes
+	}
+	pending, perr := Pending(st.hist, tdb.Applied, mv.Status.SourceFamilyGUID, prefixes(mv))
+	r.lag(st, ms, pending)
+	var cb *ChainBreakError
+	if errors.As(perr, &cb) && len(pending) == 0 {
+		if st.histOK {
+			mv.Status.ChainBreak = m + ": " + cb.Msg
+			ms.State = MemberBlocked
+			ms.Message = cb.Msg
+			r.event(mv, corev1.EventTypeWarning, "ChainBroken", m+": "+cb.Msg)
+		} else {
+			ms.Message = cb.Msg + " (not every source history host answered; not recorded as a break yet)"
+		}
+		return nil
+	}
+	if ms.Failures >= maxMemberFailures {
+		ms.State = MemberBlocked
+		ms.Message = fmt.Sprintf("%d restores failed in a row (last: %s); set annotation %s to a new value to try again", ms.Failures, ms.Message, AnnotationRetry)
+		return nil
+	}
+	if tdb.Applied.Type == TypeLog {
+		ms.State = MemberFollowing
+	} else if len(pending) == 0 {
+		ms.State = MemberFollowing
+	} else {
+		ms.State = MemberRestoring
+	}
+	if len(pending) == 0 || !apply {
+		return nil
+	}
+	next := pending[0]
+	if r.Runner.Count("@"+st.set.Name+"/"+m) >= maxJobsPerMember {
+		ms.Message = fmt.Sprintf("waiting: %d restores already run on %s", maxJobsPerMember, m)
+		st.want(30 * time.Second)
+		return nil
+	}
+	disk := IsDisk(mv.Spec.Backup.URLPrefix)
+	var stmt, desc string
+	switch next.Type {
+	case TypeDiff:
+		ok, why, err := r.takeSlot(ctx, st, m, next.Bytes)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			ms.Message = why
+			st.want(30 * time.Second)
+			return nil
+		}
+		stmt, desc = RestoreDiffSQL(mv.Spec.DatabaseName, next.Devices, disk), "differential "+strings.Join(next.Devices, ",")
+	case TypeLog:
+		stmt, desc = RestoreLogSQL(mv.Spec.DatabaseName, next.Devices, disk), "log "+strings.Join(next.Devices, ",")
+	default:
+		// A newer full after progress is not restored again; logs continue the chain.
+		return nil
+	}
+	ms.Running, ms.RunningSince = desc, mt(st.now)
+	r.start(st, key, desc, next.Bytes, t, stmt)
+	st.want(10 * time.Second)
+	return nil
+}
+
+func (r *Reconciler) start(st *state, key, desc string, bytes int64, t Target, stmt string) {
+	db := ""
+	timeout := restoreTimeout
+	r.Runner.Start(key, desc, bytes, st.now, func(ctx context.Context) error {
+		return r.SQL.Exec(ctx, t, db, stmt, timeout)
+	})
+}
+
+func (r *Reconciler) forgetHistory(mv *sqlv1alpha1.SQLDatabaseMove) {
+	r.mu.Lock()
+	delete(r.history, mv.UID)
+	r.mu.Unlock()
+}
+
+// lag fills the member's distance to the source's last log backup.
+func (r *Reconciler) lag(st *state, ms *sqlv1alpha1.MoveMemberStatus, pending []BackupSet) {
+	ms.PendingBackups = int32(len(pending))
+	ms.PendingBytes = 0
+	for _, p := range pending {
+		ms.PendingBytes += p.Bytes
+	}
+	ms.ExpectedCatchUpSeconds = 0
+	if ms.RestoreBytesPerSecond > 0 {
+		ms.ExpectedCatchUpSeconds = ms.PendingBytes / ms.RestoreBytesPerSecond
+	}
+	last := st.hist.LastLog()
+	switch {
+	case len(pending) == 0:
+		ms.LagSeconds = 0
+	case last != nil && ms.LastApplied != nil && ms.LastApplied.Finished != nil:
+		ms.LagSeconds = max(0, int64(last.Finished.Sub(ms.LastApplied.Finished.Time).Seconds()))
+	case last != nil && st.hist.Full != nil:
+		ms.LagSeconds = max(0, int64(last.Finished.Sub(st.hist.Full.Finished).Seconds()))
+	}
+}
+
+// startFull restores the newest full on a member: file list, disk budget, slot, then the statement.
+// The member's own clock is recorded before the statement is sent, so a copy created afterwards is
+// provably the move's own.
+func (r *Reconciler) startFull(ctx context.Context, st *state, m string, ms *sqlv1alpha1.MoveMemberStatus, t Target, tdb *TargetDB, replace bool) error {
+	mv := st.mv
+	if st.hist == nil || st.hist.Full == nil {
+		ms.Message = "no full backup of the database in the source's history yet (within backup.historyDays)"
+		st.want(time.Minute)
+		return nil
+	}
+	full := st.hist.Full
+	if _, err := NextBackup(st.hist, nil, mv.Status.SourceFamilyGUID, prefixes(mv)); err != nil {
+		var cb *ChainBreakError
+		if errors.As(err, &cb) && st.histOK {
+			mv.Status.ChainBreak = cb.Msg
+		}
+		ms.Message = err.Error()
+		return nil
+	}
+	if r.Runner.Count("@"+st.set.Name+"/"+m) >= maxJobsPerMember {
+		ms.Message = fmt.Sprintf("waiting: %d restores already run on %s", maxJobsPerMember, m)
+		st.want(30 * time.Second)
+		return nil
+	}
+	disk := IsDisk(mv.Spec.Backup.URLPrefix)
+	files, err := r.SQL.FileList(ctx, t, full.Devices, disk)
+	if err != nil {
+		ms.Message = "RESTORE FILELISTONLY failed: " + err.Error()
+		ms.Failures++
+		st.want(time.Minute)
+		return nil
+	}
+	sp, err := r.SQL.Space(ctx, t)
+	if err != nil {
+		ms.Message = "free space not readable: " + err.Error()
+		st.want(time.Minute)
+		return nil
+	}
+	moves, err := MoveClauses(mv.Spec.DatabaseName, files, sp.DataDir, sp.LogDir)
+	if err != nil {
+		ms.State, ms.Message = MemberBlocked, err.Error()
+		return nil
+	}
+	_, reserved, _, err := r.slotState(ctx, st, m)
+	if err != nil {
+		return err
+	}
+	need, why := budget(sp, files, reserved, mv.Spec.MinFreeGiB)
+	if why != "" {
+		ms.State, ms.Message = MemberBlocked, "InsufficientSpace: "+why
+		st.want(5 * time.Minute)
+		return nil
+	}
+	ok, busy, err := r.takeSlot(ctx, st, m, need)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		ms.State, ms.Message = MemberPending, busy
+		st.want(30 * time.Second)
+		return nil
+	}
+	clock := tdb.NowUTC
+	if clock.IsZero() {
+		clock = st.now
+	}
+	if !replace {
+		ms.RestoreStartedAt = mt(clock)
+	}
+	ms.ChainStartedAt = mt(clock)
+	ms.LastApplied = nil
+	desc := "full " + strings.Join(full.Devices, ",")
+	ms.State, ms.Running, ms.RunningSince, ms.Message = MemberRestoring, desc, mt(st.now), ""
+	// On record before the statement is sent.
+	if err := r.persist(ctx, st); err != nil {
+		return err
+	}
+	r.start(st, memberKey(mv, m), desc, full.Bytes, t, RestoreFullSQL(mv.Spec.DatabaseName, full.Devices, disk, moves, replace))
+	r.event(mv, corev1.EventTypeNormal, "RestoreStarted", fmt.Sprintf("%s: restoring the full backup %s (%s) WITH NORECOVERY", m, strings.Join(full.Devices, ","), gib(full.Bytes)))
+	st.want(10 * time.Second)
+	return nil
+}
+
+// atLSN reports whether every member has applied up to lsn (and nothing runs).
+func (r *Reconciler) atLSN(st *state, lsn string) (bool, []string) {
+	var behind []string
+	for _, m := range st.members {
+		ms := memberStatus(st.mv, m)
+		if ms.Running != "" || ms.LastApplied == nil || group.CompareLSN(ms.LastApplied.LastLSN, lsn) != 0 {
+			at := "nothing"
+			if ms.LastApplied != nil {
+				at = ms.LastApplied.LastLSN
+			}
+			behind = append(behind, fmt.Sprintf("%s at %s%s", m, at, map[bool]string{true: " (restoring)", false: ""}[ms.Running != ""]))
+		}
+	}
+	return len(behind) == 0, behind
+}

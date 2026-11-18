@@ -29,6 +29,7 @@ import (
 	"github.com/dijarvrella/mssql-operator/internal/group"
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 	"github.com/dijarvrella/mssql-operator/internal/rg"
+	"github.com/dijarvrella/mssql-operator/internal/move"
 	webhookv1alpha1 "github.com/dijarvrella/mssql-operator/internal/webhook/v1alpha1"
 )
 
@@ -57,6 +58,8 @@ type Options struct {
 	DatabaseGroup *group.Reconciler
 	// ResourceGovernor lets tests replace the Resource Governor controller's SQL access.
 	ResourceGovernor *rg.Reconciler
+	// DatabaseMove lets tests replace the move controller's SQL access; nil uses the real one.
+	DatabaseMove *move.Reconciler
 }
 
 // Controllers registers the controllers selected by opts.
@@ -96,6 +99,13 @@ func Controllers(mgr ctrl.Manager, opts Options) error {
 	rr.Client = mgr.GetClient()
 	if err := rr.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("resource governor controller: %w", err)
+	}
+	mr := opts.DatabaseMove
+	if mr == nil {
+		mr = &move.Reconciler{}
+	}
+	if err := mr.SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("SQLDatabaseMove controller: %w", err)
 	}
 
 	if !opts.EnableLegacyControllers {

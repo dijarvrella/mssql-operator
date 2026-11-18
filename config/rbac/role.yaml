@@ -114,8 +114,8 @@ rules:
   - sqlop.digitaldisruptors.tech
   resources:
   - sqldatabasegroups
-  - sqlinstancesets
   verbs:
+  - create
   - get
   - list
   - patch
@@ -125,6 +125,7 @@ rules:
   - sqlop.digitaldisruptors.tech
   resources:
   - sqldatabasegroups/finalizers
+  - sqldatabasemoves/finalizers
   - sqlinstancesets/finalizers
   verbs:
   - update
@@ -132,8 +133,20 @@ rules:
   - sqlop.digitaldisruptors.tech
   resources:
   - sqldatabasegroups/status
+  - sqldatabasemoves/status
   - sqlinstancesets/status
   verbs:
   - get
   - patch
   - update
+- apiGroups:
+  - sqlop.digitaldisruptors.tech
+  resources:
+  - sqldatabasemoves
+  - sqlinstancesets
+  verbs:
+  - get
+  - list
+  - patch
+  - update
+  - watch

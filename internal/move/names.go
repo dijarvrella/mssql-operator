@@ -1,0 +1,136 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package move
+
+import (
+	"time"
+
+	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
+)
+
+// Names derived from the API group (sqlv1alpha1.GroupVersion.Group), never written as literals.
+var (
+	// Finalizer keeps a move from disappearing in the middle of a cutover or rollback.
+	Finalizer = key("move")
+	// LabelMove marks the SQLDatabaseGroup and the restore slot Leases a move created.
+	LabelMove = key("move")
+	// AnnotationRetry: a new value lets a step that failed three times be tried again.
+	AnnotationRetry = key("retry")
+	// AnnotationResetChain: a new value clears a recorded chain break and the members' progress, so
+	// pre-seed starts again from the newest full backup. It never drops a database: the members'
+	// copies must be dropped by hand first (or are restored over only when the move created them).
+	AnnotationResetChain = key("reset-chain")
+	// AnnotationConfirmDelete must equal the move's name to delete it during a cutover or rollback.
+	AnnotationConfirmDelete = key("confirm-delete")
+	// annotationRestoreBytes on a restore slot Lease: bytes the restore will allocate (disk budget).
+	annotationRestoreBytes = key("restore-bytes")
+	labelMember            = key("member")
+	labelSeedSlot          = key("seed-slot")
+)
+
+func key(name string) string { return sqlv1alpha1.GroupVersion.Group + "/" + name }
+
+// Phases.
+const (
+	PhasePending         = "Pending"
+	PhaseRestoring       = "Restoring"
+	PhaseFollowing       = "Following"
+	PhaseReadyForCutover = "ReadyForCutover"
+	PhaseCuttingOver     = "CuttingOver"
+	PhaseCutOver         = "CutOver"
+	PhaseRollingBack     = "RollingBack"
+	PhaseRolledBack      = "RolledBack"
+	PhaseFinalized       = "Finalized"
+	PhaseBlocked         = "Blocked"
+	PhaseInvalid         = "Invalid"
+)
+
+// Member states.
+const (
+	MemberPending   = "Pending"
+	MemberRestoring = "Restoring"
+	MemberFollowing = "Following"
+	MemberAtTail    = "AtTail"
+	MemberRecovered = "Recovered"
+	MemberBlocked   = "Blocked"
+	// MemberReset: the reset annotation cleared the member's progress; its own copy (if any) is
+	// restored over from the newest full once.
+	MemberReset = "Reset"
+)
+
+// Conditions.
+const (
+	CondValid           = "Valid"
+	CondReadyForCutover = "ReadyForCutover"
+	CondBlocked         = "Blocked"
+	CondCutover         = "Cutover"
+	CondTenantMayStart  = "TenantMayStart"
+	CondRollback        = "Rollback"
+)
+
+// Cutover steps, in order.
+const (
+	StepWaitTenantStopped     = "WaitTenantStopped"
+	StepCatchUp               = "CatchUp"
+	StepCapture               = "Capture"
+	StepRemoveFromSourceGroup = "RemoveFromSourceGroup"
+	StepTailLogBackup         = "TailLogBackup"
+	StepApplyTail             = "ApplyTail"
+	StepRecover               = "Recover"
+	StepGroup                 = "Group"
+	StepFullText              = "FullText"
+	StepLogin                 = "Login"
+	StepVerify                = "Verify"
+	StepPublish               = "Publish"
+	StepDone                  = "Done"
+)
+
+// Rollback paths and steps.
+const (
+	PathBeforeTail    = "BeforeTail"
+	PathAfterTail     = "AfterTail"
+	PathAfterRecovery = "AfterRecovery"
+
+	RStepWaitGroupDeleted   = "WaitGroupDeleted"
+	RStepWaitTenantStopped  = "WaitTenantStopped"
+	RStepRemoveFromNewGroup = "RemoveFromNewGroup"
+	RStepNewTierTail        = "NewTierTail"
+	RStepShipBack           = "ShipBack"
+	RStepRecoverSource      = "RecoverSource"
+	RStepReaddSourceGroup   = "ReaddToSourceGroup"
+	RStepDone               = "Done"
+)
+
+const (
+	// maxAttempts: a failed statement step is retried this often, then the move is Blocked until
+	// the retry annotation changes.
+	maxAttempts = 3
+	// maxMemberFailures: consecutive failed restores on a member before it is Blocked.
+	maxMemberFailures = 5
+	// historyEvery is how often the source's backup history is read while following.
+	historyEvery = time.Minute
+	// historyLimit bounds the log rows of one history read (a week of 15-minute log backups is 672).
+	historyLimit = 1000
+	// restoreSlotDuration is the validity of a restore slot Lease; renewed every pass.
+	restoreSlotDuration = 2 * time.Minute
+	// maxJobsPerMember bounds the restore statements running at once on one member over all moves.
+	maxJobsPerMember = 4
+	// restoreTimeout bounds one RESTORE (the largest database, 67 GB, restores in minutes).
+	restoreTimeout = 6 * time.Hour
+	// statementTimeout bounds the short statements (REMOVE DATABASE, ADD DATABASE, rebuild).
+	statementTimeout = 2 * time.Minute
+)
