@@ -24,13 +24,15 @@ jobs:
     timeout-minutes: 40
     steps:
       # The self-hosted runner image (ghcr.io/actions/actions-runner) lacks build tools that
-      # ubuntu-24.04 has: make for every target, gcc for cgo (go vet and the tests otherwise run with
+      # ubuntu-24.04 has: make for every target, gcc and libc6-dev for cgo (go vet and the tests otherwise run with
       # cgo off), git for the checks below and for building the custom golangci-lint.
       - name: Install build tools (self-hosted runner)
         if: ${{ runner.environment == 'self-hosted' }}
         run: |
           missing=""
           for t in make gcc git; do command -v "$t" >/dev/null || missing="$missing $t"; done
+          # gcc without its recommends has no C library headers (cgo: "stdlib.h: No such file").
+          [ -f /usr/include/stdlib.h ] || missing="$missing libc6-dev"
           [ -n "$missing" ] || { echo "nothing to install"; exit 0; }
           echo "installing:$missing"
           for i in 1 2 3; do
@@ -38,7 +40,7 @@ jobs:
             [ "$i" = 3 ] && { echo "::error::apt-get failed three times"; exit 1; }
             sleep $((i * 10))
           done
-          for t in $missing; do command -v "$t"; done
+          for t in make gcc git; do command -v "$t"; done
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
