@@ -38,7 +38,7 @@ EOF
 seed_job_yaml() {
   local member="$1" size="$2"; shift 2
   local dbargs="" d
-  for d in "$@"; do dbargs+="    - --db=$d"$'\n'; done
+  for d in "$@"; do dbargs+="        - --db=$d"$'\n'; done
   cat <<EOF
 apiVersion: batch/v1
 kind: Job
