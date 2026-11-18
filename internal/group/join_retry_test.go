@@ -236,20 +236,18 @@ func TestSlotReleaseErrorKeepsTheJoinFailure(t *testing.T) {
 	h := newHarness(t, "")
 	h.fake.addDB(ipB, stateONLINE)
 	h.fake.joinErrNotJoined[instanceset.PodName(h.set, "a")] = 1
-	var failLeases atomic.Bool
+	// From the (failing) JOIN on a, listing Leases fails: syncSeeding in joinFailed fails. The
+	// fake's onExec hook runs only for accepted statements, so its statement log is the trigger.
+	var armed atomic.Bool
+	armed.Store(true)
 	h.r.Client = interceptor.NewClient(k8sWatchClient, interceptor.Funcs{
 		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
-			if _, ok := list.(*coordinationv1.LeaseList); ok && failLeases.Load() {
+			if _, ok := list.(*coordinationv1.LeaseList); ok && armed.Load() && countOf(h.fake.kinds(ipA), kJoin) >= 1 {
 				return errors.New("injected Lease API error")
 			}
 			return c.List(ctx, list, opts...)
 		},
 	})
-	h.fake.onExec = func(_, kind string) {
-		if kind == kJoin {
-			failLeases.Store(true) // from the JOIN on: syncSeeding in joinFailed fails
-		}
-	}
 	h.newGroup("g", "b", func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Spec.Placement.Members = []string{"a", "b"} })
 	var lastErr error
 	for range 10 {
@@ -264,8 +262,7 @@ func TestSlotReleaseErrorKeepsTheJoinFailure(t *testing.T) {
 	if a := h.group("g").Status.JoinAttempts; len(a) != 1 || a[0].Member != "a" || a[0].Attempts != 1 {
 		t.Fatalf("the failure record is saved although the slot release failed: %+v", a)
 	}
-	failLeases.Store(false)
-	h.fake.onExec = nil
+	armed.Store(false)
 	h.reconcileN("g", 3) // frozen clock: within the 5 s backoff
 	if n := countOf(h.fake.kinds(ipA), kJoin); n != 1 {
 		t.Fatalf("the next passes wait out the backoff: %d JOINs", n)
