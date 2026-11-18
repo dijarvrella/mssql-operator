@@ -168,3 +168,38 @@ func (in *Instance) WaitReady(timeout time.Duration) error {
 	}
 	return fmt.Errorf("%s not ready after %s: %s", in.Member, timeout, Describe(last))
 }
+
+// PeerIP returns the instance's address on the peer network ("" when not attached).
+func (in *Instance) PeerIP() string {
+	ip, _ := docker("inspect", "-f", "{{with index .NetworkSettings.Networks \""+in.env.PeerNetwork+"\"}}{{.IPAddress}}{{end}}", in.Container)
+	return ip
+}
+
+func iptables(op string, from, to string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var errb bytes.Buffer
+	cmd := exec.CommandContext(ctx, "sudo", "-n", "iptables", op, "DOCKER-USER", "-s", from, "-d", to, "-j", "DROP")
+	cmd.Stderr = &errb
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("iptables %s %s->%s: %v: %s", op, from, to, err, strings.TrimSpace(errb.String()))
+	}
+	return nil
+}
+
+// Block cuts the peer-network path between two instances in both directions (host iptables rules
+// in the DOCKER-USER chain); every other path stays up. It returns the function that restores it.
+func Block(x, y *Instance) (func(), error) {
+	ix, iy := x.PeerIP(), y.PeerIP()
+	if ix == "" || iy == "" {
+		return func() {}, fmt.Errorf("no peer address for %s or %s", x.Member, y.Member)
+	}
+	if err := iptables("-I", ix, iy); err != nil {
+		return func() {}, err
+	}
+	if err := iptables("-I", iy, ix); err != nil {
+		_ = iptables("-D", ix, iy)
+		return func() {}, err
+	}
+	return func() { _ = iptables("-D", ix, iy); _ = iptables("-D", iy, ix) }, nil
+}

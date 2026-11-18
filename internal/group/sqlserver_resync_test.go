@@ -27,8 +27,10 @@ package group
 // condition of a move can be read off the evidence.
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -130,6 +132,15 @@ func TestSQLServerResyncAfterMove(t *testing.T) {
 				_ = k.Run(third, "SET (ROLE = SECONDARY) after JOIN", SetRoleSecondarySQL(ag))
 			}
 			_ = k.Run(third, "ALTER DATABASE SET HADR AVAILABILITY GROUP (join the restored copy)", JoinRestoredDatabaseSQL(ag, database))
+		}},
+		{"rejoin reusing the copy with only a COPY_ONLY tail: no regular log backup since before the move (the backup job is held off)", func(k *sqltest.Case, prim, third *sqltest.Instance) {
+			copyOnlyRejoin(k, e, prim, third, ag, database, "none")
+		}},
+		{"rejoin reusing the copy with a COPY_ONLY log backup (chain check with regular log backups before and after)", func(k *sqltest.Case, prim, third *sqltest.Instance) {
+			copyOnlyRejoin(k, e, prim, third, ag, database, "regular")
+		}},
+		{"rejoin reusing the copy when a REGULAR log backup was taken while the replica was detached, then COPY_ONLY", func(k *sqltest.Case, prim, third *sqltest.Instance) {
+			copyOnlyRejoin(k, e, prim, third, ag, database, "gap")
 		}},
 		{"rejoin: REMOVE REPLICA, drop the copy, ADD REPLICA, JOIN (automatic seeding)", rejoinThird},
 	}
@@ -274,4 +285,82 @@ func TestSQLServerResyncAfterMove(t *testing.T) {
 	w.Stop()
 	missing, _, err := sqltest.Missing(primary.Load().Conn(), database, w.Acks())
 	e.Report.Note(t, "RS setup: three-replica group, REQUIRED = 1", "after all iterations: %d acknowledged writes, %d missing on the primary (%s)", len(w.Acks()), len(missing), sqltest.Describe(err))
+}
+
+// logBackups lists the log backups of a database recorded in msdb on an instance (newest last).
+func logBackups(e *sqltest.Env, in *sqltest.Instance, database string) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	var out string
+	_ = sqltest.QueryRow(ctx, in.Conn(), "msdb", fmt.Sprintf(`SELECT ISNULL(STRING_AGG(CONCAT(CASE is_copy_only WHEN 1 THEN N'COPY_ONLY ' ELSE N'regular ' END,
+		CAST(first_lsn AS nvarchar(30)), N'-', CAST(last_lsn AS nvarchar(30))), N'; ') WITHIN GROUP (ORDER BY backup_finish_date), N'none')
+		FROM dbo.backupset WHERE database_name = N'%s' AND type = 'L'`, database), &out)
+	return out
+}
+
+// copyOnlyRejoin reattaches the left-behind copy of a detached replica with a COPY_ONLY log
+// backup (the operator's own backups must not join the tenant's chain). gap: a REGULAR log backup
+// is taken while the replica is detached, before the copy-only one.
+func copyOnlyRejoin(k *sqltest.Case, e *sqltest.Env, prim, third *sqltest.Instance, ag, database, mode string) {
+	gap := mode == "gap"
+	shared := os.Getenv("SQLOP_ITEST_SHARED_PATH")
+	if shared == "" {
+		k.Note("no shared volume; skipped")
+		return
+	}
+	stamp := time.Now().UnixNano()
+	regular1 := fmt.Sprintf("%s/%s_reg1_%d.trn", shared, database, stamp)
+	regularGap := fmt.Sprintf("%s/%s_regGap_%d.trn", shared, database, stamp)
+	copyOnly := fmt.Sprintf("%s/%s_copy_%d.trn", shared, database, stamp)
+	regular2 := fmt.Sprintf("%s/%s_reg2_%d.trn", shared, database, stamp)
+	if mode != "none" {
+		_ = k.Run(prim, "regular log backup (the tenant's chain) before detaching", fmt.Sprintf("BACKUP LOG [%s] TO DISK = N'%s' WITH INIT, FORMAT;", database, regular1))
+	}
+	_ = k.Run(prim, "REMOVE REPLICA (third) on the primary", externalCluster+
+		fmt.Sprintf("ALTER AVAILABILITY GROUP %s REMOVE REPLICA ON %s;", quoteName(ag), quoteString(third.Container)))
+	_ = k.Run(third, "DROP AVAILABILITY GROUP on the third replica (keeps the database)", fmt.Sprintf(
+		"IF EXISTS (SELECT 1 FROM sys.availability_groups WHERE name = N'%[1]s') DROP AVAILABILITY GROUP [%[1]s];", ag))
+	if gap {
+		time.Sleep(2 * time.Second)
+		_ = k.Run(prim, "REGULAR log backup while the replica is detached (truncates the log)", fmt.Sprintf("BACKUP LOG [%s] TO DISK = N'%s' WITH INIT, FORMAT;", database, regularGap))
+	}
+	_ = k.Run(prim, "COPY_ONLY log backup for the rejoin", fmt.Sprintf("BACKUP LOG [%s] TO DISK = N'%s' WITH COPY_ONLY, INIT, FORMAT;", database, copyOnly))
+	errC := k.Run(third, "RESTORE LOG (copy-only) WITH NORECOVERY on the third replica", fmt.Sprintf("RESTORE LOG [%s] FROM DISK = N'%s' WITH NORECOVERY;", database, copyOnly))
+	k.Number("RESTORE of the copy-only log backup alone", "%s", sqltest.Describe(errC))
+	if errC != nil {
+		// Run 44238752070: msg 4305, the copy-only backup starts where the last REGULAR log backup
+		// ended, after the replica's own position. The minimal set is every regular log backup
+		// from the one that contains the replica's LSN, then the copy-only one.
+		set := []string{}
+		if mode != "none" {
+			set = append(set, regular1)
+		}
+		if gap {
+			set = append(set, regularGap)
+		}
+		set = append(set, copyOnly)
+		outcomes := []string{}
+		for i, f := range set {
+			err := k.Run(third, fmt.Sprintf("RESTORE LOG %d of %d WITH NORECOVERY (regular chain, then copy-only)", i+1, len(set)), fmt.Sprintf("RESTORE LOG [%s] FROM DISK = N'%s' WITH NORECOVERY;", database, f))
+			outcomes = append(outcomes, sqltest.Describe(err))
+		}
+		k.Number("RESTORE of the regular log backup(s) covering the replica's LSN, then the copy-only one", "%s", strings.Join(outcomes, "; "))
+	}
+	def := replicaDefs(e, []*sqltest.Instance{third})[0]
+	_ = k.Run(prim, "ADD REPLICA (third, manual seeding) on the primary", externalCluster+fmt.Sprintf(
+		"ALTER AVAILABILITY GROUP %s ADD REPLICA ON %s WITH (ENDPOINT_URL = %s, AVAILABILITY_MODE = SYNCHRONOUS_COMMIT, "+
+			"FAILOVER_MODE = EXTERNAL, SEEDING_MODE = MANUAL, SECONDARY_ROLE (ALLOW_CONNECTIONS = NO));",
+		quoteName(ag), quoteString(def.ServerName), quoteString(def.EndpointURL)))
+	_ = k.Run(third, "JOIN (third)", JoinSQL(ag))
+	if roleOf(e, third, ag) == roleRESOLVING {
+		_ = k.Run(third, "SET (ROLE = SECONDARY) after JOIN", SetRoleSecondarySQL(ag))
+	}
+	_ = k.Run(third, "ALTER DATABASE SET HADR AVAILABILITY GROUP (join the restored copy)", JoinRestoredDatabaseSQL(ag, database))
+	_, ok, st := sqltest.Poll(30*time.Second, func() (bool, string) {
+		r := e.Observe(prim, ag, database).Row(third.Member)
+		return r.SyncState == stateSYNCED && !r.Suspended, r.SyncState
+	})
+	k.Number("replica SYNCHRONIZED after the copy-only rejoin", "%v (%s)", ok, st)
+	_ = k.Run(prim, "regular log backup after the rejoin (chain continuity)", fmt.Sprintf("BACKUP LOG [%s] TO DISK = N'%s' WITH INIT, FORMAT;", database, regular2))
+	k.Number("msdb log backups of the database (oldest first)", "%s", logBackups(e, prim, database))
 }
