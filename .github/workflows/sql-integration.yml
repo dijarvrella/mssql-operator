@@ -671,6 +671,17 @@ jobs:
       pull-requests: write
       issues: write
     steps:
+      # gh is not in the self-hosted runner image (run 44284994153: "gh: command not found").
+      - name: Tools the runner image may lack (self-hosted)
+        if: ${{ runner.environment == 'self-hosted' }}
+        run: |
+          command -v gh >/dev/null && { echo "nothing to install"; exit 0; }
+          for i in 1 2 3; do
+            sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gh && break
+            [ "$i" = 3 ] && { echo "::error::apt-get failed three times"; exit 1; }
+            sleep $((i * 10))
+          done
+
       - env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}

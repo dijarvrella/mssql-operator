@@ -564,8 +564,17 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 			e.Report.Seeding(t, k.ID, fmt.Sprintf("during %s", label(cur)), per, errs)
 		}
 	}
+	// Enterprise: Healthy with REQUIRED = 1. Standard (bf0f346): REQUIRED is never sent there (msg
+	// 41199), so Healthy with REQUIRED = 0 and Protected=False EditionStandard.
 	healthy := func(cur *sqlv1alpha1.SQLDatabaseGroup) bool {
-		return cur.Status.Phase == PhaseHealthy && cur.Status.Transition == nil && cur.Status.RequiredSynchronizedSecondaries == 1
+		if cur.Status.Phase != PhaseHealthy || cur.Status.Transition != nil {
+			return false
+		}
+		if !e.Enterprise() {
+			c := cond(cur, CondProtected)
+			return cur.Status.RequiredSynchronizedSecondaries == 0 && c != nil && c.Reason == "EditionStandard"
+		}
+		return cur.Status.RequiredSynchronizedSecondaries == 1
 	}
 	took := drive("bootstrap and joins", 8*time.Minute, everyJoin, healthy)
 	k.Number("bootstrap+joins to Healthy", "%s", took.Round(time.Second))
@@ -596,6 +605,14 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 		}
 		k.Note("operator snapshot on %s: role %s seq %s required %d local last_hardened_lsn %s end_of_log_lsn %s database %+v",
 			in.Member, gi.LocalRole, gi.Sequence, gi.Required, gi.LocalHardenedLSN(), gi.Local().EndOfLog, s.Databases[database])
+	}
+	if !e.Enterprise() {
+		// Planned moves are not offered on Standard (coordinator.go, move.go): the Standard part
+		// checks bootstrap and the join only.
+		if !t.Failed() {
+			k.Pass("Standard: bootstrap and the join reached Healthy with REQUIRED = 0 (never sent: msg 41199) and Protected=False EditionStandard; no planned move on Standard")
+		}
+		return
 	}
 	rec.observed = true
 

@@ -90,9 +90,17 @@ partial-partition and COPY_ONLY rejoin cases are in the follow-up PR #28 and its
 **T01 against the planned-move code** (matrix part `planned-move-under-load-issue-20`; NOT a
 required check). The planned-move code of eb3f8eb failed T01 in every run, as one of the two named
 outcomes: "KNOWN DEFECT #20 (signature ...)" or "WRITE OUTAGE (signature ..., seconds refused)".
-The corrected move of SQLOP-6 (PR #27, main bf0f346: gated RESUME, the move's own resync) has **not
-yet been run** against real SQL Server. Expected on bf0f346: a clean pass; both named outcomes, and
-anything else ("UNEXPECTED (...)"), still fail the job. The test runs the controller as the
+The corrected move of SQLOP-6 (PR #27, main bf0f346: gated RESUME, the move's own resync) was run
+once (run 44284994153, cluster runner, RECORDED: one run): **FAIL, not one of the named outcomes**.
+The move a -> b sent OFFLINE on a and FORCE on b (10:29:33.35 / .59) and then no statement for 2
+minutes; at the resync bound the group went Blocked WritesRefused with a and c CONNECTED, NOT
+SYNCHRONIZING, SUSPEND_FROM_PARTNER on b. b's error log shows automatic-seeding operations to a and
+c that were open the whole time ("Seeding is cancelled ... User Cancellation" for both when the test
+removed the group at 10:31:33.85); the operator's snapshot reads such an open operation as "seeding
+to m" and the ladder sends nothing to a seeding replica, so it never reached SET ROLE / RESUME
+(diagnosis from the error log and the code, not from the group's status, which the harness does not
+record yet). Expected on bf0f346 was a clean pass; both named outcomes, and anything else, still
+fail the job. The test runs the controller as the
 operator runs with `--allow-planned-moves` only (off by default; no manifest sets it);
 `--allow-automatic-resync` and `--allow-automatic-rejoin` stay off, since the resync after a move
 the operator made is part of the move.
