@@ -23,7 +23,7 @@ else
   sleep 60
   gj=$(groups_json)
   printf '%s\n' "$gj" > "$RES_DIR/groups-after-restart.json"
-  unexpected=$(jq -r --arg a " $affected " '[.[] | select($a | contains(" " + .name + " ")) |
+  unexpected=$(jq -r --arg a " $affected " '[.[] | select(.name as $n | $a | contains(" " + $n + " ")) |
     select((.blocked == "NoPrimary" and (.endpoint // "") == "") or (.phase == "Healthy") | not) | "\(.name): \(.phase)/\(.blocked)/endpoint=\(.endpoint)"] | join("; ")' <<<"$gj")
   [ -z "$unexpected" ] && crit "affected groups Blocked NoPrimary with the address withdrawn, or recovered (13.4)" PASS "$(jq -c '[.[] | {name, phase, blocked, primary}]' <<<"$gj")" ||
     crit "affected groups Blocked NoPrimary with the address withdrawn, or recovered (13.4)" FAIL "$unexpected"

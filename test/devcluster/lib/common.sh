@@ -5,7 +5,8 @@
 # Every script takes --context <kube context> (required: the current context is never used) and
 # calls kit_init, which runs the preflight (lib/preflight.sh) before anything touches a cluster.
 
-set -euo pipefail
+# -E: the ERR trap of lib/result.sh also fires inside functions, so a broken test still writes its result.
+set -Eeuo pipefail
 
 KIT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 REPO_DIR="$(cd "$KIT_DIR/../.." && pwd)"

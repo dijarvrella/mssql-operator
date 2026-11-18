@@ -171,12 +171,12 @@ crit_no_two_primaries() {
 crit_outage() {
   local affected="$1" limit="$2"
   local over others
-  over=$(jq -r --arg a " $affected " --argjson l "$limit" '[.[] | select(($a | contains(" " + .name + " ")) and ((.maxOutageSeconds // 0) > $l or ([.outages[]? | select(.open)] | length) > 0)) |
+  over=$(jq -r --arg a " $affected " --argjson l "$limit" '[.[] | select((.name as $n | $a | contains(" " + $n + " ")) and ((.maxOutageSeconds // 0) > $l or ([.outages[]? | select(.open)] | length) > 0)) |
     "\(.name) \(.maxOutageSeconds)s\(if ([.outages[]? | select(.open)] | length) > 0 then " (still down)" else "" end)"] | join(", ")' "$RES_DIR/check.json")
-  others=$(jq -r --arg a " $affected " '[.[] | select(($a | contains(" " + .name + " ")) | not) | select((.outages // []) | length > 0) |
+  others=$(jq -r --arg a " $affected " '[.[] | select((.name as $n | $a | contains(" " + $n + " ")) | not) | select((.outages // []) | length > 0) |
     "\(.name) \(.maxOutageSeconds)s"] | join(", ")' "$RES_DIR/check.json")
   local measured
-  measured=$(jq -r --arg a " $affected " '[.[] | select($a | contains(" " + .name + " ")) | "\(.name)=\(.maxOutageSeconds)s"] | join(", ")' "$RES_DIR/check.json")
+  measured=$(jq -r --arg a " $affected " '[.[] | select(.name as $n | $a | contains(" " + $n + " ")) | "\(.name)=\(.maxOutageSeconds)s"] | join(", ")' "$RES_DIR/check.json")
   if [ -n "$over" ]; then crit "outage within ${limit}s for affected databases" FAIL "$over"
   else crit "outage within ${limit}s for affected databases" PASS "${measured:-no affected database}"; fi
   if [ -n "$others" ]; then crit "other databases not interrupted" FAIL "$others"

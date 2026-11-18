@@ -216,7 +216,19 @@ kit namespaces are touched. A dedicated node pool is removed by the owner in the
 
 ## Defects found when the operator first ran on Kubernetes
 
-(filled from the kind runs; see the PR for the run links)
+From the kind runs of this pull request (operator image built from the commit, SQL Server
+2025-CU11, three members). Evidence is in each run's artifact `devcluster-kind-report`
+(`results/cluster/sqlop.yaml`, `events.txt`, `operator.log`). The kit does not change controller
+code; each defect is listed in `test/devcluster/known-failures.tsv` where a test hits it.
+
+| Id | Severity | Defect | Evidence | Minimal reproduction |
+|---|---|---|---|---|
+| D1 | Medium | A database name longer than 61 characters is accepted (CRD pattern allows 101) but SQL Server refuses the defaulted availability group name: "Attempting to create an availability group with cluster_type set to NONE or EXTERNAL, with a name that is longer than 64 characters, is not supported" (msg 19544). The group stays Blocked `CreateFailed` and retries every minute forever. Fix: limit `databaseName` so that `AG_` + name <= 64, or shorten/hash the defaulted name, and limit `spec.availabilityGroupName` to 64. | kind run 44231575483: event `CreateFailed` on kit-delta-... (101-character name) | test N01: seed a database with a 101-character name on member a, apply a group for it |
+| D2 | Medium | The group phase stays `Blocked` after the Blocked condition is cleared: `drive` sets `Blocked=False` for a non-sticky reason but leaves `status.phase` as loaded, and the status step then returns early on `phase == Blocked`, so `Ready` stays False ("see condition Blocked") and the phase never becomes Healthy although the primary serves, REQUIRED is 1 and every replica is SYNCHRONIZED. Any transient block (here `JoinFailed`) leaves the group like that. | kind run 44231575483: five of six groups `phase: Blocked`, condition Blocked False since 03:49, replicas all SYNCHRONIZED, endpoint set (`sqlop.yaml`) | install the kit; any JOIN that fails once (D3) |
+| D3 | High (known, SQLOP-8) | JOIN fails with "connection failed": the operator's SQL client has `connection timeout 5`, which go-mssqldb applies to every read, so a JOIN of 8-13 s fails; the group retries after a minute. `sanitize` turns every non-SQL error into "connection failed", which hides the cause (here an i/o timeout). Fix in a separate PR; the kit counts it as known. | events `JoinFailed ... JOIN on a failed: connection failed` (7 groups) | any group bootstrap on a real SQL Server |
+| D4 | Low | The operator logs nothing about what it does: no reconcile decisions, no statements, no step changes; only Events and status. A first run cannot be followed from the log, and the design's criterion 5 (SQL audit log) cannot be checked. | `operator.log` of the run: 31 lines, all start-up | any run |
+| D5 | Low | The SQL pods meet PodSecurity "baseline" only: no `runAsNonRoot`, `seccompProfile`, `allowPrivilegeEscalation: false`, capabilities not dropped. The operator logs the API server's "would violate PodSecurity restricted" warning on every StatefulSet write. The kit's SQL namespace enforces baseline. | `operator.log` (would violate PodSecurity "restricted:latest") | apply the set in a namespace with `enforce: restricted`: the pods are refused |
+| D6 | Medium (testability) | The smallest member the validation accepts is Guaranteed 13 GiB (see "Sizing"); no 8 GB node can host one. | `internal/instanceset/validate.go`, CRD rule on `memory` | apply `deploy/dev/small-members` |
 
 Known before the kind run, from the first real SQL Server runs (SQLOP-8, PR #17), and what the kit
 does with them:

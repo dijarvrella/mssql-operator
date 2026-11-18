@@ -24,7 +24,7 @@ spec:
 EOP
 on_exit "k -n $NS_OP delete networkpolicy kit-cut-operator-from-a --ignore-not-found >/dev/null"
 sleep 60
-reach=$(k -n "$NS_SQL" get sqlinstanceset "$SET" -o json | jq -r '.status.members[] | select(.name == "a") | .reachable')
+reach=$(k -n "$NS_SQL" get sqlinstanceset "$SET" -o json | jq -r '.status.members[] | select(.name == "a") | .reachable // false')
 note "policy method: after 60 s member a reachable=$reach (true means established flows survived the policy, as Calico does)"
 crit "policy-only cut (observation)" PASS "member a reachable=$reach after 60 s"
 if [ "$ALLOW_PRIVILEGED" = 1 ]; then
@@ -33,7 +33,7 @@ if [ "$ALLOW_PRIVILEGED" = 1 ]; then
   on_exit "netcut_clear $NS_SQL $pa sqlservr"
   netcut_add "$NS_SQL" "$pa" sqlservr "${rules[@]}"
   sleep 90
-  reach=$(k -n "$NS_SQL" get sqlinstanceset "$SET" -o json | jq -r '.status.members[] | select(.name == "a") | "\(.reachable) failures=\(.consecutiveProbeFailures)"')
+  reach=$(k -n "$NS_SQL" get sqlinstanceset "$SET" -o json | jq -r '.status.members[] | select(.name == "a") | "\(.reachable // false) failures=\(.consecutiveProbeFailures // 0)"')
   [[ "$reach" == false* ]] && crit "operator reports member a unreachable" PASS "$reach" || crit "operator reports member a unreachable" FAIL "$reach"
   netcut_clear "$NS_SQL" "$pa" sqlservr
 else
