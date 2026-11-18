@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
+	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 )
 
 func spec() *sqlv1alpha1.ResourceGovernorSpec {
@@ -231,5 +232,15 @@ func TestPlanClassifierUpgrade(t *testing.T) {
 	iNull, iDrop, iCreate := strings.Index(text, "CLASSIFIER_FUNCTION = NULL"), strings.Index(text, "DROP FUNCTION"), strings.Index(text, "CREATE FUNCTION")
 	if !r.ClassifierChange || iNull < 0 || iDrop < iNull || iCreate < iDrop {
 		t.Fatalf("detach, drop, create in that order: %s", text)
+	}
+}
+
+// Every per-read cap is above its call's own bound (SQLOP-8: a 5 s cap cut longer statements).
+func TestReadCapsAboveCallBounds(t *testing.T) {
+	if capSeconds(sessionBound) <= int(sessionBound.Seconds()) || capSeconds(observeBound) <= int(observeBound.Seconds()) {
+		t.Fatalf("caps must exceed the call bounds: %d %d", capSeconds(sessionBound), capSeconds(observeBound))
+	}
+	if !strings.Contains(dsn(instanceset.Target{Host: "h", Port: 1, User: "u", Password: "p"}, "h:1", "master", "a", capSeconds(sessionBound)), "connection+timeout=65") {
+		t.Fatalf("the session DSN carries the 65 s cap")
 	}
 }

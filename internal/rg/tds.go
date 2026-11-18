@@ -24,6 +24,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -126,6 +127,12 @@ func dsn(t instanceset.Target, host, database, app string, timeout int) string {
 	return u.String()
 }
 
+// sanitize turns a driver error into one that carries no secret but says what kind of failure it
+// was: a server error keeps its number and message; anything else keeps its class (SQLOP-6: on
+// real SQL Server every non-server error read "connection failed", which hid the cause of the
+// Resource Governor test failures in run 44233465469 and would hide why a rollback was triggered).
+// The connection string (password) never appears: a *url.Error is reported by class only, and
+// quoted values in driver messages are removed.
 func sanitize(err error) error {
 	if err == nil {
 		return nil
@@ -134,11 +141,72 @@ func sanitize(err error) error {
 	if errors.As(err, &me) {
 		return fmt.Errorf("sql error %d: %s", me.Number, me.Message)
 	}
-	if errors.Is(err, context.DeadlineExceeded) {
+	var oe observeError
+	var ue *url.Error
+	var se mssql.StreamError
+	var ne net.Error
+	var op *net.OpError
+	switch {
+	case errors.As(err, &oe):
+		return oe
+	case errors.Is(err, context.DeadlineExceeded):
 		return errors.New("timeout")
+	case errors.Is(err, context.Canceled):
+		return errors.New("canceled")
+	case errors.As(err, &ue):
+		return errors.New("connection failed (invalid connection settings)")
+	case errors.As(err, &se):
+		return fmt.Errorf("connection failed (TDS stream error: %s)", redact(se.Error()))
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return errors.New("connection failed (closed by the server: EOF)")
+	case errors.As(err, &op):
+		return fmt.Errorf("connection failed (network: %s, timeout=%v)", op.Op, op.Timeout())
+	case errors.As(err, &ne):
+		return fmt.Errorf("connection failed (network, timeout=%v)", ne.Timeout())
+	case strings.Contains(err.Error(), "tls:") || strings.Contains(err.Error(), "TLS"):
+		return errors.New("connection failed (TLS handshake)")
+	case strings.HasPrefix(err.Error(), "sql: "):
+		return fmt.Errorf("driver: %s", redact(err.Error()))
+	case strings.Contains(err.Error(), "login error"):
+		return fmt.Errorf("connection failed (login: %s)", redact(err.Error()))
 	}
-	return errors.New("connection failed")
+	return fmt.Errorf("connection failed (%T)", rootErr(err))
 }
+
+// observeError is an error of the operator's own result-set handling (not of the driver).
+type observeError struct{ msg string }
+
+func (e observeError) Error() string { return e.msg }
+
+var reQuoted = regexp.MustCompile(`"[^"]*"|'[^']*'`)
+
+// redact removes quoted values from a driver message.
+func redact(s string) string { return reQuoted.ReplaceAllString(s, `"…"`) }
+
+func rootErr(err error) error {
+	for {
+		u := errors.Unwrap(err)
+		if u == nil {
+			return err
+		}
+		err = u
+	}
+}
+
+// Per-read caps. go-mssqldb applies "connection timeout" to EVERY read, not only to the login (a
+// 5 s cap cut every longer statement on real SQL Server: SQLOP-8 run 44219312407). Each cap is the
+// call's own context bound plus a margin, never unbounded (the cap is what ends a call to an
+// instance that accepts the connection and then never answers). Login probes keep a short cap: they
+// only log in, and a login slower than that is exactly what they detect.
+const (
+	sessionBound  = 60 * time.Second // Session.Exec, the longest call on a held session
+	queryBound    = 15 * time.Second // Session.QueryString
+	observeBound  = 15 * time.Second
+	loginProbeCap = 5 * time.Second
+	readCapMargin = 5 * time.Second
+)
+
+func capSeconds(bound time.Duration) int { return int((bound + readCapMargin) / time.Second) }
 
 func open(t instanceset.Target, host, database, app string, timeout int) (*sql.DB, error) {
 	db, err := sql.Open("sqlserver", dsn(t, host, database, app, timeout))
@@ -156,14 +224,14 @@ type session struct {
 }
 
 func (s *session) Exec(ctx context.Context, batch string) error {
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, sessionBound)
 	defer cancel()
 	_, err := s.conn.ExecContext(ctx, batch)
 	return sanitize(err)
 }
 
 func (s *session) QueryString(ctx context.Context, query string) (string, error) {
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, queryBound)
 	defer cancel()
 	var out sql.NullString
 	err := s.conn.QueryRowContext(ctx, query).Scan(&out)
@@ -179,14 +247,14 @@ func (s *session) Close() error {
 }
 
 func hold(ctx context.Context, t instanceset.Target, host string) (Session, error) {
-	db, err := open(t, host, "master", "mssql-operator-rg", 10)
+	db, err := open(t, host, "master", "mssql-operator-rg", capSeconds(sessionBound))
 	if err != nil {
 		return nil, sanitize(err)
 	}
 	c, err := db.Conn(ctx)
 	if err != nil {
 		_ = db.Close()
-		return nil, sanitize(err)
+		return nil, fmt.Errorf("held session login: %w", sanitize(err))
 	}
 	return &session{db: db, conn: c}, nil
 }
@@ -207,7 +275,7 @@ func (TDS) DAC(ctx context.Context, t instanceset.Target) (Session, error) {
 func (TDS) LoginProbe(ctx context.Context, t instanceset.Target, n int) (time.Duration, error) {
 	samples := make([]time.Duration, 0, n)
 	for range n {
-		db, err := open(t, net.JoinHostPort(t.Host, strconv.Itoa(t.Port)), "master", "mssql-operator-rg-probe", 5)
+		db, err := open(t, net.JoinHostPort(t.Host, strconv.Itoa(t.Port)), "master", "mssql-operator-rg-probe", int(loginProbeCap/time.Second))
 		if err != nil {
 			return 0, sanitize(err)
 		}
@@ -216,7 +284,7 @@ func (TDS) LoginProbe(ctx context.Context, t instanceset.Target, n int) (time.Du
 		samples = append(samples, time.Since(start))
 		_ = db.Close()
 		if err != nil {
-			return 0, sanitize(err)
+			return 0, fmt.Errorf("login probe: %w", sanitize(err))
 		}
 	}
 	return Median(samples), nil
@@ -235,7 +303,7 @@ func Median(d []time.Duration) time.Duration {
 // TenantProbe logs in as a tenant and keeps the session open.
 func (TDS) TenantProbe(ctx context.Context, t instanceset.Target, user, password, database, app string) (io.Closer, error) {
 	tt := instanceset.Target{Host: t.Host, Port: t.Port, User: user, Password: password}
-	db, err := open(tt, net.JoinHostPort(t.Host, strconv.Itoa(t.Port)), database, app, 5)
+	db, err := open(tt, net.JoinHostPort(t.Host, strconv.Itoa(t.Port)), database, app, int(loginProbeCap/time.Second))
 	if err != nil {
 		return nil, sanitize(err)
 	}
@@ -249,20 +317,23 @@ func (TDS) TenantProbe(ctx context.Context, t instanceset.Target, user, password
 
 // Observe runs ObserveSQL.
 func (TDS) Observe(ctx context.Context, t instanceset.Target) (*Member, *Stats, error) {
-	db, err := open(t, net.JoinHostPort(t.Host, strconv.Itoa(t.Port)), "master", "mssql-operator-rg", 10)
+	db, err := open(t, net.JoinHostPort(t.Host, strconv.Itoa(t.Port)), "master", "mssql-operator-rg", capSeconds(observeBound))
 	if err != nil {
-		return nil, nil, sanitize(err)
+		return nil, nil, fmt.Errorf("observe open: %w", sanitize(err))
 	}
 	defer func() { _ = db.Close() }()
-	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, observeBound)
 	defer cancel()
 	rows, err := db.QueryContext(ctx, ObserveSQL)
 	if err != nil {
-		return nil, nil, sanitize(err)
+		return nil, nil, fmt.Errorf("observe query: %w", sanitize(err))
 	}
 	defer func() { _ = rows.Close() }()
 	m, st, err := scanObserve(rows)
-	return m, st, sanitize(err)
+	if err != nil {
+		return nil, nil, fmt.Errorf("observe: %w", sanitize(err))
+	}
+	return m, st, nil
 }
 
 func scanObserve(rows *sql.Rows) (*Member, *Stats, error) {
@@ -272,7 +343,7 @@ func scanObserve(rows *sql.Rows) (*Member, *Stats, error) {
 		var enabled, pending int
 		var classifier, def string
 		if err := rows.Scan(&enabled, &classifier, &pending, &def, &m.ServerMaxDOP); err != nil {
-			return nil, nil, err
+			return nil, nil, observeError{"reading the configuration row: " + sanitize(err).Error()}
 		}
 		m.Enabled, m.ReconfigurePending = enabled == 1, pending == 1
 		m.FunctionVersion = VersionOf(def)
@@ -286,22 +357,22 @@ func scanObserve(rows *sql.Rows) (*Member, *Stats, error) {
 	}
 	next := func() bool { return rows.NextResultSet() }
 	if !next() {
-		return nil, nil, errors.New("observe: missing pools")
+		return nil, nil, observeError{"the pools result set is missing"}
 	}
 	for rows.Next() {
 		var p Pool
 		if err := rows.Scan(&p.Name, &p.MinCPU, &p.MaxCPU, &p.CapCPU, &p.MinMemory, &p.MaxMemory); err != nil {
-			return nil, nil, err
+			return nil, nil, observeError{"reading a resource pool row: " + sanitize(err).Error()}
 		}
 		m.Pools = append(m.Pools, p)
 	}
 	if !next() {
-		return nil, nil, errors.New("observe: missing groups")
+		return nil, nil, observeError{"the workload groups result set is missing"}
 	}
 	for rows.Next() {
 		var g Group
 		if err := rows.Scan(&g.Name, &g.Pool, &g.MaxDOP, &g.RequestMaxMemory, &g.MaxRequests); err != nil {
-			return nil, nil, err
+			return nil, nil, observeError{"reading a workload group row: " + sanitize(err).Error()}
 		}
 		m.Groups = append(m.Groups, g)
 	}
@@ -309,7 +380,7 @@ func scanObserve(rows *sql.Rows) (*Member, *Stats, error) {
 		for rows.Next() {
 			var p PoolStats
 			if err := rows.Scan(&p.Name, &p.CPUUsageMs, &p.CPUViolationDelayMs); err != nil {
-				return nil, nil, err
+				return nil, nil, observeError{"reading a pool statistics row: " + sanitize(err).Error()}
 			}
 			st.Pools = append(st.Pools, p)
 		}
@@ -318,7 +389,7 @@ func scanObserve(rows *sql.Rows) (*Member, *Stats, error) {
 		for rows.Next() {
 			var g GroupStats
 			if err := rows.Scan(&g.Name, &g.Pool, &g.CPUUsageMs, &g.Requests, &g.QueuedTotal, &g.QueuedNow, &g.ActiveNow, &g.CPULimitViolations, &g.ReducedMemgrants); err != nil {
-				return nil, nil, err
+				return nil, nil, observeError{"reading a group statistics row: " + sanitize(err).Error()}
 			}
 			st.Groups = append(st.Groups, g)
 		}
