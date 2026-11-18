@@ -22,10 +22,12 @@ test_init() { # test_init TID TITLE "$@"
 
 on_exit() { CLEANUPS+=("$*"); }
 run_cleanups() {
+  trap - ERR
   local i
   for (( i=${#CLEANUPS[@]}-1; i>=0; i-- )); do eval "${CLEANUPS[$i]}" || log "cleanup failed: ${CLEANUPS[$i]}"; done
   CLEANUPS=()
   stop_samplers
+  return 0
 }
 
 # require_load: the load generators and the watcher must be running (they hold the ledgers).
@@ -143,33 +145,37 @@ member_sql() { # member_sql MEMBER "T-SQL": prints rows as tab-separated text
     SQLCMDPASSWORD="$MSSQL_SA_PASSWORD" "$s" -S localhost -U sa -C -b -h -1 -W -s "	" -Q "SET NOCOUNT ON; $1"' _ "$2"
 }
 
-# restore_no_primary: dev-only manual recovery of groups that nobody is primary for (design 13.4:
-# what the Blocked message tells a person to do). Promotes the member with the highest local
-# last_hardened_lsn with FORCE_FAILOVER_ALLOW_DATA_LOSS, then sets the others SECONDARY and resumes.
-# Only for groups Blocked with NoPrimary while EVERY member answers (so no hidden primary exists).
+# restore_no_primary: dev-only manual recovery of groups that nobody is primary for, following the
+# operator's own Blocked message (design 13.4 wording rule: "Manual recovery: on <member> ..."):
+# FORCE_FAILOVER_ALLOW_DATA_LOSS on the member the operator names (highest last_hardened_lsn it
+# read), then SET (ROLE = SECONDARY) and SET HADR RESUME on the others, repeated for up to 60 s while a
+# secondary is not SYNCHRONIZED. Only for Blocked NoPrimary where EVERY member answered.
 restore_no_primary() {
-  local g ag db best bestlsn m lsn
+  local g ag db best msg m i st
   for g in $(groups_json | jq -r '.[] | select(.blocked == "NoPrimary") | .name'); do
     ag=$(k -n "$NS_SQL" get sqldatabasegroup "$g" -o jsonpath='{.status.availabilityGroupName}')
     db=$(k -n "$NS_SQL" get sqldatabasegroup "$g" -o jsonpath='{.spec.databaseName}')
-    best=""; bestlsn=""
-    for m in "${MEMBERS[@]}"; do
-      lsn=$(member_sql "$m" "SELECT CAST(drs.last_hardened_lsn AS nvarchar(40)) FROM sys.dm_hadr_database_replica_states drs
-        JOIN sys.availability_groups ag ON ag.group_id = drs.group_id WHERE drs.is_local = 1 AND ag.name = N'$ag'" 2>/dev/null | tr -d '\r ' | head -1) ||
-        { note "restore: member $m does not answer; $g left Blocked"; best=""; break; }
-      if [ -n "$lsn" ] && { [ -z "$bestlsn" ] || [ "$(printf '%s\n%s\n' "$lsn" "$bestlsn" | sort -n | tail -1)" = "$lsn" ]; }; then
-        best=$m; bestlsn=$lsn
-      fi
-    done
-    [ -n "$best" ] || continue
-    note "restore: $g ($ag) FORCE_FAILOVER_ALLOW_DATA_LOSS on $best (last_hardened_lsn $bestlsn, highest of all members)"
+    msg=$(k -n "$NS_SQL" get sqldatabasegroup "$g" -o json | jq -r '(.status.conditions // [])[] | select(.type == "Blocked") | .message')
+    case "$msg" in *"Nobody is primary: every member answered"*) ;; *) note "restore: $g not restored: not every member answered ($msg)"; continue ;; esac
+    best=$(sed -nE 's/.*Manual recovery: on ([a-z0-9]+) \(.*/\1/p' <<<"$msg")
+    [ -n "$best" ] || { note "restore: $g: no member named in the Blocked message"; continue; }
+    note "restore: $g ($ag) FORCE_FAILOVER_ALLOW_DATA_LOSS on $best, as the operator's message says: ${msg##*Local last_hardened_lsn read now: }"
     member_sql "$best" "EXEC sp_set_session_context @key = N'external_cluster', @value = N'yes'; ALTER AVAILABILITY GROUP [$ag] FORCE_FAILOVER_ALLOW_DATA_LOSS;" >/dev/null
-    for m in "${MEMBERS[@]}"; do
-      [ "$m" = "$best" ] && continue
-      member_sql "$m" "EXEC sp_set_session_context @key = N'external_cluster', @value = N'yes';
-        IF EXISTS (SELECT 1 FROM sys.dm_hadr_availability_replica_states ars JOIN sys.availability_groups ag ON ag.group_id = ars.group_id
-          WHERE ars.is_local = 1 AND ag.name = N'$ag' AND ars.role_desc = N'RESOLVING') ALTER AVAILABILITY GROUP [$ag] SET (ROLE = SECONDARY);
-        ALTER DATABASE [$db] SET HADR RESUME;" >/dev/null 2>&1 || note "restore: $m: SET ROLE/RESUME for $g failed (operator may finish it)"
+    for i in 1 2 3 4 5 6; do
+      sleep 10
+      for m in "${MEMBERS[@]}"; do
+        [ "$m" = "$best" ] && continue
+        member_sql "$m" "EXEC sp_set_session_context @key = N'external_cluster', @value = N'yes';
+          IF EXISTS (SELECT 1 FROM sys.dm_hadr_availability_replica_states ars JOIN sys.availability_groups ag ON ag.group_id = ars.group_id
+            WHERE ars.is_local = 1 AND ag.name = N'$ag' AND ars.role_desc = N'RESOLVING') ALTER AVAILABILITY GROUP [$ag] SET (ROLE = SECONDARY);
+          IF EXISTS (SELECT 1 FROM sys.dm_hadr_database_replica_states WHERE is_local = 1 AND database_id = DB_ID(N'$db')
+            AND synchronization_state_desc <> N'SYNCHRONIZED') ALTER DATABASE [$db] SET HADR RESUME;" >/dev/null 2>>"$RES_DIR/restore.stderr" ||
+          note "restore: $m: SET ROLE/RESUME for $g failed (round $i, see restore.stderr)"
+      done
+      st=$(k -n "$NS_SQL" get sqldatabasegroup "$g" -o json | jq -r '[.status.replicas[]? | "\(.member)=\(.role)/\(.synchronizationState)"] | join(" ")')
+      [[ "$st" != *"NOT SYNCHRONIZING"* && "$st" != *SYNCHRONIZING* ]] && break
     done
+    note "restore: $g after restore: $st"
   done
+  return 0
 }

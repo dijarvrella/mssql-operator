@@ -51,6 +51,7 @@ stop_samplers() {
   local p
   for p in "${SAMPLER_PIDS[@]:-}"; do [ -n "$p" ] && kill "$p" 2>/dev/null || true; done
   SAMPLER_PIDS=()
+  return 0
 }
 
 collect_evidence() {

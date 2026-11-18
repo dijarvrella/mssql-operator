@@ -9,3 +9,10 @@ T00	group kit-delta-long-name-0123456789-0123456789-0123456789-012345 phase Heal
 T00	group kit-echo phase Healthy	D2	phase stays Blocked after the Blocked condition cleared
 T00	group kit-foxtrot phase Healthy	D2	phase stays Blocked after the Blocked condition cleared
 N01	database name longer than 61 refused by validation	D1	CRD accepts 101-character database names; SQL Server refuses AG names over 64 for EXTERNAL (msg 19544); group Blocked CreateFailed forever
+T03	other databases not interrupted	D7	every database whose primary loses a synchronous secondary stalls about SESSION_TIMEOUT (10 s) before SQL Server drops it; design 4.1 says no write error
+T06	other databases not interrupted	D7	every database whose primary loses a synchronous secondary stalls about SESSION_TIMEOUT (10 s) before SQL Server drops it; design 4.1 says no write error
+T11	other databases not interrupted	D7	every database whose primary loses a synchronous secondary stalls about SESSION_TIMEOUT (10 s) before SQL Server drops it; design 4.1 says no write error
+T11b	other databases not interrupted	D7	every database whose primary loses a synchronous secondary stalls about SESSION_TIMEOUT (10 s) before SQL Server drops it; design 4.1 says no write error
+T16	other databases not interrupted	D7	every database whose primary loses a synchronous secondary stalls about SESSION_TIMEOUT (10 s) before SQL Server drops it; design 4.1 says no write error
+T20	other databases not interrupted	D7	every database whose primary loses a synchronous secondary stalls about SESSION_TIMEOUT (10 s) before SQL Server drops it; design 4.1 says no write error
+T11	outage within 90s for affected databases	D9	after a 60 s cut of the HADR links the primaries on the cut member accepted writes again only 80-90 s after the links came back (140-150 s total)

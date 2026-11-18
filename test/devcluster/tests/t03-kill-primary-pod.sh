@@ -27,11 +27,12 @@ else
     select((.blocked == "NoPrimary" and (.endpoint // "") == "") or (.phase == "Healthy") | not) | "\(.name): \(.phase)/\(.blocked)/endpoint=\(.endpoint)"] | join("; ")' <<<"$gj")
   [ -z "$unexpected" ] && crit "affected groups Blocked NoPrimary with the address withdrawn, or recovered (13.4)" PASS "$(jq -c '[.[] | {name, phase, blocked, primary}]' <<<"$gj")" ||
     crit "affected groups Blocked NoPrimary with the address withdrawn, or recovered (13.4)" FAIL "$unexpected"
-  t1=$(now)
-  evaluate "$t0" "$t1" "$affected" ""
-  crit_outage "$affected" 100000   # records the outage; only "others not interrupted" can fail here
-  crit "affected databases back within 75 s" SKIP "unplanned failover is SQLOP-6 (not built)"
+  # The writes are checked after the manual recovery: before it the client address is withdrawn and
+  # nothing can be read through it.
   restore_no_primary
   crit_converges "$CONVERGE_SECONDS"
+  evaluate "$t0" "$(now)" "$affected" ""
+  crit_outage "$affected" 100000   # records the outage; only "others not interrupted" can fail here
+  crit "affected databases back within 75 s" SKIP "unplanned failover is SQLOP-6 (not built)"
 fi
 result_end

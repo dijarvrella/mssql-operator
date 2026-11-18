@@ -192,6 +192,52 @@ namespaces (claims and volumes go with them), then the kit's ClusterRoles, Clust
 CRDs (a CRD only when no object of it is left anywhere). Only objects with the kit label or in the
 kit namespaces are touched. A dedicated node pool is removed by the owner in the provider.
 
+## The kit on kind (GitHub Actions)
+
+`.github/workflows/devcluster-kind.yml` runs on demand, nightly, and on pull requests labelled
+`devcluster-kind`. What it measured on the GitHub-hosted runner (2 CPUs, 7.9 GB, run 44234972492):
+
+- kind control plane + three workers + a local registry: ~1.1 GB idle. With the three SQL Server
+  members under the kit's load, the runner used ~4.2 GB of 7.9 GB at peak: each worker (SQL member
+  at max server memory 1024 MB + kubelet) ~1.1 GB, the control plane ~0.85 GB. So three members fit
+  next to kind with ~3.5 GB to spare; the instance set requires exactly three, so there is no
+  two-member fallback to fall back to.
+- The members request the smallest Guaranteed memory main accepts (13 GiB). The workers get a
+  `/proc/meminfo` reporting 32 GiB (kind extraMounts) so the scheduler places them; real use stays
+  near 1.1 GB each.
+- Install: 7 minutes (set Ready 103 s after apply including the SQL image pull from the local
+  registry, seeding 22 s at 20 MB per database, six groups created and seeded 265 s).
+- CPU: 1 per member (requests = limits); the runner's 2 CPUs are shared, so timings are slower than
+  on real nodes.
+- kind's CNI (kindnet) enforces NetworkPolicy (NP01 passes: outsiders refused, egress refused).
+- Not exercised on kind: T16 (the local-path volume is the runner's own disk; the test refuses to
+  fill it), the provider-specific parts listed below.
+
+### Results of the last complete kind run
+
+Run https://github.com/dijarvrella/mssql-operator/actions/runs/44243759499 (commit a3278a1). The kit
+fixes made after it (restore order and member choice, cleanup traps, D7/D9 listed as known) have
+NOT run on kind: GitHub Actions refused new jobs in this repository from 06:15Z on 2026-11-18.
+
+| Test | Verdict | What happened |
+|---|---|---|
+| T00 | PASS | set Ready, six groups at their preferred primary, Services, long and hyphenated names, both tenant logins and Secrets, writes acknowledged everywhere |
+| NP01 | PASS | allowed clients in, outsider refused on 1433 and 5022, SQL pod egress to 1.1.1.1:443 refused, DNS and peer 5022 open |
+| N01 | FAILING-KNOWN (D1) | 101-character database name accepted, CREATE refused by SQL Server (msg 19544) |
+| T02 | PASS-PARTIAL | drain refused by the PDB, no database interrupted, no write lost; operator drain is SQLOP-6 |
+| T13 | PASS | policy-only cut: on kind the egress policy alone made member a unreachable within 60 s (kindnet's policy engine, or the operator reconnecting; on Calico production saw established flows survive, so the iptables method stays the reliable one); iptables cut: member a unreachable (46 probe failures); no failover, nothing interrupted |
+| T08 | ERROR (kit) | criteria all PASS (new leader finished the bootstrap killed at step Create, no loss, no two primaries); the script's exit trap then failed (fixed since) |
+| T11b | FAIL -> D7 | a <-> b cut: no two primaries, no loss, no role change; the four databases with primary on a or b stalled 10.3-10.5 s |
+| T11 | FAIL -> D7, D9 | a cut from b and c for 61 s: no two primaries, no loss; a's databases out 140-150 s; the others stalled ~10.6 s |
+| T12 | SKIPPED | fence agent not built |
+| T16 | SKIPPED | kind's volume is the runner disk (the guard refuses; an earlier run filled the runner) |
+| T03 | FAIL -> D8 (+ kit order) | pod killed: a's three groups Blocked NoPrimary with the address withdrawn, exactly as 13.4 says; no two primaries; the manual recovery left one secondary NOT SYNCHRONIZING; the write check ran before the recovery (fixed since) |
+| T06, T20, T21, RG01, T03b, T01, LG01 | SKIPPED | the tier stayed unhealthy after T03 (D8), so every later test refused to start |
+
+**Never ran anywhere:** T01, T03P, LG01, T03b, T06, T20, T21 (both variants), RG01, T16 on a real
+volume, and every test on a real cluster. T01-class planned-move behaviour is covered by the SQLOP-8
+real-SQL harness, not by this kit.
+
 ## Tests that need a real cluster (not kind)
 
 - Anything about the provider: node power-off and reboot (T06 power variant, T07), node pool upgrade
@@ -228,6 +274,9 @@ code; each defect is listed in `test/devcluster/known-failures.tsv` where a test
 | D3 | High (known, SQLOP-8) | JOIN fails with "connection failed": the operator's SQL client has `connection timeout 5`, which go-mssqldb applies to every read, so a JOIN of 8-13 s fails; the group retries after a minute. `sanitize` turns every non-SQL error into "connection failed", which hides the cause (here an i/o timeout). Fix in a separate PR; the kit counts it as known. | events `JoinFailed ... JOIN on a failed: connection failed` (7 groups) | any group bootstrap on a real SQL Server |
 | D4 | Low | The operator logs nothing about what it does: no reconcile decisions, no statements, no step changes; only Events and status. A first run cannot be followed from the log, and the design's criterion 5 (SQL audit log) cannot be checked. | `operator.log` of the run: 31 lines, all start-up | any run |
 | D5 | Low | The SQL pods meet PodSecurity "baseline" only: no `runAsNonRoot`, `seccompProfile`, `allowPrivilegeEscalation: false`, capabilities not dropped. The operator logs the API server's "would violate PodSecurity restricted" warning on every StatefulSet write. The kit's SQL namespace enforces baseline. | `operator.log` (would violate PodSecurity "restricted:latest") | apply the set in a namespace with `enforce: restricted`: the pods are refused |
+| D7 | High (design) | When a synchronous secondary is lost (pod killed, link cut), every database whose primary had a replica there stops committing for about SESSION_TIMEOUT (10 s) until SQL Server marks the replica disconnected, even though REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT = 1 is still met by the third replica. Design 4.1 and T03 ("groups with a secondary there see no write error") assume no interruption. Measured 10.3-10.8 s on every such database in T03, T11, T11b. Options: a lower `failover.sessionTimeoutSeconds` (more false disconnects under load), accept and document a 10 s pause, or have the operator react faster. Owner/design decision. | kind run 44243759499: T11b `other databases not interrupted`: kit-alpha 10.47 s, kit-bravo-shop 10.45 s, kit-charlie 10.33 s, kit-delta 10.41 s (a <-> b cut only); T03 kit-charlie/delta/echo/foxtrot 10.3-10.5 s | T11b |
+| D8 | Medium (needs investigation) | After the manual recovery the operator's Blocked message prescribes (13.4: FORCE_FAILOVER_ALLOW_DATA_LOSS on one member, SET ROLE = SECONDARY and SET HADR RESUME on the others), one secondary stayed `NOT SYNCHRONIZING` with lastHardenedLSN 0 for 15 minutes, so the group never became protected again and the operator did not report or repair it beyond the phase. In that run the kit promoted c where the operator's message named b (both at the same LSN 48000002803200001) and ran RESUME once right after the promotion; the kit now follows the member the message names and repeats RESUME for 60 s. Whether a single RESUME immediately after the forced failover is too early is not established. | T03 `groups-final.yaml`: kit-alpha primary c, b `NOT SYNCHRONIZING`, a SYNCHRONIZED | T03 (pre-SQLOP-6) |
+| D9 | Medium | After a 60 s cut of member a's HADR links (T11), writes to the databases whose primary is on a resumed only 80-90 s after the links came back (outage 140 s and 150 s for a 61 s cut). | T11 `check.json`: kit-bravo-shop 140.0 s, kit-alpha 150.0 s; cut 05:44:12-05:45:13 | T11 |
 | D6 | Medium (testability) | The smallest member the validation accepts is Guaranteed 13 GiB (see "Sizing"); no 8 GB node can host one. | `internal/instanceset/validate.go`, CRD rule on `memory` | apply `deploy/dev/small-members` |
 
 Known before the kind run, from the first real SQL Server runs (SQLOP-8, PR #17), and what the kit

@@ -23,6 +23,14 @@ else
   k -n "$NS_SQL" delete pod "$(member_pod "$m")" --grace-period=0 --force >/dev/null 2>&1
 fi
 sleep 180
+t1=$(now)
+if [ "$variant" = power ]; then node_power "$node" start; k wait --for=condition=Ready --timeout=300s node/"$node" >/dev/null || true; fi
+k uncordon "$node" >/dev/null 2>&1 || true
+k -n "$NS_SQL" wait --for=condition=Ready --timeout=600s pod/"$(member_pod "$m")" >/dev/null || true
+sleep 30
+restore_no_primary
+crit_converges "$CONVERGE_SECONDS"
+note "member lost from $t0 to $t1"
 if feature_unplanned_failover; then
   evaluate "$t0" "$(now)" "$affected" 75
 else
@@ -30,10 +38,4 @@ else
   crit_outage "$affected" 100000
   crit "affected databases back within 75 s" SKIP "unplanned failover is SQLOP-6 (not built)"
 fi
-if [ "$variant" = power ]; then node_power "$node" start; k wait --for=condition=Ready --timeout=300s node/"$node" >/dev/null || true; fi
-k uncordon "$node" >/dev/null 2>&1 || true
-k -n "$NS_SQL" wait --for=condition=Ready --timeout=600s pod/"$(member_pod "$m")" >/dev/null || true
-sleep 30
-restore_no_primary
-crit_converges "$CONVERGE_SECONDS"
 result_end
