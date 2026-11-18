@@ -190,8 +190,8 @@ func TestR5RestoringOutsideIsNotProvenByPosition(t *testing.T) {
 	rb2 := e2.st.mv.Status.Rollback
 	rb2.NewGroupRemoval = &sqlv1alpha1.MoveGroupRemoval{Group: r5Group, Primary: "b", SentAt: metav1.NewTime(removeAt), DoneAt: mt(removeAt)}
 	rb2.HardenedReadings = []sqlv1alpha1.MoveHardenedReading{
-		{Member: "a", Group: r5Group, Role: roleSECONDARY, LSN: "250", At: metav1.NewTime(removeAt)},
-		{Member: "c", Group: r5Group, Role: rolePRIMARY, LSN: "180", At: metav1.NewTime(removeAt)},
+		{Member: "a", Group: r5Group, Role: roleSECONDARY, LSN: "250", At: metav1.NewTime(removeAt), PrimarySync: synchronized},
+		{Member: "c", Group: r5Group, Role: rolePRIMARY, LSN: "180", At: metav1.NewTime(removeAt), PrimarySync: synchronized},
 	}
 	if err := e2.r.writeLedger(context.Background(), e2.st.mv, ""); err != nil {
 		t.Fatal(err)
