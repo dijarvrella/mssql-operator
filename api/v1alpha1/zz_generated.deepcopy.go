@@ -300,6 +300,10 @@ func (in *GroupTransition) DeepCopyInto(out *GroupTransition) {
 		in, out := &in.SettledSince, &out.SettledSince
 		*out = (*in).DeepCopy()
 	}
+	if in.StaleObservedAt != nil {
+		in, out := &in.StaleObservedAt, &out.StaleObservedAt
+		*out = (*in).DeepCopy()
+	}
 	if in.Observations != nil {
 		in, out := &in.Observations, &out.Observations
 		*out = make([]string, len(*in))
@@ -984,6 +988,11 @@ func (in *SQLDatabaseGroupStatus) DeepCopyInto(out *SQLDatabaseGroupStatus) {
 		for i := range *in {
 			(*in)[i].DeepCopyInto(&(*out)[i])
 		}
+	}
+	if in.FormerPrimaries != nil {
+		in, out := &in.FormerPrimaries, &out.FormerPrimaries
+		*out = make([]string, len(*in))
+		copy(*out, *in)
 	}
 	if in.Resync != nil {
 		in, out := &in.Resync, &out.Resync

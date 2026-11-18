@@ -38,6 +38,8 @@ const (
 	// AnnotationDiscardStaleWrites is a person's recorded instruction to demote a stale primary that
 	// holds (or may hold) log beyond the fork.
 	AnnotationDiscardStaleWrites = sqlv1alpha1.AnnotationDiscardStaleWrites
+	// AnnotationResumeRejoin resumes a member's stopped rejoin (rebuilding its restore set).
+	AnnotationResumeRejoin = sqlv1alpha1.AnnotationResumeRejoin
 	// EndpointSliceManager is the managed-by value of the operator's EndpointSlices.
 	EndpointSliceManager = sqlv1alpha1.EndpointSliceManager
 	// SQLPort is the client port.

@@ -91,6 +91,9 @@ const (
 	// CondReplicaSuspendedNotResumed: a replica suspended for a reason the operator never resumes
 	// (SUSPEND_FROM_USER, SUSPEND_FROM_RESTART: a fence or a person's act; redo/apply failures).
 	CondReplicaSuspendedNotResumed = "ReplicaSuspendedNotResumed"
+	// CondStaleDecisionRefused: a discard-stale-writes annotation that did not quote the pending
+	// decision id was refused and removed.
+	CondStaleDecisionRefused = "StaleDecisionRefused"
 )
 
 // reasonNotObserved: the recorded primary does not answer and still has the published IP.
@@ -593,6 +596,9 @@ func (r *Reconciler) drive(ctx context.Context, st *state) (time.Duration, error
 		setCond(g, CondBlocked, metav1.ConditionFalse, "None", "")
 	} else {
 		g.Status.Phase = PhaseBlocked
+	}
+	if _, err := r.checkDiscardAnnotation(ctx, st); err != nil {
+		return 0, err
 	}
 	if t := g.Status.Transition; t != nil && t.Kind == KindDemoteStale {
 		return r.continueDemoteStale(ctx, st)

@@ -18,6 +18,8 @@ package group
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"slices"
 	"strconv"
@@ -144,8 +146,10 @@ func (r *Reconciler) startDemoteStale(ctx context.Context, st *state, stale, leg
 	default:
 		beyond = "no"
 	}
+	observed := metav1.NewTime(r.now())
+	st.formerPrimary(stale)
 	if err := r.bump(ctx, st, sqlv1alpha1.GroupTransition{Kind: KindDemoteStale, From: stale, To: legit, Step: StepStaleOffline,
-		Reason: "returned old primary under a lower epoch", StaleBeyondFork: beyond,
+		Reason: "returned old primary under a lower epoch", StaleBeyondFork: beyond, StaleLSN: staleLSN, StaleObservedAt: &observed,
 		Evidence: fmt.Sprintf("before OFFLINE: stale %s last_hardened_lsn=%s end_of_log_lsn=%s; fork (the promoted copy before FORCE) %s", stale, nz(staleLSN, "NULL"), nz(staleEOL, "NULL"), nz(g.Status.ForkLSN, "unknown"))}); err != nil {
 		return 0, err
 	}
@@ -208,11 +212,21 @@ func (r *Reconciler) continueDemoteStale(ctx context.Context, st *state) (time.D
 		if roles[stale] == rolePRIMARY {
 			return r.block(st, "StaleDemotionStalled", stale+" reports PRIMARY again after OFFLINE; nothing more is sent. "+manualRecovery(st, prim))
 		}
-		if t.StaleBeyondFork != "no" && g.Annotations[AnnotationDiscardStaleWrites] != stale {
-			return r.block(st, "StaleHoldsBeyondFork", fmt.Sprintf(
-				"%s is OFFLINE (it acknowledges nothing) but it %s log beyond the fork: %s. SET (ROLE = SECONDARY) would discard it, so nothing more is sent. "+
-					"A person saves what is needed from %s, then records the decision: annotate this group %s=%s; the operator then sends SET ROLE and the gated RESUME",
-				stale, map[string]string{"yes": "holds", "unknown": "may hold (the positions cannot be read)"}[t.StaleBeyondFork], t.Evidence, stale, AnnotationDiscardStaleWrites, stale))
+		if t.StaleBeyondFork != "no" {
+			if t.StaleDecisionID == "" {
+				// published with the evidence; only this exact value is ever honoured
+				t.StaleDecisionID = staleDecisionID(stale, t.Generation, g.Status.ForkLSN, t.StaleLSN, t.StaleObservedAt)
+				if err := r.persistTransition(ctx, st, &t); err != nil {
+					return 0, err
+				}
+			}
+			if g.Annotations[AnnotationDiscardStaleWrites] != t.StaleDecisionID {
+				return r.block(st, reasonStaleHoldsBeyondFork, fmt.Sprintf(
+					"%s is OFFLINE (it acknowledges nothing) but it %s log beyond the fork: %s. SET (ROLE = SECONDARY) would discard it, so nothing more is sent. "+
+						"A person saves what is needed from %s, then records the decision by annotating this group %s=%s (this id names the member, generation %d, fork LSN %s, its last_hardened_lsn %s read at %s; any other value is refused); the operator then sends SET ROLE and the gated RESUME",
+					stale, map[string]string{"yes": "holds", "unknown": "may hold (the positions cannot be read)"}[t.StaleBeyondFork], t.Evidence, stale,
+					AnnotationDiscardStaleWrites, t.StaleDecisionID, t.Generation, nz(g.Status.ForkLSN, "unknown"), nz(t.StaleLSN, "NULL"), timeText(t.StaleObservedAt)))
+			}
 		}
 		if ri, ok := st.followerState(prim, stale); (!ok || ri.Connected != connCONNECTED) && age < staleConnectGrace {
 			setCond(g, CondJoinWaiting, metav1.ConditionTrue, "StaleSetRoleWait", fmt.Sprintf("waiting for %s to show %s CONNECTED before SET ROLE (at most %s)", prim, stale, staleConnectGrace))
@@ -236,7 +250,11 @@ func (r *Reconciler) continueDemoteStale(ctx context.Context, st *state) (time.D
 			return 0, err
 		}
 		if t.StaleBeyondFork != "no" {
-			r.event(g, corev1.EventTypeWarning, "StaleWritesDiscarded", fmt.Sprintf("SET ROLE on %s by the recorded instruction %s: %s", stale, AnnotationDiscardStaleWrites, t.Evidence))
+			// the decision: who is not knowable from an annotation; the value, the time and the
+			// positions are recorded in status and an event
+			g.Status.StaleDecision = fmt.Sprintf("%s=%s honoured at %s: SET ROLE on %s discarded what it held beyond the fork; %s",
+				AnnotationDiscardStaleWrites, t.StaleDecisionID, r.now().UTC().Format(time.RFC3339), stale, t.Evidence)
+			r.event(g, corev1.EventTypeWarning, "StaleWritesDiscarded", g.Status.StaleDecision)
 			if err := r.dropAnnotations(ctx, st, AnnotationDiscardStaleWrites); err != nil {
 				return 0, err
 			}
@@ -285,4 +303,44 @@ func stalePrimaryText(st *state, prims []string) string {
 		"(SET ROLE is refused with 41104 for some seconds after OFFLINE: retry), then SET (ROLE = SECONDARY), wait until its recovery completed and the remaining primary shows it suspended, then "+
 		"ALTER DATABASE %s SET HADR RESUME (back to back, RESUME does nothing); verify on the remaining primary that it is CONNECTED, SYNCHRONIZED and not suspended",
 		strings.Join(prims, ", "), strings.Join(epochs, ", "), strings.ReplaceAll(externalCluster, "\n", " "), quoteName(st.ag), quoteName(st.g.Spec.DatabaseName))
+}
+
+// reasonStaleHoldsBeyondFork: a returned stale primary holds (or may hold) log beyond the fork.
+const reasonStaleHoldsBeyondFork = "StaleHoldsBeyondFork"
+
+// staleDecisionID binds a discard-stale-writes decision to one event: the member, the DemoteStale
+// transition's generation, the fork LSN, the stale primary's last_hardened_lsn and when it was read.
+func staleDecisionID(member string, generation int64, forkLSN, staleLSN string, observed *metav1.Time) string {
+	sum := sha256.Sum256(fmt.Appendf(nil, "%s|%d|%s|%s|%s", member, generation, forkLSN, staleLSN, timeText(observed)))
+	return hex.EncodeToString(sum[:8])
+}
+
+func timeText(t *metav1.Time) string {
+	if t == nil {
+		return "unknown"
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+// checkDiscardAnnotation refuses (and removes) a discard-stale-writes annotation that does not
+// quote the published decision id of a StaleHoldsBeyondFork recorded now: set in advance, left
+// over, or wrong, it is never honoured later. true when the annotation was removed.
+func (r *Reconciler) checkDiscardAnnotation(ctx context.Context, st *state) (bool, error) {
+	g := st.g
+	v, ok := g.Annotations[AnnotationDiscardStaleWrites]
+	if !ok {
+		return false, nil
+	}
+	t := g.Status.Transition
+	if t != nil && t.Kind == KindDemoteStale && t.Step == StepStaleSetRole && t.StaleBeyondFork != "no" && t.StaleDecisionID != "" && v == t.StaleDecisionID {
+		return false, nil // the published id of the decision pending now: honoured by the step
+	}
+	why := "no StaleHoldsBeyondFork decision is pending"
+	if t != nil && t.Kind == KindDemoteStale && t.StaleDecisionID != "" {
+		why = "it does not match the published decision id " + t.StaleDecisionID
+	}
+	msg := fmt.Sprintf("annotation %s=%q refused and removed at %s: %s; it is never honoured later", AnnotationDiscardStaleWrites, v, r.now().UTC().Format(time.RFC3339), why)
+	setCond(g, CondStaleDecisionRefused, metav1.ConditionTrue, "Refused", msg)
+	r.event(g, corev1.EventTypeWarning, "StaleDecisionRefused", msg)
+	return true, r.dropAnnotations(ctx, st, AnnotationDiscardStaleWrites)
 }

@@ -44,9 +44,13 @@ const (
 	AnnotationEndpointFenced = KeyPrefix + "endpoint-fenced"
 	AnnotationMovePrimaryTo  = KeyPrefix + "move-primary-to"
 	AnnotationMovePrimaryOff = KeyPrefix + "move-primary-off"
-	// AnnotationDiscardStaleWrites, set by a person to the stale member's name, is the recorded
-	// instruction to discard what a returned stale primary hardened beyond the fork (SET ROLE).
-	AnnotationDiscardStaleWrites   = KeyPrefix + "discard-stale-writes"
+	// AnnotationDiscardStaleWrites, set by a person to the decision id the operator publishes with a
+	// StaleHoldsBeyondFork (status.transition.staleDecisionID), is the recorded instruction to discard
+	// what a returned stale primary hardened beyond the fork (SET ROLE). Any other value is refused.
+	AnnotationDiscardStaleWrites = KeyPrefix + "discard-stale-writes"
+	// AnnotationResumeRejoin, set by a person to a member's name, resumes that member's stopped rejoin
+	// (after the checks its condition names): the restore set is rebuilt from msdb.
+	AnnotationResumeRejoin         = KeyPrefix + "resume-rejoin"
 	AnnotationRotateLogin          = KeyPrefix + "rotate-login"
 	AnnotationLoginSlot            = KeyPrefix + "login-slot"
 	AnnotationLoginRotated         = KeyPrefix + "login-rotated"

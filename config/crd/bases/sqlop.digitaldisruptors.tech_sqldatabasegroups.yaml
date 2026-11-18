@@ -317,6 +317,13 @@ spec:
                   last FORCE_FAILOVER: a returned old primary holding log beyond it holds transactions the new
                   primary does not have.
                 type: string
+              formerPrimaries:
+                description: |-
+                  FormerPrimaries are the members that were primary in the recorded history (the old primary of
+                  a move, a demoted stale primary): their copy may have forked at status.forkLSN.
+                items:
+                  type: string
+                type: array
               generation:
                 description: |-
                   Generation is the operator's epoch for this group, bumped (with an optimistic lock) before any
@@ -564,6 +571,11 @@ spec:
                   ServiceUID is the UID of the client Service this operator created; an EndpointSlice is written
                   only for that Service.
                 type: string
+              staleDecision:
+                description: |-
+                  StaleDecision records the last honoured discard-stale-writes decision: the annotation value,
+                  when it was honoured, and the positions.
+                type: string
               transition:
                 description: GroupTransition records a role or membership change in
                   progress (design section 3.1, point 3).
@@ -611,6 +623,20 @@ spec:
                       before its OFFLINE, is not beyond status.forkLSN; "yes" when it is; "unknown" when either
                       position cannot be read (treated as "yes"). SET ROLE, which discards what it hardened beyond
                       the fork, is sent automatically only for "no".
+                    type: string
+                  staleDecisionID:
+                    description: |-
+                      StaleDecisionID is published when StaleHoldsBeyondFork is raised: a hash of the member, this
+                      transition's generation, the fork LSN, the stale primary's last_hardened_lsn and the time it
+                      was read. Only the annotation discard-stale-writes=<this id> is honoured.
+                    type: string
+                  staleLSN:
+                    description: |-
+                      StaleLSN / StaleObservedAt: the stale primary's own last_hardened_lsn and when it was read
+                      (before OFFLINE).
+                    type: string
+                  staleObservedAt:
+                    format: date-time
                     type: string
                   startedAt:
                     format: date-time

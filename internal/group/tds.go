@@ -187,32 +187,42 @@ func (p *Pool) Exec(ctx context.Context, t instanceset.Target, batch string) err
 // connection (review item 1): the long bound applies only once the login is proven.
 var LoginCap = 15 * time.Second
 
-// phasedConn applies its own per-read deadline: LoginCap until the login is proven, then the
-// statement's cap. The driver's own "connection timeout" is 0 on this connection.
+// phasedConn applies its own deadlines. During connect and login: ONE deadline for the whole phase
+// (LoginCap from the dial; review r3 item 5: a server that dribbles a byte at a time cannot stretch
+// it). Once the login is proven: a per-read cap of the statement's bound. The driver's own
+// "connection timeout" is 0 on this connection.
 type phasedConn struct {
 	net.Conn
-	cap atomic.Int64 // nanoseconds
+	loginDeadline time.Time
+	cap           atomic.Int64 // nanoseconds; 0 while logging in
+}
+
+func (c *phasedConn) deadline() time.Time {
+	if d := c.cap.Load(); d > 0 {
+		return time.Now().Add(time.Duration(d))
+	}
+	return c.loginDeadline
 }
 
 func (c *phasedConn) Read(b []byte) (int, error) {
-	_ = c.SetReadDeadline(time.Now().Add(time.Duration(c.cap.Load())))
+	_ = c.SetReadDeadline(c.deadline())
 	return c.Conn.Read(b)
 }
 
 func (c *phasedConn) Write(b []byte) (int, error) {
-	_ = c.SetWriteDeadline(time.Now().Add(time.Duration(c.cap.Load())))
+	_ = c.SetWriteDeadline(c.deadline())
 	return c.Conn.Write(b)
 }
 
 type phasedDialer struct{ conn *phasedConn }
 
 func (d *phasedDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	nc, err := (&net.Dialer{Timeout: LoginCap}).DialContext(ctx, network, addr)
+	deadline := time.Now().Add(LoginCap)
+	nc, err := (&net.Dialer{Deadline: deadline}).DialContext(ctx, network, addr)
 	if err != nil {
 		return nil, err
 	}
-	pc := &phasedConn{Conn: nc}
-	pc.cap.Store(int64(LoginCap))
+	pc := &phasedConn{Conn: nc, loginDeadline: deadline}
 	d.conn = pc
 	return pc, nil
 }

@@ -385,7 +385,7 @@ func TestCopyAheadOfTheChainBlocksTheRejoin(t *testing.T) {
 	h.annotate(AnnotationMovePrimaryTo, "c")
 	h.reconcileN("g", 100)
 	c := cond(h.group("g"), CondBlocked)
-	if c == nil || c.Reason != "CopyAheadOrDiverged" || !strings.Contains(c.Message, "4326") {
+	if c == nil || c.Reason != reasonCopyAheadOrDiverged || !strings.Contains(c.Message, "4326") {
 		g := h.group("g")
 		t.Fatalf("Blocked CopyAheadOrDiverged: %+v\nmove %+v\nresync %+v\nlog %v", c, cond(g, CondMove), g.Status.Resync, h.fake.all())
 	}
@@ -459,10 +459,34 @@ func TestStalePrimaryBeyondTheForkWaitsForAPerson(t *testing.T) {
 	if last < 0 || slices.Contains(kb[last:], kSetRole) {
 		t.Fatalf("OFFLINE sent to the stale primary, no SET ROLE after it: %v", kb)
 	}
+	// review r3 item 1: the member name is not the decision; only the published id is honoured
 	h.annotate(AnnotationDiscardStaleWrites, "b")
+	h.reconcileN("g", 3)
+	g = h.group("g")
+	if c := cond(g, CondStaleDecisionRefused); c == nil || c.Status != metav1.ConditionTrue {
+		t.Fatalf("a value that is not the published id is refused: %+v", c)
+	}
+	if _, still := g.Annotations[AnnotationDiscardStaleWrites]; still {
+		t.Fatalf("the refused annotation is removed")
+	}
+	if kb2 := h.fake.kinds(ipB); countOf(kb2, kSetRole) != countOf(kb, kSetRole) {
+		t.Fatalf("no SET ROLE on a refused value: %v", kb2)
+	}
+	id := g.Status.Transition.StaleDecisionID
+	if id == "" || !strings.Contains(cond(g, CondBlocked).Message, id) {
+		t.Fatalf("the decision id is published with the evidence: %q %+v", id, cond(g, CondBlocked))
+	}
+	h.annotate(AnnotationDiscardStaleWrites, id)
 	h.reconcileN("g", 14)
 	if kb2 := h.fake.kinds(ipB); countOf(kb2, kSetRole) <= countOf(kb, kSetRole) {
 		t.Fatalf("SET ROLE after the person's instruction: %v", kb2)
+	}
+	g = h.group("g")
+	if !strings.Contains(g.Status.StaleDecision, id) || !strings.Contains(g.Status.StaleDecision, "honoured at") {
+		t.Fatalf("the decision is recorded in status: %q", g.Status.StaleDecision)
+	}
+	if _, still := g.Annotations[AnnotationDiscardStaleWrites]; still {
+		t.Fatalf("the honoured annotation is removed after use")
 	}
 }
 

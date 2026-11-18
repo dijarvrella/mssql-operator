@@ -302,6 +302,17 @@ type GroupTransition struct {
 	// the fork, is sent automatically only for "no".
 	// +optional
 	StaleBeyondFork string `json:"staleBeyondFork,omitempty"`
+	// StaleLSN / StaleObservedAt: the stale primary's own last_hardened_lsn and when it was read
+	// (before OFFLINE).
+	// +optional
+	StaleLSN string `json:"staleLSN,omitempty"`
+	// +optional
+	StaleObservedAt *metav1.Time `json:"staleObservedAt,omitempty"`
+	// StaleDecisionID is published when StaleHoldsBeyondFork is raised: a hash of the member, this
+	// transition's generation, the fork LSN, the stale primary's last_hardened_lsn and the time it
+	// was read. Only the annotation discard-stale-writes=<this id> is honoured.
+	// +optional
+	StaleDecisionID string `json:"staleDecisionID,omitempty"`
 	// Observations are the last steps of the move with both views of every replica and every
 	// member's sequence number (bounded).
 	// +optional
@@ -421,6 +432,14 @@ type SQLDatabaseGroupStatus struct {
 	// primary does not have.
 	// +optional
 	ForkLSN string `json:"forkLSN,omitempty"`
+	// FormerPrimaries are the members that were primary in the recorded history (the old primary of
+	// a move, a demoted stale primary): their copy may have forked at status.forkLSN.
+	// +optional
+	FormerPrimaries []string `json:"formerPrimaries,omitempty"`
+	// StaleDecision records the last honoured discard-stale-writes decision: the annotation value,
+	// when it was honoured, and the positions.
+	// +optional
+	StaleDecision string `json:"staleDecision,omitempty"`
 	// Resync is the re-synchronization ladder per replica (during a planned move and in normal
 	// operation), saved before each statement it sends.
 	// +optional

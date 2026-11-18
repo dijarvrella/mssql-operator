@@ -140,6 +140,12 @@ func expectedSeedTime(sizeMB int64) time.Duration {
 
 func isRejoin(rung string) bool { return strings.HasPrefix(rung, "Rejoin") }
 
+// reasonCopyAheadOrDiverged: the copy may be ahead of or diverged from the primary's chain.
+const reasonCopyAheadOrDiverged = "CopyAheadOrDiverged"
+
+// reasonSeedLeaseExpired: a rejoin's seed Lease ran past its maximum hold; the rejoin stopped.
+const reasonSeedLeaseExpired = "SeedLeaseExpired"
+
 // reasonRestoreChainGap: the restore set has a gap; nothing is skipped (the group is Blocked).
 const reasonRestoreChainGap = "RestoreChainGap"
 
@@ -345,11 +351,7 @@ func (r *Reconciler) ladder(ctx context.Context, st *state, primary, oldPrimary 
 			changed = true // item 4: time a member cannot be read does not count against it
 		}
 		if idx >= 0 && isRejoin(st.g.Status.Resync[idx].Rung) {
-			if !r.rejoinAllowed(st.g) {
-				lr.wouldDo = append(lr.wouldDo, fmt.Sprintf("%s: would continue its rejoin at %s (automatic rejoin is off)", m, st.g.Status.Resync[idx].Rung))
-				continue
-			}
-			if err := r.rejoinStep(ctx, st, primary, st.remedyIndex(m), lr); err != nil {
+			if err := r.rejoinPass(ctx, st, primary, idx, lr); err != nil {
 				return nil, err
 			}
 			continue
@@ -421,6 +423,26 @@ func (r *Reconciler) ladder(ctx context.Context, st *state, primary, oldPrimary 
 	return lr, nil
 }
 
+// accept4326ByPosition decides whether msg 4326 ("too early") on a file ending at last can be
+// accepted from positions alone, without the member's restore history (review r3 item 2). The copy
+// stands at pos. For a member that was never primary it is accepted when last <= pos: the file
+// holds nothing the copy lacks. For a member that was primary in the recorded history its copy may
+// have forked at forkLSN: "at or past the file's last LSN" does not mean "holds that file's log"
+// (the same LSN range on another fork), so it is accepted by position only up to forkLSN; beyond
+// it, or when forkLSN is unknown, only the restore history can confirm it.
+func accept4326ByPosition(pos, last string, formerPrimary bool, forkLSN string) (bool, string) {
+	if pos == "" || last == "" || CompareLSN(last, pos) > 0 {
+		return false, ""
+	}
+	if !formerPrimary {
+		return true, fmt.Sprintf("nothing to apply: it ends at LSN %s, the copy is at LSN %s", last, pos)
+	}
+	if forkLSN == "" || CompareLSN(last, forkLSN) > 0 {
+		return false, ""
+	}
+	return true, fmt.Sprintf("nothing to apply: it ends at LSN %s, at or below the fork LSN %s of this former primary, and the copy is at LSN %s", last, forkLSN, pos)
+}
+
 // restorePosition is where the copy stands before file k of its restore set: the last LSN of file
 // k-1, or the copy's own last_hardened_lsn read before it was detached.
 func restorePosition(rem *sqlv1alpha1.ReplicaRemedy, k int) string {
@@ -438,6 +460,104 @@ func rangeLast(rng string) string {
 	return ""
 }
 
+// rejoinPass handles one rejoin in flight: the wall-clock Lease limit (review r3 item 3), the flag
+// switched off (item 4), a person's resume, then the next step.
+func (r *Reconciler) rejoinPass(ctx context.Context, st *state, primary string, idx int, lr *ladderResult) error {
+	if stopped, err := r.leaseExpired(ctx, st, idx, lr); err != nil || stopped {
+		return err
+	}
+	if !r.rejoinAllowed(st.g) {
+		st.rejoinWhileOff(primary, idx, lr)
+		return nil
+	}
+	if resumed, err := r.resumeRejoin(ctx, st, idx, lr); err != nil || resumed {
+		return err
+	}
+	return r.rejoinStep(ctx, st, primary, idx, lr)
+}
+
+// leaseExpired stops a rejoin whose seed Lease was taken more than maxLeaseHold ago (wall-clock,
+// not moved by the attempt-clock pause): the Lease is released, a log backup may run from now on,
+// and nothing continues silently: the rejoin is Stopped (SeedLeaseExpired) until a person checks
+// and resumes it.
+func (r *Reconciler) leaseExpired(ctx context.Context, st *state, idx int, lr *ladderResult) (bool, error) {
+	rem := &st.g.Status.Resync[idx]
+	if rem.LeaseSince == nil || rem.Stopped != "" || r.now().Sub(rem.LeaseSince.Time) <= maxLeaseHold {
+		return false, nil
+	}
+	m := rem.Member
+	rem.Stopped = reasonSeedLeaseExpired
+	rem.StoppedMessage = fmt.Sprintf("rejoin of %s: the seed Lease taken at %s for its log restore ran past the maximum hold of %s and was released; a log backup of %s may run from now on. "+
+		"The rejoin is stopped at %s (%d of %d log backups restored). Before resuming, a person checks msdb on every member for log backups taken after the operator's tail %s "+
+		"(they belong in the restore set; the operator rebuilds the set from msdb when resumed) and that %s's copy is still RESTORING; then annotates this group %s=%s",
+		m, timeText(rem.LeaseSince), maxLeaseHold, st.g.Spec.DatabaseName, rem.Rung, rem.Restored, len(rem.RestoreFiles), nz(rem.BackupFile, "(not taken)"), m, AnnotationResumeRejoin, m)
+	rem.LeaseSince = nil
+	if err := r.saveRung(ctx, st, false); err != nil {
+		return true, err
+	}
+	msg := st.g.Status.Resync[idx].StoppedMessage
+	r.event(st.g, corev1.EventTypeWarning, reasonSeedLeaseExpired, msg)
+	lr.needM(m, reasonSeedLeaseExpired, msg)
+	lr.blocking = true
+	return true, nil
+}
+
+// resumeRejoin honours resume-rejoin=<member> for a stopped rejoin: the stop is cleared and the
+// restore set is rebuilt from msdb (files already restored are confirmed from the member's restore
+// history). The annotation is removed.
+func (r *Reconciler) resumeRejoin(ctx context.Context, st *state, idx int, lr *ladderResult) (bool, error) {
+	rem := &st.g.Status.Resync[idx]
+	if rem.Stopped == "" || st.g.Annotations[AnnotationResumeRejoin] != rem.Member {
+		return false, nil
+	}
+	m, was := rem.Member, rem.Stopped
+	now := metav1.NewTime(r.now())
+	rem.Stopped, rem.StoppedMessage = "", ""
+	rem.JobID, rem.JobKind, rem.JobStartedAt = "", "", nil
+	rem.Rung, rem.Attempts, rem.RungStartedAt = RungRejoinChain, 0, &now
+	rem.RestoreFiles, rem.RestoreBytes, rem.RestoreRanges, rem.Restored = nil, nil, nil, 0
+	if rem.BackupFile != "" {
+		rem.LeaseSince = &now
+	}
+	if err := r.saveRung(ctx, st, false); err != nil {
+		return true, err
+	}
+	r.event(st.g, corev1.EventTypeNormal, "RejoinResumed", fmt.Sprintf("rejoin of %s resumed by %s (was stopped: %s); the restore set is rebuilt from msdb", m, AnnotationResumeRejoin, was))
+	lr.progress = true
+	return true, r.dropAnnotations(ctx, st, AnnotationResumeRejoin)
+}
+
+// rejoinWhileOff reports a rejoin in flight while --allow-automatic-rejoin (or the group's opt-in)
+// is off, with its real state (review r3 item 4): its rung, whether the replica was already
+// removed (one synchronous copy fewer: with REQUIRED 1 commits are refused if the other secondary
+// fails), and a stopped reason raised as a condition. Nothing is sent.
+func (st *state) rejoinWhileOff(primary string, idx int, lr *ladderResult) {
+	rem := st.g.Status.Resync[idx]
+	m := rem.Member
+	_, seen := st.followerState(primary, m)
+	removed := rem.Rung != RungRejoinRemove || !seen
+	text := fmt.Sprintf("%s: a rejoin is in flight at %s and automatic rejoin is now off; nothing is sent", m, rem.Rung)
+	if removed {
+		text += fmt.Sprintf("; REMOVE REPLICA is done: %s is not a replica of the group now, the group has one synchronous copy fewer, and with REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT = 1 "+
+			"%s refuses commits if its other secondary fails; a person finishes the rejoin (%s) or turns the flag back on", m, primary, rejoinManualText(st, primary, m))
+	}
+	lr.wouldDo = append(lr.wouldDo, text)
+	if rem.Stopped != "" {
+		lr.needM(m, rem.Stopped, rem.StoppedMessage)
+		lr.blocking = true
+	} else if removed {
+		lr.needM(m, "RejoinInFlightFlagOff", text)
+	}
+}
+
+// formerPrimary records m as a member that was primary in the recorded history (its copy may have
+// forked at status.forkLSN).
+func (st *state) formerPrimary(m string) {
+	if !slices.Contains(st.g.Status.FormerPrimaries, m) {
+		st.g.Status.FormerPrimaries = append(st.g.Status.FormerPrimaries, m)
+	}
+}
+
 // pauseClock stops the clock of remedy idx while its member cannot be read and moves the rung's
 // start forward by the paused time when it can be read again. true when something changed.
 func (st *state) pauseClock(idx int, now metav1.Time) bool {
@@ -451,10 +571,6 @@ func (st *state) pauseClock(idx int, now metav1.Time) bool {
 		if rem.RungStartedAt != nil {
 			shifted := metav1.NewTime(rem.RungStartedAt.Add(now.Sub(rem.PausedSince.Time)))
 			rem.RungStartedAt = &shifted
-		}
-		if rem.LeaseSince != nil {
-			shifted := metav1.NewTime(rem.LeaseSince.Add(now.Sub(rem.PausedSince.Time)))
-			rem.LeaseSince = &shifted
 		}
 		rem.PausedSince = nil
 		return true
@@ -1048,13 +1164,13 @@ func (r *Reconciler) rejoinRestore(ctx context.Context, st *state, primary strin
 			if ok, read := r.restoredOn(ctx, st, m, file); read && ok {
 				return applied(" (msg 4326; confirmed from the member's restore history)")
 			}
-			if pos, last := restorePosition(rem, int(k)), rangeLast(rng); pos != "" && last != "" && CompareLSN(last, pos) <= 0 {
-				return applied(fmt.Sprintf(" (msg 4326; nothing to apply: it ends at LSN %s, the copy is at LSN %s)", last, pos))
+			if ok, why := accept4326ByPosition(restorePosition(rem, int(k)), rangeLast(rng), slices.Contains(g.Status.FormerPrimaries, m), g.Status.ForkLSN); ok {
+				return applied(" (msg 4326; " + why + ")")
 			}
-			rem.Stopped = "CopyAheadOrDiverged"
+			rem.Stopped = reasonCopyAheadOrDiverged
 			rem.StoppedMessage = fmt.Sprintf("rejoin of %s: RESTORE LOG of %s (LSN %s) says the copy is already past it (msg 4326) but the member's restore history does not show it restored: "+
-				"the copy (at LSN %s when it was detached) may be ahead of or diverged from %s's log chain; nothing more is restored; a person compares the copy with the chain%s; %s",
-				m, file, rng, rem.FromLSN, primary, errNote(err), rejoinManualText(st, primary, m))
+				"the copy (at LSN %s when it was detached, before this file at LSN %s; former primary %v, fork LSN %s) may be ahead of or diverged from %s's log chain; nothing more is restored; a person compares the copy with the chain%s; %s",
+				m, file, rng, rem.FromLSN, restorePosition(rem, int(k)), slices.Contains(g.Status.FormerPrimaries, m), nz(g.Status.ForkLSN, "unknown"), primary, errNote(err), rejoinManualText(st, primary, m))
 			lr.needM(m, rem.Stopped, rem.StoppedMessage)
 			lr.blocking = true
 			return r.saveRung(ctx, st, false)

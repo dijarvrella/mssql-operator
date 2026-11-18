@@ -436,6 +436,7 @@ func (r *Reconciler) promote(ctx context.Context, st *state, t *sqlv1alpha1.Grou
 		// the fork point: what the promoted copy holds; a returned old primary holding log beyond
 		// it holds transactions the new primary does not have (review item 8)
 		st.g.Status.ForkLSN = toRow.LastHardened
+		st.formerPrimary(from) // the old primary's copy may hold log beyond this fork
 		t.Evidence += "; " + after
 		if err := next(StepPromote); err != nil {
 			return 0, err

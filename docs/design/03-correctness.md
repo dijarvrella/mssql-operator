@@ -475,6 +475,28 @@ Server for the operator's controller with this change; T01 in the harness measur
 | 41104 for some seconds after OFFLINE, SET ROLE accepted within 60 s | stale-primary recovery | one run (refused at 2 s, accepted at 16 s) |
 | A non-forced FAILOVER may leave two PRIMARY replicas | never used; detection kept | 16-case matrix, five cases with two primaries |
 
+### 3.5.4 Before switching a flag on
+
+PR #27 landed (main bf0f346) on the review's round-3 verdict "safe to land with all automatic flags
+off". All three flags (`--allow-planned-moves`, `--allow-automatic-resync`,
+`--allow-automatic-rejoin`) are off by default and set by no manifest. Five findings were open at
+landing; the SQLOP-6 resync follow-up fixes them, each with tests:
+
+| Finding at landing | Now | Tests |
+|---|---|---|
+| `discard-stale-writes` matched on the member name: it could be set in advance, and a leftover value would discard a later, unrelated stale primary's writes | the operator publishes a decision id (hash of the member, the DemoteStale generation, the fork LSN, the stale primary's last_hardened_lsn and when it was read) with the evidence; only that value is honoured; any other value, or one set while no StaleHoldsBeyondFork is pending, is refused (`StaleDecisionRefused`), removed and never honoured later; the honoured decision (value, time, positions) goes to `status.staleDecision` and an event | `TestStaleDecisionIDIsBoundToTheEvidence`, `TestDiscardAnnotationSetInAdvanceIsRefused`, `TestStalePrimaryBeyondTheForkWaitsForAPerson` |
+| msg 4326 accepted by position on a copy that may have forked | for a member that was primary in the recorded history (`status.formerPrimaries`: a move's old primary, a demoted stale primary) acceptance by position only up to `status.forkLSN`; beyond it or with the fork unknown, only the member's restore history; else Blocked `CopyAheadOrDiverged` with the positions | `TestAccept4326ByPosition` (never primary; old primary below, at and beyond the fork; fork unknown), `TestCopyAheadOfTheChainBlocksTheRejoin` |
+| the seed Lease's 30 min maximum was moved by the attempt-clock pause | wall-clock from when the Lease was taken; on expiry the Lease is released and the rejoin stops (`SeedLeaseExpired`, saying what a person checks); `resume-rejoin=<member>` resumes it with the restore set rebuilt | `TestPauseClockDoesNotMoveTheLease`, `TestSeedLeaseExpiryStopsTheRejoin` |
+| a rejoin in flight when its flag is switched off was reported only as "would continue" | its real state: rung, REMOVE REPLICA done (one synchronous copy fewer; with REQUIRED 1 commits are refused if the other secondary fails), a stopped reason raised as a condition (Blocked); nothing is sent | `TestRejoinWhileOffReportsItsRealState`, `TestRejoinFlagOffMidRejoin` |
+| the login cap was per read | one deadline for the whole connect-and-login phase (15 s) | `TestLoginIsOneDeadline`, `TestLongStatementLoginIsBounded` |
+
+`--allow-planned-moves` stays off until the harness's move-under-load test (T01, three replicas,
+writes during the move, at controller speed) is green on main; it was red on main before PR #27
+(the write outage after a reported Done of run 44239666531). `--allow-automatic-resync` and
+`--allow-automatic-rejoin` are switched on only after the same harness exercises their paths on
+real SQL Server (the gated RESUME, the copy-preserving rejoin, the 4326 and restore-history paths,
+the stale-primary fork check); 3.5.3 lists what still rests on one run.
+
 ## 3.6 Unplanned failover sequence (primary member dead or unreachable)
 
 Detection, per member, by the operator's instance poller (one TDS connection per member, every 2 s):
