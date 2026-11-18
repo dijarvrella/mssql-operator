@@ -117,7 +117,7 @@ func Load(t testing.TB) *Env {
 		e.Report = newReport(os.Getenv(EnvReportDir))
 		// The safety guard (guard.go): local Docker engine, test container names, and every
 		// instance proving it is a test container before any statement is sent to it.
-		if err := CheckDockerEndpoint(dockerEndpoint(), os.Getenv("GITHUB_ACTIONS") == "true"); err != nil {
+		if err := CheckDockerEndpoint(dockerEndpoint(), os.Getenv("GITHUB_ACTIONS") == "true", os.Getenv("RUNNER_ENVIRONMENT") != ""); err != nil {
 			guardErr = err.Error()
 			return
 		}

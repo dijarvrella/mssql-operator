@@ -51,14 +51,26 @@ func CheckContainerName(name string) error {
 	return nil
 }
 
-// CheckDockerEndpoint accepts the local Docker engine only (a unix socket), unless the tests run
-// under GitHub Actions on a disposable runner.
-func CheckDockerEndpoint(host string, inActions bool) error {
-	if inActions || host == "" || strings.HasPrefix(host, "unix://") {
+// DefaultDockerSocket is the local Docker engine's default endpoint.
+const DefaultDockerSocket = "unix:///var/run/docker.sock"
+
+// CheckDockerEndpoint accepts the local Docker engine at its default socket (or no endpoint set).
+// Another unix socket is accepted only on a GitHub Actions runner (GITHUB_ACTIONS=true and
+// RUNNER_ENVIRONMENT set, both passed in by the caller; one exported variable on a laptop is not
+// enough). A tcp://, ssh:// or any other endpoint is always refused: the harness kills, pauses and
+// disconnects containers. The @@SERVERNAME check (GuardServer) stays the main barrier.
+func CheckDockerEndpoint(host string, inActions, runnerEnvironment bool) error {
+	switch {
+	case host == "" || host == DefaultDockerSocket:
 		return nil
+	case strings.HasPrefix(host, "unix://") && inActions && runnerEnvironment:
+		return nil
+	case strings.HasPrefix(host, "unix://"):
+		return fmt.Errorf("refusing to run: the Docker endpoint is %q; off a GitHub Actions runner only the default local socket %s "+
+			"is accepted (set DOCKER_HOST=%s if your engine provides it)", host, DefaultDockerSocket, DefaultDockerSocket)
 	}
-	return fmt.Errorf("refusing to run: the Docker endpoint is %q; the harness kills, pauses and disconnects "+
-		"containers and runs only against the local Docker engine (a unix socket) or on a GitHub Actions runner", host)
+	return fmt.Errorf("refusing to run: the Docker endpoint is %q; the harness kills, pauses and disconnects containers and "+
+		"accepts only a local unix socket, never a tcp:// or ssh:// (remote) engine", host)
 }
 
 // dockerEndpoint is DOCKER_HOST, or the endpoint of the current Docker context.

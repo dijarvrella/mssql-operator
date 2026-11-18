@@ -37,8 +37,8 @@
 # they run in the production cluster.
 #
 # What each job needs from a runner, and whether squiderp-docker / squiderp-light provides it:
-# - gate, unlabel: bash, jq, gh, outbound HTTPS to api.github.com. No Docker, no sudo. light: yes
-#   (jq and gh are installed by a step when the runner image lacks them).
+# - gate, unlabel: bash, jq, gh, outbound HTTPS to api.github.com. No Docker. light: yes (jq and gh
+#   are installed by a step with sudo apt-get when the runner image lacks them).
 # - build: Go (setup-go), make, git, ~2 GB of memory and ~3 GB of disk for the module and build
 #   caches, outbound HTTPS (proxy.golang.org, dl.k8s.io for envtest). No Docker. light: NO (memory),
 #   docker runner: yes.
@@ -57,9 +57,15 @@
 #   measured here) plus per instance its databases: smoke < 1 GB; core, t03, planned-move,
 #   standard ~2-3 GB; resync, stale-primary (500 MB database on three replicas plus backups in the
 #   shared volume) ~6-8 GB; a 1 GB variant filled the GitHub runner's ~14 GB in run 44244193150.
-#   sudo: not used by any part of this file; no kernel module, no host iptables, no tc. The tests
-#   use docker kill/stop/start/pause/unpause, network connect/disconnect and exec, all inside the
-#   Docker engine, which a privileged DinD sidecar provides.
+#   sudo: the gate, build, sql and unlabel jobs install missing tools with `sudo apt-get` INSIDE
+#   the runner container (never on the node); no part of this file loads a kernel module, sets host
+#   iptables rules or uses tc. The tests use docker kill/stop/start/pause/unpause, network
+#   connect/disconnect and exec, all inside the job's own Docker engine (the DinD sidecar).
+# - Disk on the cluster runners: each part declares its Docker storage need ("disk", GiB, in the
+#   catalogue); after the image pull the part refuses to start when the engine's storage has less
+#   free than that need plus 10 GiB (the sidecar's storage has no limit and the node's ~77 GiB of
+#   ephemeral disk is shared with other builds). At the end the job runs docker system prune -af
+#   --volumes on its own engine (the pod's own sidecar; it cannot touch another job).
 # - Limits on the cluster runners (CI_DOCKER_RUNNER set; the node pool is shared with other build
 #   runners and nothing caps a job): at most SQLOP_ITEST_MAX_PARALLEL sql parts at once (default 2),
 #   and every SQL Server container capped at CONTAINER_MEMORY_MB (2304) and SQLOP_ITEST_CONTAINER_CPUS
@@ -121,6 +127,7 @@ jobs:
           command -v gh >/dev/null || missing="$missing gh"
           [ -n "$missing" ] || { echo "nothing to install"; exit 0; }
           echo "installing:$missing"
+          # shellcheck disable=SC2086 # $missing is a word list on purpose
           for i in 1 2 3; do
             sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends$missing && break
             [ "$i" = 3 ] && { echo "::error::apt-get failed three times"; exit 1; }
@@ -140,22 +147,23 @@ jobs:
         run: |
           # The catalogue. set: pr = the labelled set; dispatch = observation studies that run only
           # when named in `parts`; smoke = the path-triggered job. timeout: measured duration plus a
-          # margin (minutes). host: the part needs a kernel module and host iptables (never on a
+          # margin (minutes). disk: Docker storage the part needs (GiB; the cluster runners refuse
+          # to start a part with less free than that plus 10 GiB). host: the part needs a kernel module and host iptables (never on a
           # self-hosted runner).
           catalogue='[
-            {"part":"smoke","set":"smoke","edition":"EnterpriseDeveloper","instances":1,"tests":"TestSQLServer(SingleReplicaGroup|TenantLogin)","instanceset":"TestSQLServerConfigureMember","rg":false,"envtest":false,"host":false,"longname":false,"timeout":10},
-            {"part":"planned-move-under-load-issue-20","set":"pr","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerOperatorBootstrapJoinMove$","instanceset":"","rg":false,"envtest":true,"host":false,"longname":false,"timeout":12},
-            {"part":"core","set":"pr","edition":"EnterpriseDeveloper","instances":3,"tests":"TestSQLServer(SingleReplicaGroup|TenantLogin|Traps)","instanceset":"TestSQLServer","rg":true,"envtest":false,"host":false,"longname":false,"timeout":18},
-            {"part":"t03-three","set":"pr","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerT03ThreeReplicas$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"timeout":14},
-            {"part":"t03-two","set":"pr","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerT03TwoReplicas$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"timeout":20},
-            {"part":"standard-pass","set":"pr","edition":"StandardDeveloper","instances":2,"tests":"TestSQLServer(SingleReplicaGroup|OperatorBootstrapJoinMove|TenantLogin)","instanceset":"TestSQLServer","rg":false,"envtest":true,"host":false,"longname":false,"timeout":14},
-            {"part":"standard-observations","set":"dispatch","edition":"StandardDeveloper","instances":2,"tests":"TestSQLServer(T03TwoReplicas|T28BasicGroupStandard)","instanceset":"","rg":false,"envtest":false,"host":false,"longname":true,"timeout":22},
-            {"part":"resync","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerResyncAfterMove$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"timeout":25},
-            {"part":"remedy-rate-1","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerRemedyRate$/^wait-(0|1|2)s$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"timeout":24},
-            {"part":"remedy-rate-2","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerRemedyRate$/^wait-(3|5|10)s$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"timeout":24},
-            {"part":"remedy-race","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerRemedyRace$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"timeout":25},
-            {"part":"stale-primary","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServer(StalePrimaryWait|LargeRejoin)$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"timeout":20},
-            {"part":"failover-boundary","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerFailoverBoundary$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"timeout":30}
+            {"part":"smoke","set":"smoke","edition":"EnterpriseDeveloper","instances":1,"tests":"TestSQLServer(SingleReplicaGroup|TenantLogin)","instanceset":"TestSQLServerConfigureMember","rg":false,"envtest":false,"host":false,"longname":false,"disk":3,"timeout":10},
+            {"part":"planned-move-under-load-issue-20","set":"pr","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerOperatorBootstrapJoinMove$","instanceset":"","rg":false,"envtest":true,"host":false,"longname":false,"disk":4,"timeout":12},
+            {"part":"core","set":"pr","edition":"EnterpriseDeveloper","instances":3,"tests":"TestSQLServer(SingleReplicaGroup|TenantLogin|Traps)","instanceset":"TestSQLServer","rg":true,"envtest":false,"host":false,"longname":false,"disk":4,"timeout":18},
+            {"part":"t03-three","set":"pr","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerT03ThreeReplicas$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"disk":4,"timeout":14},
+            {"part":"t03-two","set":"pr","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerT03TwoReplicas$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"disk":4,"timeout":20},
+            {"part":"standard-pass","set":"pr","edition":"StandardDeveloper","instances":2,"tests":"TestSQLServer(SingleReplicaGroup|OperatorBootstrapJoinMove|TenantLogin)","instanceset":"TestSQLServer","rg":false,"envtest":true,"host":false,"longname":false,"disk":3,"timeout":14},
+            {"part":"standard-observations","set":"dispatch","edition":"StandardDeveloper","instances":2,"tests":"TestSQLServer(T03TwoReplicas|T28BasicGroupStandard)","instanceset":"","rg":false,"envtest":false,"host":false,"longname":true,"disk":4,"timeout":22},
+            {"part":"resync","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerResyncAfterMove$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"disk":8,"timeout":25},
+            {"part":"remedy-rate-1","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerRemedyRate$/^wait-(0|1|2)s$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"disk":4,"timeout":24},
+            {"part":"remedy-rate-2","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerRemedyRate$/^wait-(3|5|10)s$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"disk":4,"timeout":24},
+            {"part":"remedy-race","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerRemedyRace$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"disk":4,"timeout":25},
+            {"part":"stale-primary","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServer(StalePrimaryWait|LargeRejoin)$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"disk":8,"timeout":20},
+            {"part":"failover-boundary","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerFailoverBoundary$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"disk":4,"timeout":30}
           ]'
           pick() { printf '%s' "$catalogue" | jq -c "$1"; }
           m='[]'
@@ -184,7 +192,7 @@ jobs:
                 # The SQL packages as a whole (the operator's SQL is spread over many files), the
                 # harness and this workflow.
                 if printf '%s\n' "$files" | grep -E -q \
-                    '^internal/(group|instanceset|rg|logins|move|sqltest|sqlutil)/[^/]*\.go$|^\.github/workflows/sql-integration\.yml$'; then
+                    '^internal/(group|instanceset|rg|logins|move|sqltest|sqlutil)/[^/]*\.go$|^api/|^cmd/|^\.github/workflows/sql-integration\.yml$'; then
                   m=$(pick '[.[] | select(.set == "smoke")]')
                 fi
               fi ;;
@@ -219,6 +227,7 @@ jobs:
           [ -f /usr/include/stdlib.h ] || missing="$missing libc6-dev"
           [ -n "$missing" ] || { echo "nothing to install"; exit 0; }
           echo "installing:$missing"
+          # shellcheck disable=SC2086 # $missing is a word list on purpose
           for i in 1 2 3; do
             sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends$missing && break
             [ "$i" = 3 ] && { echo "::error::apt-get failed three times"; exit 1; }
@@ -307,6 +316,7 @@ jobs:
           command -v awk >/dev/null || missing="$missing gawk"
           [ -n "$missing" ] || { echo "nothing to install"; exit 0; }
           echo "installing:$missing"
+          # shellcheck disable=SC2086 # $missing is a word list on purpose
           for i in 1 2 3; do
             sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends$missing && break
             [ "$i" = 3 ] && { echo "::error::apt-get failed three times"; exit 1; }
@@ -368,6 +378,17 @@ jobs:
           echo "image pull: $((SECONDS - start)) s"
           echo "PULL_SECONDS=$((SECONDS - start))" >> "$GITHUB_ENV"
           echo "IMAGE_DIGEST=$(docker image inspect -f '{{index .RepoDigests 0}}' "$IMAGE")" >> "$GITHUB_ENV"
+
+      - name: Disk guard (Docker storage of the job's engine)
+        run: |
+          # The engine's free space, read inside a container (its root is on the engine's storage).
+          avail_kb=$(docker run --rm --entrypoint df "$IMAGE" -Pk / | awk 'NR==2 {print $4}')
+          need_gib=${{ matrix.disk }}
+          echo "Docker storage free: $((avail_kb / 1048576)) GiB; this part needs ${need_gib} GiB (+10 GiB margin on cluster runners)"
+          if [ "${{ runner.environment }}" = self-hosted ] && [ "$avail_kb" -lt $(( (need_gib + 10) * 1048576 )) ]; then
+            echo "::error::refusing to start part ${{ matrix.part }}: the job's Docker storage has $((avail_kb / 1048576)) GiB free, less than ${need_gib} GiB + 10 GiB (the node's disk is shared with other builds)"
+            exit 1
+          fi
 
       - name: Generate the sa password (never printed)
         run: |
@@ -652,6 +673,11 @@ jobs:
           docker network rm "$SQLOP_ITEST_PEER_NETWORK" >/dev/null 2>&1 || true
           docker volume rm sqlop-shared >/dev/null 2>&1 || true
           rm -f "$RUNNER_TEMP/sa.pw" "$RUNNER_TEMP/sa.env"
+          if [ "${{ runner.environment }}" = self-hosted ]; then
+            # The pod's own engine (the DinD sidecar of this job): nothing else lives in it.
+            docker system prune -af --volumes >/dev/null || true
+            docker system df || true
+          fi
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() }}
@@ -676,6 +702,7 @@ jobs:
         if: ${{ runner.environment == 'self-hosted' }}
         run: |
           command -v gh >/dev/null && { echo "nothing to install"; exit 0; }
+          # shellcheck disable=SC2086 # $missing is a word list on purpose
           for i in 1 2 3; do
             sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gh && break
             [ "$i" = 3 ] && { echo "::error::apt-get failed three times"; exit 1; }

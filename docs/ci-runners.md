@@ -46,3 +46,40 @@ They refuse a self-hosted runner. Run them with `CI_DOCKER_RUNNER` unset, on Git
 runners.
 
 The e2e suite (kind) needs a cluster and is not part of ci.yml.
+
+## What a job on these runners can reach
+
+The squiderp-docker runner is a pod with a **privileged** Docker sidecar on a CI node shared with
+the OMS, OMSWeb and OMSAndroid build runners.
+
+What a job can reach:
+
+- **The node.** A privileged sidecar can reach the node, so whoever can push a workflow to the fork
+  (two people today) can reach it too.
+- **In-cluster services.** The runner namespace has no egress NetworkPolicy, so a job can open
+  connections to services in the cluster.
+- **Not the SQL tier.** The SQL tier's NetworkPolicy admits only its listed namespaces, and the
+  runner namespace is not one of them.
+
+Resource limits:
+
+- The sidecar and the work volume have no storage limit. The nodes have about 77 GiB of ephemeral
+  disk, shared by every job on them.
+- sql-integration.yml therefore guards each part. It refuses to start when the job's Docker storage
+  has less free space than the part's declared need plus 10 GiB.
+- At the end of each job it runs `docker system prune -af --volumes` on the job's own engine.
+- It caps every SQL Server container at 2304 MB and one CPU, and runs at most two parts at once.
+
+Rules for this repository:
+
+- **No host access.** No test or script may start a container with `--privileged`, a host mount
+  (`-v /...`, `--mount type=bind`), the host network or the host PID namespace.
+  `TestNoHostAccessFlags` in internal/sqltest checks the workflows, the harness, the sqlserver tests
+  and the scripts on every CI run, and fails when it finds one.
+- **No sudo on the node.** `sudo` is used only inside the runner container, to install missing
+  tools.
+- **No kernel modules or host iptables.** Parts that need a kernel module or host iptables rules
+  (`"host": true`) refuse to run on these runners.
+
+Hardening the runner sets themselves (privileged mode, storage limits, egress policy, who can push
+to the fork) is the owner's decision. It is not part of this repository.

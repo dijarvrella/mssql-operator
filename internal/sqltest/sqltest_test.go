@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -218,17 +219,72 @@ func TestGuardContainerName(t *testing.T) {
 }
 
 func TestGuardDockerEndpoint(t *testing.T) {
-	for _, ok := range []string{"", "unix:///var/run/docker.sock", "unix:///Users/x/.colima/default/docker.sock"} {
-		if err := CheckDockerEndpoint(ok, false); err != nil {
-			t.Errorf("%q must be accepted locally: %v", ok, err)
+	type env struct{ actions, runnerEnv bool }
+	all := []env{{false, false}, {true, false}, {false, true}, {true, true}}
+	for _, e := range all {
+		for _, ok := range []string{"", "unix:///var/run/docker.sock"} {
+			if err := CheckDockerEndpoint(ok, e.actions, e.runnerEnv); err != nil {
+				t.Errorf("%q must be accepted (%+v): %v", ok, e, err)
+			}
+		}
+		for _, bad := range []string{"tcp://10.0.0.5:2376", "tcp://127.0.0.1:2375", "ssh://admin@prod-host", "npipe:////./pipe/docker_engine", "unknown (docker: not found)"} {
+			if err := CheckDockerEndpoint(bad, e.actions, e.runnerEnv); err == nil || !strings.Contains(err.Error(), "refusing to run") {
+				t.Errorf("%q must always be refused (%+v): %v", bad, e, err)
+			}
+		}
+		other := "unix:///Users/x/.colima/default/docker.sock"
+		err := CheckDockerEndpoint(other, e.actions, e.runnerEnv)
+		if e.actions && e.runnerEnv {
+			if err != nil {
+				t.Errorf("%q must be accepted on a GitHub Actions runner: %v", other, err)
+			}
+		} else if err == nil || !strings.Contains(err.Error(), "refusing to run") {
+			t.Errorf("%q must be refused unless GITHUB_ACTIONS=true and RUNNER_ENVIRONMENT are both set (%+v): %v", other, e, err)
 		}
 	}
-	for _, bad := range []string{"tcp://10.0.0.5:2376", "ssh://admin@prod-host", "npipe:////./pipe/docker_engine", "unknown (docker: not found)"} {
-		if err := CheckDockerEndpoint(bad, false); err == nil || !strings.Contains(err.Error(), "refusing to run") {
-			t.Errorf("%q must be refused off GitHub Actions: %v", bad, err)
+}
+
+// TestNoHostAccessFlags: no test container may be started privileged, with a host mount, the host
+// network or the host PID namespace. The jobs run in a privileged Docker sidecar on CI nodes shared
+// with other builds (docs/ci-runners.md); a container with any of these could reach the node.
+func TestNoHostAccessFlags(t *testing.T) {
+	root := filepath.Join("..", "..")
+	var files []string
+	globs := []string{".github/workflows/*.yml", ".github/workflows/*.yaml", "internal/sqltest/*.go", "internal/*/sqlserver_*_test.go",
+		"hack/*.sh", "*.sh", "test/*.sh", "testing/*.sh"}
+	for _, g := range globs {
+		m, err := filepath.Glob(filepath.Join(root, g))
+		if err != nil {
+			t.Fatal(err)
 		}
-		if err := CheckDockerEndpoint(bad, true); err != nil {
-			t.Errorf("%q is allowed on a GitHub Actions runner: %v", bad, err)
+		files = append(files, m...)
+	}
+	forbidden := []*regexp.Regexp{
+		regexp.MustCompile(`--privileged`),
+		regexp.MustCompile(`--(network|net)[ =]+"?host\b`),
+		regexp.MustCompile(`--pid[ =]+"?host\b`),
+		regexp.MustCompile(`"--(network|net|pid)",\s*"host"`),
+		regexp.MustCompile(`(^|\s|")(-v|--volume)[ =]+"?/`),
+		regexp.MustCompile(`"(-v|--volume)",\s*"/`),
+		regexp.MustCompile(`--mount[ =]+"?[^ ]*type=bind`),
+	}
+	if len(files) < 3 {
+		t.Fatalf("found only %d files to check: %v", len(files), files)
+	}
+	for _, f := range files {
+		if strings.HasSuffix(f, "sqltest_test.go") {
+			continue // this file names the flags
+		}
+		raw, err := os.ReadFile(f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i, line := range strings.Split(string(raw), "\n") {
+			for _, re := range forbidden {
+				if re.MatchString(line) {
+					t.Errorf("%s:%d: a container must not get host access (%s): %s", f, i+1, re, strings.TrimSpace(line))
+				}
+			}
 		}
 	}
 }
