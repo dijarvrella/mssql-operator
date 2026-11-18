@@ -249,9 +249,9 @@ func TestGuardDockerEndpoint(t *testing.T) {
 // with other builds (docs/ci-runners.md); a container with any of these could reach the node.
 func TestNoHostAccessFlags(t *testing.T) {
 	root := filepath.Join("..", "..")
-	var files []string
 	globs := []string{".github/workflows/*.yml", ".github/workflows/*.yaml", "internal/sqltest/*.go", "internal/*/sqlserver_*_test.go",
 		"hack/*.sh", "*.sh", "test/*.sh", "testing/*.sh"}
+	files := make([]string, 0, 64)
 	for _, g := range globs {
 		m, err := filepath.Glob(filepath.Join(root, g))
 		if err != nil {
