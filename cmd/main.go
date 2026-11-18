@@ -63,6 +63,7 @@ func main() {
 	var enableHTTP2 bool
 	var enableLegacy bool
 	var allowPlannedMoves bool
+	var allowAutomaticResync, allowAutomaticRejoin bool
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -87,6 +88,13 @@ func main() {
 		"Allow SQLInstanceSet spec.failover.plannedMoves=true to take effect. Off by default and set by no manifest: "+
 			"the planned move (OFFLINE, FORCE_FAILOVER_ALLOW_DATA_LOSS, SET ROLE, RESUME) is enabled only after design "+
 			"tests T01 and T03 pass in the test environment.")
+	flag.BoolVar(&allowAutomaticResync, "allow-automatic-resync", false,
+		"Let the operator send SET (ROLE = SECONDARY) / RESUME by itself outside a move it made (a replica its "+
+			"primary shows SUSPEND_FROM_PARTNER) and demote a returned stale primary. Off by default: it only reports.")
+	flag.BoolVar(&allowAutomaticRejoin, "allow-automatic-rejoin", false,
+		"Let the operator rejoin a replica by itself (REMOVE REPLICA, DROP AVAILABILITY GROUP on that member, "+
+			"log restore, ADD REPLICA, JOIN, attach) for groups that also opt in (spec.resync.automaticRejoin). "+
+			"Off by default: it only reports.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
 	// Zap logger defaults to production (structured JSON). Pass --zap-devel=true on
@@ -198,6 +206,8 @@ func main() {
 		EnableLegacyControllers: enableLegacy,
 		EnableLegacyWebhooks:    enableLegacy && os.Getenv("ENABLE_WEBHOOKS") != "false",
 		AllowPlannedMoves:       allowPlannedMoves,
+		AllowAutomaticResync:    allowAutomaticResync,
+		AllowAutomaticRejoin:    allowAutomaticRejoin,
 	}); err != nil {
 		setupLog.Error(err, "Failed to set up controllers")
 		os.Exit(1)

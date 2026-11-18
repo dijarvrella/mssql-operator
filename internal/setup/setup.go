@@ -47,6 +47,10 @@ type Options struct {
 	// AllowPlannedMoves is --allow-planned-moves (default false; no manifest sets it). Without it
 	// SQLInstanceSet spec.failover.plannedMoves=true is refused and never acted on.
 	AllowPlannedMoves bool
+	// AllowAutomaticResync is --allow-automatic-resync, AllowAutomaticRejoin --allow-automatic-rejoin
+	// (both default false): without them the group controller only reports those remedies.
+	AllowAutomaticResync bool
+	AllowAutomaticRejoin bool
 	// InstanceSet lets tests replace the SQL client and resolver; nil uses the production ones.
 	InstanceSet *instanceset.Reconciler
 	// DatabaseGroup lets tests replace the group controller's SQL access; nil uses the real one.
@@ -80,6 +84,8 @@ func Controllers(mgr ctrl.Manager, opts Options) error {
 		gr = &group.Reconciler{}
 	}
 	gr.AllowPlannedMoves = opts.AllowPlannedMoves
+	gr.AllowAutomaticResync = opts.AllowAutomaticResync
+	gr.AllowAutomaticRejoin = opts.AllowAutomaticRejoin
 	if err := gr.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("SQLDatabaseGroup controller: %w", err)
 	}

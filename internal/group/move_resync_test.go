@@ -220,7 +220,8 @@ func TestMovePersistsStepBeforeEachStatement(t *testing.T) {
 // (REQUIRED 1 can be met), not before.
 func TestMoveStaysResynchronizingWhileAReplicaIsMissing(t *testing.T) {
 	h := newHarness(t, "")
-	h.tick = 3 * time.Second // the ladder's rungs time out in real time
+	h.r.AllowAutomaticResync = true // --allow-automatic-resync
+	h.tick = 3 * time.Second        // the ladder's rungs time out in real time
 	h.healthyThree()
 	h.setPlannedMoves()
 	srvA, srvB := instanceset.PodName(h.set, "a"), instanceset.PodName(h.set, "b")
@@ -327,6 +328,7 @@ func TestMoveRetriesSetRoleThrough41104(t *testing.T) {
 // healthy, is not "Protected", and is remedied with SET ROLE + RESUME (join path).
 func TestPrimaryViewDecidesSuspension(t *testing.T) {
 	h := newHarness(t, "")
+	h.r.AllowAutomaticResync = true // --allow-automatic-resync
 	ag := h.healthyThree()
 	h.fake.byHost[ipA].ags[ag].suspended = true
 	h.fake.byHost[ipA].ags[ag].needsRole = true
@@ -361,7 +363,8 @@ func TestPrimaryViewDecidesSuspension(t *testing.T) {
 // before it), SET ROLE, RESUME, verified from the legitimate primary. The client address never points at it.
 func TestReturnedOldPrimaryIsDemoted(t *testing.T) {
 	h := newHarness(t, "")
-	h.tick = 3 * time.Second // the ladder's rungs time out in real time
+	h.r.AllowAutomaticResync = true // --allow-automatic-resync
+	h.tick = 3 * time.Second        // the ladder's rungs time out in real time
 	ag := h.healthyThree()
 	h.setPlannedMoves()
 	oldSeq := h.fake.byHost[ipB].ags[ag].seq
@@ -538,6 +541,18 @@ func TestLadderResumesAgainAfterALostResume(t *testing.T) {
 	}
 }
 
+var yes = true
+
+// optInRejoin sets the group's spec.resync.automaticRejoin (the per-group opt-in of D1).
+func (h *harness) optInRejoin() {
+	h.t.Helper()
+	g := h.group("g")
+	g.Spec.Resync.AutomaticRejoin = &yes
+	if err := k8sClient.Update(context.Background(), g); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
 func (h *harness) updateSet(mutate func(*sqlv1alpha1.SQLInstanceSet)) {
 	h.t.Helper()
 	set := &sqlv1alpha1.SQLInstanceSet{}
@@ -557,9 +572,12 @@ func (h *harness) updateSet(mutate func(*sqlv1alpha1.SQLInstanceSet)) {
 // statement is preceded by its rung saved with the lock; membership statements by a new generation.
 func TestLadderRejoinKeepsTheCopy(t *testing.T) {
 	h := newHarness(t, "")
+	h.r.AllowAutomaticResync = true // --allow-automatic-resync
+	h.r.AllowAutomaticRejoin = true // --allow-automatic-rejoin (plus the group opt-in, h.optInRejoin)
 	h.tick = 3 * time.Second
 	h.updateSet(func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.RejoinBackupDisk = testRejoinDisk })
 	h.healthyThree()
+	h.optInRejoin()
 	h.setPlannedMoves()
 	h.fake.setRoleIneffective[instanceset.PodName(h.set, "a")] = -1
 	type seen struct {
@@ -629,9 +647,14 @@ func TestLadderRejoinKeepsTheCopy(t *testing.T) {
 // Without a backup location, dropping the copy and seeding it again is only an explicit opt-in.
 func TestLadderReseedOnlyAsOptIn(t *testing.T) {
 	h := newHarness(t, "")
+	h.r.AllowAutomaticResync = true // --allow-automatic-resync
+	h.r.AllowAutomaticRejoin = true // --allow-automatic-rejoin (plus the group opt-in, h.optInRejoin)
 	h.tick = 3 * time.Second
 	h.fake.addDB(ipB, stateONLINE)
-	h.newGroup("g", "b", func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Spec.Resync.ReseedWithoutBackup = true })
+	h.newGroup("g", "b", func(g *sqlv1alpha1.SQLDatabaseGroup) {
+		g.Spec.Resync.ReseedWithoutBackup = true
+		g.Spec.Resync.AutomaticRejoin = &yes
+	})
 	h.reconcileN("g", 8)
 	h.setPlannedMoves()
 	h.fake.setRoleIneffective[instanceset.PodName(h.set, "a")] = -1
@@ -660,12 +683,17 @@ func TestLadderRejoinGuards(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := newHarness(t, "")
+			h.r.AllowAutomaticResync = true // --allow-automatic-resync
+			h.r.AllowAutomaticRejoin = true
 			h.tick = 3 * time.Second
 			h.fake.addDB(ipB, stateONLINE)
 			d := h.fake.byHost[ipB].dbs[db]
 			d.SizeMB = c.size
 			h.fake.byHost[ipB].dbs[db] = d
-			h.newGroup("g", "b", func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Spec.Resync.ReseedWithoutBackup = c.optIn })
+			h.newGroup("g", "b", func(g *sqlv1alpha1.SQLDatabaseGroup) {
+				g.Spec.Resync.ReseedWithoutBackup = c.optIn
+				g.Spec.Resync.AutomaticRejoin = &yes
+			})
 			h.reconcileN("g", 8)
 			h.setPlannedMoves()
 			h.fake.setRoleIneffective[instanceset.PodName(h.set, "a")] = -1
@@ -698,9 +726,12 @@ func TestLadderRejoinGuards(t *testing.T) {
 // primary refuses writes (REQUIRED 1, msg 988); nothing is removed and a person is told.
 func TestLadderNoRejoinFromUnwritablePrimary(t *testing.T) {
 	h := newHarness(t, "")
+	h.r.AllowAutomaticResync = true // --allow-automatic-resync
+	h.r.AllowAutomaticRejoin = true // --allow-automatic-rejoin (plus the group opt-in, h.optInRejoin)
 	h.tick = 3 * time.Second
 	h.updateSet(func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.RejoinBackupDisk = testRejoinDisk })
 	h.healthyThree()
+	h.optInRejoin()
 	h.setPlannedMoves()
 	h.fake.setRoleIneffective[instanceset.PodName(h.set, "a")] = -1
 	h.fake.setRoleIneffective[instanceset.PodName(h.set, "b")] = -1
@@ -722,10 +753,15 @@ func TestLadderNoRejoinFromUnwritablePrimary(t *testing.T) {
 // The opt-in re-seed waits for a seeding slot of the member (another group holds the only one).
 func TestLadderReseedWaitsForSeedingSlot(t *testing.T) {
 	h := newHarness(t, "")
+	h.r.AllowAutomaticResync = true // --allow-automatic-resync
+	h.r.AllowAutomaticRejoin = true // --allow-automatic-rejoin (plus the group opt-in, h.optInRejoin)
 	h.tick = 3 * time.Second
 	h.updateSet(func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Seeding.MaxConcurrentPerInstance = 1 })
 	h.fake.addDB(ipB, stateONLINE)
-	h.newGroup("g", "b", func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Spec.Resync.ReseedWithoutBackup = true })
+	h.newGroup("g", "b", func(g *sqlv1alpha1.SQLDatabaseGroup) {
+		g.Spec.Resync.ReseedWithoutBackup = true
+		g.Spec.Resync.AutomaticRejoin = &yes
+	})
 	h.reconcileN("g", 8)
 	other := "other"
 	dur := int32(3600)

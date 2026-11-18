@@ -128,8 +128,25 @@ func (r *Reconciler) startDemoteStale(ctx context.Context, st *state, stale, leg
 		r.event(g, corev1.EventTypeWarning, "PlannedMoveOldPrimaryNotDemoted", msg)
 	}
 	g.Status.Primary, g.Status.PrimaryPod = legit, instanceset.PodName(st.set, legit)
+	// Before OFFLINE: where the stale primary's own log stands against the fork point (review item
+	// 8). OFFLINE stops acknowledgements and destroys nothing; SET ROLE later discards what it
+	// hardened beyond the fork, so it is automatic only when it provably holds nothing beyond.
+	staleLSN, staleEOL := "", ""
+	if s := st.snaps[stale]; s != nil && s.Groups[st.ag] != nil {
+		l := s.Groups[st.ag].Local()
+		staleLSN, staleEOL = l.LastHardened, l.EndOfLog
+	}
+	beyond := "unknown"
+	switch {
+	case staleLSN == "" || g.Status.ForkLSN == "":
+	case CompareLSN(staleLSN, g.Status.ForkLSN) > 0:
+		beyond = "yes"
+	default:
+		beyond = "no"
+	}
 	if err := r.bump(ctx, st, sqlv1alpha1.GroupTransition{Kind: KindDemoteStale, From: stale, To: legit, Step: StepStaleOffline,
-		Reason: "returned old primary under a lower epoch"}); err != nil {
+		Reason: "returned old primary under a lower epoch", StaleBeyondFork: beyond,
+		Evidence: fmt.Sprintf("before OFFLINE: stale %s last_hardened_lsn=%s end_of_log_lsn=%s; fork (the promoted copy before FORCE) %s", stale, nz(staleLSN, "NULL"), nz(staleEOL, "NULL"), nz(g.Status.ForkLSN, "unknown"))}); err != nil {
 		return 0, err
 	}
 	if err := r.clearMoveAnnotations(ctx, st); err != nil {
@@ -191,6 +208,12 @@ func (r *Reconciler) continueDemoteStale(ctx context.Context, st *state) (time.D
 		if roles[stale] == rolePRIMARY {
 			return r.block(st, "StaleDemotionStalled", stale+" reports PRIMARY again after OFFLINE; nothing more is sent. "+manualRecovery(st, prim))
 		}
+		if t.StaleBeyondFork != "no" && g.Annotations[AnnotationDiscardStaleWrites] != stale {
+			return r.block(st, "StaleHoldsBeyondFork", fmt.Sprintf(
+				"%s is OFFLINE (it acknowledges nothing) but it %s log beyond the fork: %s. SET (ROLE = SECONDARY) would discard it, so nothing more is sent. "+
+					"A person saves what is needed from %s, then records the decision: annotate this group %s=%s; the operator then sends SET ROLE and the gated RESUME",
+				stale, map[string]string{"yes": "holds", "unknown": "may hold (the positions cannot be read)"}[t.StaleBeyondFork], t.Evidence, stale, AnnotationDiscardStaleWrites, stale))
+		}
 		if ri, ok := st.followerState(prim, stale); (!ok || ri.Connected != connCONNECTED) && age < staleConnectGrace {
 			setCond(g, CondJoinWaiting, metav1.ConditionTrue, "StaleSetRoleWait", fmt.Sprintf("waiting for %s to show %s CONNECTED before SET ROLE (at most %s)", prim, stale, staleConnectGrace))
 			return 2 * time.Second, nil
@@ -211,6 +234,12 @@ func (r *Reconciler) continueDemoteStale(ctx context.Context, st *state) (time.D
 		g.Status.Resync = append(g.Status.Resync, sqlv1alpha1.ReplicaRemedy{Member: stale, Rung: RungAwait, RungStartedAt: &now})
 		if err := next(StepStaleResync); err != nil {
 			return 0, err
+		}
+		if t.StaleBeyondFork != "no" {
+			r.event(g, corev1.EventTypeWarning, "StaleWritesDiscarded", fmt.Sprintf("SET ROLE on %s by the recorded instruction %s: %s", stale, AnnotationDiscardStaleWrites, t.Evidence))
+			if err := r.dropAnnotations(ctx, st, AnnotationDiscardStaleWrites); err != nil {
+				return 0, err
+			}
 		}
 		return time.Second, nil
 	case StepStaleResync:

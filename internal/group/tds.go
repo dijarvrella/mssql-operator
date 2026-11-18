@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	mssql "github.com/microsoft/go-mssqldb"
@@ -182,16 +183,67 @@ func (p *Pool) Exec(ctx context.Context, t instanceset.Target, batch string) err
 	return sanitize(err)
 }
 
-// ExecWithin runs one batch under its own bound (and a per-read cap of bound + readCapMargin):
-// the rejoin's BACKUP LOG / RESTORE LOG, sized by the caller from the backup size.
+// LoginCap bounds the TCP connect and every read of the login phase of a long statement's
+// connection (review item 1): the long bound applies only once the login is proven.
+var LoginCap = 15 * time.Second
+
+// phasedConn applies its own per-read deadline: LoginCap until the login is proven, then the
+// statement's cap. The driver's own "connection timeout" is 0 on this connection.
+type phasedConn struct {
+	net.Conn
+	cap atomic.Int64 // nanoseconds
+}
+
+func (c *phasedConn) Read(b []byte) (int, error) {
+	_ = c.SetReadDeadline(time.Now().Add(time.Duration(c.cap.Load())))
+	return c.Conn.Read(b)
+}
+
+func (c *phasedConn) Write(b []byte) (int, error) {
+	_ = c.SetWriteDeadline(time.Now().Add(time.Duration(c.cap.Load())))
+	return c.Conn.Write(b)
+}
+
+type phasedDialer struct{ conn *phasedConn }
+
+func (d *phasedDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	nc, err := (&net.Dialer{Timeout: LoginCap}).DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	pc := &phasedConn{Conn: nc}
+	pc.cap.Store(int64(LoginCap))
+	d.conn = pc
+	return pc, nil
+}
+
+// ExecWithin runs one long batch (the rejoin's BACKUP LOG / RESTORE LOG) on its own connection:
+// connect and login bounded by LoginCap on the connection itself, then the statement under its own
+// bound with a per-read cap of bound + readCapMargin. Callers run it in a tracked background job,
+// never inside a reconcile (jobs.go).
 func (p *Pool) ExecWithin(ctx context.Context, t instanceset.Target, batch string, bound time.Duration) error {
-	db, err := p.db(t, bound)
+	dial := &phasedDialer{}
+	conn, err := mssql.NewConnector(poolDSN(t, 0))
 	if err != nil {
 		return sanitize(err)
 	}
+	conn.Dialer = dial
+	db := sql.OpenDB(conn)
+	defer func() { _ = db.Close() }()
+	db.SetMaxOpenConns(1)
+	lctx, lcancel := context.WithTimeout(ctx, LoginCap)
+	c, err := db.Conn(lctx)
+	lcancel()
+	if err != nil {
+		return sanitize(err)
+	}
+	defer func() { _ = c.Close() }()
+	if dial.conn != nil {
+		dial.conn.cap.Store(int64(bound + readCapMargin)) // login proven: the statement's cap
+	}
 	ctx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
-	_, err = db.ExecContext(ctx, batch)
+	_, err = c.ExecContext(ctx, batch)
 	return sanitize(err)
 }
 

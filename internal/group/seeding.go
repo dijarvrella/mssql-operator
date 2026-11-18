@@ -19,6 +19,7 @@ package group
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
@@ -187,9 +188,18 @@ func (r *Reconciler) syncSeeding(ctx context.Context, st *state) error {
 			return err
 		}
 	}
-	// The seed Lease is also held while the re-synchronization ladder has work (a rejoin's log
-	// restore set must not be overtaken by a regular log backup; run 44238752070).
-	return r.syncSeedLease(ctx, st, len(seeding) > 0 || len(st.g.Status.Resync) > 0)
+	// The seed Lease is also held while a rejoin runs from its tail backup to its attach (a log
+	// backup in between makes the restore set longer; review item 2), bounded by maxLeaseHold; a
+	// remedy waiting for a person holds nothing.
+	hold, overdue := st.rejoinHoldsLease(r.now())
+	if len(overdue) > 0 {
+		setCond(st.g, CondSeedLeaseReleased, metav1.ConditionTrue, "MaxHoldReached", fmt.Sprintf(
+			"the seed Lease is no longer held for the rejoin of %s: it ran past the maximum hold of %s; log backups of %s run again (a longer restore set is built from msdb)",
+			strings.Join(overdue, ", "), maxLeaseHold, st.g.Spec.DatabaseName))
+	} else if c := findCond(st.g, CondSeedLeaseReleased); c != nil && c.Status == metav1.ConditionTrue {
+		setCond(st.g, CondSeedLeaseReleased, metav1.ConditionFalse, "None", "")
+	}
+	return r.syncSeedLease(ctx, st, len(seeding) > 0 || hold)
 }
 
 // syncSeedLease holds the seed Lease while this group is seeding and removes it otherwise. The log

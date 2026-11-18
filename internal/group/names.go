@@ -35,6 +35,9 @@ const (
 	AnnotationMovePrimaryTo = sqlv1alpha1.AnnotationMovePrimaryTo
 	// AnnotationMovePrimaryOff is set by the restart coordinator: move the primary off this member.
 	AnnotationMovePrimaryOff = sqlv1alpha1.AnnotationMovePrimaryOff
+	// AnnotationDiscardStaleWrites is a person's recorded instruction to demote a stale primary that
+	// holds (or may hold) log beyond the fork.
+	AnnotationDiscardStaleWrites = sqlv1alpha1.AnnotationDiscardStaleWrites
 	// EndpointSliceManager is the managed-by value of the operator's EndpointSlices.
 	EndpointSliceManager = sqlv1alpha1.EndpointSliceManager
 	// SQLPort is the client port.

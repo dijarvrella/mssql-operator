@@ -38,12 +38,15 @@ const (
 
 // Annotation keys.
 const (
-	AnnotationTemplateHash         = KeyPrefix + "template-hash"
-	AnnotationConfigHash           = KeyPrefix + "mssql-conf-hash"
-	AnnotationConfirmDelete        = KeyPrefix + "confirm-delete"
-	AnnotationEndpointFenced       = KeyPrefix + "endpoint-fenced"
-	AnnotationMovePrimaryTo        = KeyPrefix + "move-primary-to"
-	AnnotationMovePrimaryOff       = KeyPrefix + "move-primary-off"
+	AnnotationTemplateHash   = KeyPrefix + "template-hash"
+	AnnotationConfigHash     = KeyPrefix + "mssql-conf-hash"
+	AnnotationConfirmDelete  = KeyPrefix + "confirm-delete"
+	AnnotationEndpointFenced = KeyPrefix + "endpoint-fenced"
+	AnnotationMovePrimaryTo  = KeyPrefix + "move-primary-to"
+	AnnotationMovePrimaryOff = KeyPrefix + "move-primary-off"
+	// AnnotationDiscardStaleWrites, set by a person to the stale member's name, is the recorded
+	// instruction to discard what a returned stale primary hardened beyond the fork (SET ROLE).
+	AnnotationDiscardStaleWrites   = KeyPrefix + "discard-stale-writes"
 	AnnotationRotateLogin          = KeyPrefix + "rotate-login"
 	AnnotationLoginSlot            = KeyPrefix + "login-slot"
 	AnnotationLoginRotated         = KeyPrefix + "login-rotated"

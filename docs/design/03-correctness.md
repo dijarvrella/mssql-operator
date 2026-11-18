@@ -15,10 +15,15 @@ It rests on four mechanisms, each of which is checkable:
    has been SYNCHRONIZED under REQUIRED >= 1 continuously since the last generation change. Anything
    that could make it miss a commit (disconnect, seeding, REQUIRED lowered to 0, suspend) sets it false
    in the same status write that precedes the action.
-3. **Generation lease (API server enforces it).** Before any role or membership change the operator writes
-   `status.generation = g+1` and `status.transition` with an update conditioned on the object's
-   `resourceVersion`. If the write fails (conflict, API unreachable, not leader) no SQL statement is sent.
-   One writer per group per generation, even if two operator processes ever run.
+3. **Generation lease (API server enforces it).** Before any change of who is primary (OFFLINE,
+   FORCE_FAILOVER, CREATE) or of the membership (JOIN, REMOVE / ADD REPLICA, DROP AVAILABILITY GROUP
+   on a member, attach) the operator writes `status.generation = g+1` with an update conditioned on
+   the object's `resourceVersion` (with `status.transition` for the one-step and planned changes). If
+   the write fails (conflict, API unreachable, not leader) no SQL statement is sent. One writer per
+   group per generation, even if two operator processes ever run. SET (ROLE = SECONDARY) on a
+   RESOLVING or SECONDARY replica makes no replica primary: inside a planned move it runs under that
+   move's generation and transition; outside one it is preceded only by its rung saved with the same
+   optimistic lock (`status.resync`), not by a new generation (3.5.2).
 4. **A restarted replica never promotes itself.** `CLUSTER_TYPE = EXTERNAL`: after a restart a replica is
    RESOLVING until the cluster manager sets its role [verified: v0.46 relies on it,
    `sqlserveravailabilitygroup_controller.go:236-250`; incident 2026-10-01: "restarting the old primary is
@@ -319,11 +324,15 @@ runs 44219312407, 44223843697, 44225792820, 44231864816, 44233465469, 4423507716
   its sequence from msdb, must skip `is_copy_only = 1` rows (they are not needed for a point-in-time
   restore of the regular chain). The operator does not delete its tail file; it is small and
   uniquely named (a retention rule for `sqlop-rejoin-*` belongs to the backup store's lifecycle).
-- **The seed Lease during a move.** The operator holds the group's seed Lease (`SeedLeaseName`) from the
-  start of a planned move until the ladder has nothing left, so a Lease-honouring backup job skips the
-  database meanwhile and the restore set is, in the common case, just the tail. **The log backup job
-  of the new tier MUST honour this Lease** (SQLOP-9); a job that does not makes the set longer, never
-  wrong (the chain is assembled from msdb), and a backup missing from every msdb blocks the rejoin.
+- **The seed Lease (review item 2).** It is held only while an operation that cannot coexist with a
+  log backup is in flight: automatic seeding, and a rejoin from its tail backup to its attach (a log
+  backup in between makes the restore set longer). That hold is bounded (`maxLeaseHold`, 30 min);
+  after it the Lease is released and `SeedLeaseReleased` says so. A remedy waiting for a person
+  (`ResyncNeedsRejoin`, `ResyncRejoinStalled`, `RestoreChainGap`) holds nothing: a tenant's log
+  backups never pause because of it. It is no longer held for the whole of a move: there was no
+  measured reason for it. **The log backup job of the new tier MUST honour this Lease** (SQLOP-9); a
+  job that does not makes the set longer, never wrong (the chain is assembled from msdb), and a
+  backup missing from every msdb blocks the rejoin.
 - **Guards** (review F3, F4): every statement that detaches, drops or restores on a replica carries
   its own guard in the same batch (THROW when the local replica of the group is PRIMARY or the
   database is ONLINE and READ_WRITE; RESTORE also requires RESTORING), and before it the controller
@@ -339,21 +348,69 @@ runs 44219312407, 44223843697, 44225792820, 44231864816, 44233465469, 4423507716
   secondary, BACKUP LOG (COPY_ONLY tail), RESTORE LOG and MODIFY REPLICA (seeding mode) do not change
   either: they are preceded only by their rung saved with the optimistic lock (`status.resync`); a
   conflict sends nothing.
-- **In normal operation (review F1)** the ladder acts only on a replica the primary shows CONNECTED
-  and suspended (or RESOLVING and connected), never on one that is disconnected (endpoint, network or
-  instance down) or seeding: such a replica is **reported** (condition `ReplicaDisconnected` with
-  since when) and nothing is sent to it, no generation, no transition. The rounds are bounded (three),
-  then the rejoin if allowed, otherwise `ResyncNeedsRejoin`.
+- **In normal operation (review F1, D1)** the ladder acts only with `--allow-automatic-resync`, only
+  on a replica the single recorded primary shows CONNECTED and SUSPEND_FROM_PARTNER (D2), never on one
+  that is disconnected (endpoint, network or instance down) or seeding: such a replica is
+  **reported** (condition `ReplicaDisconnected` with since when) and nothing is sent to it, no
+  generation, no transition. The attempts are bounded, then the rejoin if allowed, otherwise
+  `ResyncNeedsRejoin`. Time during which a member cannot be read does not count against its attempts
+  (item 4). More than `FlapLimit` remedy cycles of one replica within `FlapWindow` (default 3 in an
+  hour; the cycles are kept after a remedy is cleared) stop automatic action for it: `ResyncFlapping`
+  and an event (item 5).
+- **Suspend reasons (D2).** Only SUSPEND_FROM_PARTNER is resumed automatically. SUSPEND_FROM_USER and
+  SUSPEND_FROM_RESTART are never resumed: a suspension on a secondary is the durable fence part 2 will
+  use, and after a restart it reads SUSPEND_FROM_RESTART; resuming it would undo a fence or a person's
+  deliberate act. Every other reason (redo, apply, capture, undo, revalidation, XTP, ...) is reported
+  only (`ReplicaSuspendedNotResumed`) and never leads to an automatic rejoin: a redo failure is a disk
+  or corruption problem for a person.
+- **Flags (D1).** Two operator flags, both default off: `--allow-automatic-resync` (SET ROLE / RESUME
+  outside a move the operator made, and the demotion of a stale primary) and
+  `--allow-automatic-rejoin` (REMOVE REPLICA, DROP AVAILABILITY GROUP on a member, the log restore,
+  ADD REPLICA, JOIN, attach), which additionally needs the group's `spec.resync.automaticRejoin`
+  (default false). With a flag off the operator sends nothing for that class and reports what it would
+  send (`AutomaticRemedyOff` with the replica, the primary's row, the suspend reason and the
+  statement, plus an event; for a stale primary, `TwoPrimaries` with the same). The resync of a move
+  the operator itself made (`--allow-planned-moves` on) is part of that move.
+- **What the operator does to a group by itself with all three flags off**
+  (`--allow-planned-moves`, `--allow-automatic-resync`, `--allow-automatic-rejoin`): observe every
+  member; publish (or withdraw) the client address; bootstrap the group around an adopted database
+  (CREATE, once, on the preferred primary); join missing members (JOIN, automatic seeding, under the
+  seeding slots, the backup Lease and the stale-copy rule); adjust REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT
+  to the spec once enough secondaries are SYNCHRONIZED (never lowering it on a loss); keep the tenant
+  login and its database user, and the Resource Governor configuration, as their own sections say
+  (06, 15); and report (status, conditions, events). It sends no SET ROLE, RESUME, OFFLINE,
+  FORCE_FAILOVER, REMOVE / ADD REPLICA, DROP, BACKUP or RESTORE.
+- **Long statements out of the reconcile (item 1).** The rejoin's COPY_ONLY tail BACKUP LOG and each
+  RESTORE LOG run in a tracked background job per group (`internal/group/jobs.go`; the same pattern as
+  internal/move in PR #25, to be unified later): the job's ID, kind and start are saved in
+  `status.resync` before it starts; later reconciles re-attach by ID; after an operator restart the ID
+  is unknown, the job is declared lost and its effect is read back from msdb (the primary's backup
+  history, the member's restore history) before anything is sent again. Its connection bounds connect
+  and login by `LoginCap` (15 s) on the connection itself; the statement's long bound (a minute plus
+  the size at 20 MB/s) applies only once the login is proven.
+- **msg 4326 and 4305 (item 6).** 4326 ("too early to apply") is accepted as "already applied" only
+  when the member's own restore history shows that file restored; otherwise the copy may be ahead of
+  or diverged from the primary's chain and the rejoin stops Blocked (`CopyAheadOrDiverged`) with the
+  positions. 4305 ("too recent") is a gap: Blocked (`RestoreChainGap`) naming the file's LSN range and
+  the copy's position.
+- **Resends (item 7).** Every resend of REMOVE REPLICA, DROP, ADD, JOIN or attach is preceded by a
+  locked status write (attempt counter and a new generation), exactly like the first send.
 - **Order after FORCE.** Every remaining replica gets its SET ROLE in the same reconcile as the
-  promotion, the old primary first, the same way (no immediate RESUME); the waits run in parallel. Run 44238752070: when the third
-  replica was left able to reconnect to an isolated old primary, that old primary acknowledged a
-  write 7-8 s after the promotion that was most probably lost; with the third replica moved to the new
-  primary at once, no such write. In a planned move the old primary is OFFLINE, so this is not exposed
-  there, but the order is the same for the unplanned case (part 2).
+  promotion, the old primary first, the same way (no immediate RESUME), so their waits run in
+  parallel. This is resynchronization only. SET ROLE on a secondary whose primary is alive is
+  accepted and changes nothing (run 44243390929): it does not detach the third replica from an old
+  primary and does not stop an old primary from acknowledging anything. In a planned move the old
+  primary is OFFLINE (that is what stops its acknowledgements). Run 44238752070 showed an isolated old
+  primary acknowledging a write 7-8 s after a promotion when the third replica could reconnect to it;
+  what closes that is part 2's question (suspending data movement on the other secondaries before
+  promotion is being measured), not SET ROLE.
 - **Exit condition, settle, and Done-degraded (review F2).** The move is Done when the new primary has
   shown every other replica CONNECTED, SYNCHRONIZED and not suspended for an unbroken settle interval
-  (`DefaultResyncSettle` 30 s, saved as `status.transition.settledSince`; a break restarts it): the
-  suspension can appear tens of seconds after the statements (22 s in run 44239666531). If the exit
+  and every member's own database has been out of RECOVERING, for an unbroken settle interval
+  (`DefaultResyncSettle` 30 s, a setting, `Reconciler.ResyncSettle`; saved as
+  `status.transition.settledSince`; the interval starts only when both hold and restarts when either
+  breaks): the suspension can appear tens of seconds after the statements (22 s in run 44239666531;
+  the 30 s rests on that one run). If the exit
   condition does not hold after 2 min and the new primary accepts writes, the move ends
   **Done-degraded**: the transition is closed, the new primary is recorded (the coordinator
   counts the group's primary as known), `Protected=False/ResyncIncomplete` names the replica, and
@@ -399,6 +456,24 @@ propagation and the clients' reconnect (not measured; a cluster test). It is bou
 secondary resynchronizes (both run in parallel, so the first of the two); if neither does, the longer
 waits follow (5, 15, 30 s) and, after 2 min, WritesRefused. [unverified on real SQL
 Server for the operator's controller with this change; T01 in the harness measures it.]
+
+### 3.5.3 SQL Server behaviours the code relies on, and their evidence
+
+| Behaviour | Where the code relies on it | Evidence |
+|---|---|---|
+| After FORCE_FAILOVER the other replicas are SUSPEND_FROM_PARTNER on the new primary; their own row says not suspended | resync from the primary's rows only | runs 44225792820, 44231864816, 44244193150 (30 of 30): several runs, 5-150 MB |
+| A replica is suspended at the END of its database recovery after SET ROLE; a RESUME before that is lost | the RESUME gate (own RECOVERING ended + primary shows SUSPEND_FROM_PARTNER) | run 44246701128, one T01 run, 150 MB under load; run 44244193150, n = 5 per wait, idle 5 MB |
+| RECOVERING (own row database_state / sys.databases) ends at the end of that recovery | gate, exit condition | one error-log timeline (44246701128); not measured as a DMV signal on its own |
+| The settle interval of 30 s covers late suspensions | Done | one run (22 s in 44239666531) |
+| SET ROLE on a secondary whose primary is alive changes nothing | never counted as a fence | run 44243390929 |
+| msg 4326 / 4305 mean "too early" / "too recent" for the copy's position | 4326 confirmed from restore history; 4305 = gap | documented message texts; 4305 seen in run 44238752070; 4326 not seen |
+| DROP AVAILABILITY GROUP on a removed secondary leaves its database RESTORING | copy-preserving rejoin | one run (44235077160, 5 MB) |
+| A copy rolled forward with RESTORE LOG joins with ADD REPLICA (SEEDING_MODE = MANUAL), JOIN and SET HADR AVAILABILITY GROUP | copy-preserving rejoin | one run (44235077160) |
+| A copy-only log backup starts where the last regular log backup ended and does not move it | restore set from msdb | run 44238752070; Microsoft "Copy-Only Backups" |
+| The tenant's log backup job honours the seed Lease | fewer files in the restore set | not true yet: SQLOP-9 must build it so; the set is assembled from msdb either way |
+| 20 MB/s restore throughput | each RESTORE's bound | an assumption, not measured |
+| 41104 for some seconds after OFFLINE, SET ROLE accepted within 60 s | stale-primary recovery | one run (refused at 2 s, accepted at 16 s) |
+| A non-forced FAILOVER may leave two PRIMARY replicas | never used; detection kept | 16-case matrix, five cases with two primaries |
 
 ## 3.6 Unplanned failover sequence (primary member dead or unreachable)
 
@@ -455,8 +530,16 @@ REQUIRED 1 with the remaining secondary).
   acts only when the recorded generation proves which one is legitimate: exactly two members report
   PRIMARY, one of them is the recorded primary (or, while a planned move is past its saved Promote
   step, the move's target), and the other's epoch (high 32 bits of `sequence_number`) is lower. Then,
+  and only with `--allow-automatic-resync` (D1; otherwise `TwoPrimaries` with what it would send),
   with the sequence that worked in every case of the harness (run 44235077160): generation + 1 and the
-  address withdrawn; `OFFLINE` on the returned one (resent until it leaves PRIMARY, 60 s bound); then
+  address withdrawn; before OFFLINE, the stale primary's own last_hardened_lsn and end_of_log_lsn are
+  recorded against `status.forkLSN` (the promoted copy's last_hardened_lsn read immediately before the
+  operator's FORCE_FAILOVER) (review item 8); `OFFLINE` on the returned one (it stops acknowledgements
+  and destroys nothing; resent until it leaves PRIMARY, 60 s bound); SET ROLE, which discards what it
+  hardened beyond the fork, is sent automatically only when it provably holds nothing beyond it;
+  otherwise (or when a position cannot be read) the group is Blocked (`StaleHoldsBeyondFork`, with the
+  positions) and proceeds only when a person records the decision (annotation
+  `sqlop.digitaldisruptors.tech/discard-stale-writes=<member>`); then
   `SET (ROLE = SECONDARY)` retried with backoff (2, 4, 8 s) for up to 60 s, gated on the legitimate
   primary showing the stale member CONNECTED (at most 20 s): 41104 is expected meanwhile (refused 2 s
   after OFFLINE, accepted 16 s after in the harness: an observation window, not a measured minimum);

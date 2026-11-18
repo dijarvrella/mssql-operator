@@ -250,12 +250,6 @@ func (r *Reconciler) maybeStartMove(ctx context.Context, st *state) (time.Durati
 	if err := r.bump(ctx, st, sqlv1alpha1.GroupTransition{Kind: KindPlannedMove, From: old, To: to, Step: StepEmptyEndpoint, Reason: why}); err != nil {
 		return 0, err
 	}
-	// The seed Lease is held from the start of the move until the ladder ends: a Lease-honouring
-	// log backup job skips this database meanwhile, so a rejoin's restore set is just the COPY_ONLY
-	// tail in the common case (docs/design/03-correctness.md 3.5.2).
-	if err := r.syncSeedLease(ctx, st, true); err != nil {
-		return 0, err
-	}
 	setCond(g, CondMove, metav1.ConditionTrue, "Started", fmt.Sprintf("%s -> %s: %s", old, to, why))
 	setCond(g, CondEpochChanged, metav1.ConditionFalse, "OperatorMove", "")
 	r.event(g, corev1.EventTypeNormal, "PlannedMoveStarted", fmt.Sprintf("%s -> %s: %s", old, to, why))
@@ -319,9 +313,6 @@ func (r *Reconciler) continueMove(ctx context.Context, st *state) (time.Duration
 	// with no address published). Every step is still persisted before its statement.
 	var d time.Duration
 	var err error
-	if err := r.syncSeedLease(ctx, st, true); err != nil { // held for the whole move (maybeStartMove)
-		return 0, err
-	}
 	limit := maxStepsPerReconcile
 	if r.StepsPerReconcile > 0 {
 		limit = r.StepsPerReconcile
@@ -442,6 +433,9 @@ func (r *Reconciler) promote(ctx context.Context, st *state, t *sqlv1alpha1.Grou
 			to, strings.Join(problems, "; "), after, manualRecovery(st, "")))
 	}
 	if next != nil {
+		// the fork point: what the promoted copy holds; a returned old primary holding log beyond
+		// it holds transactions the new primary does not have (review item 8)
+		st.g.Status.ForkLSN = toRow.LastHardened
 		t.Evidence += "; " + after
 		if err := next(StepPromote); err != nil {
 			return 0, err
@@ -485,6 +479,12 @@ func (st *state) followerState(primary, m string) (ReplicaInfo, bool) {
 func (st *state) resyncExit(primary string) string {
 	var missing []string
 	for _, m := range st.members {
+		if r := st.ownRecovering(m); r != "" {
+			// every member's own database out of RECOVERING (review item 3): the primary's rows can
+			// look fine while a member is still recovering (run 44239666531)
+			missing = append(missing, m+": "+r)
+			continue
+		}
 		if m == primary {
 			continue
 		}
@@ -497,4 +497,19 @@ func (st *state) resyncExit(primary string) string {
 		}
 	}
 	return strings.Join(missing, "; ")
+}
+
+// ownRecovering is "" when member m's own database is readable and not RECOVERING.
+func (st *state) ownRecovering(m string) string {
+	s := st.snaps[m]
+	if s == nil {
+		return "its own row cannot be read"
+	}
+	if gi := s.Groups[st.ag]; gi != nil && gi.Local().DBState == stateRECOVERING {
+		return "its own database is RECOVERING"
+	}
+	if d, ok := s.Databases[st.g.Spec.DatabaseName]; ok && d.State == stateRECOVERING {
+		return "its own database is RECOVERING"
+	}
+	return ""
 }

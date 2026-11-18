@@ -54,6 +54,8 @@ type fakeAG struct {
 	// flips to SUSPEND_FROM_PARTNER (recoverPending).
 	recoveringUntil time.Time
 	recoverPending  bool
+	// suspendReason overrides SUSPEND_FROM_PARTNER as the primary's suspend_reason_desc.
+	suspendReason string
 	// awaitingDB: joined with manual seeding; the database is attached by SET HADR AVAILABILITY
 	// GROUP (only after its log was restored: restored).
 	awaitingDB bool
@@ -117,6 +119,14 @@ type fakeCluster struct {
 	// failoverNoDemote: a non-forced FAILOVER promotes the target but leaves the old primary
 	// PRIMARY (the 2026-10-01 incident); otherwise it demotes it (run 44231864816).
 	failoverNoDemote bool
+	// restoredFiles: per server, the log backup files restored there (its msdb restore history).
+	restoredFiles map[string][]string
+	// ignoreNext: the next n statements of a kind on any host are accepted and have no effect.
+	ignoreNext map[string]int
+	// keptAhead: the detached copy on these servers stands far beyond the primary's chain.
+	keptAhead map[string]bool
+	// restoreGate, when set, holds every RESTORE LOG (outside the lock) until it is closed.
+	restoreGate chan struct{}
 	// lostResumes: the next n RESUMEs on these servers are lost (the suspension arrives after them).
 	lostResumes map[string]int
 	// recoverFor: how long a stuck member recovers its database after SET ROLE before the primary
@@ -139,7 +149,8 @@ type fakeCluster struct {
 func newFakeCluster() *fakeCluster {
 	return &fakeCluster{byHost: map[string]*fakeMember{}, byServer: map[string]*fakeMember{}, seedDone: true, disconnect: map[string]bool{},
 		users: map[string]map[string]*fakeUser{}, setRoleRefusedUntil: map[string]time.Time{}, setRoleIneffective: map[string]int{},
-		backups: map[string]fakeLogBackup{}, history: map[string][]fakeLogBackup{}, archive: map[string]int64{}, restored: map[string]map[string]int64{}, manualSeed: map[string]bool{}, logGap: map[string]bool{}, keptLSN: map[string]int64{}, recoverFor: 2 * time.Second, lostResumes: map[string]int{}}
+		backups: map[string]fakeLogBackup{}, history: map[string][]fakeLogBackup{}, archive: map[string]int64{}, restored: map[string]map[string]int64{}, manualSeed: map[string]bool{}, logGap: map[string]bool{}, keptLSN: map[string]int64{}, recoverFor: 2 * time.Second, lostResumes: map[string]int{},
+		restoredFiles: map[string][]string{}, ignoreNext: map[string]int{}, keptAhead: map[string]bool{}}
 }
 
 func (c *fakeCluster) add(host, server string) {
@@ -237,7 +248,17 @@ func (c *fakeCluster) Exec(_ context.Context, t instanceset.Target, batch string
 	}
 	c.settle()
 	k := kind(batch)
+	if k == kRestore && c.restoreGate != nil {
+		gate := c.restoreGate
+		c.mu.Unlock()
+		<-gate
+		c.mu.Lock()
+	}
 	c.log = append(c.log, t.Host+": "+k)
+	if c.ignoreNext[k] > 0 {
+		c.ignoreNext[k]--
+		return nil
+	}
 	if c.failOn != "" && strings.Contains(batch, c.failOn) {
 		return errors.New("injected failure")
 	}
@@ -475,6 +496,9 @@ func (c *fakeCluster) execReseed(m *fakeMember, k, batch string) error {
 		for name, a := range m.ags {
 			if strings.Contains(batch, "N'"+name+"'") {
 				c.keptLSN[m.server+"/"+a.db] = a.lsn // the kept copy stands where it stood
+				if c.keptAhead[m.server] {
+					c.keptLSN[m.server+"/"+a.db] = a.lsn + 1_000_000
+				}
 				delete(m.ags, name)
 				if d, ok := m.dbs[a.db]; ok {
 					d.State, d.InGroup = stateRESTORING, false
@@ -514,6 +538,7 @@ func (c *fakeCluster) execReseed(m *fakeMember, k, batch string) error {
 			return fmt.Errorf("sql error 4326: The log in this backup set terminates at LSN %d, which is too early to apply to the database", b.last)
 		}
 		c.restored[m.server][db] = b.last
+		c.restoredFiles[m.server] = append(c.restoredFiles[m.server], b.path)
 	case kModify:
 		delete(c.manualSeed, reAdd.FindStringSubmatch(strings.Replace(batch, "MODIFY REPLICA", "ADD REPLICA", 1))[1])
 	case kDropCopy:
@@ -653,7 +678,7 @@ func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*Member
 					if o.ags[name].awaitingDB || o.ags[name].recovering(c.clock()) {
 						ri.SyncState = syncNOT
 					} else if o.ags[name].suspended {
-						ri.Suspended, ri.SyncState, ri.SuspendReason = true, syncNOT, "SUSPEND_FROM_PARTNER"
+						ri.Suspended, ri.SyncState, ri.SuspendReason = true, syncNOT, nz(o.ags[name].suspendReason, suspendFromPartner)
 					} else if c.seedDone && o.ags[name].role == roleSECONDARY {
 						ri.SyncState = stateSYNCED
 					} else if !c.seedDone {

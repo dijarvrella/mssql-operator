@@ -153,6 +153,48 @@ func restoreSet(from string, backups []LogBackup, tailDevice string) (set []LogB
 	return append(set, *tail), ""
 }
 
+// RestoredFilesSQL lists the log backup files restored into a database (@p1) on this member, from
+// its own msdb restore history.
+const RestoredFilesSQL = `SET NOCOUNT ON;
+SELECT mf.physical_device_name
+FROM msdb.dbo.restorehistory AS rh
+JOIN msdb.dbo.backupset AS bs ON bs.backup_set_id = rh.backup_set_id
+JOIN msdb.dbo.backupmediafamily AS mf ON mf.media_set_id = bs.media_set_id
+WHERE rh.destination_database_name = @p1 AND rh.restore_type = 'L';`
+
+// restoredOn reports whether the FROM clause's file is in member m's restore history (ok=false when
+// the history cannot be read).
+func (r *Reconciler) restoredOn(ctx context.Context, st *state, m, from string) (applied, ok bool) {
+	t, has := st.targets[m]
+	if r.Query == nil || !has {
+		return false, false
+	}
+	rows, err := r.Query.Query(ctx, t, RestoredFilesSQL, st.g.Spec.DatabaseName)
+	if err != nil {
+		return false, false
+	}
+	for _, row := range rows {
+		if len(row) > 0 && strings.Contains(from, quoteString(row[0])) {
+			return true, true
+		}
+	}
+	return false, true
+}
+
+// backedUp reports whether the FROM clause's file is a log backup in msdb on some member.
+func (r *Reconciler) backedUp(ctx context.Context, st *state, from, sinceLSN string) bool {
+	backups, err := r.logBackupsSince(ctx, st, sinceLSN)
+	if err != nil {
+		return false
+	}
+	for _, b := range backups {
+		if strings.Contains(b.From(), from) || strings.Contains(from, b.From()) {
+			return true
+		}
+	}
+	return false
+}
+
 // restoreBound is the bound of one RESTORE LOG (or the tail BACKUP LOG): a minute plus the size at
 // a conservative 20 MB/s; never Exec's 60 s alone.
 func restoreBound(bytes int64) time.Duration {

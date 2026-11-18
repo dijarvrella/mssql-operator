@@ -122,11 +122,12 @@ func TestDisconnectedSecondaryAcross85Groups(t *testing.T) {
 	}
 }
 
-// Review F1: in normal operation a CONNECTED, suspended secondary gets bounded rounds (3 x SET ROLE,
-// wait, RESUME), no generation bump, then a condition naming the manual step and the rejoin; a
-// secondary that is seeding gets nothing.
+// Review F1: in normal operation (with --allow-automatic-resync) a CONNECTED secondary the primary
+// shows SUSPEND_FROM_PARTNER gets bounded attempts: one SET ROLE, then one gated RESUME per attempt
+// (len(resumeWaits) of them), no generation bump, then a condition naming the manual rejoin.
 func TestSteadyRemedyIsBounded(t *testing.T) {
 	h := newHarness(t, "")
+	h.r.AllowAutomaticResync = true // --allow-automatic-resync
 	h.tick = 3 * time.Second
 	ag := h.healthyThree()
 	gen := h.group("g").Status.Generation
@@ -239,9 +240,12 @@ func TestRestoreSet(t *testing.T) {
 // forward (msg 4305).
 func TestRejoinRestoresTheRegularChainThenTheTail(t *testing.T) {
 	h := newHarness(t, "")
+	h.r.AllowAutomaticResync = true // --allow-automatic-resync
+	h.r.AllowAutomaticRejoin = true // --allow-automatic-rejoin (plus the group opt-in, h.optInRejoin)
 	h.tick = 3 * time.Second
 	h.updateSet(func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.RejoinBackupDisk = testRejoinDisk })
 	ag := h.healthyThree()
+	h.optInRejoin()
 	h.fake.regularLogBackup(ag, "/backup/before-move.trn") // on b, the primary then
 	h.setPlannedMoves()
 	h.fake.setRoleIneffective[instanceset.PodName(h.set, "a")] = -1
@@ -262,9 +266,12 @@ func TestRejoinRestoresTheRegularChainThenTheTail(t *testing.T) {
 // a condition naming the gap; nothing is restored or skipped.
 func TestRejoinStopsAtAChainGap(t *testing.T) {
 	h := newHarness(t, "")
+	h.r.AllowAutomaticResync = true // --allow-automatic-resync
+	h.r.AllowAutomaticRejoin = true // --allow-automatic-rejoin (plus the group opt-in, h.optInRejoin)
 	h.tick = 3 * time.Second
 	h.updateSet(func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.RejoinBackupDisk = testRejoinDisk })
 	ag := h.healthyThree()
+	h.optInRejoin()
 	h.setPlannedMoves()
 	h.fake.setRoleIneffective[instanceset.PodName(h.set, "a")] = -1
 	h.annotate(AnnotationMovePrimaryTo, "c")
@@ -340,6 +347,7 @@ func TestRun44239666531RecoveringOldPrimaryIsNotDone(t *testing.T) {
 // address stays published (documented choice) and REQUIRED is never lowered by the operator.
 func TestWritesRefusedIsNotDoneDegraded(t *testing.T) {
 	h := newHarness(t, "")
+	h.r.AllowAutomaticResync = true // --allow-automatic-resync
 	h.tick = 3 * time.Second
 	h.healthyThree()
 	h.setPlannedMoves()
@@ -374,6 +382,7 @@ func TestWritesRefusedIsNotDoneDegraded(t *testing.T) {
 // 44239666531): WritesBlocked at once, and the ladder runs on them.
 func TestSuspensionAfterDoneRaisesWritesBlockedAndRemedies(t *testing.T) {
 	h := newHarness(t, "")
+	h.r.AllowAutomaticResync = true // --allow-automatic-resync
 	h.tick = 3 * time.Second
 	ag := h.healthyThree()
 	for _, ip := range []string{ipA, ipC} {

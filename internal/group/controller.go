@@ -22,6 +22,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -79,6 +80,17 @@ const (
 	CondResyncNeedsRejoin = "ResyncNeedsRejoin"
 	// CondEpochChanged: the primary's epoch changed without an operator step.
 	CondEpochChanged = "EpochChanged"
+	// CondSeedLeaseReleased: a rejoin ran past the maximum seed Lease hold; the Lease was released.
+	CondSeedLeaseReleased = "SeedLeaseReleased"
+	// CondAutomaticRemedyOff: a remedy the operator would send itself is off (flags); it reports what
+	// it would send.
+	CondAutomaticRemedyOff = "AutomaticRemedyOff"
+	// CondResyncFlapping: a replica needed more remedy cycles than the flap limit; automatic action
+	// for it stopped.
+	CondResyncFlapping = "ResyncFlapping"
+	// CondReplicaSuspendedNotResumed: a replica suspended for a reason the operator never resumes
+	// (SUSPEND_FROM_USER, SUSPEND_FROM_RESTART: a fence or a person's act; redo/apply failures).
+	CondReplicaSuspendedNotResumed = "ReplicaSuspendedNotResumed"
 )
 
 // reasonNotObserved: the recorded primary does not answer and still has the published IP.
@@ -139,6 +151,20 @@ type Reconciler struct {
 	Now      func() time.Time
 	// AllowPlannedMoves is the operator flag --allow-planned-moves; without it no planned move runs.
 	AllowPlannedMoves bool
+	// AllowAutomaticResync is --allow-automatic-resync: SET ROLE / RESUME outside a move the
+	// operator made, and the demotion of a stale primary. Off: reported only.
+	AllowAutomaticResync bool
+	// AllowAutomaticRejoin is --allow-automatic-rejoin (plus spec.resync.automaticRejoin per group):
+	// REMOVE REPLICA / DROP AVAILABILITY GROUP on a member / restore / ADD / JOIN / attach. Off:
+	// reported only.
+	AllowAutomaticRejoin bool
+	// FlapLimit / FlapWindow: more than FlapLimit remedy cycles of one replica within FlapWindow stop
+	// automatic action for it (0 = 3 in an hour).
+	FlapLimit  int
+	FlapWindow time.Duration
+
+	jobsMu sync.Mutex
+	jobs   *jobRunner
 	// ResumeWaits are the waits between SET (ROLE = SECONDARY) and RESUME of the ladder's attempts;
 	// nil = DefaultResumeWaits. Success is only ever judged from the primary's rows.
 	ResumeWaits []time.Duration
@@ -164,11 +190,13 @@ type state struct {
 	orig, g *sqlv1alpha1.SQLDatabaseGroup
 	// startGeneration is status.generation when this reconcile started (an operator step bumps it).
 	startGeneration int64
-	set             *sqlv1alpha1.SQLInstanceSet
-	members         []string
-	targets         map[string]instanceset.Target
-	snaps           map[string]*MemberSnapshot
-	ag              string
+	// events collected by state methods (no recorder there), emitted by the reconcile
+	events  [][3]string
+	set     *sqlv1alpha1.SQLInstanceSet
+	members []string
+	targets map[string]instanceset.Target
+	snaps   map[string]*MemberSnapshot
+	ag      string
 	// configured: the instance set reports the member Reachable and Configured (endpoint and peer
 	// certificates in place). Needed for JOIN and bootstrap, not for observing.
 	configured map[string]bool
@@ -448,6 +476,7 @@ func (r *Reconciler) bump(ctx context.Context, st *state, t sqlv1alpha1.GroupTra
 	next.Status.Transition = t.DeepCopy()
 	next.Status.Primary, next.Status.PrimaryPod = st.g.Status.Primary, st.g.Status.PrimaryPod
 	next.Status.Resync = cloneRemedies(st.g.Status.Resync)
+	next.Status.ForkLSN = st.g.Status.ForkLSN
 	if t.Kind == KindBootstrap {
 		// The name CREATE will use is fixed before the statement runs (CEL refuses edits from here).
 		next.Status.BootstrapAvailabilityGroupName = st.ag
@@ -460,6 +489,7 @@ func (r *Reconciler) bump(ctx context.Context, st *state, t sqlv1alpha1.GroupTra
 		o.Status.Transition = t.DeepCopy()
 		o.Status.Primary, o.Status.PrimaryPod = next.Status.Primary, next.Status.PrimaryPod
 		o.Status.Resync = cloneRemedies(next.Status.Resync)
+		o.Status.ForkLSN = next.Status.ForkLSN
 		o.Status.BootstrapAvailabilityGroupName = next.Status.BootstrapAvailabilityGroupName
 		o.ResourceVersion = next.ResourceVersion
 	}
@@ -484,6 +514,7 @@ func (r *Reconciler) persistTransition(ctx context.Context, st *state, t *sqlv1a
 	// observed PRIMARY (Resynchronize), not only at Done.
 	next.Status.Primary, next.Status.PrimaryPod = st.g.Status.Primary, st.g.Status.PrimaryPod
 	next.Status.Resync = cloneRemedies(st.g.Status.Resync)
+	next.Status.ForkLSN = st.g.Status.ForkLSN
 	for _, c := range conds {
 		c.ObservedGeneration = st.g.Generation
 		apimeta.SetStatusCondition(&next.Status.Conditions, c)
@@ -495,6 +526,7 @@ func (r *Reconciler) persistTransition(ctx context.Context, st *state, t *sqlv1a
 		o.Status.Transition = t.DeepCopy()
 		o.Status.Primary, o.Status.PrimaryPod = next.Status.Primary, next.Status.PrimaryPod
 		o.Status.Resync = cloneRemedies(next.Status.Resync)
+		o.Status.ForkLSN = next.Status.ForkLSN
 		for _, c := range conds {
 			c.ObservedGeneration = st.g.Generation
 			apimeta.SetStatusCondition(&o.Status.Conditions, c)
@@ -512,22 +544,6 @@ func (r *Reconciler) exec(ctx context.Context, st *state, member, batch string) 
 		return fmt.Errorf("member %s has no address", member)
 	}
 	err := r.Exec.Exec(ctx, t, batch)
-	r.Snapshots.Invalidate(t.Host)
-	return err
-}
-
-// execWithin runs a long statement under its own bound when the executor supports it.
-func (r *Reconciler) execWithin(ctx context.Context, st *state, member, batch string, bound time.Duration) error {
-	t, ok := st.targets[member]
-	if !ok {
-		return fmt.Errorf("member %s has no address", member)
-	}
-	var err error
-	if be, ok := r.Exec.(BoundedExecutor); ok {
-		err = be.ExecWithin(ctx, t, batch, bound)
-	} else {
-		err = r.Exec.Exec(ctx, t, batch)
-	}
 	r.Snapshots.Invalidate(t.Host)
 	return err
 }
@@ -586,7 +602,15 @@ func (r *Reconciler) drive(ctx context.Context, st *state) (time.Duration, error
 		// proves which one is legitimate (the operator promoted it, under a higher epoch), the
 		// other is demoted with the sequence proven on real SQL Server; otherwise a person decides.
 		if stale, legit := st.stalePrimary(prims); stale != "" {
-			return r.startDemoteStale(ctx, st, stale, legit)
+			if r.AllowAutomaticResync {
+				return r.startDemoteStale(ctx, st, stale, legit)
+			}
+			// D1: the demotion of a stale primary is automatic only with --allow-automatic-resync
+			msg := fmt.Sprintf("members %s report PRIMARY for %s; %s is the legitimate primary (the operator promoted it, higher epoch) and %s is stale. "+
+				"Automatic demotion is off (--allow-automatic-resync): nothing is sent; the address is withdrawn. It would send on %s: OFFLINE, then (only if %s holds nothing beyond the fork LSN %s) SET (ROLE = SECONDARY) and a gated RESUME. %s",
+				strings.Join(prims, ", "), st.ag, legit, stale, stale, stale, nz(g.Status.ForkLSN, "unknown"), stalePrimaryText(st, prims))
+			setCond(g, CondAutomaticRemedyOff, metav1.ConditionTrue, "ReportOnly", msg)
+			return r.block(st, reasonTwoPrimaries, msg)
 		}
 		return r.block(st, reasonTwoPrimaries, fmt.Sprintf("members %s all report PRIMARY for %s; the client address is emptied and nothing is changed. %s",
 			strings.Join(prims, ", "), st.ag, stalePrimaryText(st, prims)))
@@ -1231,6 +1255,10 @@ func (r *Reconciler) setEndpoint(ctx context.Context, st *state, ip string) erro
 
 // summarize fills replicas, phase and conditions.
 func (r *Reconciler) summarize(st *state) {
+	for _, e := range st.events {
+		r.event(st.g, e[0], e[1], e[2])
+	}
+	st.events = nil
 	standard := instanceset.Edition(st.set).IsStandard()
 	g := st.g
 	reps, allSynced, notSynced := st.replicaStatuses()

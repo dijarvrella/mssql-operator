@@ -138,8 +138,9 @@ type SQLDatabaseGroupSpec struct {
 // seeding), JOIN, SET HADR AVAILABILITY GROUP. It needs a backup location on the SQLInstanceSet
 // (spec.backupCredential URL, or spec.rejoinBackupDisk).
 type GroupResyncSpec struct {
-	// AutomaticRejoin lets the operator run the rejoin by itself. Unset = true. false: the group
-	// reports ResyncNeedsRejoin with the statements and a person runs them (or sets this to true).
+	// AutomaticRejoin is the per-group opt-in for the operator to run the rejoin by itself; it also
+	// needs the operator flag --allow-automatic-rejoin. Unset = false: the group reports
+	// ResyncNeedsRejoin with the statements and a person runs them.
 	// +optional
 	AutomaticRejoin *bool `json:"automaticRejoin,omitempty"`
 	// ReseedWithoutBackup is the explicit opt-in (default off) for groups whose instance set has no
@@ -295,10 +296,22 @@ type GroupTransition struct {
 	// held for the settle interval.
 	// +optional
 	SettledSince *metav1.Time `json:"settledSince,omitempty"`
+	// StaleBeyondFork (KindDemoteStale): "no" when the stale primary's own last_hardened_lsn, read
+	// before its OFFLINE, is not beyond status.forkLSN; "yes" when it is; "unknown" when either
+	// position cannot be read (treated as "yes"). SET ROLE, which discards what it hardened beyond
+	// the fork, is sent automatically only for "no".
+	// +optional
+	StaleBeyondFork string `json:"staleBeyondFork,omitempty"`
 	// Observations are the last steps of the move with both views of every replica and every
 	// member's sequence number (bounded).
 	// +optional
 	Observations []string `json:"observations,omitempty"`
+}
+
+// ReplicaCycles are the start times of the recent remedy cycles of one replica.
+type ReplicaCycles struct {
+	Member string        `json:"member"`
+	Starts []metav1.Time `json:"starts,omitempty"`
 }
 
 // ReplicaRemedy is where one replica stands on the re-synchronization ladder.
@@ -317,9 +330,28 @@ type ReplicaRemedy struct {
 	// contains FromLSN onward, then the COPY_ONLY tail (each a FROM clause: URL = N'...' or DISK = N'...').
 	// +optional
 	RestoreFiles []string `json:"restoreFiles,omitempty"`
+	// RestoreRanges is "first_lsn-last_lsn" of each file of RestoreFiles (from msdb).
+	// +optional
+	RestoreRanges []string `json:"restoreRanges,omitempty"`
 	// RestoreBytes is the size of each file of RestoreFiles (from msdb), for each RESTORE's bound.
 	// +optional
 	RestoreBytes []int64 `json:"restoreBytes,omitempty"`
+	// JobID / JobKind / JobStartedAt: a long statement (BACKUP LOG tail, RESTORE LOG) running in a
+	// tracked background job outside the reconcile; re-attached by ID, or declared lost (and its
+	// effect read back from msdb) after an operator restart.
+	// +optional
+	JobID string `json:"jobID,omitempty"`
+	// +optional
+	JobKind string `json:"jobKind,omitempty"`
+	// +optional
+	JobStartedAt *metav1.Time `json:"jobStartedAt,omitempty"`
+	// PausedSince: the member could not be read since then; that time does not count against its
+	// attempts.
+	// +optional
+	PausedSince *metav1.Time `json:"pausedSince,omitempty"`
+	// LeaseSince: the seed Lease is held for this rejoin's log restore since then (bounded).
+	// +optional
+	LeaseSince *metav1.Time `json:"leaseSince,omitempty"`
 	// History records each SET ROLE / wait / RESUME attempt with what the PRIMARY reported for the
 	// replica afterwards (bounded).
 	// +optional
@@ -374,6 +406,15 @@ type SQLDatabaseGroupStatus struct {
 	Replicas []GroupReplicaStatus `json:"replicas,omitempty"`
 	// +optional
 	Transition *GroupTransition `json:"transition,omitempty"`
+	// ResyncCycles counts the remedy cycles per replica (kept after a remedy is cleared): more than
+	// the operator's flap limit in its window stops automatic action for that replica.
+	// +optional
+	ResyncCycles []ReplicaCycles `json:"resyncCycles,omitempty"`
+	// ForkLSN is the promoted replica's own last_hardened_lsn read immediately before the operator's
+	// last FORCE_FAILOVER: a returned old primary holding log beyond it holds transactions the new
+	// primary does not have.
+	// +optional
+	ForkLSN string `json:"forkLSN,omitempty"`
 	// Resync is the re-synchronization ladder per replica (during a planned move and in normal
 	// operation), saved before each statement it sends.
 	// +optional

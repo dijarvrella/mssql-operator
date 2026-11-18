@@ -310,6 +310,14 @@ Carried forward to SQLOP-6 from the SQLOP-5 review (round 3):
   5 s = 65 s; Observe 15 s + 5 s; errors keep their class instead of "connection failed".
 - Still open for SQLOP-6 part 2: unplanned failover (3.6, U2 = REMOVE REPLICA for two replicas; the
   remaining secondary pointed at the new primary at once, 3.5.2), the fence agent, drain, rebalance.
+- PR #27 re-review (01e4dd4), as built: D1 two flags default off (`--allow-automatic-resync`,
+  `--allow-automatic-rejoin`) plus `spec.resync.automaticRejoin` default false, report-only otherwise;
+  D2 only SUSPEND_FROM_PARTNER is resumed; long statements in tracked background jobs
+  (`internal/group/jobs.go`; unify later with internal/move of PR #25) with a 15 s login cap on the
+  connection; the seed Lease only from tail to attach, bounded, never for a remedy waiting for a
+  person; Done needs every member's own database out of RECOVERING across the settle; the attempt
+  clock pauses while a member cannot be read; a flap limit; 4326 confirmed from restore history;
+  locked resends; the stale primary's SET ROLE only when it holds nothing beyond the fork.
 - For SQLOP-9: the log backup job MUST honour the group's seed Lease, and restore-verify must skip
   `is_copy_only = 1` log backups (the operator's rejoin tails) when it builds its sequence.
 - For SQLOP-9 (do not build here): a RESTORE path runs for minutes to hours and needs its own context

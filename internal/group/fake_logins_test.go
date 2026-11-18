@@ -138,6 +138,13 @@ func (c *fakeCluster) Query(_ context.Context, t instanceset.Target, batch strin
 	if batch == LogBackupsSQL {
 		return c.queryLogBackups(m, args), nil
 	}
+	if batch == RestoredFilesSQL {
+		var out [][]string
+		for _, f := range c.restoredFiles[m.server] {
+			out = append(out, []string{f})
+		}
+		return out, nil
+	}
 	if batch == logins.PasswordCheckSQL {
 		l := m.logins[strings.ToLower(args[1].(string))]
 		if l == nil {

@@ -180,8 +180,9 @@ spec:
                 properties:
                   automaticRejoin:
                     description: |-
-                      AutomaticRejoin lets the operator run the rejoin by itself. Unset = true. false: the group
-                      reports ResyncNeedsRejoin with the statements and a person runs them (or sets this to true).
+                      AutomaticRejoin is the per-group opt-in for the operator to run the rejoin by itself; it also
+                      needs the operator flag --allow-automatic-rejoin. Unset = false: the group reports
+                      ResyncNeedsRejoin with the statements and a person runs them.
                     type: boolean
                   reseedMaxSize:
                     anyOf:
@@ -309,6 +310,12 @@ spec:
               endpointTarget:
                 description: EndpointTarget is the address the client EndpointSlice
                   holds ("" = none).
+                type: string
+              forkLSN:
+                description: |-
+                  ForkLSN is the promoted replica's own last_hardened_lsn read immediately before the operator's
+                  last FORCE_FAILOVER: a returned old primary holding log beyond it holds transactions the new
+                  primary does not have.
                 type: string
               generation:
                 description: |-
@@ -463,7 +470,29 @@ spec:
                       items:
                         type: string
                       type: array
+                    jobID:
+                      description: |-
+                        JobID / JobKind / JobStartedAt: a long statement (BACKUP LOG tail, RESTORE LOG) running in a
+                        tracked background job outside the reconcile; re-attached by ID, or declared lost (and its
+                        effect read back from msdb) after an operator restart.
+                      type: string
+                    jobKind:
+                      type: string
+                    jobStartedAt:
+                      format: date-time
+                      type: string
+                    leaseSince:
+                      description: 'LeaseSince: the seed Lease is held for this rejoin''s
+                        log restore since then (bounded).'
+                      format: date-time
+                      type: string
                     member:
+                      type: string
+                    pausedSince:
+                      description: |-
+                        PausedSince: the member could not be read since then; that time does not count against its
+                        attempts.
+                      format: date-time
                       type: string
                     restoreBytes:
                       description: RestoreBytes is the size of each file of RestoreFiles
@@ -476,6 +505,12 @@ spec:
                       description: |-
                         RestoreFiles is the log restore set, in order: every regular log backup from the one that
                         contains FromLSN onward, then the COPY_ONLY tail (each a FROM clause: URL = N'...' or DISK = N'...').
+                      items:
+                        type: string
+                      type: array
+                    restoreRanges:
+                      description: RestoreRanges is "first_lsn-last_lsn" of each file
+                        of RestoreFiles (from msdb).
                       items:
                         type: string
                       type: array
@@ -494,6 +529,25 @@ spec:
                   required:
                   - member
                   - rung
+                  type: object
+                type: array
+              resyncCycles:
+                description: |-
+                  ResyncCycles counts the remedy cycles per replica (kept after a remedy is cleared): more than
+                  the operator's flap limit in its window stops automatic action for that replica.
+                items:
+                  description: ReplicaCycles are the start times of the recent remedy
+                    cycles of one replica.
+                  properties:
+                    member:
+                      type: string
+                    starts:
+                      items:
+                        format: date-time
+                        type: string
+                      type: array
+                  required:
+                  - member
                   type: object
                 type: array
               sequenceNumber:
@@ -543,6 +597,13 @@ spec:
                       suspended on the new primary) was first seen in the current unbroken run; Done only after it
                       held for the settle interval.
                     format: date-time
+                    type: string
+                  staleBeyondFork:
+                    description: |-
+                      StaleBeyondFork (KindDemoteStale): "no" when the stale primary's own last_hardened_lsn, read
+                      before its OFFLINE, is not beyond status.forkLSN; "yes" when it is; "unknown" when either
+                      position cannot be read (treated as "yes"). SET ROLE, which discards what it hardened beyond
+                      the fork, is sent automatically only for "no".
                     type: string
                   startedAt:
                     format: date-time
