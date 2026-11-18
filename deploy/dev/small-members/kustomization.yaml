@@ -2,7 +2,7 @@
 # a 4 vCPU / 8 GB node (d2-8, about 5.8 GiB allocatable) and leave it usable. SQL Server needs at
 # least 2000 MB of memory (memory.memorylimitmb 2048); max server memory 1536 MB leaves ~500 MB for
 # the rest of sqlservr inside the limit, and 1 GiB between memorylimitmb and the container limit.
-# It needs the dev-only switch proposed in docs/design/15-dev-cluster-findings.md (D6): operator flag
+# It needs the dev-only switch proposed in docs/design/16-dev-cluster-findings.md (D6): operator flag
 # --allow-small-members (default off) and spec.memory.smallMember; field names are a proposal.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization

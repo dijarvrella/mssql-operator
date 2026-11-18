@@ -18,7 +18,7 @@ on member X:
    > **Note (SQLOP-15, 2026-11-18):** measured on kind, "writes are not affected" does not hold as
    > written: commits of every group whose primary loses a synchronous secondary stall for about the
    > session timeout (10.3-10.9 s, n = 20) before they continue. See
-   > [15-dev-cluster-findings.md](15-dev-cluster-findings.md), D7. The design decision is the owner's.
+   > [16-dev-cluster-findings.md](16-dev-cluster-findings.md), D7. The design decision is the owner's.
 3. In the default mode every group has a replica on X, but only those with the primary there
    change role.
 4. Gray failure (`sp_server_diagnostics` reports error, or the database is SUSPECT/RECOVERY_PENDING on the

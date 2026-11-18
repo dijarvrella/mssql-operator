@@ -27,6 +27,6 @@ k -n "$NS_SQL" delete pod "$(member_pod "$m")" --grace-period=0 --force >/dev/nu
 note "deleted $(member_pod "$m")"
 k -n "$NS_SQL" wait --for=condition=Ready --timeout=600s pod/"$(member_pod "$m")" >/dev/null || true
 crit_converges "$CONVERGE_SECONDS"
-evaluate "$t0" "$(now)" "" ""
+evaluate "$t0" "$(now)" "" "" "$m"
 crit_outage "" 0
 result_end

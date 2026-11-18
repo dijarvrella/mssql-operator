@@ -25,8 +25,12 @@ result_begin() {
 
 note() { log "$TID: $*"; printf '%s\n' "$*" >> "$RES_DIR/notes.txt"; }
 
-crit() { # crit NAME RESULT DETAIL
-  jq -nc --arg n "$1" --arg r "$2" --arg d "${3:-}" '{name: $n, result: $r, detail: $d}' >> "$RES_DIR/criteria.jsonl"
+# crit NAME RESULT DETAIL [VALUE] [SIGNATURE]: VALUE (a number, e.g. the largest outage in seconds) and
+# SIGNATURE (a short fixed word describing the failure's shape) are what known-failures.tsv bounds.
+crit() {
+  jq -nc --arg n "$1" --arg r "$2" --arg d "${3:-}" --arg v "${4:-}" --arg sig "${5:-}" \
+    '{name: $n, result: $r, detail: $d} + (if $v != "" then {value: ($v | tonumber)} else {} end)
+      + (if $sig != "" then {signature: $sig} else {} end)' >> "$RES_DIR/criteria.jsonl"
   log "$TID: [$2] $1 ${3:-}"
 }
 
@@ -71,12 +75,24 @@ collect_evidence() {
 result_write() { # result_write VERDICT_OVERRIDE(optional)
   local known="$KIT_DIR/known-failures.tsv" crits
   crits=$(jq -s '.' "$RES_DIR/criteria.jsonl")
-  # A FAIL listed for this test and criterion in known-failures.tsv becomes FAILING-KNOWN.
+  # A FAIL becomes FAILING-KNOWN only when known-failures.tsv lists exactly this test and criterion
+  # (no wildcards) AND the failure is within the entry's bound: value <= max (when a max is given) and
+  # signature equal (when one is given). A failure outside its bound stays FAIL.
   if [ -r "$known" ]; then
     crits=$(jq --arg tid "$TID" --rawfile kf "$known" '
       ($kf | split("\n") | map(select(length > 0 and (startswith("#") | not)) | split("\t"))) as $rows |
-      map(. as $c | ($rows | map(select((.[0] == $tid or .[0] == "*") and (.[1] == $c.name or .[1] == "*"))) | .[0]) as $hit |
-        if $c.result == "FAIL" and $hit then $c + {result: "FAILING-KNOWN", known: ($hit[2] + ": " + ($hit[3] // ""))} else $c end)' <<<"$crits")
+      map(. as $c |
+        ($rows | map(select(.[0] == $tid and .[1] == $c.name)) | .[0]) as $hit |
+        if $c.result != "FAIL" or ($hit == null) then $c
+        else
+          ($hit[3] // "-") as $max | ($hit[4] // "-") as $sig |
+          (($max == "-" or (($c.value != null) and ($c.value <= ($max | tonumber))))
+            and ($sig == "-" or ($c.signature == $sig))) as $within |
+          if $within then $c + {result: "FAILING-KNOWN", known: ($hit[2] + " (" + (if $max != "-" then "value " + ($c.value | tostring) + " <= " + $max else "" end)
+                + (if $sig != "-" then " signature " + $sig else "" end) + "): " + ($hit[5] // ""))}
+          else $c + {known_outside_bound: ($hit[2] + ": value " + (($c.value // "none") | tostring) + ", signature " + ($c.signature // "none")
+                + " outside max " + $max + " / signature " + $sig)} end
+        end)' <<<"$crits")
   fi
   local verdict="${1:-}"
   if [ -z "$verdict" ]; then
@@ -154,16 +170,21 @@ crit_no_lost_writes() {
   else crit "no lost acknowledged write" PASS "$(jq -r '[.[] | "\(.name) \(.acknowledged) acks"] | join(", ")' <<<"$all")"; fi
 }
 
-# crit_no_two_primaries FROM TO: no two members accepted a probe write for the same database within
-# one second (criterion 1, the probe is the ground truth). Writes analyze.json.
+# crit_no_two_primaries FROM TO [EXPECT_BLIND]: no two members accepted a probe write for the same
+# database within one second, and no two members reported PRIMARY for one availability group in the
+# same sample round (criterion 1). A member without successful samples for more than 20 % of the
+# window makes the verdict UNKNOWN, which FAILS, unless the test made that member unreachable on
+# purpose and says so in EXPECT_BLIND (comma-separated). Writes analyze.json.
 crit_no_two_primaries() {
-  local out
-  out=$(k -n "$NS_SQL" exec kit-watch -- /sqlkit analyze --in /watch/watch.jsonl --from "$1" --to "$2" 2>>"$RES_DIR/analyze.stderr" || true)
+  local out expect="${3:-}" v
+  out=$(k -n "$NS_SQL" exec kit-watch -- /sqlkit analyze --in /watch/watch.jsonl --from "$1" --to "$2" \
+    --expect-blind "$expect" 2>>"$RES_DIR/analyze.stderr" || true)
   printf '%s\n' "$out" > "$RES_DIR/analyze.json"
-  case "$(jq -r '.verdict // "UNKNOWN"' <<<"$out" 2>/dev/null || echo UNKNOWN)" in
-    PASS) crit "no two primaries" PASS "$(jq -r '"samples per member: \(.samplesPerMember | tostring); DMV double-PRIMARY samples: \(.twoPrimariesByDMV | tostring)"' <<<"$out")" ;;
-    FAIL) crit "no two primaries" FAIL "$(jq -r '.twoPrimariesByProbe[:5] | tostring' <<<"$out")" ;;
-    *) crit "no two primaries" FAIL "watcher gave no verdict (is kit-watch running?)" ;;
+  v=$(jq -r '.verdict // "UNKNOWN"' <<<"$out" 2>/dev/null || echo UNKNOWN)
+  case "$v" in
+    PASS) crit "no two primaries" PASS "$(jq -r '"samples per member: \(.samplesPerMember | tostring)\(if (.blindExpected | length) > 0 then "; unreachable on purpose: " + (.blindExpected | join(",")) else "" end)"' <<<"$out")" ;;
+    FAIL) crit "no two primaries" FAIL "$(jq -r '"\(.reason): probe \(.twoPrimariesByProbe[:3] | tostring) role \(.twoPrimariesByRole[:3] | tostring)"' <<<"$out")" ;;
+    *) crit "no two primaries" FAIL "could not prove: $(jq -r '.reason // "no verdict (is kit-watch running?)"' <<<"$out" 2>/dev/null || echo 'no verdict')" ;;
   esac
 }
 
@@ -171,17 +192,23 @@ crit_no_two_primaries() {
 # within the limit; every other database saw no failed write (criterion 3, mode E). Uses check.json.
 crit_outage() {
   local affected="$1" limit="$2"
-  local over others
+  local over others measured overmax othermax overopen otheropen
   over=$(jq -r --arg a " $affected " --argjson l "$limit" '[.[] | select((.name as $n | $a | contains(" " + $n + " ")) and ((.maxOutageSeconds // 0) > $l or ([.outages[]? | select(.open)] | length) > 0)) |
     "\(.name) \(.maxOutageSeconds)s\(if ([.outages[]? | select(.open)] | length) > 0 then " (still down)" else "" end)"] | join(", ")' "$RES_DIR/check.json")
+  overmax=$(jq -r --arg a " $affected " '[.[] | select(.name as $n | $a | contains(" " + $n + " ")) | .maxOutageSeconds // 0] | max // 0' "$RES_DIR/check.json")
+  overopen=$(jq -r --arg a " $affected " '[.[] | select(.name as $n | $a | contains(" " + $n + " ")) | .outages[]? | select(.open)] | length' "$RES_DIR/check.json")
   others=$(jq -r --arg a " $affected " '[.[] | select((.name as $n | $a | contains(" " + $n + " ")) | not) | select((.outages // []) | length > 0) |
     "\(.name) \(.maxOutageSeconds)s"] | join(", ")' "$RES_DIR/check.json")
-  local measured
+  othermax=$(jq -r --arg a " $affected " '[.[] | select((.name as $n | $a | contains(" " + $n + " ")) | not) | .maxOutageSeconds // 0] | max // 0' "$RES_DIR/check.json")
+  otheropen=$(jq -r --arg a " $affected " '[.[] | select((.name as $n | $a | contains(" " + $n + " ")) | not) | .outages[]? | select(.open)] | length' "$RES_DIR/check.json")
   measured=$(jq -r --arg a " $affected " '[.[] | select(.name as $n | $a | contains(" " + $n + " ")) | "\(.name)=\(.maxOutageSeconds)s"] | join(", ")' "$RES_DIR/check.json")
-  if [ -n "$over" ]; then crit "outage within ${limit}s for affected databases" FAIL "$over"
-  else crit "outage within ${limit}s for affected databases" PASS "${measured:-no affected database}"; fi
-  if [ -n "$others" ]; then crit "other databases not interrupted" FAIL "$others"
-  else crit "other databases not interrupted" PASS ""; fi
+  local sig1=closed sig2=closed
+  [ "$overopen" = 0 ] || sig1=still-down
+  [ "$otheropen" = 0 ] || sig2=still-down
+  if [ -n "$over" ]; then crit "outage within ${limit}s for affected databases" FAIL "$over" "$overmax" "$sig1"
+  else crit "outage within ${limit}s for affected databases" PASS "${measured:-no affected database}" "$overmax" "$sig1"; fi
+  if [ -n "$others" ]; then crit "other databases not interrupted" FAIL "$others" "$othermax" "$sig2"
+  else crit "other databases not interrupted" PASS "" "$othermax" "$sig2"; fi
 }
 
 # crit_converges TIMEOUT: criterion 4.

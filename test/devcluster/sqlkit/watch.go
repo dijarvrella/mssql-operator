@@ -163,6 +163,14 @@ type PrimaryChange struct {
 	GapSeconds float64 `json:"gapSeconds"`
 }
 
+// RoundViolation is two members reporting PRIMARY for the same availability group in one sample
+// round (rounds are interval-wide time buckets; every member is sampled once per round).
+type RoundViolation struct {
+	AvailabilityGroup string    `json:"availabilityGroup"`
+	Round             time.Time `json:"round"`
+	Members           []string  `json:"members"`
+}
+
 func runAnalyze(args []string) error {
 	fs := flag.NewFlagSet("analyze", flag.ExitOnError)
 	in := fs.String("in", "/watch/watch.jsonl", "")
@@ -170,6 +178,10 @@ func runAnalyze(args []string) error {
 	toS := fs.String("to", "", "")
 	window := fs.Duration("window", time.Second,
 		"two successful probes on different members closer than this are a violation")
+	interval := fs.Duration("interval", 500*time.Millisecond, "the watcher's sample interval (one round)")
+	maxBlind := fs.Float64("max-blind-share", 0.2,
+		"a member without a successful sample for more than this share of the window makes the verdict UNKNOWN")
+	expectBlind := fs.String("expect-blind", "", "comma-separated members the test makes unreachable on purpose")
 	out := fs.String("out", "-", "")
 	_ = fs.Parse(args)
 	from, err := parseTimeFlag(*fromS)
@@ -179,6 +191,12 @@ func runAnalyze(args []string) error {
 	to, err := parseTimeFlag(*toS)
 	if err != nil {
 		return err
+	}
+	expected := map[string]bool{}
+	for m := range strings.SplitSeq(*expectBlind, ",") {
+		if m != "" {
+			expected[m] = true
+		}
 	}
 	f, err := os.Open(*in)
 	if err != nil {
@@ -192,8 +210,9 @@ func runAnalyze(args []string) error {
 	perDB := map[string][]succ{}
 	samples := map[string]int{}
 	unreachable := map[string]int{}
-	dmvTwo := map[string]int{} // ag -> samples where two members reported PRIMARY within the window
-	lastPrimary := map[string]map[string]time.Time{}
+	reached := map[string][]time.Time{}
+	rounds := map[string]map[int64]map[string]bool{} // ag -> round -> members reporting PRIMARY
+	var first, last time.Time
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 4<<20), 4<<20)
 	for sc.Scan() {
@@ -204,10 +223,18 @@ func runAnalyze(args []string) error {
 		if (!from.IsZero() && s.At.Before(from)) || (!to.IsZero() && s.At.After(to)) {
 			continue
 		}
+		if first.IsZero() || s.At.Before(first) {
+			first = s.At
+		}
+		if s.At.After(last) {
+			last = s.At
+		}
 		samples[s.Member]++
 		if !s.Reach {
 			unreachable[s.Member]++
+			continue
 		}
+		reached[s.Member] = append(reached[s.Member], s.At)
 		for d, ok := range s.Probes {
 			if ok {
 				at := s.At
@@ -217,19 +244,18 @@ func runAnalyze(args []string) error {
 				perDB[d] = append(perDB[d], succ{s.Member, at})
 			}
 		}
+		round := s.At.UnixNano() / int64(*interval)
 		for ag, role := range s.Roles {
 			if role != "PRIMARY" {
 				continue
 			}
-			if lastPrimary[ag] == nil {
-				lastPrimary[ag] = map[string]time.Time{}
+			if rounds[ag] == nil {
+				rounds[ag] = map[int64]map[string]bool{}
 			}
-			lastPrimary[ag][s.Member] = s.At
-			for m, at := range lastPrimary[ag] {
-				if m != s.Member && s.At.Sub(at) < *window {
-					dmvTwo[ag]++
-				}
+			if rounds[ag][round] == nil {
+				rounds[ag][round] = map[string]bool{}
 			}
+			rounds[ag][round][s.Member] = true
 		}
 	}
 	var violations []Violation
@@ -253,15 +279,83 @@ func runAnalyze(args []string) error {
 	if len(violations) > 200 {
 		violations = violations[:200]
 	}
-	verdict := "PASS"
-	if len(violations) > 0 {
-		verdict = "FAIL"
+	var roundViolations []RoundViolation
+	for ag, byRound := range rounds {
+		for r, members := range byRound {
+			if len(members) < 2 {
+				continue
+			}
+			ms := make([]string, 0, len(members))
+			for m := range members {
+				ms = append(ms, m)
+			}
+			sort.Strings(ms)
+			roundViolations = append(roundViolations, RoundViolation{ag, time.Unix(0, r*int64(*interval)).UTC(), ms})
+		}
 	}
-	if len(samples) == 0 {
-		verdict = "UNKNOWN"
+	// Blind share per member: the part of the window not covered by successful samples (gaps longer
+	// than three intervals, and before the first / after the last successful sample).
+	start, end := from, to
+	if start.IsZero() {
+		start = first
+	}
+	if end.IsZero() {
+		end = last
+	}
+	span := end.Sub(start)
+	blind := map[string]float64{}
+	var blindMembers, expectedBlind []string
+	if span > 0 {
+		members := map[string]bool{}
+		for m := range samples {
+			members[m] = true
+		}
+		for m := range expected {
+			members[m] = true
+		}
+		for m := range members {
+			ts := reached[m]
+			sort.Slice(ts, func(i, j int) bool { return ts[i].Before(ts[j]) })
+			var gap time.Duration
+			if len(ts) == 0 {
+				gap = span
+			} else {
+				gap = ts[0].Sub(start) + end.Sub(ts[len(ts)-1])
+				for i := 1; i < len(ts); i++ {
+					if d := ts[i].Sub(ts[i-1]); d > 3**interval {
+						gap += d
+					}
+				}
+			}
+			share := gap.Seconds() / span.Seconds()
+			blind[m] = share
+			if share > *maxBlind {
+				if expected[m] {
+					expectedBlind = append(expectedBlind, m)
+				} else {
+					blindMembers = append(blindMembers, m)
+				}
+			}
+		}
+	}
+	sort.Strings(blindMembers)
+	sort.Strings(expectedBlind)
+	verdict, reason := verdictPass, ""
+	switch {
+	case len(violations) > 0:
+		verdict, reason = verdictFail, "two members accepted a probe write for one database within the window"
+	case len(roundViolations) > 0:
+		verdict, reason = verdictFail, "two members reported PRIMARY for one availability group in the same sample round"
+	case len(samples) == 0:
+		verdict, reason = verdictUnknown, "no samples in the window"
+	case len(blindMembers) > 0:
+		verdict = verdictUnknown
+		reason = fmt.Sprintf("members %s had no successful sample for more than %.0f%% of the window",
+			strings.Join(blindMembers, ","), *maxBlind*100)
 	}
 	return writeJSON(*out, map[string]any{
-		"verdict": verdict, "window": window.String(), "samplesPerMember": samples, "unreachableSamples": unreachable,
-		"twoPrimariesByProbe": violations, "twoPrimariesByDMV": dmvTwo, "primaryChanges": changes,
+		"verdict": verdict, "reason": reason, "window": window.String(), "samplesPerMember": samples,
+		"unreachableSamples": unreachable, "blindShare": blind, "blindExpected": expectedBlind,
+		"twoPrimariesByProbe": violations, "twoPrimariesByRole": roundViolations, "primaryChanges": changes,
 	})
 }

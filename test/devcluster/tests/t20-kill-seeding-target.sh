@@ -50,6 +50,6 @@ restore_no_primary
 crit_converges "$CONVERGE_SECONDS"
 # the killed member held two of the kit's primaries: those databases are interrupted before SQLOP-6
 affected=""; [ -n "$target" ] && affected=$(jq -r --arg m "$target" '.groups | map(select(.primary == $m) | .name) | join(" ")' <(head -1 "$RES_DIR/groups.jsonl"))
-evaluate "$t0" "$(now)" "" ""
+evaluate "$t0" "$(now)" "" "" "$target"
 crit_outage "$affected" 100000
 result_end

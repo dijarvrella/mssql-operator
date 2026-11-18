@@ -16,7 +16,7 @@ t0=$(now)
 k -n "$NS_SQL" delete pod "$(member_pod "$m")" --grace-period=0 --force >/dev/null 2>&1
 if feature_unplanned_failover; then
   crit_converges "$CONVERGE_SECONDS"; t1=$(now)
-  evaluate "$t0" "$t1" "$affected" 75
+  evaluate "$t0" "$t1" "$affected" 75 "$m"
 else
   note "SQLOP-6 (unplanned failover, fencing) is not built: checking the documented interim behaviour"
   k -n "$NS_SQL" wait --for=condition=Ready --timeout=600s pod/"$(member_pod "$m")" >/dev/null || true
@@ -31,7 +31,7 @@ else
   # nothing can be read through it.
   restore_no_primary
   crit_converges "$CONVERGE_SECONDS"
-  evaluate "$t0" "$(now)" "$affected" ""
+  evaluate "$t0" "$(now)" "$affected" "" "$m"
   crit_outage "$affected" 100000   # records the outage; only "others not interrupted" can fail here
   crit "affected databases back within 75 s" SKIP "unplanned failover is SQLOP-6 (not built)"
 fi

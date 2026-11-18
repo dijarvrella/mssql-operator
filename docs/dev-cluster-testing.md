@@ -4,21 +4,48 @@ Status: kit ready; nothing installed on any real cluster. Date: 2026-11-18.
 
 ## Safety rules (enforced by the scripts)
 
-- Every script takes the cluster as `--context <name>` and refuses to start without it; nothing
+**First step, always: write a kubeconfig file that holds ONLY the dev cluster** (one cluster, one
+context, nothing named like production), for example with
+`kubectl config view --minify --flatten --context <dev ctx> > ~/.kube/sqlop-dev.kubeconfig` and
+`chmod 600`. Every kit command takes it as `--kubeconfig <file>` together with `--context <name>`.
+
+- Every script requires `--kubeconfig` and `--context` and refuses to start without them; nothing
   reads or changes the current context (`make dev-kit-lint` fails on any `use-context`,
-  `current-context`, or `kubectl` call without `--context` in the scripts).
+  `current-context`, or `kubectl` call without `--context` in the scripts). The kubectl wrapper of the
+  scripts also refuses unless the preflight passed in the same process for exactly that context, so
+  a helper run from a hand-sourced library file cannot reach any cluster.
 - Before anything else every script runs the preflight (`test/devcluster/lib/preflight.sh`), which
   refuses (exit 90):
   - a context whose name contains `oms-prod` or `prod-us-east`;
-  - a context whose API server address is on `test/devcluster/deny-servers.sha256` (the production
-    server is listed, stored as hashes of its URL and host);
+  - a kubeconfig file with more than one cluster, or any context or cluster named like production;
+  - an API server address on `test/devcluster/deny-servers.sha256` (the production server is listed,
+    as hashes of its URL and host), or a cluster whose kube-system namespace UID is listed there;
   - a cluster with the namespace `sql-ag` or `sql-on-k8s-operator-system`, more than three
-    `tenant-*` namespaces, or any resource type of the production operator's API group
-    (`sql.mssql.microsoft.com`) or of this operator's pre-rename group.
-- `teardown.sh` is a dry run unless given `--yes-delete --confirm-context <the same context name>`.
-- Fault injection is off by default and each kind has its own switch: `--allow-privileged`
-  (privileged pods for network cuts), `--allow-exec-fill` (fill a SQL data volume), `--node-access
-  kind` (stop kind node containers). Without them those tests are SKIPPED.
+    `tenant-*` namespaces, or any CRD of the production operator's API group
+    (`sql.mssql.microsoft.com`) or of this operator's pre-rename group (the CRD alone is enough,
+    with or without objects);
+  - a cluster WITHOUT the marker ConfigMap `kube-public/sqlop-devkit-allowed` (`allowed=true`),
+    which the owner creates once on a cluster the kit may use. Production never carries it.
+- Safety settings are flags only; no environment variable switches them on or loosens the
+  preflight. Fault injection is off by default, each kind with its own flag: `--allow-privileged`
+  (short-lived privileged pods for network cuts), `--allow-exec-fill` (fill a SQL data volume),
+  `--node-access kind` (stop kind node containers). Without them those tests are SKIPPED.
+- `teardown.sh` is a dry run unless given `--yes-delete --confirm-context <the same context name>`;
+  it checks that every kit namespace carries the kit label before it changes anything.
+- `cleanup.sh` (dry run unless `--yes`) removes what a killed test left: privileged helper pods, a
+  network cut (by restarting that SQL pod, which interrupts its primaries), a fill file, and cordons
+  the kit itself made (recorded in ConfigMap `sqlop-dev/sqlop-devkit-state`; other cordons are left).
+
+**What the kit can do on a shared cluster, plainly:**
+- The dev operator's ClusterRole is cluster-wide: it may delete pods, read and create Secrets, patch
+  PersistentVolumes, and write ConfigMaps, Services, StatefulSets, NetworkPolicies and EndpointSlices
+  in ANY namespace. It acts only on its own custom resources, but a bug could reach outside the kit's
+  namespaces. On a cluster shared with other workloads that is the risk being accepted.
+- The kit itself sends `FORCE_FAILOVER_ALLOW_DATA_LOSS` (dev-only manual recovery, design 13.4) in
+  T03, T06 and T20 through `restore_no_primary`, only to the kit's own groups that are Blocked
+  `NoPrimary` with every member answering, on the member the operator's message names.
+- Its cluster-scoped objects are named `sqlop-dev-*` (ClusterRoles, ClusterRoleBindings); the CRDs
+  carry their fixed names and are shared with any other install of this operator on the cluster.
 
 ## In plain words
 
@@ -121,7 +148,7 @@ margins are right for production (238 GiB pods) and impossible for a dev node of
 SQL Server needs at least 2000 MB of memory (memory.memorylimitmb >= 2048) and runs comfortably for
 these tests with a 1-1.5 GiB buffer pool. The kit's proposal for 4 vCPU / 8 GB nodes
 (`deploy/dev/small-members`): 2 CPU / 3 GiB Guaranteed, memorylimitmb 2048, max server memory 1536,
-leaving ~1.8 CPU and ~2.7 GiB of the node for DaemonSets and the kubelet. It needs the dev-only switch proposed in design/15-dev-cluster-findings.md (D6: operator flag
+leaving ~1.8 CPU and ~2.7 GiB of the node for DaemonSets and the kubelet. It needs the dev-only switch proposed in design/16-dev-cluster-findings.md (D6: operator flag
 `--allow-small-members`, default off, plus `spec.memory.smallMember`). Until then the operator marks
 that set `Invalid`.
 
@@ -130,23 +157,25 @@ that set `Invalid`.
 Prerequisites on the tester's machine: kubectl, jq, yq (mikefarah v4), openssl, bash. On the cluster:
 the decisions above.
 
-1. Label the three member nodes and (dedicated pool) taint them:
-   `kubectl --context <ctx> label node <node> sqlop.digitaldisruptors.tech/member=a` (b, c) and
-   `kubectl --context <ctx> taint node <node> sqlop.digitaldisruptors.tech/dev=true:NoSchedule`.
+1. Write the dev-only kubeconfig (see "Safety rules") and create the marker once:
+   `kubectl --kubeconfig <file> --context <ctx> -n kube-public create configmap sqlop-devkit-allowed --from-literal=allowed=true`.
+   Label the three member nodes and (dedicated pool) taint them:
+   `kubectl --kubeconfig <file> --context <ctx> label node <node> sqlop.digitaldisruptors.tech/member=a` (b, c) and
+   `kubectl --kubeconfig <file> --context <ctx> taint node <node> sqlop.digitaldisruptors.tech/dev=true:NoSchedule`.
 2. Pick the operator image digest from the image workflow's job summary on main, and the sqlkit
    image (`docker build -f test/devcluster/Dockerfile .` and push to a registry the cluster can read;
    the kind workflow builds it from the commit).
-3. `test/devcluster/install.sh --context <ctx> --variant base|existing-nodes --operator-image
-   ghcr.io/<owner>/mssql-operator@sha256:<digest> --kit-image <sqlkit image>
+3. `test/devcluster/install.sh --kubeconfig <file> --context <ctx> --variant base|existing-nodes --operator-image
+   ghcr.io/<owner>/mssql-operator@sha256:<digest> --kit-image <sqlkit image>@sha256:<digest>
    [--ghcr-user U --ghcr-token-file F] [--seed-mb 300]`. It runs the preflight; checks design 13.1;
    applies CRDs and namespaces, then the operator and the set (server-side, never with prune);
    creates the sa Secret (random, never printed); waits for the set (first image pull ~1.5 GB per
    node); seeds the six databases on their preferred primaries; applies the groups; waits until
    every group is Healthy; starts the watcher and the load generators. 15-30 minutes.
-4. `test/devcluster/run-tests.sh --context <ctx> [--allow-privileged] [--allow-exec-fill]`.
+4. `test/devcluster/run-tests.sh --kubeconfig <file> --context <ctx> [--allow-privileged] [--allow-exec-fill]`.
 5. For T01/LG01 and the rollout: apply `deploy/dev/rendered/planned-moves.yaml` (image filled in by
    `make dev-manifest DEV_VARIANT=planned-moves DEV_OPERATOR_IMAGE=...`, only after the base run
-   passed, design 13.3), then `run-tests.sh --context <ctx> --only "T01 LG01 T03b T21"`.
+   passed, design 13.3), then `run-tests.sh --kubeconfig <file> --context <ctx> --only "T01 LG01 T03b T21"`.
 
 Every script refuses as described in "Safety rules" at the top.
 
@@ -199,7 +228,7 @@ convergence within 15 minutes.
 
 ## Teardown
 
-`test/devcluster/teardown.sh --context <ctx>` prints what it would do; add `--yes-delete
+`test/devcluster/teardown.sh --kubeconfig <file> --context <ctx>` prints what it would do; add `--yes-delete
 --confirm-context <ctx>` (the same name typed again) to do it, and `--unlabel-nodes` to also remove
 the member labels and the taint. It deletes the groups and the set
 with the confirmation annotation (the operator releases the finalizers: nothing in SQL Server is
@@ -276,18 +305,18 @@ real-SQL harness, not by this kit.
 
 - Sizing: a dev-only `--allow-small-members` operator flag (default off, visible as a condition on
   every set that uses it) so a 3 GiB member is valid on dev only; proposal in
-  design/15-dev-cluster-findings.md, D6.
+  design/16-dev-cluster-findings.md, D6.
 - `SQLOP_FAULT_AT=<step>` fault points (design T08) so a leader kill can be placed at each step.
 - A SQL statement audit log (design 10.2 criterion 5: "never sends non-forced FAILOVER").
 - A signal for unplanned failover being available (the kit looks for a `FenceAgent` condition on the
-  set; `SQLOP_KIT_ASSUME_UNPLANNED=1` overrides).
+  set; `--assume-unplanned` overrides).
 - PodSecurity "restricted" for the SQL pods (`runAsNonRoot`, `seccompProfile`, drop ALL,
   `allowPrivilegeEscalation: false`): today they meet only "baseline".
 
 ## Defects found when the operator first ran on Kubernetes
 
 Written up with measurements, sample sizes, what was not determined and proposed fixes in
-[design/15-dev-cluster-findings.md](design/15-dev-cluster-findings.md):
+[design/16-dev-cluster-findings.md](design/16-dev-cluster-findings.md):
 
 | Id | Severity | In one line |
 |---|---|---|
@@ -297,9 +326,9 @@ Written up with measurements, sample sizes, what was not determined and proposed
 | D4 | Low | the operator logs none of its decisions or statements |
 | D5 | Low | SQL pods meet PodSecurity baseline, not restricted |
 | D6 | Medium (testability) | the smallest accepted member is 2 CPU / 13 GiB; proposal: `--allow-small-members` |
-| D7 | High (design) | commits stall ~10 s (session timeout) when a synchronous secondary disappears |
+| D7 | design claim contradicted (n = 20, kind only) | commits stall ~10 s (session timeout) when a synchronous secondary disappears |
 | D8 | Medium | after the documented manual recovery a secondary stayed NOT SYNCHRONIZING |
-| D9 | Medium | writes resumed 50-90 s after a cut HADR link came back |
+| D9 | Medium (n = 4, kind only) | writes resumed 50-90 s after a cut HADR link came back |
 
 Known before the kind runs, from the first real SQL Server runs (SQLOP-8), and what the kit does
 with them: a planned move reported Done while the third replica was NOT SYNCHRONIZING (T01 and LG01

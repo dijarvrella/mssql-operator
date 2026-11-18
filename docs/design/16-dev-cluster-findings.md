@@ -1,4 +1,4 @@
-# 15. Findings from the first runs of the operator on Kubernetes (SQLOP-15)
+# 16. Findings from the first runs of the operator on Kubernetes (SQLOP-15)
 
 Status: findings, no code change in SQLOP-15. Date: 2026-11-18. Source: the dev-cluster kit
 (`docs/dev-cluster-testing.md`) on a kind cluster in GitHub Actions: three SQL Server 2025-CU11
@@ -103,6 +103,9 @@ the error class (timeout, refused, reset, TLS) in the message.
 
 ## D7: commits stall for about the session timeout when a synchronous secondary disappears
 
+Severity: **design claim contradicted** (n = 20, kind only; to be measured on real nodes before a severity is set).
+
+
 - **Statement:** when one synchronous secondary of a group becomes unreachable (its pod is killed or
   its 5022 link is cut), commits on that group's primary **stall, they do not fail,** for about
   SESSION_TIMEOUT (10 s here), until SQL Server marks the replica disconnected; then commits continue
@@ -155,6 +158,9 @@ the error class (timeout, refused, reset, TLS) in the message.
   the group is unprotected.
 
 ## D9: writes resumed 50-90 s after a cut HADR link came back
+
+Severity: Medium (n = 4, kind only).
+
 
 - **Measured:** T11 cut member a's 5022 traffic to and from b and c for 60-61 s (iptables in a's
   network namespace). The databases whose primary is on a (REQUIRED 1, both partners gone) stopped

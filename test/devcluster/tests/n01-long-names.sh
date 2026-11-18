@@ -23,9 +23,11 @@ EOG
 sleep 45
 st=$(k -n "$NS_SQL" get sqldatabasegroup "$g" -o json | jq -c '{phase: .status.phase, conditions: [(.status.conditions // [])[] | select(.status == "True" or .type == "Valid") | {type, status, reason, message}]}')
 printf '%s\n' "$st" > "$RES_DIR/n01-status.json"
+sig=other
+jq -e '.conditions[] | select(.type == "Blocked" and .reason == "CreateFailed" and (.message | contains("19544")))' >/dev/null <<<"$st" && sig=createfailed-19544
 if [ "$(jq -r .phase <<<"$st")" = Invalid ]; then
   crit "database name longer than 61 refused by validation" PASS "$st"
 else
-  crit "database name longer than 61 refused by validation" FAIL "$st"
+  crit "database name longer than 61 refused by validation" FAIL "$st" "" "$sig"
 fi
 result_end
