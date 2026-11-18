@@ -298,6 +298,153 @@ type SQLInstanceSetSpec struct {
 
 	// +optional
 	Network InstanceNetworkSpec `json:"network,omitempty"`
+
+	// ResourceGovernor, when set, is installed and kept identical on every member (SQLOP-14,
+	// docs/design/15-resource-governor.md). Unset: the operator does not touch Resource Governor.
+	// +optional
+	ResourceGovernor *ResourceGovernorSpec `json:"resourceGovernor,omitempty"`
+}
+
+// ResourcePoolSpec is one resource pool. Percent values are of all schedulers / of the query
+// workspace memory, as in CREATE RESOURCE POOL.
+type ResourcePoolSpec struct {
+	// +kubebuilder:validation:Pattern=`^rgp_[a-z0-9_]{1,60}$`
+	Name string `json:"name"`
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=100
+	// +optional
+	MinCPUPercent int32 `json:"minCPUPercent,omitempty"`
+	// +kubebuilder:default=100
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=100
+	// +optional
+	MaxCPUPercent int32 `json:"maxCPUPercent,omitempty"`
+	// CapCPUPercent is the hard ceiling (applies only with stages.capCPU).
+	// +kubebuilder:default=100
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=100
+	// +optional
+	CapCPUPercent int32 `json:"capCPUPercent,omitempty"`
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=100
+	// +optional
+	MinMemoryPercent int32 `json:"minMemoryPercent,omitempty"`
+	// +kubebuilder:default=100
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=100
+	// +optional
+	MaxMemoryPercent int32 `json:"maxMemoryPercent,omitempty"`
+}
+
+// ResourceClassSpec is a class of tenants (tier): where their workload groups live and the
+// per-group limits of the per-query and requests-at-once stages.
+type ResourceClassSpec struct {
+	// +kubebuilder:validation:Pattern=`^[a-z][a-z0-9-]{0,30}$`
+	// +kubebuilder:validation:MaxLength=31
+	Name string `json:"name"`
+	// Pool shared by every group of the class (a name from pools).
+	// +optional
+	Pool string `json:"pool,omitempty"`
+	// OwnPool gives every group of the class its own pool rgp_<login name> with these limits
+	// (large tenants). Exactly one of pool and ownPool.
+	// +optional
+	OwnPool *ResourcePoolSpec `json:"ownPool,omitempty"`
+	// MaxDOP per request (stage perQueryLimits; 0 = the server setting). Never above the server's
+	// max degree of parallelism unless allowRaiseAboveServerMaxDOP.
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=64
+	// +optional
+	MaxDOP int32 `json:"maxDOP,omitempty"`
+	// RequestMaxMemoryGrantPercent (stage perQueryLimits; 0 = default 25).
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=100
+	// +optional
+	RequestMaxMemoryGrantPercent int32 `json:"requestMaxMemoryGrantPercent,omitempty"`
+	// GroupMaxRequests (stage requestsAtOnce; 0 = unlimited).
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	GroupMaxRequests int32 `json:"groupMaxRequests,omitempty"`
+}
+
+// ResourceGovernorStages switches each limit stage independently. All off = labels only.
+type ResourceGovernorStages struct {
+	// +optional
+	CapCPU bool `json:"capCPU,omitempty"`
+	// +optional
+	PerQueryLimits bool `json:"perQueryLimits,omitempty"`
+	// +optional
+	RequestsAtOnce bool `json:"requestsAtOnce,omitempty"`
+}
+
+// ResourceGovernorSpec is the Resource Governor configuration of every member.
+// +kubebuilder:validation:XValidation:rule="self.classes.exists(c, c.name == self.defaultClass)",message="defaultClass must name a class"
+type ResourceGovernorSpec struct {
+	// Enabled false runs ALTER RESOURCE GOVERNOR DISABLE on every member (objects are kept).
+	Enabled bool `json:"enabled"`
+	// EnforceEnabled re-enables a member a person disabled by hand. Off (default): such a member is
+	// reported (condition ResourceGovernorDrift) and nothing is changed on it.
+	// +optional
+	EnforceEnabled bool `json:"enforceEnabled,omitempty"`
+	// +optional
+	Stages ResourceGovernorStages `json:"stages,omitempty"`
+	// +kubebuilder:validation:MaxItems=40
+	// +optional
+	Pools []ResourcePoolSpec `json:"pools,omitempty"`
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=10
+	Classes []ResourceClassSpec `json:"classes"`
+	// DefaultClass for groups that name none.
+	// +kubebuilder:validation:MaxLength=31
+	DefaultClass string `json:"defaultClass"`
+	// +optional
+	AllowRaiseAboveServerMaxDOP bool `json:"allowRaiseAboveServerMaxDOP,omitempty"`
+	// MaxLoginMillis: after installing on a member, a login that takes longer (or fails) rolls that
+	// member back.
+	// +kubebuilder:default=2000
+	// +kubebuilder:validation:Minimum=100
+	// +optional
+	MaxLoginMillis int32 `json:"maxLoginMillis,omitempty"`
+	// RemoteDAC enables "remote admin connections" on every member and opens port 1434 to the
+	// operator, so a rollback can also go through the dedicated admin connection. Off by default:
+	// the rollback uses a session the operator opened before the change.
+	// +optional
+	RemoteDAC bool `json:"remoteDAC,omitempty"`
+}
+
+// ResourceGovernorMemberStatus is one member's Resource Governor state.
+type ResourceGovernorMemberStatus struct {
+	Name string `json:"name"`
+	// State: Applied, Pending, RolledBack, DisabledByHand, Unreadable, Refused.
+	State string `json:"state"`
+	// Fingerprint of the observed configuration (pools, groups, enabled, classifier version).
+	// +optional
+	Fingerprint string `json:"fingerprint,omitempty"`
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+	// +optional
+	ClassifierVersion string `json:"classifierVersion,omitempty"`
+	// LoginMillis: mean login time measured after the last change on this member.
+	// +optional
+	LoginMillis int32 `json:"loginMillis,omitempty"`
+	// +optional
+	Message string `json:"message,omitempty"`
+	// +optional
+	ChangedAt *metav1.Time `json:"changedAt,omitempty"`
+}
+
+// ResourceGovernorStatus is the Resource Governor state of the set.
+type ResourceGovernorStatus struct {
+	// DesiredFingerprint is what every member must report.
+	// +optional
+	DesiredFingerprint string `json:"desiredFingerprint,omitempty"`
+	// +optional
+	ClassifierVersion string `json:"classifierVersion,omitempty"`
+	// FailedFingerprint: the desired configuration that was rolled back on a member; it is not
+	// tried again (on any member) until the spec changes.
+	// +optional
+	FailedFingerprint string `json:"failedFingerprint,omitempty"`
+	// +optional
+	Members []ResourceGovernorMemberStatus `json:"members,omitempty"`
 }
 
 // MemberStatus is the observed state of one member.
@@ -408,6 +555,9 @@ type SQLInstanceSetStatus struct {
 	Rollout *RolloutStatus `json:"rollout,omitempty"`
 	// +optional
 	BackupAddresses []ResolvedAddress `json:"backupAddresses,omitempty"`
+	// ResourceGovernor is written by the Resource Governor controller only.
+	// +optional
+	ResourceGovernor *ResourceGovernorStatus `json:"resourceGovernor,omitempty"`
 	// +listType=map
 	// +listMapKey=type
 	// +optional

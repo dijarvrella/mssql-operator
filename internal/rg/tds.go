@@ -1,0 +1,321 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package rg
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/url"
+	"strconv"
+	"strings"
+	"time"
+
+	mssql "github.com/microsoft/go-mssqldb"
+
+	"github.com/dijarvrella/mssql-operator/internal/instanceset"
+)
+
+// PoolStats and GroupStats are the Resource Governor counters of one member (cumulative since the
+// statistics were last reset, normally since SQL Server started).
+type PoolStats struct {
+	Name                            string
+	CPUUsageMs, CPUViolationDelayMs int64
+}
+
+// GroupStats are one workload group's counters.
+type GroupStats struct {
+	Name, Pool                           string
+	CPUUsageMs, Requests, QueuedTotal    int64
+	QueuedNow, ActiveNow                 int64
+	CPULimitViolations, ReducedMemgrants int64
+}
+
+// Stats is what the metrics carry.
+type Stats struct {
+	Pools  []PoolStats
+	Groups []GroupStats
+}
+
+// Session is one held connection: statements run on it are not re-classified, so it stays usable
+// even when a new classifier makes every new login slow (the rescue of a member).
+type Session interface {
+	Exec(ctx context.Context, batch string) error
+	QueryString(ctx context.Context, query string) (string, error)
+	Close() error
+}
+
+// SQL is the operator's access to one member for Resource Governor.
+type SQL interface {
+	// Observe reads the configuration (normalized) and the counters in one batch.
+	Observe(ctx context.Context, t instanceset.Target) (*Member, *Stats, error)
+	// Hold opens a session now and keeps it.
+	Hold(ctx context.Context, t instanceset.Target) (Session, error)
+	// DAC opens a dedicated administrator connection (admin: protocol, TCP 1434).
+	DAC(ctx context.Context, t instanceset.Target) (Session, error)
+	// LoginProbe performs n fresh logins (no pooling) and returns the mean time per login.
+	LoginProbe(ctx context.Context, t instanceset.Target, n int) (time.Duration, error)
+	// TenantProbe logs in as a tenant with the given application name and keeps the session open
+	// until the returned closer is closed (its workload group is read meanwhile).
+	TenantProbe(ctx context.Context, t instanceset.Target, user, password, database, app string) (io.Closer, error)
+}
+
+// ObserveSQL reads the configuration and the counters. Result sets: configuration, pools, groups,
+// pool counters, group counters.
+const ObserveSQL = `SET NOCOUNT ON;
+SELECT CONVERT(int, c.is_enabled),
+       ISNULL(OBJECT_SCHEMA_NAME(c.classifier_function_id) + N'.' + OBJECT_NAME(c.classifier_function_id), N''),
+       CONVERT(int, d.is_reconfiguration_pending),
+       ISNULL(OBJECT_DEFINITION(OBJECT_ID(N'dbo.` + ClassifierName + `')), N''),
+       ISNULL((SELECT CONVERT(int, value_in_use) FROM sys.configurations WHERE name = N'max degree of parallelism'), 0)
+FROM sys.resource_governor_configuration AS c CROSS JOIN sys.dm_resource_governor_configuration AS d;
+SELECT name, min_cpu_percent, max_cpu_percent, cap_cpu_percent, min_memory_percent, max_memory_percent
+FROM sys.resource_governor_resource_pools WHERE pool_id > 2;
+SELECT g.name, p.name, g.max_dop, CONVERT(int, g.request_max_memory_grant_percent_numeric), g.group_max_requests
+FROM sys.resource_governor_workload_groups AS g JOIN sys.resource_governor_resource_pools AS p ON p.pool_id = g.pool_id
+WHERE g.group_id > 2;
+SELECT name, total_cpu_usage_ms, total_cpu_violation_delay_ms FROM sys.dm_resource_governor_resource_pools WHERE pool_id > 2;
+SELECT g.name, p.name, g.total_cpu_usage_ms, g.total_request_count, g.total_queued_request_count, g.queued_request_count,
+       g.active_request_count, g.total_cpu_limit_violation_count, g.total_reduced_memgrant_count
+FROM sys.dm_resource_governor_workload_groups AS g JOIN sys.dm_resource_governor_resource_pools AS p ON p.pool_id = g.pool_id
+WHERE g.group_id > 2;`
+
+// VersionOf extracts the classifier version from a function definition ("" when empty).
+func VersionOf(definition string) string {
+	if definition == "" {
+		return ""
+	}
+	i := strings.Index(definition, "version: ")
+	if i < 0 || len(definition) < i+9+12 {
+		return "unknown"
+	}
+	return definition[i+9 : i+9+12]
+}
+
+// TDS is the real SQL implementation over go-mssqldb.
+type TDS struct{}
+
+func dsn(t instanceset.Target, host, database, app string, timeout int) string {
+	u := &url.URL{Scheme: "sqlserver", User: url.UserPassword(t.User, t.Password), Host: host}
+	v := url.Values{}
+	v.Set("database", database)
+	v.Set("encrypt", "true")
+	v.Set("TrustServerCertificate", "true")
+	v.Set("connection timeout", strconv.Itoa(timeout))
+	v.Set("dial timeout", "3")
+	v.Set("app name", app)
+	u.RawQuery = v.Encode()
+	return u.String()
+}
+
+func sanitize(err error) error {
+	if err == nil {
+		return nil
+	}
+	var me mssql.Error
+	if errors.As(err, &me) {
+		return fmt.Errorf("sql error %d: %s", me.Number, me.Message)
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return errors.New("timeout")
+	}
+	return errors.New("connection failed")
+}
+
+func open(t instanceset.Target, host, database, app string, timeout int) (*sql.DB, error) {
+	db, err := sql.Open("sqlserver", dsn(t, host, database, app, timeout))
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(0)
+	return db, nil
+}
+
+type session struct {
+	db   *sql.DB
+	conn *sql.Conn
+}
+
+func (s *session) Exec(ctx context.Context, batch string) error {
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	_, err := s.conn.ExecContext(ctx, batch)
+	return sanitize(err)
+}
+
+func (s *session) QueryString(ctx context.Context, query string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	var out sql.NullString
+	err := s.conn.QueryRowContext(ctx, query).Scan(&out)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return out.String, sanitize(err)
+}
+
+func (s *session) Close() error {
+	_ = s.conn.Close()
+	return s.db.Close()
+}
+
+func hold(ctx context.Context, t instanceset.Target, host string) (Session, error) {
+	db, err := open(t, host, "master", "mssql-operator-rg", 10)
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	c, err := db.Conn(ctx)
+	if err != nil {
+		_ = db.Close()
+		return nil, sanitize(err)
+	}
+	return &session{db: db, conn: c}, nil
+}
+
+// Hold opens a held session to the member.
+func (TDS) Hold(ctx context.Context, t instanceset.Target) (Session, error) {
+	return hold(ctx, t, net.JoinHostPort(t.Host, strconv.Itoa(t.Port)))
+}
+
+// DAC opens the dedicated administrator connection: go-mssqldb's "admin" protocol dials TCP 1434
+// on the host. From another pod this works only with sp_configure 'remote admin connections' = 1
+// and the port open in the NetworkPolicy (spec.resourceGovernor.remoteDAC).
+func (TDS) DAC(ctx context.Context, t instanceset.Target) (Session, error) {
+	return hold(ctx, t, "admin:"+t.Host)
+}
+
+// LoginProbe measures fresh logins.
+func (TDS) LoginProbe(ctx context.Context, t instanceset.Target, n int) (time.Duration, error) {
+	var total time.Duration
+	for range n {
+		db, err := open(t, net.JoinHostPort(t.Host, strconv.Itoa(t.Port)), "master", "mssql-operator-rg-probe", 5)
+		if err != nil {
+			return 0, sanitize(err)
+		}
+		start := time.Now()
+		err = db.PingContext(ctx)
+		total += time.Since(start)
+		_ = db.Close()
+		if err != nil {
+			return 0, sanitize(err)
+		}
+	}
+	return total / time.Duration(n), nil
+}
+
+// TenantProbe logs in as a tenant and keeps the session open.
+func (TDS) TenantProbe(ctx context.Context, t instanceset.Target, user, password, database, app string) (io.Closer, error) {
+	tt := instanceset.Target{Host: t.Host, Port: t.Port, User: user, Password: password}
+	db, err := open(tt, net.JoinHostPort(t.Host, strconv.Itoa(t.Port)), database, app, 5)
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	c, err := db.Conn(ctx)
+	if err != nil {
+		_ = db.Close()
+		return nil, sanitize(err)
+	}
+	return &session{db: db, conn: c}, nil
+}
+
+// Observe runs ObserveSQL.
+func (TDS) Observe(ctx context.Context, t instanceset.Target) (*Member, *Stats, error) {
+	db, err := open(t, net.JoinHostPort(t.Host, strconv.Itoa(t.Port)), "master", "mssql-operator-rg", 10)
+	if err != nil {
+		return nil, nil, sanitize(err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	rows, err := db.QueryContext(ctx, ObserveSQL)
+	if err != nil {
+		return nil, nil, sanitize(err)
+	}
+	defer func() { _ = rows.Close() }()
+	m, st, err := scanObserve(rows)
+	return m, st, sanitize(err)
+}
+
+func scanObserve(rows *sql.Rows) (*Member, *Stats, error) {
+	m := &Member{}
+	st := &Stats{}
+	if rows.Next() {
+		var enabled, pending int
+		var classifier, def string
+		if err := rows.Scan(&enabled, &classifier, &pending, &def, &m.ServerMaxDOP); err != nil {
+			return nil, nil, err
+		}
+		m.Enabled, m.ReconfigurePending = enabled == 1, pending == 1
+		m.FunctionVersion = VersionOf(def)
+		switch {
+		case classifier == "":
+		case strings.EqualFold(classifier, "dbo."+ClassifierName):
+			m.Classifier = m.FunctionVersion
+		default:
+			m.Classifier = "foreign:" + classifier
+		}
+	}
+	next := func() bool { return rows.NextResultSet() }
+	if !next() {
+		return nil, nil, errors.New("observe: missing pools")
+	}
+	for rows.Next() {
+		var p Pool
+		if err := rows.Scan(&p.Name, &p.MinCPU, &p.MaxCPU, &p.CapCPU, &p.MinMemory, &p.MaxMemory); err != nil {
+			return nil, nil, err
+		}
+		m.Pools = append(m.Pools, p)
+	}
+	if !next() {
+		return nil, nil, errors.New("observe: missing groups")
+	}
+	for rows.Next() {
+		var g Group
+		if err := rows.Scan(&g.Name, &g.Pool, &g.MaxDOP, &g.RequestMaxMemory, &g.MaxRequests); err != nil {
+			return nil, nil, err
+		}
+		m.Groups = append(m.Groups, g)
+	}
+	if next() {
+		for rows.Next() {
+			var p PoolStats
+			if err := rows.Scan(&p.Name, &p.CPUUsageMs, &p.CPUViolationDelayMs); err != nil {
+				return nil, nil, err
+			}
+			st.Pools = append(st.Pools, p)
+		}
+	}
+	if next() {
+		for rows.Next() {
+			var g GroupStats
+			if err := rows.Scan(&g.Name, &g.Pool, &g.CPUUsageMs, &g.Requests, &g.QueuedTotal, &g.QueuedNow, &g.ActiveNow, &g.CPULimitViolations, &g.ReducedMemgrants); err != nil {
+				return nil, nil, err
+			}
+			st.Groups = append(st.Groups, g)
+		}
+	}
+	return m, st, rows.Err()
+}
+
+// SessionGroupSQL returns the workload group of the session with the given application name.
+func SessionGroupSQL(app string) string {
+	return "SELECT TOP (1) g.name FROM sys.dm_exec_sessions AS s JOIN sys.resource_governor_workload_groups AS g ON g.group_id = s.group_id WHERE s.program_name = " + qs(app) + " ORDER BY s.login_time DESC;"
+}

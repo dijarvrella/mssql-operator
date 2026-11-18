@@ -645,6 +645,10 @@ func desiredSPConfigure(set *sqlv1alpha1.SQLInstanceSet) map[string]int64 {
 	if c.AgentXPs != nil {
 		v["Agent XPs"] = int64(*c.AgentXPs)
 	}
+	if rgs := set.Spec.ResourceGovernor; rgs != nil && rgs.RemoteDAC {
+		// The Resource Governor rollback may use the dedicated admin connection from the operator pod.
+		v["remote admin connections"] = 1
+	}
 	return v
 }
 

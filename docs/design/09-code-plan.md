@@ -288,6 +288,13 @@ group joins it.
 hash, statements, comparison; pure) and `internal/group/logins.go` (wiring into the group reconcile,
 which already reads every member; logins never influence a role decision, only JOIN waits for them).
 
+## 9.7a SQLOP-14: Resource Governor
+
+**As built:** section 15. `internal/rg` (desired configuration, classifier, fingerprint, plan, TDS
+access, metrics collector) and a second controller for SQLInstanceSet (`resourcegovernor`) that
+installs one member at a time with login verification and an automatic rollback; the instance set
+adds `remote admin connections` and the 1434 rule only with `resourceGovernor.remoteDAC`.
+
 ## 9.8 SQLOP-8: failure-test suite
 
 Scope: section 10 harness and cases, in `test/chaos`, runnable against a scratch cluster with a kubeconfig

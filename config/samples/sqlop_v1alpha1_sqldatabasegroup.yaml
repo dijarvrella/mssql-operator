@@ -19,6 +19,7 @@ spec:
   # Tenant login (docs/design/06-logins.md 6.5): oms_skoolkraft / oms_skoolkraft__b with the same SID and
   # password hash on every member, db_owner of OMS_SkoolKraft only; Secret oms-sql-login in namespace
   # skoolkraft (onboarding in docs/design/13-deployment-notes.md 13.6 first).
+  resourceClass: large   # Resource Governor class (docs/design/15-resource-governor.md)
   login:
     secret:
       namespace: skoolkraft

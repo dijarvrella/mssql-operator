@@ -100,6 +100,9 @@ func nsSelector(name string) *metav1.LabelSelector {
 	return &metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/metadata.name": name}}
 }
 
+// DACPort is SQL Server's dedicated administrator connection port on Linux (default instance).
+const DACPort = 1434
+
 // BuildNetworkPolicies returns the ingress and the egress policy for the set's SQL pods. Each
 // object is the default deny for its direction plus every allow, so applying it changes that
 // direction in one step. Rules (docs/design/12-network-isolation.md, refined by GOV-129):
@@ -141,6 +144,13 @@ func BuildNetworkPolicies(set *sqlv1alpha1.SQLInstanceSet, operatorNamespace str
 				{From: peers, Ports: []networkingv1.NetworkPolicyPort{tcp(endpointPort)}},
 			},
 		},
+	}
+	if rgs := set.Spec.ResourceGovernor; rgs != nil && rgs.RemoteDAC {
+		// The dedicated admin connection (TCP 1434), from the operator pods only.
+		ingress.Spec.Ingress = append(ingress.Spec.Ingress, networkingv1.NetworkPolicyIngressRule{
+			From:  []networkingv1.NetworkPolicyPeer{clients[0]},
+			Ports: []networkingv1.NetworkPolicyPort{tcp(DACPort)},
+		})
 	}
 
 	egressRules := []networkingv1.NetworkPolicyEgressRule{

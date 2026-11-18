@@ -798,3 +798,36 @@ func TestSampleIsValid(t *testing.T) {
 		t.Fatalf("sample must use the production edition")
 	}
 }
+
+// SQLOP-14: remoteDAC opens TCP 1434 to the operator pods only and sets remote admin connections;
+// without it neither exists.
+func TestRemoteDACOnlyWhenAsked(t *testing.T) {
+	set := newTestSet("ns")
+	in, _ := BuildNetworkPolicies(set, "sqlop-system", nil)
+	for _, r := range in.Spec.Ingress {
+		for _, p := range r.Ports {
+			if p.Port.IntValue() == DACPort {
+				t.Fatalf("no DAC port without remoteDAC")
+			}
+		}
+	}
+	if _, ok := desiredSPConfigure(set)["remote admin connections"]; ok {
+		t.Fatalf("remote admin connections untouched without remoteDAC")
+	}
+	set.Spec.ResourceGovernor = &sqlv1alpha1.ResourceGovernorSpec{RemoteDAC: true}
+	in, _ = BuildNetworkPolicies(set, "sqlop-system", nil)
+	found := false
+	for _, r := range in.Spec.Ingress {
+		for _, p := range r.Ports {
+			if p.Port.IntValue() == DACPort {
+				found = true
+				if len(r.From) != 1 || r.From[0].NamespaceSelector == nil || r.From[0].NamespaceSelector.MatchLabels["kubernetes.io/metadata.name"] != "sqlop-system" {
+					t.Fatalf("the DAC port only from the operator pods: %+v", r.From)
+				}
+			}
+		}
+	}
+	if !found || desiredSPConfigure(set)["remote admin connections"] != 1 {
+		t.Fatalf("remoteDAC: port and setting expected")
+	}
+}

@@ -113,6 +113,7 @@ tenant moves.
 | [11-open-questions.md](11-open-questions.md) | 11. Open questions with recommendations |
 | [12-network-isolation.md](12-network-isolation.md) | Network isolation (owner addition 2026-11-17) |
 | [13-deployment-notes.md](13-deployment-notes.md) | Before the first apply, never prune, storage reclaim (SQLOP-5) |
+| [15-resource-governor.md](15-resource-governor.md) | Resource Governor in the operator; the GOV-130 hotfix on the old tier (SQLOP-14) |
 
 ## Conventions
 

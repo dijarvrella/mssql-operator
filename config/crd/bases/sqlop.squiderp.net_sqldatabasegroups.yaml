@@ -161,6 +161,13 @@ spec:
                 maximum: 2
                 minimum: 0
                 type: integer
+              resourceClass:
+                description: |-
+                  ResourceClass is the Resource Governor class of this tenant (SQLInstanceSet
+                  spec.resourceGovernor.classes); empty = the set's default class. Its workload group is named
+                  like the tenant login (spec.login), so it applies only to groups with a login.
+                pattern: ^[a-z][a-z0-9-]{0,30}$
+                type: string
               seeding:
                 description: GroupSeedingSpec configures seeding.
                 properties:

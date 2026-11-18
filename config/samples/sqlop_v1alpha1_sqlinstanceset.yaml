@@ -61,3 +61,18 @@ spec:
   maintenance:
     windows:
     - {days: [Sat], start: "06:00", end: "10:00", timeZone: UTC}
+  # Resource Governor (docs/design/15-resource-governor.md): labels only first (all stages off).
+  resourceGovernor:
+    enabled: true
+    stages: {capCPU: false, perQueryLimits: false, requestsAtOnce: false}
+    pools:
+    - {name: rgp_medium, capCPUPercent: 50}
+    - {name: rgp_small, capCPUPercent: 25}
+    - {name: rgp_test, capCPUPercent: 5}
+    classes:
+    - {name: large, ownPool: {name: rgp_large, capCPUPercent: 30}, maxDOP: 2, requestMaxMemoryGrantPercent: 10, groupMaxRequests: 40}
+    - {name: medium, pool: rgp_medium, maxDOP: 2, requestMaxMemoryGrantPercent: 10, groupMaxRequests: 20}
+    - {name: small, pool: rgp_small, maxDOP: 2, requestMaxMemoryGrantPercent: 10, groupMaxRequests: 10}
+    - {name: test, pool: rgp_test, maxDOP: 1, requestMaxMemoryGrantPercent: 5, groupMaxRequests: 5}
+    defaultClass: small
+

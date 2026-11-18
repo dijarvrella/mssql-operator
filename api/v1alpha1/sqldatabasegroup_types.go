@@ -117,6 +117,13 @@ type SQLDatabaseGroupSpec struct {
 	// this database only, and a Secret in the tenant namespace for the OMS pods.
 	// +optional
 	Login *GroupLoginSpec `json:"login,omitempty"`
+
+	// ResourceClass is the Resource Governor class of this tenant (SQLInstanceSet
+	// spec.resourceGovernor.classes); empty = the set's default class. Its workload group is named
+	// like the tenant login (spec.login), so it applies only to groups with a login.
+	// +kubebuilder:validation:Pattern=`^[a-z][a-z0-9-]{0,30}$`
+	// +optional
+	ResourceClass string `json:"resourceClass,omitempty"`
 }
 
 // TenantSecretRef names the Secret the operator writes in the tenant namespace.
