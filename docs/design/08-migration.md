@@ -229,6 +229,15 @@ in-process bound is 4 statements per member over all moves. Status per member: l
 and LSN, lag behind the source's last log backup, pending backups and bytes, measured restore rate and
 expected catch-up time.
 
+**Long statements.** RESTORE and BACKUP statements run outside the reconcile (an in-process
+runner, one statement per member and move) on their own connection, which has no per-read
+timeout (go-mssqldb's `connection timeout` caps every read and would cut a RESTORE that sends
+nothing for minutes). Each is bounded explicitly: 15 min plus the backup's size at a floor rate of
+5 MiB/s (a 67 GB full: about 3.9 h), 12 h at most; tail-log backups and recoveries 1 h. Every
+statement allowed more than 5 minutes is watched from a second connection
+(`sys.dm_exec_requests.percent_complete` of its session every 30 s) and cancelled when the progress
+has not moved for 15 minutes, so a stalled restore surfaces as a failure long before its bound.
+
 **Cutover** (`cutover.go`), only with `cutover.requested` inside the window, the source switch on,
 pre-seed ReadyForCutover (every member Following within `maxLagSeconds`), no chain break (and, for
 `group.create=false`, the group matching: same set and database, preferred primary, seeding Manual,
