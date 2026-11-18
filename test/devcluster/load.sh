@@ -4,7 +4,7 @@
 # tenant's login Secret). The pods run for the whole test session; every test evaluates its own
 # time window. Stopping deletes the pods and with them the ledgers: run the final check first.
 #
-#   test/devcluster/load.sh --context <ctx> start|stop|status
+#   test/devcluster/load.sh --kubeconfig <file> --context <ctx> start|stop|status
 set -euo pipefail
 # shellcheck source=lib/common.sh
 source "$(dirname "$0")/lib/common.sh"
@@ -39,5 +39,5 @@ case "$cmd" in
       printf '%-28s %s\n' "$np" "$(k -n "${np%/*}" get pod "${np#*/}" -o jsonpath='{.status.phase} restarts={.status.containerStatuses[0].restartCount}' 2>/dev/null || echo missing)"
     done
     ;;
-  *) die "usage: load.sh --context <ctx> start|stop|status" ;;
+  *) die "usage: load.sh --kubeconfig <file> --context <ctx> start|stop|status" ;;
 esac

@@ -68,11 +68,18 @@ declare -A GROUP_LOADER=(
 )
 
 CONTEXT=""
+KUBECONFIG_FILE=""
 RESULTS_ROOT="${RESULTS_ROOT:-$REPO_DIR/_out/devcluster/results}"
 KIT_IMAGE="${KIT_IMAGE:-}"
-ALLOW_PRIVILEGED="${ALLOW_PRIVILEGED:-0}"   # opt-in: privileged fault-injection pods
-ALLOW_EXEC_FILL="${ALLOW_EXEC_FILL:-0}"     # opt-in: fill a SQL data volume through exec
-NODE_ACCESS="${NODE_ACCESS:-none}"          # none | kind (docker on the runner)
+# Safety switches are FLAGS only: an inherited environment can never turn them on or loosen the
+# preflight, because they are reset here whatever the environment says.
+ALLOW_PRIVILEGED=0      # --allow-privileged: privileged fault-injection pods
+ALLOW_EXEC_FILL=0       # --allow-exec-fill: fill a SQL data volume through exec
+NODE_ACCESS=none        # --node-access kind: docker stop/start of kind node containers
+ASSUME_UNPLANNED=0      # --assume-unplanned: treat unplanned failover as built (SQLOP-6 signal)
+# Set only by preflight() in this process, for exactly the context and server it verified; never
+# taken from the environment.
+unset KIT_PREFLIGHT_CONTEXT KIT_PREFLIGHT_SERVER KIT_PREFLIGHT_KUBECONFIG
 ASSUME_YES=0
 KIT_ARGS=()
 
@@ -82,26 +89,36 @@ die() { log "ERROR: $*"; exit 1; }
 if [ "$(date +%N)" = N ]; then now() { date -u +%Y-%m-%dT%H:%M:%SZ; }; else now() { date -u +%Y-%m-%dT%H:%M:%S.%3NZ; }; fi
 epoch() { date -u +%s; }
 
-# k runs kubectl against the context given with --context, never the current one.
-# A request timeout is set for plain reads only: exec, wait, logs, drain and rollout are long by design.
+# k runs kubectl with the kubeconfig and context given with --kubeconfig/--context, never the
+# current ones, and only after the preflight passed IN THIS PROCESS for exactly that context: a
+# helper called from a hand-sourced lib/*.sh without kit_init refuses instead of using whatever the
+# current context is. A request timeout is set for plain reads only.
 k() {
+  if [ -z "${CONTEXT:-}" ] || [ -z "${KUBECONFIG_FILE:-}" ]; then
+    printf 'REFUSED: kubectl without --context and --kubeconfig (call kit_init first)\n' >&2; return 90
+  fi
+  if [ "${KIT_PREFLIGHT_CONTEXT:-}" != "$CONTEXT" ] || [ "${KIT_PREFLIGHT_KUBECONFIG:-}" != "$KUBECONFIG_FILE" ] || [ -z "${KIT_PREFLIGHT_SERVER:-}" ]; then
+    printf 'REFUSED: the preflight has not passed in this process for context %s\n' "$CONTEXT" >&2; return 90
+  fi
   local verb="" a
   for a in "$@"; do case "$a" in -*) ;; *) verb=$a; break ;; esac; done
   case "$verb" in
-    get|describe|top|api-resources|version) kubectl --context "$CONTEXT" --request-timeout=30s "$@" ;;
-    *) kubectl --context "$CONTEXT" "$@" ;;
+    get|describe|top|api-resources|version) kubectl --kubeconfig "$KUBECONFIG_FILE" --context "$CONTEXT" --request-timeout=30s "$@" ;;
+    *) kubectl --kubeconfig "$KUBECONFIG_FILE" --context "$CONTEXT" "$@" ;;
   esac
 }
 
 usage_common() {
   cat >&2 <<EOF
 common options:
-  --context NAME        kube context (required; the current context is never used)
+  --kubeconfig FILE     kubeconfig holding ONLY the dev cluster (required)
+  --context NAME        kube context in that file (required; the current context is never used)
   --results DIR         where results go (default _out/devcluster/results)
   --kit-image IMAGE     sqlkit image (default from the install record)
   --allow-privileged    allow privileged fault-injection pods (network cuts)
   --allow-exec-fill     allow filling a SQL data volume through exec (disk pressure)
   --node-access MODE    none | kind (stop/start kind node containers with docker)
+  --assume-unplanned    treat unplanned failover (SQLOP-6) as built
   --yes                 act (tests/restore.sh); teardown needs --yes-delete --confirm-context <ctx>
 EOF
 }
@@ -112,6 +129,8 @@ parse_common() {
     case "$1" in
       --context) CONTEXT="${2:-}"; shift 2 ;;
       --context=*) CONTEXT="${1#*=}"; shift ;;
+      --kubeconfig) KUBECONFIG_FILE="${2:-}"; shift 2 ;;
+      --assume-unplanned) ASSUME_UNPLANNED=1; shift ;;
       --results) RESULTS_ROOT="$2"; shift 2 ;;
       --kit-image) KIT_IMAGE="$2"; shift 2 ;;
       --allow-privileged) ALLOW_PRIVILEGED=1; shift ;;
@@ -128,6 +147,9 @@ parse_common() {
 kit_init() {
   parse_common "$@"
   [ -n "$CONTEXT" ] || { usage_common; die "--context is required"; }
+  [ -n "$KUBECONFIG_FILE" ] || { usage_common; die "--kubeconfig is required (a file holding only the dev cluster)"; }
+  [ -r "$KUBECONFIG_FILE" ] || die "kubeconfig $KUBECONFIG_FILE is not readable"
+  KUBECONFIG_FILE=$(cd "$(dirname "$KUBECONFIG_FILE")" && pwd)/$(basename "$KUBECONFIG_FILE")
   # shellcheck source=lib/preflight.sh
   source "$KIT_DIR/lib/preflight.sh"
   preflight "$CONTEXT"
@@ -199,9 +221,9 @@ feature_planned_moves() {
   [[ "$args" == *"--allow-planned-moves=true"* ]] && [ "$flag" = true ]
 }
 # Unplanned failover and fencing (SQLOP-6) are not built: detected by the fence agent's condition
-# on the set or forced with SQLOP_KIT_ASSUME_UNPLANNED=1 once SQLOP-6 documents another signal.
+# on the set or forced with --assume-unplanned once SQLOP-6 documents another signal.
 feature_unplanned_failover() {
-  [ "${SQLOP_KIT_ASSUME_UNPLANNED:-0}" = 1 ] && return 0
+  [ "$ASSUME_UNPLANNED" = 1 ] && return 0
   k -n "$NS_SQL" get sqlinstanceset "$SET" -o json 2>/dev/null | jq -e '(.status.conditions // []) | any(.type == "FenceAgent")' >/dev/null
 }
 feature_resource_governor() {
@@ -209,3 +231,36 @@ feature_resource_governor() {
     jq -e '.spec.versions[] | select(.name == "v1alpha1") | .schema.openAPIV3Schema.properties.spec.properties | has("resourceGovernor")' >/dev/null
 }
 feature_move_controller() { k get crd "$CRD_MOVES" >/dev/null 2>&1; }
+
+# ---- kit state: what the kit changed outside its own pods, so cleanup can undo exactly that --------
+# ConfigMap sqlop-devkit-state in the SQL namespace. Keys: cordon.<node> (the KIT cordoned it),
+# cut.<pod> (an iptables cut was put into that pod's network namespace; value = pod UID),
+# fill.<pod> (a fill file was written into that SQL pod's volume; value = pod UID).
+STATE_CM=sqlop-devkit-state
+state_put() {
+  if ! k -n "$NS_SQL" get configmap "$STATE_CM" >/dev/null 2>&1; then
+    k -n "$NS_SQL" create configmap "$STATE_CM" --dry-run=client -o yaml |
+      k label --local -f - "$KIT_SELECTOR" -o yaml | k apply --server-side --field-manager=sqlop-devkit -f - >/dev/null
+  fi
+  k -n "$NS_SQL" patch configmap "$STATE_CM" --type merge -p "$(jq -nc --arg k "$1" --arg v "$2" '{data: {($k): $v}}')" >/dev/null
+}
+state_get() { k -n "$NS_SQL" get configmap "$STATE_CM" -o json 2>/dev/null | jq -r --arg k "$1" '.data[$k] // empty'; }
+state_del() {
+  [ -n "$(state_get "$1")" ] || return 0
+  k -n "$NS_SQL" patch configmap "$STATE_CM" --type json -p "$(jq -nc --arg k "$1" '[{op: "remove", path: ("/data/" + $k)}]')" >/dev/null
+}
+state_keys() { k -n "$NS_SQL" get configmap "$STATE_CM" -o json 2>/dev/null | jq -r --arg p "$1" '(.data // {}) | keys[] | select(startswith($p))'; }
+
+# kit_cordon NODE: cordon only a node nobody else has cordoned, and record it. Returns 1 (and does
+# nothing) when the node is already unschedulable: that cordon belongs to someone else.
+kit_cordon() {
+  [ "$(k get node "$1" -o jsonpath='{.spec.unschedulable}')" = true ] && return 1
+  state_put "cordon.$1" "$(now)"
+  k cordon "$1" >/dev/null
+}
+# kit_uncordon NODE: uncordon only what the kit recorded as its own cordon.
+kit_uncordon() {
+  [ -n "$(state_get "cordon.$1")" ] || return 0
+  k uncordon "$1" >/dev/null
+  state_del "cordon.$1"
+}

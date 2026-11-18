@@ -77,7 +77,8 @@ jobs:
     needs: gate
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.gate.outputs.run == 'true') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 300
+    # measured 90 min with seven tests skipped; 120-150 min expected with every test; plus margin
+    timeout-minutes: 180
     env:
       RESULTS_ROOT: ${{ github.workspace }}/_out/devcluster/results
       RUN_ID: kind-${{ github.run_id }}-${{ github.run_attempt }}
@@ -204,6 +205,11 @@ jobs:
             m=$(echo a b c | cut -d' ' -f$((i + 1))); i=$((i + 1))
             kubectl --context "$CTX" label "$node" "sqlop.digitaldisruptors.tech/member=$m"
           done
+          # The kit requires a kubeconfig holding only the dev cluster, and the cluster's own marker.
+          kind get kubeconfig --name sqlop > "$RUNNER_TEMP/kind-sqlop.kubeconfig"
+          chmod 600 "$RUNNER_TEMP/kind-sqlop.kubeconfig"
+          echo "KIT_KUBECONFIG=$RUNNER_TEMP/kind-sqlop.kubeconfig" >> "$GITHUB_ENV"
+          kubectl --context "$CTX" -n kube-public create configmap sqlop-devkit-allowed --from-literal=allowed=true
           kubectl --context "$CTX" get nodes -o custom-columns='NAME:.metadata.name,MEMBER:.metadata.labels.sqlop\.digitaldisruptors\.tech/member,CPU:.status.allocatable.cpu,MEM:.status.allocatable.memory'
           kubectl --context "$CTX" -n kube-system get pods -o wide
 
@@ -214,7 +220,7 @@ jobs:
 
       - name: Install the dev kit (variant kind)
         run: |
-          SET_READY_TIMEOUT=1500 test/devcluster/install.sh --context "$CTX" --variant kind \
+          SET_READY_TIMEOUT=1500 test/devcluster/install.sh --kubeconfig "$KIT_KUBECONFIG" --context "$CTX" --variant kind \
             --operator-image "$OPERATOR_IMAGE" --kit-image "$KIT_IMAGE" --sql-image "$LOCAL_SQL_IMAGE" --seed-mb 20
 
       - name: Failure tests (planned moves off)
@@ -225,7 +231,7 @@ jobs:
           SEED_MB_BIG: '400'
           STEADY_SECONDS: '15'
         run: |
-          test/devcluster/run-tests.sh --context "$CTX" --allow-privileged --allow-exec-fill --node-access kind \
+          test/devcluster/run-tests.sh --kubeconfig "$KIT_KUBECONFIG" --context "$CTX" --allow-privileged --allow-exec-fill --node-access kind \
             --only "${ONLY:-T00 NP01 N01 T02 T03b T13 T08 T11b T11 T12 T16 T03 T06 T20 T21 RG01}"
 
       - name: Switch planned moves on (deploy/dev/kind-planned-moves)
@@ -244,7 +250,7 @@ jobs:
           ROLLOUT_IMAGE: ${{ env.LOCAL_SQL_ROLLOUT_IMAGE }}
           STEADY_SECONDS: '15'
         run: |
-          test/devcluster/run-tests.sh --context "$CTX" --allow-privileged --node-access kind \
+          test/devcluster/run-tests.sh --kubeconfig "$KIT_KUBECONFIG" --context "$CTX" --allow-privileged --node-access kind \
             --only "${ONLY:-T01 LG01 T03b T21}"
 
       - name: Report and job summary

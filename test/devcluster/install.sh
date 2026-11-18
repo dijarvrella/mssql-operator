@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Install the dev kit: operator, SQL tier, seeded databases, groups, load generators and watcher.
 #
-#   test/devcluster/install.sh --context <ctx> --operator-image <repo>@sha256:<digest> \
+#   test/devcluster/install.sh --kubeconfig <dev-only file> --context <ctx> --operator-image <repo>@sha256:<digest> \
 #       --kit-image <sqlkit image> [--variant base|existing-nodes|kind] [--seed-mb 300] \
 #       [--sql-image <repo>@sha256:<digest>] [--ghcr-user USER --ghcr-token-file FILE] [--no-load]
 #
@@ -31,9 +31,13 @@ done
 [[ "$OPERATOR_IMAGE" =~ ^[^[:space:]@]+@sha256:[0-9a-f]{64}$ ]] || die "--operator-image must be <repo>@sha256:<digest>"
 [[ "$OPERATOR_IMAGE" != *@sha256:0000000000000000000000000000000000000000000000000000000000000000 ]] || die "--operator-image is the placeholder"
 require_kit_image
+# The kit's pods mount the sa password: their image must be pinned by digest.
+[[ "$KIT_IMAGE" =~ ^[^[:space:]@]+@sha256:[0-9a-f]{64}$ ]] || die "--kit-image must be <repo>@sha256:<digest> (its pods mount the sa password)"
 RENDERED="$REPO_DIR/deploy/dev/rendered/$VARIANT.yaml"
 [ -r "$RENDERED" ] || die "no rendered variant $RENDERED (make dev-render)"
 OUT="$RESULTS_ROOT/../install"; mkdir -p "$OUT"
+# Temporary files holding the sa password or the registry token are removed however the script ends.
+trap 'rm -f "$OUT"/sa.?????? "$OUT"/ghcr.??????' EXIT
 PLACEHOLDER='ghcr.io/dijarvrella/mssql-operator@sha256:0000000000000000000000000000000000000000000000000000000000000000'
 sed "s#$PLACEHOLDER#$OPERATOR_IMAGE#" "$RENDERED" > "$OUT/manifest.yaml"
 if [ -n "$SQL_IMAGE" ]; then
@@ -55,7 +59,7 @@ if k get crd "$CRD_SETS" >/dev/null 2>&1; then
 fi
 for m in "${MEMBERS[@]}"; do
   c=$(k get nodes -l "$L_MEMBER=$m" -o name | wc -l | tr -d ' ')
-  [ "$c" = 1 ] || die "need exactly one node labelled $L_MEMBER=$m (found $c): kubectl --context $CONTEXT label node <node> $L_MEMBER=$m"
+  [ "$c" = 1 ] || die "need exactly one node labelled $L_MEMBER=$m (found $c): kubectl --kubeconfig $KUBECONFIG_FILE --context $CONTEXT label node <node> $L_MEMBER=$m"
 done
 
 log "2/8 CRDs and namespaces"
@@ -127,6 +131,14 @@ for m in "${MEMBERS[@]}"; do
 done
 
 log "7/8 the SQLDatabaseGroups"
+# Automatic resync / rejoin stays OFF on the kit's groups, explicitly, where the installed CRD has the
+# field (a later build); no dev variant switches such a feature on except one named for it.
+if k get crd "$CRD_GROUPS" -o json | jq -e '.spec.versions[] | select(.name == "v1alpha1") | .schema.openAPIV3Schema.properties.spec.properties.resync.properties | has("automaticRejoin")' >/dev/null 2>&1; then
+  yq -i '(select(.kind == "SQLDatabaseGroup") | .spec.resync.automaticRejoin) = false' "$OUT/groups.yaml"
+  log "spec.resync.automaticRejoin=false set on every kit group"
+else
+  log "the installed CRD has no spec.resync.automaticRejoin: nothing to switch off"
+fi
 k apply --server-side --field-manager=sqlop-devkit -f "$OUT/groups.yaml"
 if secs=$(wait_converged "${CONVERGE_TIMEOUT:-1800}"); then
   log "all groups Healthy after ${secs}s"
@@ -137,6 +149,6 @@ fi
 
 if [ "$SKIP_LOAD" = 0 ]; then
   log "8/8 watcher and load generators"
-  "$KIT_DIR/load.sh" --context "$CONTEXT" --kit-image "$KIT_IMAGE" start
+  "$KIT_DIR/load.sh" --kubeconfig "$KUBECONFIG_FILE" --context "$CONTEXT" --kit-image "$KIT_IMAGE" start
 fi
-log "install done. Next: test/devcluster/run-tests.sh --context $CONTEXT"
+log "install done. Next: test/devcluster/run-tests.sh --kubeconfig $KUBECONFIG_FILE --context $CONTEXT"

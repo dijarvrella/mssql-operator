@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run the failure tests in the documented order and write the report.
-#   test/devcluster/run-tests.sh --context <ctx> [--allow-privileged] [--allow-exec-fill]
+#   test/devcluster/run-tests.sh --kubeconfig <dev-only file> --context <ctx> [--allow-privileged] [--allow-exec-fill]
 #       [--node-access kind] [--only "T00 NP01 ..."] [--phase base|planned-moves]
 # The order (docs/dev-cluster-testing.md): non-destructive first, then single-member faults, then
 # network cuts, then the planned-move set (needs the planned-moves overlay applied by the tester or
@@ -25,10 +25,11 @@ ORDER=(
   "T06 t06-node-loss.sh" "T20 t20-kill-seeding-target.sh" "T21 t21-rollout.sh"
   "T01 t01-planned-move.sh" "LG01 lg01-tenant-login-after-move.sh" "RG01 rg01-cpu-cap.sh"
 )
-pass=(--context "$CONTEXT" --results "$RESULTS_ROOT")
+pass=(--kubeconfig "$KUBECONFIG_FILE" --context "$CONTEXT" --results "$RESULTS_ROOT")
 [ "$ALLOW_PRIVILEGED" = 1 ] && pass+=(--allow-privileged)
 [ "$ALLOW_EXEC_FILL" = 1 ] && pass+=(--allow-exec-fill)
 pass+=(--node-access "$NODE_ACCESS")
+[ "$ASSUME_UNPLANNED" = 1 ] && pass+=(--assume-unplanned)
 [ -n "$KIT_IMAGE" ] && pass+=(--kit-image "$KIT_IMAGE")
 for entry in "${ORDER[@]}"; do
   id=${entry%% *}; script=${entry#* }
