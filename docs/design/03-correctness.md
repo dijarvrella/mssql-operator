@@ -367,11 +367,20 @@ runs 44219312407, 44223843697, 44225792820, 44231864816, 44233465469, 4423507716
   sends nothing to it in that pass; after the operator's own promotion a 10-second backstop (recorded)
   lets such a member, shown CONNECTED and SUSPEND_FROM_PARTNER, take the gated path. A joined member
   shown CONNECTED and SUSPEND_FROM_PARTNER takes it at once. `status.replicas[].seeding` says which
-  of the three it is, with the row and both views. **Unverified on real SQL Server** (the T01 capture
-  samples it every second from each JOIN): which states a genuine seed passes through and for how
-  long; what both views show for the target meanwhile (is the database in the group during CATCHUP?);
-  whether a seed target can show CONNECTED with SUSPEND_FROM_PARTNER; how long the rows opened at a
-  FORCE stay open and whether they complete. The attempts are bounded, then the rejoin if allowed, otherwise
+  of the three it is, with the row and both views. **Established on real SQL Server** (runs 44316883608,
+  44318389365, 44319913831, 44321328538: n = 4 runs, about 150 MB; the SQL error log traces every
+  state change): a genuine seed goes PENDING, CHECK_IF_SEEDING_NEEDED, SENDING_FILE_LIST,
+  LIMIT_CONCURRENT_BACKUPS (about 50 ms in all), SEEDING (1.4-2.6 s), JOIN (about 30 ms), CATCHUP
+  (0.1-0.2 s), COMPLETED; meanwhile the primary shows the target NOT SYNCHRONIZING and not suspended,
+  and the target has no local database-replica row (once a row INITIALIZING, which counts as not
+  joined) with its database RESTORING. At a FORCE the new primary opens a CHECK_IF_SEEDING_NEEDED row
+  toward each other replica: the one toward the replica that resumes ends CATCHUP -> COMPLETED in
+  3-5 s; the one toward the old primary stays CHECK_IF_SEEDING_NEEDED until the next FORCE (or the
+  group's drop, about 40 s later in T01) and ends FAILED, never COMPLETED. The instances' clocks were
+  within 26-51 ms of the runner. **Still thin:** no sample of a seed target with a suspend reason
+  (the T01 sampler took two samples per target: the JOIN statement blocked it; it now runs on its
+  own one-second ticker); CATCHUP was too short to sample; seeds of large databases are not
+  measured. The attempts are bounded, then the rejoin if allowed, otherwise
   `ResyncNeedsRejoin`. Time during which a member cannot be read does not count against its attempts
   (item 4). More than `FlapLimit` remedy cycles of one replica within `FlapWindow` (default 3 in an
   hour; the cycles are kept after a remedy is cleared) stop automatic action for it: `ResyncFlapping`

@@ -124,6 +124,7 @@ const (
 	reasonTwoPrimaries = "TwoPrimaries"
 	reasonRefused      = "Refused"
 	syncNOT            = "NOT SYNCHRONIZING"
+	syncINITIALIZING   = "INITIALIZING"
 	stateRESTORING     = "RESTORING"
 	updRW              = "READ_WRITE"
 	stateRECOVERING    = "RECOVERING"

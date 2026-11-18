@@ -176,6 +176,15 @@ Severity: Medium (n = 4, kind only).
   operator's conditions over time.
 - **Proposed fix:** none until the cause is known.
 
+## D10 (legacy controller, reported only): the active-seeding check queries a column the view does not have
+
+`internal/sqlutil/agscripts.go` `ActiveAutomaticSeedingSQL` (used by the legacy
+`SQLServerAvailabilityGroup` controller to hold SET ROLE during a seed) selects
+`internal_state_desc` from `sys.dm_hadr_automatic_seeding`, which has no such column (it is in
+`sys.dm_hadr_physical_seeding_stats`; the automatic seeding view has `current_state`). The query
+should then fail every time and `activeAutomaticSeeding` returns nil: the check never holds anything.
+Found while reviewing PR #35 (SQLOP-6) by reading only; not run, not changed.
+
 ## What the runs did not cover
 
 T01, T03P, LG01, T03b, T06, T20, T21, RG01, T16 on a real volume, and any real cluster. T03 and every

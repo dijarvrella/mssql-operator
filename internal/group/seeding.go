@@ -253,6 +253,15 @@ func (r *Reconciler) syncSeedLease(ctx context.Context, st *state, seeding bool)
 //     particular whether its database is in the group, group_database_id set, during CATCHUP);
 //   - whether a seed target can ever show CONNECTED with SUSPEND_FROM_PARTNER;
 //   - how long the rows opened at a FORCE stay open and whether they ever complete.
+//
+// Established (runs 44316883608, 44318389365, 44319913831, 44321328538: n = 4 runs, about 150 MB):
+// a genuine seed goes PENDING, CHECK_IF_SEEDING_NEEDED, SENDING_FILE_LIST, LIMIT_CONCURRENT_BACKUPS
+// (about 50 ms in all), SEEDING (1.4-2.6 s), JOIN (about 30 ms), CATCHUP (0.1-0.2 s), COMPLETED;
+// meanwhile the primary shows it NOT SYNCHRONIZING, not suspended, and the member has no local row
+// (or one INITIALIZING) with the database RESTORING. At a FORCE the row toward the replica that
+// resumes ends CATCHUP -> COMPLETED in 3-5 s; the row toward the old primary stays
+// CHECK_IF_SEEDING_NEEDED until the next FORCE (or the group's drop) and ends FAILED. Still thin:
+// no sample of a seed target with a suspend reason (two samples per target).
 type seedClass int
 
 const (
@@ -298,6 +307,10 @@ func (st *state) ownJoined(m string) (int, string) {
 		return fmt.Sprintf("%s in group %v", d.State, d.InGroup)
 	}())
 	switch {
+	case local == syncINITIALIZING && (!has || d.State == stateRESTORING):
+		// observed during SEEDING (run 44318389365): a local row INITIALIZING with the database
+		// RESTORING, already in the group: still being seeded, not joined yet
+		return 0, desc
 	case local != "" && has && d.InGroup:
 		return 1, desc
 	case local == "" && (!has || (d.State == stateRESTORING && !d.InGroup)):

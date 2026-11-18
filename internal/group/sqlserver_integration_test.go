@@ -618,7 +618,7 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 	var joinSampled time.Time
 	joinSynced := map[string]bool{}
 	sampleJoins := func(cur *sqlv1alpha1.SQLDatabaseGroup) {
-		if time.Since(joinSampled) < time.Second || cur.Status.Primary == "" {
+		if time.Since(joinSampled) < 900*time.Millisecond || cur.Status.Primary == "" {
 			return
 		}
 		joinedAt := map[string]time.Time{}
@@ -696,7 +696,6 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 	}
 	everyJoin := func() {
 		cur := get()
-		sampleJoins(cur)
 		if cur.Status.Primary == "" || (cur.Status.Phase == PhaseHealthy && cur.Status.Transition == nil) {
 			return
 		}
@@ -731,7 +730,28 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 		}
 		return cur.Status.RequiredSynchronizedSecondaries == 1
 	}
+	// The sampler runs on its own one-second ticker: a JOIN statement blocks the reconcile loop for
+	// 9-10 s, so sampling from the loop took two samples per target (runs 44316883608..44321328538).
+	stopJoinSampler, joinSamplerDone := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(joinSamplerDone)
+		tk := time.NewTicker(time.Second)
+		defer tk.Stop()
+		for {
+			select {
+			case <-stopJoinSampler:
+				return
+			case <-tk.C:
+				cur := &sqlv1alpha1.SQLDatabaseGroup{}
+				if k8sClient.Get(ctx, key, cur) == nil { // never k.Stop off the test goroutine
+					sampleJoins(cur)
+				}
+			}
+		}
+	}()
 	took := drive("bootstrap and joins", 8*time.Minute, everyJoin, healthy)
+	close(stopJoinSampler)
+	<-joinSamplerDone
 	clocks("after the joins")
 	k.Number("bootstrap+joins to Healthy", "%s", took.Round(time.Second))
 	k.Number("seeding target seen in the operator snapshot", "%v", seedingSeen)
