@@ -21,10 +21,14 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
@@ -67,8 +71,13 @@ func TestReviewerDisconnectedSecondaryRemedyLoop(t *testing.T) {
 // groups in a transition and refuse the very restart that fixes the member).
 func TestDisconnectedSecondaryAcross85Groups(t *testing.T) {
 	h := newHarness(t, "")
-	h.updateSet(func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Seeding.MaxConcurrentPerInstance = 5 })
 	const n = 85
+	// Setup only (it proves nothing): every group seeds at once and the bootstrap passes run on 8
+	// workers, reconciling only the groups not Healthy yet. With the bound of 5 and one reconcile at
+	// a time over all 85 groups every round, the setup took most of the test's 293 s on the
+	// one-CPU runner. The proof below runs with the bound of 5, one reconcile at a time.
+	h.updateSet(func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Seeding.MaxConcurrentPerInstance = n })
+	began := time.Now()
 	names := make([]string, 0, n)
 	for i := range n {
 		name := fmt.Sprintf("g%02d", i)
@@ -77,26 +86,29 @@ func TestDisconnectedSecondaryAcross85Groups(t *testing.T) {
 		h.newGroup(name, "b", func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Spec.DatabaseName = dbName })
 		names = append(names, name)
 	}
-	healthy := func() bool {
-		for _, name := range names {
-			if h.group(name).Status.Phase != PhaseHealthy {
-				return false
+	pending := slices.Clone(names)
+	rounds := 0
+	for ; len(pending) > 0; rounds++ {
+		if rounds > 60 {
+			t.Fatalf("setup: not Healthy after %d rounds: %v", rounds, h.phases(pending))
+		}
+		h.reconcileAll(pending, 8)
+		var still []string
+		for name, phase := range h.phases(pending) {
+			if phase != PhaseHealthy {
+				still = append(still, name)
 			}
 		}
-		return true
+		slices.Sort(still)
+		pending = still
 	}
-	for round := 0; !healthy(); round++ {
-		if round > 60 {
-			for _, name := range names {
-				if g := h.group(name); g.Status.Phase != PhaseHealthy {
-					t.Fatalf("setup: %s %s %+v", name, g.Status.Phase, g.Status.Conditions)
-				}
-			}
-		}
-		for _, name := range names {
-			h.reconcile(name)
-		}
-	}
+	h.reconcileAll(names, 8) // one settle round for all: whatever a Healthy group still finishes, it finishes here
+	h.updateSet(func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Seeding.MaxConcurrentPerInstance = 5 })
+	t.Logf("setup: %d groups Healthy in %d rounds, %s", n, rounds, time.Since(began).Round(time.Millisecond))
+	began = time.Now()
+	defer func() {
+		t.Logf("proof: 4 serial rounds over %d groups, %s", n, time.Since(began).Round(time.Millisecond))
+	}()
 	gens := map[string]int64{}
 	for _, name := range names {
 		gens[name] = h.group(name).Status.Generation
@@ -508,4 +520,52 @@ func TestGatedResumeWithALongRecovery(t *testing.T) {
 	if err := h.fake.tryWrite(ag); err != nil {
 		t.Fatalf("writes accepted: %v", err)
 	}
+}
+
+// reconcileAll reconciles each named group once on the given number of workers (setup only: the
+// operator runs one reconcile at a time).
+func (h *harness) reconcileAll(names []string, workers int) {
+	h.t.Helper()
+	work := make(chan string)
+	errs := make(chan error, len(names))
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Go(func() {
+			for name := range work {
+				if _, err := h.r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: name, Namespace: h.ns}}); err != nil {
+					errs <- fmt.Errorf("%s: %w", name, err)
+				}
+			}
+		})
+	}
+	for _, name := range names {
+		work <- name
+	}
+	close(work)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		h.t.Fatal(err)
+	}
+}
+
+// phases reads the named groups' phases with one List.
+func (h *harness) phases(names []string) map[string]string {
+	h.t.Helper()
+	list := &sqlv1alpha1.SQLDatabaseGroupList{}
+	if err := k8sClient.List(context.Background(), list, client.InNamespace(h.ns)); err != nil {
+		h.t.Fatal(err)
+	}
+	out := map[string]string{}
+	for i := range list.Items {
+		if slices.Contains(names, list.Items[i].Name) {
+			out[list.Items[i].Name] = list.Items[i].Status.Phase
+		}
+	}
+	for _, name := range names {
+		if _, ok := out[name]; !ok {
+			out[name] = "(missing)"
+		}
+	}
+	return out
 }

@@ -665,14 +665,24 @@ func TestEnvCoordinator(t *testing.T) {
 	}
 }
 
+// The invalid groups below protect databases of their own: groups of one set that share a database
+// conflict, and the winner is the bootstrapped, then the OLDER object (creationTimestamp, one-second
+// resolution), then the name. With one shared database "basic" won only while all four were
+// created within the same second (its name sorts first); on a loaded runner it was created a second
+// later, lost to "pref"/"readable"/"three", was Blocked on Conflict and sent no CREATE (run
+// 44298260895: "Standard must create a BASIC group on two replicas:" with an empty batch).
 func TestEnvValidation(t *testing.T) {
 	h := newHarness(t, sqlv1alpha1.EditionStandardDeveloper)
-	h.newGroup("three", "b", nil) // Standard with 3 members (default all)
+	own := func(name string) func(*sqlv1alpha1.SQLDatabaseGroup) {
+		return func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Spec.DatabaseName = "OMS_Validation_" + name }
+	}
+	h.newGroup("three", "b", own("three")) // Standard with 3 members (default all)
 	h.reconcile("three")
 	if g := h.group("three"); g.Status.Phase != PhaseInvalid || !strings.Contains(cond(g, CondValid).Message, "exactly 2") {
 		t.Fatalf("Standard needs 2 members: %+v", g.Status)
 	}
 	h.newGroup("readable", "b", func(g *sqlv1alpha1.SQLDatabaseGroup) {
+		own("readable")(g)
 		g.Spec.Placement.Members = []string{"a", "b"}
 		g.Spec.ReadableSecondary = true
 	})
@@ -680,7 +690,7 @@ func TestEnvValidation(t *testing.T) {
 	if g := h.group("readable"); !strings.Contains(cond(g, CondValid).Message, "readableSecondary") {
 		t.Fatalf("readable on Standard: %+v", cond(g, CondValid))
 	}
-	h.newGroup("pref", "c", func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Spec.Placement.Members = []string{"a", "b"} })
+	h.newGroup("pref", "c", func(g *sqlv1alpha1.SQLDatabaseGroup) { own("pref")(g); g.Spec.Placement.Members = []string{"a", "b"} })
 	h.reconcile("pref")
 	if g := h.group("pref"); !strings.Contains(cond(g, CondValid).Message, "preferredPrimary") {
 		t.Fatalf("preferred outside members: %+v", cond(g, CondValid))
@@ -697,7 +707,9 @@ func TestEnvValidation(t *testing.T) {
 	})
 	h.reconcileN("basic", 2)
 	if !strings.Contains(created, "BASIC") || strings.Contains(created, "sqlop-tier1-c-0") {
-		t.Fatalf("Standard must create a BASIC group on two replicas:\n%s", created)
+		g := h.group("basic")
+		t.Fatalf("Standard must create a BASIC group on two replicas; CREATE batch %q; phase %s; conditions %+v; statements %v",
+			created, g.Status.Phase, g.Status.Conditions, h.fake.all())
 	}
 }
 
