@@ -124,9 +124,59 @@ U2 variant (remove the dead replica first) applies and adds ~2-5 s per group [es
   expectancy and lazy writes per member at full count; if it is short, raise memory (next flavour) rather
   than reduce replicas. Standard mode needs less (fewer secondaries) and is capped at 256 GB buffer pool per
   instance (pricing doc section 5.1).
+- Memory, measured evidence (placement plan, SQLOP-10, 2026-11-17, `buf-secondary.txt`): today's
+  secondary, which only redoes log, holds **181 GB of buffer pool** (177 GB for the 83 databases) against
+  180 GB on the primary, with the same top databases (Shell-HQ 20.9, ZubiiKids 17.2, SkoolKraft 14.7 GB).
+  A secondary fills its pool with log-touched pages to about the size of the primary's. With three copies
+  of every database and primaries split 28 / 27 / 28, **expect every member to sit near 170-180 GB of its
+  ~216 GB max server memory at all times** (placement plan: normal ~54 GB primary pool + ~118 GB secondary
+  pool = ~172 GB; survivor after a member loss ~167-169 GB) [estimate resting on one secondary; whether
+  the pool shrinks proportionally when a member hosts two thirds of the databases is unknown].
+  Consequences: (1) max server memory stays at 221,184 MB (~216 GB) on r3-256 nodes and is never lowered
+  to "make room": a full pool is the normal state, not a leak, and alerts must not fire on total server
+  memory near the cap; free memory outside SQL Server (~22 GB under the 238 GiB limit, plus the node's
+  rest) must cover tempdb growth, thread stacks for ~255 replicas' workers, and the standalone test
+  databases; (2) T27 must check memory as a pass criterion, not only record it: per member, total server
+  memory, buffer pool split by database role (primary vs secondary pages via
+  `sys.dm_os_buffer_descriptors` joined to the local role), page life expectancy, lazy writes/s and
+  free-list stalls, steady state and for 1 h after a member loss; pass when page life expectancy stays
+  above 1,000 s, free-list stalls stay at 0 and no memory grant waits appear (`RESOURCE_SEMAPHORE`). If
+  it fails, the answer is the next flavour (more memory), not fewer replicas.
 - CPU: today p95 15, max 22.6 cores for everything. Per member ~5-8 cores p95 normally, ~8-12 after a
   member loss, plus redo [estimate; the per-tenant skew is low: no tenant above 7 %].
 - Disk: the default mode keeps 3 copies, ~790 GB per member (~2.4 TB in the tier); Standard mode keeps 2
   (~525 GB per member, up to ~790 GB per survivor after re-protection). Today's 3 TiB volumes are 42-47 % used, including
   test databases and leftovers (`df.txt`). Recommendation: 3 TiB per member (cost is space only; the storage
   class caps IOPS at 1 TiB already, `availability-group.yaml:79-80`).
+
+## 5.7 Operator query cost (as built in SQLOP-5)
+
+The group controller reads SQL Server state through a shared per-member snapshot: one batch of three
+result sets (`sys.databases` with recovery model, updateability and last log backup LSN;
+`sys.availability_groups` with sequence number, REQUIRED and the local role; one row per replica and
+database from `sys.dm_hadr_availability_replica_states` and `sys.dm_hadr_database_replica_states`). The
+snapshot is cached per member for 5 s and shared by every group, at most 3 snapshot batches run at once,
+and each member has one connection pool of at most 2 connections shared by snapshots and statements
+(`internal/group/observe.go`, `tds.go`).
+
+Cost of one reconcile of the whole tier (85 groups, 3 members), steady state:
+
+| | per reconcile of one group | whole tier per 5 s window |
+|---|---|---|
+| Snapshot batches | 0-3 (cache hits after the first group) | **3** (one per member), regardless of group count |
+| Changing statements | 0 | 0 |
+| Connections | shared | at most 2 per member, 6 in the tier |
+| Kubernetes reads | group + instance set from the API server; Service and EndpointSlice from a label-scoped cache | 2 GETs per group per reconcile (30 s requeue in steady state: ~6 GETs/s for 85 groups) |
+
+The instance set controller's probe is separate and per member (unchanged from SQLOP-4). Measured by unit
+test: 85 groups x 3 members in parallel cost exactly 3 snapshot reads with at most the configured number
+in flight (`TestSnapshotCacheOneBatchPerMemberPerTTL`). On a real SQL Server 2025 container with one
+group the batch ran in single-digit milliseconds; its cost at 85 groups x 3 replicas on a member is part
+of T27 (pass: DMV sweep < 1 s).
+
+Seeding concurrency: `SQLInstanceSet.spec.seeding.maxConcurrentPerInstance` (default 2, 1-5) bounds
+automatic seeds onto one member; a group waiting for a slot shows `SeedingQueued`. Seeding and log
+backups cooperate through two Leases per group (section 5.4): the operator holds `sqlop-seed-<group>`
+(2 min, renewed) while a replica seeds and waits while the backup job holds `sqlop-backup-<group>`. The
+backup job side (take the Lease, skip a group whose seed Lease is held) is SQLOP-9.
+

@@ -129,6 +129,14 @@ spec:
                     default: 8
                     format: int32
                     type: integer
+                  plannedMoves:
+                    description: |-
+                      PlannedMoves allows the operator to move a primary to another synchronized replica with the
+                      planned sequence (OFFLINE on the old primary, FORCE_FAILOVER on the target, SET ROLE =
+                      SECONDARY, RESUME): for a member restart or an explicit move request. Off by default because
+                      that sequence is unverified on EXTERNAL groups (design tests T01, T03). Without it a member
+                      that holds primaries is never restarted by the operator.
+                    type: boolean
                   probeFailureThreshold:
                     default: 3
                     format: int32
@@ -505,6 +513,18 @@ spec:
                 - key
                 type: object
                 x-kubernetes-map-type: atomic
+              seeding:
+                description: SeedingSpec bounds automatic seeding.
+                properties:
+                  maxConcurrentPerInstance:
+                    default: 2
+                    description: MaxConcurrentPerInstance is the number of databases
+                      seeded at the same time onto one member.
+                    format: int32
+                    maximum: 5
+                    minimum: 1
+                    type: integer
+                type: object
               serverLogins:
                 description: ServerLogins are reconciled in SQLOP-7 (accepted and
                   stored, not acted on yet).
@@ -816,6 +836,11 @@ spec:
                     type: string
                   phase:
                     description: 'Phase: Preparing, Restarting, Verifying.'
+                    type: string
+                  phaseSince:
+                    description: PhaseSince is when the current phase was entered
+                      (stuck detection measures from it).
+                    format: date-time
                     type: string
                   podUID:
                     description: PodUID of the member pod that is being replaced.

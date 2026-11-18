@@ -565,6 +565,12 @@ func (r *Reconciler) reconcileStorage(ctx context.Context, st *reconcileState) e
 			}
 			return err
 		}
+		// H3: patch only a PV that is bound to exactly this PVC of this set.
+		if ref := pv.Spec.ClaimRef; ref == nil || ref.Namespace != pvc.Namespace || ref.Name != pvc.Name ||
+			(ref.UID != "" && ref.UID != pvc.UID) {
+			st.adopt("PersistentVolume", pv.Name)
+			continue
+		}
 		if pv.Spec.PersistentVolumeReclaimPolicy != want {
 			patch := client.MergeFrom(pv.DeepCopy())
 			pv.Spec.PersistentVolumeReclaimPolicy = want
@@ -638,6 +644,24 @@ type sqlAccess struct {
 	dmk        string
 	credential *Credential
 	certs      *corev1.ConfigMap
+	// repairUsed is set once a member's endpoint was repaired in this reconcile (R3).
+	repairUsed bool
+	// healthyAtStart is each member's health from the previous status (ready, reachable, configured).
+	healthyAtStart map[string]bool
+}
+
+// repairAllowed implements R3: at most one endpoint repair per reconcile, and only while every
+// other member was healthy at the last observation.
+func (a *sqlAccess) repairAllowed(set *sqlv1alpha1.SQLInstanceSet, member string) bool {
+	if a.repairUsed {
+		return false
+	}
+	for _, m := range set.Spec.Members {
+		if m.Name != member && !a.healthyAtStart[m.Name] {
+			return false
+		}
+	}
+	return true
 }
 
 // loadSQLAccess reads the sa and master key passwords (needed to reach members at all) and the
@@ -653,7 +677,10 @@ func (r *Reconciler) loadSQLAccess(ctx context.Context, set *sqlv1alpha1.SQLInst
 	if err != nil {
 		return nil, "master key password: " + err.Error()
 	}
-	acc := &sqlAccess{saPassword: sa, dmk: dmk}
+	acc := &sqlAccess{saPassword: sa, dmk: dmk, healthyAtStart: map[string]bool{}}
+	for _, ms := range set.Status.Members {
+		acc.healthyAtStart[ms.Name] = ms.Ready && ms.Reachable && ms.Configured
+	}
 	if bc := set.Spec.BackupCredential; bc != nil {
 		ak, err1 := r.secretValue(ctx, set.Namespace, bc.SecretRef.Name, "AWS_ACCESS_KEY_ID")
 		sk, err2 := r.secretValue(ctx, set.Namespace, bc.SecretRef.Name, "AWS_SECRET_ACCESS_KEY")
@@ -927,7 +954,11 @@ func (r *Reconciler) configureMember(ctx context.Context, set *sqlv1alpha1.SQLIn
 		CertValidity: validity, SPConfigure: desiredSPConfigure(set), PeerCerts: peers,
 		Credential: acc.credential, AppliedCredentialHash: ms.CredentialHash,
 		Primaries: info.Primaries, Replicas: info.Replicas, EndpointFenced: endpointFenced(set, member),
+		EndpointRepairAllowed: acc.repairAllowed(set, member),
 	}, now)
+	if res.EndpointRepaired {
+		acc.repairUsed = true
+	}
 	changed := false
 	if res.Certificate != nil {
 		if string(acc.certs.BinaryData[member]) != string(res.Certificate.DER) {

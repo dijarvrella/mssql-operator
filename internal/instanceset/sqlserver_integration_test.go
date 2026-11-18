@@ -79,10 +79,11 @@ func TestSQLServerConfigureMember(t *testing.T) {
 
 	cfg := MemberConfig{
 		Member: "a", SetName: "itest", MasterKeyPassword: "Dmk-Itest-Passw0rd-1", EndpointPort: 5022,
-		CertValidity: 365 * 24 * time.Hour,
-		SPConfigure:  map[string]int64{"max server memory (MB)": 3072, "max degree of parallelism": 2, "cost threshold for parallelism": 50},
-		PeerCerts:    map[string][]byte{"b": peer.DER},
-		Credential:   &Credential{URL: "s3://s3.example.invalid/bucket", AccessKey: "AKITEST", SecretKey: "SKITEST"},
+		CertValidity:          365 * 24 * time.Hour,
+		SPConfigure:           map[string]int64{"max server memory (MB)": 3072, "max degree of parallelism": 2, "cost threshold for parallelism": 50},
+		PeerCerts:             map[string][]byte{"b": peer.DER},
+		Credential:            &Credential{URL: "s3://s3.example.invalid/bucket", AccessKey: "AKITEST", SecretKey: "SKITEST"},
+		EndpointRepairAllowed: true,
 	}
 	res, err := ConfigureMember(ctx, c, tg, cfg, time.Now())
 	if err != nil {

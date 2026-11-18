@@ -26,6 +26,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	"github.com/dijarvrella/mssql-operator/internal/controller"
+	"github.com/dijarvrella/mssql-operator/internal/group"
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 	webhookv1alpha1 "github.com/dijarvrella/mssql-operator/internal/webhook/v1alpha1"
 )
@@ -44,6 +45,8 @@ type Options struct {
 	EnableLegacyWebhooks bool
 	// InstanceSet lets tests replace the SQL client and resolver; nil uses the production ones.
 	InstanceSet *instanceset.Reconciler
+	// DatabaseGroup lets tests replace the group controller's SQL access; nil uses the real one.
+	DatabaseGroup *group.Reconciler
 }
 
 // Controllers registers the controllers selected by opts.
@@ -54,7 +57,9 @@ func Controllers(mgr ctrl.Manager, opts Options) error {
 	}
 	r.Scheme = mgr.GetScheme()
 	if r.Coordinator == nil {
-		r.Coordinator = instanceset.RefuseWithPrimaries{}
+		// The real coordinator: primaries from the groups' recorded state; planned moves only with
+		// SQLInstanceSet spec.failover.plannedMoves.
+		r.Coordinator = group.Coordinator{Reader: mgr.GetAPIReader(), Writer: mgr.GetClient()}
 	}
 	r.OperatorNamespace = opts.OperatorNamespace
 	if r.Recorder == nil {
@@ -62,6 +67,13 @@ func Controllers(mgr ctrl.Manager, opts Options) error {
 	}
 	if err := r.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("SQLInstanceSet controller: %w", err)
+	}
+	gr := opts.DatabaseGroup
+	if gr == nil {
+		gr = &group.Reconciler{}
+	}
+	if err := gr.SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("SQLDatabaseGroup controller: %w", err)
 	}
 
 	if !opts.EnableLegacyControllers {

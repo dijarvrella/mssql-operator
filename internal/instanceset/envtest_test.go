@@ -1481,3 +1481,115 @@ func TestEnvStuckPreparingIsReported(t *testing.T) {
 		t.Fatalf("nothing may be deleted: %v", err)
 	}
 }
+
+// R3: with two members' endpoints stopped, only one is repaired per reconcile, and none while a
+// member is unhealthy.
+func TestEnvEndpointRepairOneMemberPerReconcile(t *testing.T) {
+	h := newHarness(t)
+	h.startAllMembers()
+	h.sql.endpoints["10.2.0.11"][0].State = endpointStateStopped
+	h.sql.endpoints["10.2.0.12"][0].State = endpointStateStopped
+	h.now = h.now.Add(11 * time.Minute)
+	h.reconcile()
+	repaired := 0
+	for _, ip := range []string{"10.2.0.11", "10.2.0.12"} {
+		if h.sql.endpoints[ip][0].State == EndpointStateStarted {
+			repaired++
+		}
+	}
+	if repaired != 1 {
+		t.Fatalf("exactly one endpoint repair per reconcile, got %d", repaired)
+	}
+	h.now = h.now.Add(time.Second)
+	h.reconcile()
+	for _, ip := range []string{"10.2.0.11", "10.2.0.12"} {
+		if h.sql.endpoints[ip][0].State != EndpointStateStarted {
+			t.Fatalf("second endpoint should be repaired in the next reconcile")
+		}
+	}
+	// A member down: no repair anywhere.
+	h.sql.down["10.2.0.13"] = true
+	h.reconcile()
+	h.sql.endpoints["10.2.0.11"][0].State = endpointStateStopped
+	h.now = h.now.Add(11 * time.Minute)
+	h.reconcile()
+	if h.sql.endpoints["10.2.0.11"][0].State != endpointStateStopped {
+		t.Fatalf("no endpoint repair while another member is unhealthy")
+	}
+}
+
+// H4 (adapted from the SQLOP-5 review): a long refusal followed by a normal start-up is not stuck.
+func TestEnvStuckMeasuredFromPhaseEntry(t *testing.T) {
+	h := newHarness(t)
+	h.startAllMembers()
+	h.setUpdateRevision("b", "rev2")
+	h.sql.primaries["10.2.0.12"] = 2
+	for range 3 {
+		h.reconcile()
+	}
+	h.now = h.now.Add(14 * time.Minute)
+	h.sql.primaries["10.2.0.12"] = 0
+	h.reconcile()
+	h.reconcile()
+	if err := h.get(PodName(h.set, "b"), &corev1.Pod{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("setup: b should be deleted now: %v", err)
+	}
+	h.now = h.now.Add(90 * time.Second)
+	h.reconcile()
+	if c := apimeta.FindStatusCondition(h.fresh().Status.Conditions, CondRolloutBlocked); c != nil && c.Status == metav1.ConditionTrue {
+		t.Fatalf("90 s in Restarting is not stuck: %s %s", c.Reason, c.Message)
+	}
+	if ro := h.fresh().Status.Rollout; ro == nil || ro.PhaseSince == nil || ro.StartedAt == nil || !ro.PhaseSince.After(ro.StartedAt.Time) {
+		t.Fatalf("phaseSince must record the phase entry: %+v", ro)
+	}
+}
+
+// H3: a PV whose claimRef is not this set's PVC is never patched.
+func TestEnvPVPatchedOnlyWhenBoundToOurPVC(t *testing.T) {
+	h := newHarness(t)
+	h.reconcile()
+	ctx := context.Background()
+	mkPV := func(name, claimNS, claimName string) *corev1.PersistentVolume {
+		pv := &corev1.PersistentVolume{
+			ObjectMeta: metav1.ObjectMeta{Name: name},
+			Spec: corev1.PersistentVolumeSpec{
+				Capacity:                      corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("3Ti")},
+				AccessModes:                   []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+				PersistentVolumeReclaimPolicy: corev1.PersistentVolumeReclaimDelete,
+				PersistentVolumeSource:        corev1.PersistentVolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/tmp/" + name}},
+				ClaimRef:                      &corev1.ObjectReference{Namespace: claimNS, Name: claimName},
+			},
+		}
+		if err := k8sClient.Create(ctx, pv); err != nil {
+			t.Fatal(err)
+		}
+		return pv
+	}
+	ours := mkPV(h.ns+"-ours", h.ns, PVCName(h.set, "a"))
+	foreign := mkPV(h.ns+"-foreign", "other-namespace", "someone-elses-claim")
+	for name, pvName := range map[string]string{"a": ours.Name, "b": foreign.Name} {
+		pvc := &corev1.PersistentVolumeClaim{
+			ObjectMeta: metav1.ObjectMeta{Name: PVCName(h.set, name), Namespace: h.ns, Labels: MemberLabels(h.set, name)},
+			Spec: corev1.PersistentVolumeClaimSpec{AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
+				VolumeName: pvName,
+				Resources:  corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: resource.MustParse("3Ti")}}},
+		}
+		if err := k8sClient.Create(ctx, pvc); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.reconcile()
+	got := &corev1.PersistentVolume{}
+	_ = k8sClient.Get(ctx, types.NamespacedName{Name: ours.Name}, got)
+	if got.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimRetain {
+		t.Fatalf("our PV must be set to Retain, got %s", got.Spec.PersistentVolumeReclaimPolicy)
+	}
+	_ = k8sClient.Get(ctx, types.NamespacedName{Name: foreign.Name}, got)
+	if got.Spec.PersistentVolumeReclaimPolicy != corev1.PersistentVolumeReclaimDelete {
+		t.Fatalf("a PV bound to another claim must not be patched")
+	}
+	c := apimeta.FindStatusCondition(h.fresh().Status.Conditions, CondAdoptionRequired)
+	if c == nil || !strings.Contains(c.Message, "PersistentVolume/"+foreign.Name) {
+		t.Fatalf("the mismatched PV must be reported: %+v", c)
+	}
+}

@@ -112,6 +112,7 @@ tenant moves.
 | [10-failure-tests.md](10-failure-tests.md) | 10. Failure-test plan and pass criteria |
 | [11-open-questions.md](11-open-questions.md) | 11. Open questions with recommendations |
 | [12-network-isolation.md](12-network-isolation.md) | Network isolation (owner addition 2026-11-17) |
+| [13-deployment-notes.md](13-deployment-notes.md) | Before the first apply, never prune, storage reclaim (SQLOP-5) |
 
 ## Conventions
 

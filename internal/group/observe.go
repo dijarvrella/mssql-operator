@@ -1,0 +1,163 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package group
+
+import (
+	"context"
+	"sync"
+	"time"
+
+	"github.com/dijarvrella/mssql-operator/internal/instanceset"
+)
+
+// DatabaseInfo is one user database on a member.
+type DatabaseInfo struct {
+	Name          string
+	State         string // ONLINE, RESTORING, ...
+	RecoveryModel string
+	Updateability string // READ_WRITE, READ_ONLY
+	InGroup       bool   // group_database_id IS NOT NULL
+	LogChain      bool   // last_log_backup_lsn IS NOT NULL (a full backup started the log chain)
+}
+
+// ReplicaInfo is one replica of a group as seen by a member (all replicas on the primary; on a
+// secondary only the local replica carries live state).
+type ReplicaInfo struct {
+	Server       string
+	IsLocal      bool
+	Role         string
+	Connected    string
+	SyncState    string
+	Suspended    bool
+	LastHardened string
+}
+
+// GroupInfo is one availability group as seen by a member.
+type GroupInfo struct {
+	Name      string
+	Sequence  string
+	Required  int32
+	LocalRole string // PRIMARY, SECONDARY, RESOLVING
+	Replicas  map[string]ReplicaInfo
+}
+
+// MemberSnapshot is everything the group controller reads from one member in ONE batch: every
+// user database and every availability group with its replicas. One snapshot serves all groups.
+type MemberSnapshot struct {
+	Databases map[string]DatabaseInfo
+	Groups    map[string]*GroupInfo
+	Taken     time.Time
+}
+
+// Observer reads member snapshots.
+type Observer interface {
+	Snapshot(ctx context.Context, t instanceset.Target) (*MemberSnapshot, error)
+}
+
+// Executor runs statements on a member.
+type Executor interface {
+	Exec(ctx context.Context, t instanceset.Target, batch string) error
+}
+
+// SnapshotCache shares member snapshots between all group reconciles: at most one batch per member
+// per TTL (concurrent callers wait for the same read), and at most MaxConcurrent reads at once.
+// With 85 groups on one set, a whole-tier pass costs 3 batches per TTL, not 85 x 3.
+type SnapshotCache struct {
+	Observer      Observer
+	TTL           time.Duration
+	MaxConcurrent int
+	Now           func() time.Time
+
+	mu      sync.Mutex
+	entries map[string]*cacheEntry
+	sem     chan struct{}
+	reads   int // number of real reads (for tests and metrics)
+}
+
+type cacheEntry struct {
+	mu   sync.Mutex
+	snap *MemberSnapshot
+	err  error
+	at   time.Time
+}
+
+func (c *SnapshotCache) now() time.Time {
+	if c.Now != nil {
+		return c.Now()
+	}
+	return time.Now()
+}
+
+func (c *SnapshotCache) entry(host string) *cacheEntry {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = map[string]*cacheEntry{}
+		n := c.MaxConcurrent
+		if n <= 0 {
+			n = 3
+		}
+		c.sem = make(chan struct{}, n)
+	}
+	e, ok := c.entries[host]
+	if !ok {
+		e = &cacheEntry{}
+		c.entries[host] = e
+	}
+	return e
+}
+
+// Snapshot returns a snapshot no older than TTL.
+func (c *SnapshotCache) Snapshot(ctx context.Context, t instanceset.Target) (*MemberSnapshot, error) {
+	e := c.entry(t.Host)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	ttl := c.TTL
+	if ttl <= 0 {
+		ttl = 5 * time.Second
+	}
+	if !e.at.IsZero() && c.now().Sub(e.at) < ttl {
+		return e.snap, e.err
+	}
+	select {
+	case c.sem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	snap, err := c.Observer.Snapshot(ctx, t)
+	<-c.sem
+	c.mu.Lock()
+	c.reads++
+	c.mu.Unlock()
+	e.snap, e.err, e.at = snap, err, c.now()
+	return snap, err
+}
+
+// Invalidate drops a member's snapshot after a statement changed its state.
+func (c *SnapshotCache) Invalidate(host string) {
+	e := c.entry(host)
+	e.mu.Lock()
+	e.at = time.Time{}
+	e.mu.Unlock()
+}
+
+// Reads returns how many real snapshot batches were issued.
+func (c *SnapshotCache) Reads() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.reads
+}

@@ -85,7 +85,8 @@ func (r *Reconciler) reconcileRollout(ctx context.Context, st *reconcileState,
 
 	case ActionRevert:
 		next := *set.Status.Rollout
-		next.Phase, next.Message = PhasePreparing, d.Reason
+		r.enterPhase(&next, PhasePreparing)
+		next.Message = d.Reason
 		if err := r.persistStatus(ctx, st, func(s *sqlv1alpha1.SQLInstanceSetStatus) { s.Rollout = next.DeepCopy() }); err != nil {
 			return 0, err
 		}
@@ -98,7 +99,7 @@ func (r *Reconciler) reconcileRollout(ctx context.Context, st *reconcileState,
 		v := viewOf(d.Member)
 		now := metav1.NewTime(r.now())
 		start := &sqlv1alpha1.RolloutStatus{
-			Member: d.Member, Revision: revisionOf(d.Member), Phase: PhasePreparing, PodUID: v.PodUID, StartedAt: &now,
+			Member: d.Member, Revision: revisionOf(d.Member), Phase: PhasePreparing, PodUID: v.PodUID, StartedAt: &now, PhaseSince: &now,
 		}
 		if err := r.persistStatus(ctx, st, func(s *sqlv1alpha1.SQLInstanceSetStatus) { s.Rollout = start.DeepCopy() }); err != nil {
 			return 0, err
@@ -130,7 +131,8 @@ func (r *Reconciler) reconcileRollout(ctx context.Context, st *reconcileState,
 		}
 		if !done {
 			next := *set.Status.Rollout
-			next.Phase, next.Message = PhaseVerifying, reason
+			r.enterPhase(&next, PhaseVerifying)
+			next.Message = reason
 			if err := r.persistStatus(ctx, st, func(s *sqlv1alpha1.SQLInstanceSetStatus) { s.Rollout = next.DeepCopy() }); err != nil {
 				return 0, err
 			}
@@ -160,7 +162,8 @@ func (r *Reconciler) prepareAndRestart(ctx context.Context, st *reconcileState, 
 		if cur.Message != reason || cur.Phase != PhasePreparing {
 			r.event(set, corev1.EventTypeWarning, "RestartRefused", reason)
 			next := cur
-			next.Phase, next.Message = PhasePreparing, reason
+			r.enterPhase(&next, PhasePreparing)
+			next.Message = reason
 			if err := r.persistStatus(ctx, st, func(s *sqlv1alpha1.SQLInstanceSetStatus) { s.Rollout = next.DeepCopy() }); err != nil {
 				return 0, err
 			}
@@ -169,11 +172,21 @@ func (r *Reconciler) prepareAndRestart(ctx context.Context, st *reconcileState, 
 		return 30 * time.Second, nil
 	}
 	next := cur
-	next.Phase, next.PodUID, next.Message = PhaseRestarting, v.PodUID, ""
+	r.enterPhase(&next, PhaseRestarting)
+	next.PodUID, next.Message = v.PodUID, ""
 	if err := r.persistStatus(ctx, st, func(s *sqlv1alpha1.SQLInstanceSetStatus) { s.Rollout = next.DeepCopy() }); err != nil {
 		return 0, err
 	}
 	return 5 * time.Second, r.deleteMemberPod(ctx, set, v.Name, v.PodUID)
+}
+
+// enterPhase sets the rollout phase and, when it changes, the time it was entered.
+func (r *Reconciler) enterPhase(ro *sqlv1alpha1.RolloutStatus, phase string) {
+	if ro.Phase != phase || ro.PhaseSince == nil {
+		now := metav1.NewTime(r.now())
+		ro.PhaseSince = &now
+	}
+	ro.Phase = phase
 }
 
 // blockedAfter is how long the only unhealthy, outdated member must stay unhealthy before the
@@ -198,7 +211,16 @@ func (r *Reconciler) unhealthyFor(set *sqlv1alpha1.SQLInstanceSet, member string
 // the manual step for its phase (H2). It deletes nothing.
 func (r *Reconciler) reportStuck(set *sqlv1alpha1.SQLInstanceSet) bool {
 	ro := set.Status.Rollout
-	if ro == nil || ro.StartedAt == nil || r.now().Sub(ro.StartedAt.Time) < stuckAfter {
+	if ro == nil {
+		return false
+	}
+	// H4: measure from when the current phase was entered, not from the start of the member's
+	// rollout (a long refusal must not make a normal start-up look stuck).
+	since := ro.PhaseSince
+	if since == nil {
+		since = ro.StartedAt
+	}
+	if since == nil || r.now().Sub(since.Time) < stuckAfter {
 		return false
 	}
 	pod := PodName(set, ro.Member)
@@ -216,7 +238,7 @@ func (r *Reconciler) reportStuck(set *sqlv1alpha1.SQLInstanceSet) bool {
 	default:
 		step = ro.Message
 	}
-	key := fmt.Sprintf("member %s stuck in %s since %s", ro.Member, ro.Phase, ro.StartedAt.UTC().Format(time.RFC3339))
+	key := fmt.Sprintf("member %s stuck in %s since %s", ro.Member, ro.Phase, since.UTC().Format(time.RFC3339))
 	msg := key + ": " + step
 	prev := apimeta.FindStatusCondition(set.Status.Conditions, CondRolloutBlocked)
 	if prev == nil || prev.Status != metav1.ConditionTrue || !strings.HasPrefix(prev.Message, key+":") {

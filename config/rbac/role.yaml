@@ -60,6 +60,26 @@ rules:
   - update
   - watch
 - apiGroups:
+  - coordination.k8s.io
+  resources:
+  - leases
+  verbs:
+  - create
+  - delete
+  - get
+  - update
+- apiGroups:
+  - discovery.k8s.io
+  resources:
+  - endpointslices
+  verbs:
+  - create
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
   - events.k8s.io
   resources:
   - events
@@ -92,6 +112,7 @@ rules:
 - apiGroups:
   - sqlop.squiderp.net
   resources:
+  - sqldatabasegroups
   - sqlinstancesets
   verbs:
   - get
@@ -102,12 +123,14 @@ rules:
 - apiGroups:
   - sqlop.squiderp.net
   resources:
+  - sqldatabasegroups/finalizers
   - sqlinstancesets/finalizers
   verbs:
   - update
 - apiGroups:
   - sqlop.squiderp.net
   resources:
+  - sqldatabasegroups/status
   - sqlinstancesets/status
   verbs:
   - get

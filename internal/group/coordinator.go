@@ -1,0 +1,185 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package group
+
+import (
+	"context"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
+	"github.com/dijarvrella/mssql-operator/internal/instanceset"
+)
+
+// Coordinator is the instance set's restart coordinator (instanceset.GroupCoordinator). It knows a
+// member's primaries from the groups' own recorded state (status.primary, written from each
+// member's own view of its role), never from a peer's DMV view, and an unknown count is never
+// zero: a group whose state is stale, in transition or without a recorded primary refuses.
+type Coordinator struct {
+	// Reader reads groups from the API server (no cache).
+	Reader client.Reader
+	// Writer sets the move-primary-off annotation when planned moves are enabled.
+	Writer client.Writer
+	Now    func() time.Time
+}
+
+var _ instanceset.GroupCoordinator = Coordinator{}
+
+func (c Coordinator) now() time.Time {
+	if c.Now != nil {
+		return c.Now()
+	}
+	return time.Now()
+}
+
+func (c Coordinator) groups(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet) ([]sqlv1alpha1.SQLDatabaseGroup, error) {
+	list := &sqlv1alpha1.SQLDatabaseGroupList{}
+	if err := c.Reader.List(ctx, list, client.InNamespace(set.Namespace)); err != nil {
+		return nil, err
+	}
+	var out []sqlv1alpha1.SQLDatabaseGroup
+	for _, g := range list.Items {
+		if g.Spec.InstanceSet == set.Name {
+			out = append(out, g)
+		}
+	}
+	return out, nil
+}
+
+// primariesOn counts the groups recorded with member as primary. ok=false (with a reason) when any
+// group with a replica on member cannot be relied on.
+func (c Coordinator) primariesOn(set *sqlv1alpha1.SQLInstanceSet, groups []sqlv1alpha1.SQLDatabaseGroup, member string) ([]*sqlv1alpha1.SQLDatabaseGroup, string) {
+	var held []*sqlv1alpha1.SQLDatabaseGroup
+	var unknown []string
+	for i := range groups {
+		g := &groups[i]
+		if !contains(Members(g, set), member) {
+			continue
+		}
+		switch {
+		case g.Status.LastObserved == nil || c.now().Sub(g.Status.LastObserved.Time) > observedFresh:
+			unknown = append(unknown, g.Name+" (state not observed recently)")
+		case g.Status.Transition != nil:
+			unknown = append(unknown, g.Name+" (transition "+g.Status.Transition.Kind+" in progress)")
+		case g.Status.Primary == "" && g.Status.Phase != PhaseBootstrapping:
+			unknown = append(unknown, g.Name+" (no recorded primary)")
+		case g.Status.Primary == member:
+			held = append(held, g)
+		}
+	}
+	if len(unknown) > 0 {
+		sort.Strings(unknown)
+		return nil, "primary unknown for " + strings.Join(unknown, ", ")
+	}
+	return held, ""
+}
+
+// PrepareRestart allows a restart only when the member holds no primary by the groups' recorded
+// state AND by its own probe. With spec.failover.plannedMoves it asks each affected group to move
+// its primary (annotation) and waits; without it, it refuses.
+func (c Coordinator) PrepareRestart(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet, m instanceset.MemberView) (bool, string, error) {
+	groups, err := c.groups(ctx, set)
+	if err != nil {
+		return false, "", err
+	}
+	held, unknown := c.primariesOn(set, groups, m.Name)
+	if unknown != "" {
+		return false, fmt.Sprintf("member %s: %s; not restarting", m.Name, unknown), nil
+	}
+	if m.Primaries < 0 {
+		return false, fmt.Sprintf("member %s: its own primary count is unknown; not restarting", m.Name), nil
+	}
+	if int(m.Primaries) != len(held) {
+		return false, fmt.Sprintf("member %s reports %d primary replica(s) but the groups record %d; not restarting until they agree",
+			m.Name, m.Primaries, len(held)), nil
+	}
+	if len(held) == 0 {
+		return true, "", nil
+	}
+	names := make([]string, 0, len(held))
+	for _, g := range held {
+		names = append(names, g.Name)
+	}
+	if !set.Spec.Failover.PlannedMoves {
+		return false, fmt.Sprintf("member %s holds %d primary replica(s) (%s); planned moves are disabled (spec.failover.plannedMoves=false), not restarting",
+			m.Name, len(held), strings.Join(names, ", ")), nil
+	}
+	var aborted []string
+	for _, g := range held {
+		if mc := findCond(g, CondMove); mc != nil && mc.Reason == ReasonMoveAborted {
+			aborted = append(aborted, g.Name)
+		}
+	}
+	if len(aborted) > 0 {
+		return false, fmt.Sprintf("member %s: the planned move of %s was aborted; a person must re-request it (annotation %s) before this member restarts",
+			m.Name, strings.Join(aborted, ", "), AnnotationMovePrimaryTo), nil
+	}
+	if c.Writer != nil {
+		for _, g := range held {
+			if g.Annotations[AnnotationMovePrimaryOff] == m.Name {
+				continue
+			}
+			cp := g.DeepCopy()
+			if cp.Annotations == nil {
+				cp.Annotations = map[string]string{}
+			}
+			cp.Annotations[AnnotationMovePrimaryOff] = m.Name
+			if err := c.Writer.Patch(ctx, cp, client.MergeFrom(g)); err != nil {
+				return false, "", err
+			}
+		}
+	}
+	return false, fmt.Sprintf("moving %d primary replica(s) off member %s (%s)", len(held), m.Name, strings.Join(names, ", ")), nil
+}
+
+// RestartComplete is done when every group with a replica on the member reports that replica
+// joined and SYNCHRONIZED again (or primary), from a fresh observation.
+func (c Coordinator) RestartComplete(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet, m instanceset.MemberView) (bool, string, error) {
+	groups, err := c.groups(ctx, set)
+	if err != nil {
+		return false, "", err
+	}
+	var waiting []string
+	for i := range groups {
+		g := &groups[i]
+		if !contains(Members(g, set), m.Name) {
+			continue
+		}
+		if g.Status.LastObserved == nil || c.now().Sub(g.Status.LastObserved.Time) > observedFresh {
+			waiting = append(waiting, g.Name+" (not observed)")
+			continue
+		}
+		ok := false
+		for _, rs := range g.Status.Replicas {
+			if rs.Member == m.Name && rs.Joined && (rs.SynchronizationState == stateSYNCED || g.Status.Primary == m.Name) {
+				ok = true
+			}
+		}
+		if !ok {
+			waiting = append(waiting, g.Name)
+		}
+	}
+	if len(waiting) > 0 {
+		sort.Strings(waiting)
+		return false, fmt.Sprintf("waiting for member %s to be SYNCHRONIZED again in %s", m.Name, strings.Join(waiting, ", ")), nil
+	}
+	return true, "", nil
+}

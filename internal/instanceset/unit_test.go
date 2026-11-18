@@ -534,9 +534,16 @@ func TestEndpointNeverTouchedWithPrimariesOrFence(t *testing.T) {
 	// No primaries, not fenced: repaired; no replicas: created.
 	f := newFakeSQL()
 	f.endpoints["h"] = append([]EndpointInfo(nil), stopped...)
-	if _, err := ConfigureMember(context.Background(), f, Target{Host: "h"}, MemberConfig{Member: "a", EndpointPort: 5022}, time.Now()); err != nil ||
+	if _, err := ConfigureMember(context.Background(), f, Target{Host: "h"}, MemberConfig{Member: "a", EndpointPort: 5022, EndpointRepairAllowed: true}, time.Now()); err != nil ||
 		!strings.Contains(f.all("h"), "STATE = STARTED") {
 		t.Errorf("a member without primaries must be repaired: %v %q", err, f.all("h"))
+	}
+	// R3: not allowed in this reconcile (another member repaired, or a member unhealthy): deferred.
+	f = newFakeSQL()
+	f.endpoints["h"] = append([]EndpointInfo(nil), stopped...)
+	res, err := ConfigureMember(context.Background(), f, Target{Host: "h"}, MemberConfig{Member: "a", EndpointPort: 5022}, time.Now())
+	if err != nil || strings.Contains(f.all("h"), "ALTER ENDPOINT") || !strings.Contains(res.EndpointDrift, "deferred") {
+		t.Errorf("repair must be deferred when not allowed: %v %q %q", err, f.all("h"), res.EndpointDrift)
 	}
 }
 
@@ -675,6 +682,8 @@ func TestConfigureMemberOrderDiffsAndSteadyState(t *testing.T) {
 		SPConfigure: map[string]int64{"max server memory (MB)": 1, "max degree of parallelism": 2},
 		PeerCerts:   map[string][]byte{"b": {1}, "c": nil},
 		Credential:  cred,
+		// R3 allows the repair in this test.
+		EndpointRepairAllowed: true,
 	}
 	res, err := ConfigureMember(context.Background(), f, tg, cfg, time.Now())
 	if err != nil {

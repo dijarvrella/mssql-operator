@@ -1,0 +1,233 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package v1alpha1
+
+import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+// SeedingMode selects how secondaries get their copy of the database.
+// +kubebuilder:validation:Enum=Automatic;Manual
+type SeedingMode string
+
+const (
+	// SeedingAutomatic streams the database over the mirroring endpoint (SEEDING_MODE = AUTOMATIC).
+	SeedingAutomatic SeedingMode = "Automatic"
+	// SeedingManual joins a copy that was restored WITH NORECOVERY on the secondary beforehand
+	// (the migration path); the operator only runs SET HADR AVAILABILITY GROUP.
+	SeedingManual SeedingMode = "Manual"
+)
+
+// BootstrapMode selects how the group comes to exist.
+// +kubebuilder:validation:Enum=Adopt
+type BootstrapMode string
+
+const (
+	// BootstrapAdopt builds the group around a database that already exists ONLINE on the preferred
+	// primary (created by restore during the migration). The database's data is not touched.
+	BootstrapAdopt BootstrapMode = "Adopt"
+)
+
+// GroupPlacement lists the members that hold a replica and the member that should be primary.
+type GroupPlacement struct {
+	// Members of the instance set that hold a replica (Enterprise: 2 or 3, default all three;
+	// Standard: exactly 2). Empty means every member of the set.
+	// +optional
+	// +kubebuilder:validation:MaxItems=3
+	Members []string `json:"members,omitempty"`
+	// PreferredPrimary is the member that holds the primary when the group is created (from the
+	// placement plan). Rebalancing to it later is SQLOP-6.
+	PreferredPrimary string `json:"preferredPrimary"`
+}
+
+// GroupSeedingSpec configures seeding.
+type GroupSeedingSpec struct {
+	// +kubebuilder:default=Automatic
+	// +optional
+	Mode SeedingMode `json:"mode,omitempty"`
+}
+
+// GroupServiceSpec names the client Service.
+type GroupServiceSpec struct {
+	// Name of the selector-less client Service; defaults to sql-<group name>.
+	// +optional
+	Name string `json:"name,omitempty"`
+}
+
+// SQLDatabaseGroupSpec defines one availability group for one database.
+// +kubebuilder:validation:XValidation:rule="self.instanceSet == oldSelf.instanceSet",message="instanceSet is immutable"
+// +kubebuilder:validation:XValidation:rule="self.databaseName == oldSelf.databaseName",message="databaseName is immutable"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.availabilityGroupName) || size(oldSelf.availabilityGroupName) == 0 || (has(self.availabilityGroupName) && self.availabilityGroupName == oldSelf.availabilityGroupName)",message="availabilityGroupName is immutable once set"
+type SQLDatabaseGroupSpec struct {
+	// InstanceSet is the SQLInstanceSet (same namespace) whose members host the replicas.
+	// +kubebuilder:validation:MinLength=1
+	InstanceSet string `json:"instanceSet"`
+
+	// DatabaseName is the database this group protects.
+	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,100}$`
+	DatabaseName string `json:"databaseName"`
+
+	// AvailabilityGroupName defaults to AG_ plus the database name with every character outside
+	// [A-Za-z0-9_] replaced by '_'.
+	// +kubebuilder:validation:Pattern=`^[A-Za-z_][A-Za-z0-9_]{0,99}$`
+	// +optional
+	AvailabilityGroupName string `json:"availabilityGroupName,omitempty"`
+
+	Placement GroupPlacement `json:"placement"`
+
+	// RequiredSynchronizedSecondaries is REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT in steady state
+	// (design section 3.2: 1). It is applied only once that many secondaries are SYNCHRONIZED;
+	// until then the group runs with 0 (one copy, phase Seeding).
+	// +kubebuilder:default=1
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=2
+	// +optional
+	RequiredSynchronizedSecondaries *int32 `json:"requiredSynchronizedSecondaries,omitempty"`
+
+	// ReadableSecondary allows read-only connections on secondaries (Enterprise only; off by default).
+	// +optional
+	ReadableSecondary bool `json:"readableSecondary,omitempty"`
+
+	// +optional
+	Seeding GroupSeedingSpec `json:"seeding,omitempty"`
+
+	// +kubebuilder:default=Adopt
+	// +optional
+	Bootstrap BootstrapMode `json:"bootstrap,omitempty"`
+
+	// +optional
+	Service GroupServiceSpec `json:"service,omitempty"`
+}
+
+// GroupReplicaStatus is the observed state of one replica.
+type GroupReplicaStatus struct {
+	Member string `json:"member"`
+	// Role as reported by the member itself (PRIMARY, SECONDARY, RESOLVING) or by the primary.
+	// +optional
+	Role string `json:"role,omitempty"`
+	// Joined means the replica's database is part of the group.
+	// +optional
+	Joined bool `json:"joined,omitempty"`
+	// +optional
+	Connected bool `json:"connected,omitempty"`
+	// SynchronizationState of the replica's database (primary's view).
+	// +optional
+	SynchronizationState string `json:"synchronizationState,omitempty"`
+	// Promotable: SYNCHRONIZED and connected while REQUIRED >= 1 was in effect at the last
+	// observation (the full continuity rule of the design is SQLOP-6).
+	// +optional
+	Promotable bool `json:"promotable,omitempty"`
+	// +optional
+	LastHardenedLSN string `json:"lastHardenedLSN,omitempty"`
+	// +optional
+	SequenceNumber string `json:"sequenceNumber,omitempty"`
+}
+
+// GroupTransition records a role or membership change in progress (design section 3.1, point 3).
+type GroupTransition struct {
+	// Kind: Bootstrap, Join, RequiredChange, PlannedMove.
+	Kind string `json:"kind"`
+	// +optional
+	From string `json:"from,omitempty"`
+	// +optional
+	To string `json:"to,omitempty"`
+	// Generation this transition runs under.
+	Generation int64 `json:"generation"`
+	// Step last started (resumable).
+	// +optional
+	Step string `json:"step,omitempty"`
+	// +optional
+	StartedAt *metav1.Time `json:"startedAt,omitempty"`
+	// +optional
+	Reason string `json:"reason,omitempty"`
+}
+
+// SQLDatabaseGroupStatus is the observed state.
+type SQLDatabaseGroupStatus struct {
+	// +optional
+	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+	// Phase: Pending, Bootstrapping, Seeding, Healthy, Moving, Blocked, Invalid.
+	// +optional
+	Phase string `json:"phase,omitempty"`
+	// Generation is the operator's epoch for this group, bumped (with an optimistic lock) before any
+	// role-changing or membership-changing statement.
+	// +optional
+	Generation int64 `json:"generation,omitempty"`
+	// AvailabilityGroupName in use.
+	// +optional
+	AvailabilityGroupName string `json:"availabilityGroupName,omitempty"`
+	// Primary is the member recorded as primary (the generation holder).
+	// +optional
+	Primary string `json:"primary,omitempty"`
+	// +optional
+	PrimaryPod string `json:"primaryPod,omitempty"`
+	// EndpointTarget is the address the client EndpointSlice holds ("" = none).
+	// +optional
+	EndpointTarget string `json:"endpointTarget,omitempty"`
+	// +optional
+	SequenceNumber string `json:"sequenceNumber,omitempty"`
+	// RequiredSynchronizedSecondaries currently in effect on the primary (-1 unknown).
+	// +optional
+	RequiredSynchronizedSecondaries int32 `json:"requiredSynchronizedSecondaries,omitempty"`
+	// +optional
+	Replicas []GroupReplicaStatus `json:"replicas,omitempty"`
+	// +optional
+	Transition *GroupTransition `json:"transition,omitempty"`
+	// LastObserved is when every placement member's state was last read successfully.
+	// +optional
+	LastObserved *metav1.Time `json:"lastObserved,omitempty"`
+	// +listType=map
+	// +listMapKey=type
+	// +optional
+	Conditions []metav1.Condition `json:"conditions,omitempty"`
+}
+
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
+// +kubebuilder:resource:shortName=sqldg
+// +kubebuilder:printcolumn:name="Database",type=string,JSONPath=`.spec.databaseName`
+// +kubebuilder:printcolumn:name="Primary",type=string,JSONPath=`.status.primary`
+// +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
+// +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+
+// SQLDatabaseGroup is one availability group protecting one database on the members of an
+// SQLInstanceSet, with a selector-less client Service that follows the primary.
+type SQLDatabaseGroup struct {
+	metav1.TypeMeta `json:",inline"`
+
+	// +optional
+	metav1.ObjectMeta `json:"metadata,omitzero"`
+
+	// +required
+	Spec SQLDatabaseGroupSpec `json:"spec"`
+
+	// +optional
+	Status SQLDatabaseGroupStatus `json:"status,omitzero"`
+}
+
+// +kubebuilder:object:root=true
+
+// SQLDatabaseGroupList contains a list of SQLDatabaseGroup.
+type SQLDatabaseGroupList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitzero"`
+	Items           []SQLDatabaseGroup `json:"items"`
+}
+
+func init() {
+	SchemeBuilder.Register(&SQLDatabaseGroup{}, &SQLDatabaseGroupList{})
+}

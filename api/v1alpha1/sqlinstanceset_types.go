@@ -146,6 +146,23 @@ type FailoverSpec struct {
 	// +kubebuilder:default=8
 	// +optional
 	MaxParallelRoleChanges int32 `json:"maxParallelRoleChanges,omitempty"`
+	// PlannedMoves allows the operator to move a primary to another synchronized replica with the
+	// planned sequence (OFFLINE on the old primary, FORCE_FAILOVER on the target, SET ROLE =
+	// SECONDARY, RESUME): for a member restart or an explicit move request. Off by default because
+	// that sequence is unverified on EXTERNAL groups (design tests T01, T03). Without it a member
+	// that holds primaries is never restarted by the operator.
+	// +optional
+	PlannedMoves bool `json:"plannedMoves,omitempty"`
+}
+
+// SeedingSpec bounds automatic seeding.
+type SeedingSpec struct {
+	// MaxConcurrentPerInstance is the number of databases seeded at the same time onto one member.
+	// +kubebuilder:default=2
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=5
+	// +optional
+	MaxConcurrentPerInstance int32 `json:"maxConcurrentPerInstance,omitempty"`
 }
 
 // MaintenanceWindow is a weekly time range in which primaries may be moved automatically.
@@ -277,6 +294,9 @@ type SQLInstanceSetSpec struct {
 	Maintenance MaintenanceSpec `json:"maintenance,omitempty"`
 
 	// +optional
+	Seeding SeedingSpec `json:"seeding,omitempty"`
+
+	// +optional
 	Network InstanceNetworkSpec `json:"network,omitempty"`
 }
 
@@ -357,6 +377,9 @@ type RolloutStatus struct {
 	PodUID string `json:"podUID,omitempty"`
 	// +optional
 	StartedAt *metav1.Time `json:"startedAt,omitempty"`
+	// PhaseSince is when the current phase was entered (stuck detection measures from it).
+	// +optional
+	PhaseSince *metav1.Time `json:"phaseSince,omitempty"`
 	// +optional
 	Message string `json:"message,omitempty"`
 }

@@ -62,10 +62,15 @@
 | T24 | Remove the peer NetworkPolicy rule through a bad spec | E/S | change guard restores the previous policy within 60 s |
 | T25 | Same-named ONLINE stale database on the target member before a join | E/S | operator refuses the join, alerts; with the stale-copy record it cleans and joins |
 | T26 | Reproduce the 2026-10-01 state by hand (two replicas PRIMARY, promoted one ahead in sequence_number) | E/S | operator sets Blocked, sends nothing |
-| T27 | Scale: 85 groups x 3 replicas, production-like load replay for 4 h; then node kill | E/S | DMV sweep < 1 s; worker threads and work queues recorded; idle CPU of 85 groups recorded; T06 limits hold at scale |
+| T27 | Scale: 85 groups x 3 replicas, production-like load replay for 4 h; then node kill | E/S | DMV sweep < 1 s; worker threads and work queues recorded; idle CPU of 85 groups recorded; T06 limits hold at scale; memory per member (section 5.6, expected ~170-180 GB of ~216 GB at all times): page life expectancy > 1,000 s, free-list stalls 0, no `RESOURCE_SEMAPHORE` waits, steady state and 1 h after the node kill |
 | T29 | Two members lost at once (E): groups with primary on the last member go Exposed after <= 30 s pause; groups with primary on a lost member Blocked, no automatic promotion | E | as stated; criteria 1-2 hold |
 | T28 | Basic group on EXTERNAL with StandardDeveloper: CREATE, JOIN, OFFLINE, FORCE_FAILOVER, SET ROLE, REQUIRED 0/1 | S | every statement works as section 3 assumes |
 | T-MIG | Migration rehearsal with a real backup chain copy: pre-seed, cutover, write, rollback with reverse log shipping, cutover again | E/S | zero lost rows; stop <= 10 min |
+
+T01 status (SQLOP-5): the statement sequence is implemented and tested against a simulator; a real
+two-replica run on local containers is written (`internal/group/sqlserver_integration_test.go`,
+`TestSQLServerTwoReplicaJoinAndPlannedMove`) but was not run on the 16 GB workstation (memory). It
+remains open.
 
 ## 10.4 Order
 

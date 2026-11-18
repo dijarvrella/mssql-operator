@@ -210,6 +210,9 @@ type MemberConfig struct {
 	Primaries      int32
 	Replicas       int32
 	EndpointFenced bool
+	// EndpointRepairAllowed is false when another member's endpoint was repaired in this reconcile
+	// or another member is not healthy (R3: one member per reconcile, others healthy).
+	EndpointRepairAllowed bool
 }
 
 // Hash identifies a credential's content without revealing it.
@@ -250,6 +253,8 @@ type MemberConfigResult struct {
 	Statements int
 	// EndpointDrift describes an endpoint difference that was deliberately NOT repaired.
 	EndpointDrift string
+	// EndpointRepaired is true when an ALTER ENDPOINT was issued.
+	EndpointRepaired bool
 }
 
 // ConfigureMember applies the configuration in a fixed order: master key, own certificate, endpoint,
@@ -300,10 +305,14 @@ func ConfigureMember(ctx context.Context, c SQLClient, t Target, cfg MemberConfi
 		case cfg.Primaries != 0:
 			res.EndpointDrift = fmt.Sprintf("endpoint differs (port %d, state %s, certificate %s) but the member holds %s; not altering it",
 				eps[0].Port, eps[0].State, eps[0].CertName, primariesText(cfg.Primaries))
+		case !cfg.EndpointRepairAllowed:
+			res.EndpointDrift = fmt.Sprintf("endpoint differs (port %d, state %s, certificate %s); repair deferred: one member per reconcile and only while the other members are healthy",
+				eps[0].Port, eps[0].State, eps[0].CertName)
 		default:
 			if err := exec("endpoint repair", fix); err != nil {
 				return res, err
 			}
+			res.EndpointRepaired = true
 		}
 	}
 

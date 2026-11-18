@@ -1,0 +1,18 @@
+# Example SQLDatabaseGroup (docs/design/01-resources.md): one availability group for ONE database
+# on the members of an SQLInstanceSet. The database must already exist on the preferred primary
+# (bootstrap Adopt: nothing is restored, nothing is dropped). Clients use Service sql-oms-skoolkraft.
+apiVersion: sqlop.squiderp.net/v1alpha1
+kind: SQLDatabaseGroup
+metadata:
+  name: oms-skoolkraft
+  namespace: sqlop
+spec:
+  instanceSet: tier1
+  databaseName: OMS_SkoolKraft
+  placement:
+    # members defaults to every member of the set (three synchronous copies on Enterprise).
+    preferredPrimary: b
+  requiredSynchronizedSecondaries: 1
+  seeding:
+    mode: Automatic
+  bootstrap: Adopt

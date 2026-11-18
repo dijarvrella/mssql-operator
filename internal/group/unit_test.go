@@ -1,0 +1,230 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package group
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/dijarvrella/mssql-operator/internal/instanceset"
+)
+
+func TestStatementsCarryExternalClusterContext(t *testing.T) {
+	for name, s := range map[string]string{
+		"create":   CreateGroupSQL("AG_X", "X", false, "Automatic", false, []ReplicaDef{{ServerName: "p-a-0", EndpointURL: "tcp://a:5022"}}),
+		"join":     JoinSQL("AG_X"),
+		"setrole":  SetRoleSecondarySQL("AG_X"),
+		"required": SetRequiredSQL("AG_X", 1),
+		"offline":  OfflineSQL("AG_X"),
+		"force":    ForceFailoverSQL("AG_X"),
+	} {
+		if !strings.HasPrefix(s, "EXEC sp_set_session_context @key = N'external_cluster', @value = N'yes';") &&
+			!strings.Contains(s, "external_cluster") {
+			t.Errorf("%s: missing external_cluster session context:\n%s", name, s)
+		}
+	}
+	if strings.Contains(ForceFailoverSQL("AG_X"), " FAILOVER;") {
+		t.Errorf("only the forced failover is used on EXTERNAL groups")
+	}
+}
+
+func TestCreateGroupSQLOptions(t *testing.T) {
+	reps := []ReplicaDef{{ServerName: "p-a-0", EndpointURL: "tcp://a:5022"}, {ServerName: "p-b-0", EndpointURL: "tcp://b:5022"}}
+	ent := CreateGroupSQL("AG_X", "X", false, "Automatic", true, reps)
+	for _, want := range []string{"CLUSTER_TYPE = EXTERNAL", "FAILOVER_MODE = EXTERNAL", "SYNCHRONOUS_COMMIT", "SEEDING_MODE = AUTOMATIC", "ALLOW_CONNECTIONS = ALL", "FOR DATABASE [X]"} {
+		if !strings.Contains(ent, want) {
+			t.Errorf("enterprise create lacks %q", want)
+		}
+	}
+	if strings.Contains(ent, "BASIC") || strings.Contains(ent, "REQUIRED_SYNCHRONIZED") {
+		t.Errorf("enterprise create must not be BASIC nor set REQUIRED (0 at create, raised later)")
+	}
+	basic := CreateGroupSQL("AG_X", "X", true, "Manual", false, reps)
+	for _, want := range []string{"BASIC", "SEEDING_MODE = MANUAL", "ALLOW_CONNECTIONS = NO"} {
+		if !strings.Contains(basic, want) {
+			t.Errorf("basic create lacks %q", want)
+		}
+	}
+}
+
+func TestQuotingAndDefaultName(t *testing.T) {
+	if got := DefaultAGName("OMS_Skool-Kraft 2"); got != "AG_OMS_Skool_Kraft_2" {
+		t.Errorf("DefaultAGName: %s", got)
+	}
+	if got := JoinRestoredDatabaseSQL("AG]x", "d'b"); !strings.Contains(got, "[AG]]x]") || !strings.Contains(got, "[d'b]") {
+		t.Errorf("quoting: %s", got)
+	}
+	if got := ResumeSQL("d'b"); !strings.Contains(got, "N'd''b'") {
+		t.Errorf("string quoting: %s", got)
+	}
+}
+
+// countingObserver counts snapshot reads and concurrent readers.
+type countingObserver struct {
+	mu          sync.Mutex
+	reads       int
+	inFlight    int
+	maxInFlight int
+}
+
+func (o *countingObserver) Snapshot(context.Context, instanceset.Target) (*MemberSnapshot, error) {
+	o.mu.Lock()
+	o.reads++
+	o.inFlight++
+	if o.inFlight > o.maxInFlight {
+		o.maxInFlight = o.inFlight
+	}
+	o.mu.Unlock()
+	time.Sleep(5 * time.Millisecond)
+	o.mu.Lock()
+	o.inFlight--
+	o.mu.Unlock()
+	return &MemberSnapshot{}, nil
+}
+
+// Scale (design 05): 85 groups on 3 members cost one batch per member per TTL, whatever the
+// number of groups, and at most MaxConcurrent batches run at once.
+func TestSnapshotCacheOneBatchPerMemberPerTTL(t *testing.T) {
+	obs := &countingObserver{}
+	now := time.Date(2026, 11, 18, 0, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	c := &SnapshotCache{Observer: obs, TTL: 5 * time.Second, MaxConcurrent: 2, Now: func() time.Time { mu.Lock(); defer mu.Unlock(); return now }}
+	hosts := []string{"10.0.0.1", "10.0.0.2", "10.0.0.3"}
+	var wg sync.WaitGroup
+	for g := range 85 {
+		for _, h := range hosts {
+			wg.Go(func() {
+				if _, err := c.Snapshot(context.Background(), instanceset.Target{Host: h}); err != nil {
+					t.Error(err, g)
+				}
+			})
+		}
+	}
+	wg.Wait()
+	if obs.reads != 3 {
+		t.Fatalf("85 groups x 3 members: want 3 batches, got %d", obs.reads)
+	}
+	if obs.maxInFlight > 2 {
+		t.Fatalf("concurrency bound 2 exceeded: %d", obs.maxInFlight)
+	}
+	mu.Lock()
+	now = now.Add(6 * time.Second)
+	mu.Unlock()
+	for _, h := range hosts {
+		_, _ = c.Snapshot(context.Background(), instanceset.Target{Host: h})
+		_, _ = c.Snapshot(context.Background(), instanceset.Target{Host: h})
+	}
+	if obs.reads != 6 {
+		t.Fatalf("after the TTL: want 6 batches, got %d", obs.reads)
+	}
+	c.Invalidate(hosts[0])
+	_, _ = c.Snapshot(context.Background(), instanceset.Target{Host: hosts[0]})
+	if obs.reads != 7 || c.Reads() != 7 {
+		t.Fatalf("Invalidate forces a fresh read: %d/%d", obs.reads, c.Reads())
+	}
+}
+
+func TestSnapshotSQLIsOneBatchWithThreeResultSets(t *testing.T) {
+	if n := strings.Count(SnapshotSQL, "SELECT"); n < 3 {
+		t.Fatalf("snapshot batch: %d SELECTs", n)
+	}
+	for _, want := range []string{"sys.databases", "sys.availability_groups", "sys.dm_hadr_availability_replica_states",
+		"required_synchronized_secondaries_to_commit", "sequence_number", "is_local"} {
+		if !strings.Contains(SnapshotSQL, want) {
+			t.Errorf("snapshot batch lacks %s", want)
+		}
+	}
+}
+
+func TestPoolKeySeparatesCredentials(t *testing.T) {
+	a := poolKey(instanceset.Target{Host: "h", Port: 1433, User: "sa", Password: "one"})
+	b := poolKey(instanceset.Target{Host: "h", Port: 1433, User: "sa", Password: "two"})
+	if a == b {
+		t.Fatalf("a rotated password must not reuse the old connection pool")
+	}
+	if strings.Contains(a, "one") {
+		t.Fatalf("the pool key must not contain the password")
+	}
+}
+
+// rbacMarkerFiles are the files of this package allowed to carry RBAC markers.
+var rbacMarkerFiles = map[string]bool{"controller.go": true}
+
+func TestRBACMarkers(t *testing.T) {
+	entries, err := os.ReadDir(".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	verbs := map[string]map[string]bool{}
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".go") {
+			continue
+		}
+		src, err := os.ReadFile(e.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		for line := range strings.SplitSeq(string(src), "\n") {
+			line = strings.TrimSpace(line)
+			if !strings.HasPrefix(line, "// +kubebuilder:rbac:") {
+				continue
+			}
+			if !rbacMarkerFiles[e.Name()] {
+				t.Errorf("RBAC marker in %s: %s", e.Name(), line)
+			}
+			var resources, vs []string
+			for kv := range strings.SplitSeq(strings.TrimPrefix(line, "// +kubebuilder:rbac:"), ",") {
+				k, v, _ := strings.Cut(kv, "=")
+				switch k {
+				case "resources":
+					resources = strings.Split(v, ";")
+				case "verbs":
+					vs = strings.Split(v, ";")
+				}
+			}
+			for _, r := range resources {
+				if verbs[r] == nil {
+					verbs[r] = map[string]bool{}
+				}
+				for _, v := range vs {
+					verbs[r][v] = true
+				}
+			}
+		}
+	}
+	for r, vs := range verbs {
+		for _, bad := range []string{"delete", "deletecollection", "*"} {
+			if vs[bad] && (r != "leases" || bad != "delete") {
+				t.Errorf("%s must not have verb %s", r, bad)
+			}
+		}
+	}
+	for _, r := range []string{"sqldatabasegroups", "services", "endpointslices", "leases", "secrets", "sqlinstancesets"} {
+		if verbs[r] == nil {
+			t.Errorf("no marker for %s", r)
+		}
+	}
+	if verbs["secrets"]["list"] || verbs["secrets"]["watch"] || verbs["sqlinstancesets"]["update"] || verbs["sqlinstancesets"]["patch"] {
+		t.Errorf("secrets by name only; instance sets read only: %v %v", verbs["secrets"], verbs["sqlinstancesets"])
+	}
+	_ = fmt.Sprint()
+}

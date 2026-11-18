@@ -3,6 +3,7 @@
 # It should be run by config/default
 resources:
 - bases/sqlop.squiderp.net_sqlinstancesets.yaml
+- bases/sqlop.squiderp.net_sqldatabasegroups.yaml
 # The two kinds inherited from v0.46 (sqlserverinstances, sqlserveravailabilitygroups) are generated
 # into bases/ for the legacy controllers' tests but are not installed by default (config/legacy).
 # +kubebuilder:scaffold:crdkustomizeresource

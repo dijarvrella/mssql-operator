@@ -26,6 +26,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -87,6 +88,8 @@ var destructive = map[string][]string{
 	"persistentvolumeclaims": {"delete", "deletecollection", "*"},
 	"services":               {"delete", "deletecollection", "*"},
 	"configmaps":             {"delete", "deletecollection", "*"},
+	"endpointslices":         {"delete", "deletecollection", "*"},
+	"sqldatabasegroups":      {"delete", "deletecollection", "*"},
 	"pods/exec":              {"create", "get", "*"},
 }
 
@@ -143,7 +146,8 @@ func TestDefaultInstallationHasNoLegacyPieces(t *testing.T) {
 			checkRole(t, r)
 		}
 	}
-	if len(crds) != 1 || crds[0] != "sqlinstancesets.sqlop.squiderp.net" {
+	slices.Sort(crds)
+	if !slices.Equal(crds, []string{"sqldatabasegroups.sqlop.squiderp.net", "sqlinstancesets.sqlop.squiderp.net"}) {
 		t.Errorf("default installer CRDs: %v", crds)
 	}
 	for _, r := range roles {
@@ -202,16 +206,22 @@ func (r recordingRT) RoundTrip(req *http.Request) (*http.Response, error) {
 
 // podCollectionReads returns list/watch requests on pod collections and whether each was filtered.
 func (r *recorder) podCollectionReads() (unfiltered, filtered []string) {
+	return r.collectionReads("/pods", "instance-set", true)
+}
+
+// collectionReads returns list/watch requests on a collection: filtered carry a label selector
+// naming label; unfiltered carry none (strict: or one not naming label).
+func (r *recorder) collectionReads(suffix, label string, strict bool) (unfiltered, filtered []string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for _, q := range r.reqs {
 		path, query, _ := strings.Cut(q, "?")
-		if !strings.HasSuffix(path, "/pods") {
+		if !strings.HasSuffix(path, suffix) {
 			continue
 		}
-		if strings.Contains(query, "labelSelector=") && strings.Contains(query, "instance-set") {
+		if strings.Contains(query, "labelSelector=") && strings.Contains(query, label) {
 			filtered = append(filtered, q)
-		} else {
+		} else if strict || !strings.Contains(query, "labelSelector=") {
 			unfiltered = append(unfiltered, q)
 		}
 	}
@@ -332,6 +342,17 @@ func TestDefaultManagerHasNoClusterWidePodWatch(t *testing.T) {
 	}
 	if len(filtered) == 0 {
 		t.Fatalf("expected the label-scoped pod watch to be present")
+	}
+	// The group controller caches only labelled Services and EndpointSlices.
+	for _, coll := range []string{"/services", "/endpointslices"} {
+		unf, fil := rec.collectionReads(coll, "%2Fgroup", false)
+		if len(unf) != 0 {
+			t.Fatalf("unfiltered %s list/watch requests: %v", coll, unf)
+		}
+		// The Service informer starts on the first group's read; the EndpointSlice one is a watch.
+		if len(fil) == 0 && coll == "/endpointslices" {
+			t.Fatalf("expected the label-scoped %s watch to be present", coll)
+		}
 	}
 	rec.mu.Lock()
 	defer rec.mu.Unlock()

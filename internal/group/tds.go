@@ -1,0 +1,178 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package group
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	mssql "github.com/microsoft/go-mssqldb"
+
+	"github.com/dijarvrella/mssql-operator/internal/instanceset"
+)
+
+// SnapshotSQL reads everything about databases and groups in one batch with three result sets.
+const SnapshotSQL = `SET NOCOUNT ON;
+SELECT d.name, d.state_desc, d.recovery_model_desc,
+       CAST(CASE WHEN d.group_database_id IS NULL THEN 0 ELSE 1 END AS bit),
+       ISNULL(CAST(DATABASEPROPERTYEX(d.name, 'Updateability') AS nvarchar(20)), N''),
+       CAST(CASE WHEN rs.last_log_backup_lsn IS NULL THEN 0 ELSE 1 END AS bit)
+FROM sys.databases d
+LEFT JOIN sys.database_recovery_status rs ON rs.database_id = d.database_id
+WHERE d.database_id > 4;
+SELECT ag.name, CAST(ag.sequence_number AS nvarchar(30)),
+       CAST(ISNULL(ag.required_synchronized_secondaries_to_commit, 0) AS int),
+       ISNULL(rs.role_desc, N'')
+FROM sys.availability_groups ag
+LEFT JOIN sys.dm_hadr_availability_replica_states rs ON rs.group_id = ag.group_id AND rs.is_local = 1;
+SELECT ag.name, ar.replica_server_name, CAST(ISNULL(ars.is_local, 0) AS bit),
+       ISNULL(ars.role_desc, N''), ISNULL(ars.connected_state_desc, N''),
+       ISNULL(drs.synchronization_state_desc, N''), CAST(ISNULL(drs.is_suspended, 0) AS bit),
+       ISNULL(CAST(drs.last_hardened_lsn AS nvarchar(40)), N'')
+FROM sys.availability_groups ag
+JOIN sys.availability_replicas ar ON ar.group_id = ag.group_id
+LEFT JOIN sys.dm_hadr_availability_replica_states ars ON ars.replica_id = ar.replica_id
+LEFT JOIN sys.dm_hadr_database_replica_states drs ON drs.replica_id = ar.replica_id;`
+
+// Pool keeps one small connection pool per member (at most 2 open connections each), shared by
+// the snapshot reads and the statements of every group.
+type Pool struct {
+	mu  sync.Mutex
+	dbs map[string]*sql.DB
+}
+
+func poolKey(t instanceset.Target) string {
+	sum := sha256.Sum256([]byte(t.User + "\x00" + t.Password))
+	return fmt.Sprintf("%s:%d/%x", t.Host, t.Port, sum[:8])
+}
+
+func (p *Pool) db(t instanceset.Target) (*sql.DB, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.dbs == nil {
+		p.dbs = map[string]*sql.DB{}
+	}
+	k := poolKey(t)
+	if db, ok := p.dbs[k]; ok {
+		return db, nil
+	}
+	// A new key for the same address (rotated password, new pod on a reused IP): close the old pool.
+	prefix := fmt.Sprintf("%s:%d/", t.Host, t.Port)
+	for old, db := range p.dbs {
+		if strings.HasPrefix(old, prefix) {
+			_ = db.Close()
+			delete(p.dbs, old)
+		}
+	}
+	u := &url.URL{Scheme: "sqlserver", User: url.UserPassword(t.User, t.Password), Host: net.JoinHostPort(t.Host, strconv.Itoa(t.Port))}
+	q := url.Values{}
+	q.Set("database", "master")
+	q.Set("encrypt", "true")
+	q.Set("TrustServerCertificate", "true")
+	q.Set("connection timeout", "5")
+	q.Set("dial timeout", "3")
+	q.Set("app name", "mssql-operator-groups")
+	u.RawQuery = q.Encode()
+	db, err := sql.Open("sqlserver", u.String())
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(2)
+	db.SetMaxIdleConns(1)
+	db.SetConnMaxIdleTime(2 * time.Minute)
+	p.dbs[k] = db
+	return db, nil
+}
+
+func sanitize(err error) error {
+	if err == nil {
+		return nil
+	}
+	var me mssql.Error
+	if errors.As(err, &me) {
+		return fmt.Errorf("sql error %d: %s", me.Number, me.Message)
+	}
+	return errors.New("connection failed")
+}
+
+// Exec runs one batch.
+func (p *Pool) Exec(ctx context.Context, t instanceset.Target, batch string) error {
+	db, err := p.db(t)
+	if err != nil {
+		return sanitize(err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	_, err = db.ExecContext(ctx, batch)
+	return sanitize(err)
+}
+
+// Snapshot runs SnapshotSQL.
+func (p *Pool) Snapshot(ctx context.Context, t instanceset.Target) (*MemberSnapshot, error) {
+	db, err := p.db(t)
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	rows, err := db.QueryContext(ctx, SnapshotSQL)
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	defer func() { _ = rows.Close() }()
+	snap := &MemberSnapshot{Databases: map[string]DatabaseInfo{}, Groups: map[string]*GroupInfo{}, Taken: time.Now()}
+	for rows.Next() {
+		var d DatabaseInfo
+		if err := rows.Scan(&d.Name, &d.State, &d.RecoveryModel, &d.InGroup, &d.Updateability, &d.LogChain); err != nil {
+			return nil, sanitize(err)
+		}
+		snap.Databases[d.Name] = d
+	}
+	if !rows.NextResultSet() {
+		return nil, errors.New("snapshot: missing group result set")
+	}
+	for rows.Next() {
+		g := &GroupInfo{Replicas: map[string]ReplicaInfo{}}
+		if err := rows.Scan(&g.Name, &g.Sequence, &g.Required, &g.LocalRole); err != nil {
+			return nil, sanitize(err)
+		}
+		snap.Groups[g.Name] = g
+	}
+	if !rows.NextResultSet() {
+		return nil, errors.New("snapshot: missing replica result set")
+	}
+	for rows.Next() {
+		var ag string
+		var r ReplicaInfo
+		if err := rows.Scan(&ag, &r.Server, &r.IsLocal, &r.Role, &r.Connected, &r.SyncState, &r.Suspended, &r.LastHardened); err != nil {
+			return nil, sanitize(err)
+		}
+		if g, ok := snap.Groups[ag]; ok {
+			g.Replicas[r.Server] = r
+		}
+	}
+	return snap, sanitize(rows.Err())
+}

@@ -49,7 +49,7 @@ help: ## Display this help.
 
 .PHONY: manifests
 manifests: controller-gen ## Generate WebhookConfiguration, ClusterRole and CustomResourceDefinition objects.
-	"$(CONTROLLER_GEN)" rbac:roleName=manager-role crd paths="./api/...;./internal/instanceset/..." output:crd:artifacts:config=config/crd/bases output:rbac:artifacts:config=config/rbac
+	"$(CONTROLLER_GEN)" rbac:roleName=manager-role crd paths="./api/...;./internal/instanceset/...;./internal/group/..." output:crd:artifacts:config=config/crd/bases output:rbac:artifacts:config=config/rbac
 	"$(CONTROLLER_GEN)" rbac:roleName=legacy-manager-role webhook paths="./internal/controller/...;./internal/webhook/..." output:rbac:artifacts:config=config/legacy/rbac output:webhook:artifacts:config=config/legacy/webhook
 
 .PHONY: generate

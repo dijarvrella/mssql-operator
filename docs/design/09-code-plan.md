@@ -172,6 +172,41 @@ Acceptance: in kind with EnterpriseDeveloper (and StandardDeveloper for the seco
 REQUIRED 1; Service resolves to the primary; deleting a group without the annotation does nothing; with it,
 the database is backed up then dropped per policy.
 
+**As built (SQLOP-5, PR "SQLOP-5 Database group controller").** `internal/group`:
+`SQLDatabaseGroup` (CEL: instanceSet, databaseName, availabilityGroupName immutable); bootstrap Adopt
+only, with refusals DatabaseMissing, DatabaseNotOnline, NotFullRecovery, InAnotherGroup, NoLogChain and
+StaleCopy (any same-named database on another placement member; with manual seeding a RESTORING copy is
+accepted); CREATE with BASIC on Standard; JOIN one member per reconcile, SET ROLE = SECONDARY from
+RESOLVING; REQUIRED raised to the spec value once enough secondaries are SYNCHRONIZED; generation written
+with an optimistic lock before every role- or membership-changing statement (a conflict means no
+statement); selector-less Service `sql-<group>` and EndpointSlice `sql-<group>-primary` with 0 or 1
+address (emptied on two primaries, a database not ONLINE/READ_WRITE, or any transition); seeding bound
+and Lease handshake (section 5.7); planned move OFFLINE -> FORCE_FAILOVER_ALLOW_DATA_LOSS -> SET ROLE =
+SECONDARY -> RESUME only with `SQLInstanceSet.spec.failover.plannedMoves=true` (default false), requested
+by annotation `sqlop.squiderp.net/move-primary-to=<member>` or by the restart coordinator
+(`move-primary-off`); an aborted move is not retried by itself. The real restart coordinator replaces the
+stub: it counts primaries from the groups' recorded status (written from each member's own role), treats
+stale (> 2 min), in-transition or unrecorded state as unknown and refuses, refuses when the member's own
+probe disagrees, and with planned moves off refuses while the member holds any primary.
+
+Divergences from the plan above (each a follow-up, none silently assumed):
+- Bootstrap New and RestoreFromURL are not built; Adopt only (the migration restores the database first).
+- Membership change (item 6) is not built: a difference between `placement.members` and the group's
+  replicas blocks with `MembershipChangeNotSupported` and changes nothing.
+- No placement planner (item 8): `placement.preferredPrimary` is required in the spec; the 28 / 27 / 28
+  split comes from the SQLOP-10 placement plan.
+- Deletion leaves the availability group, the database, the Service and the EndpointSlice in place
+  (finalizer + confirm annotation only); backup-then-drop per policy is SQLOP-9.
+- Conditions: Valid, Ready, Protected, Blocked, SeedingQueued, PlannedMove; no AtPreferredPrimary or
+  Seeding condition yet (phase Seeding and the per-replica sync state carry it). No metrics yet (item 10).
+- REQUIRED is only raised by this controller; lowering after a replica loss belongs to SQLOP-6.
+- `promotable` is "connected, SYNCHRONIZED, not suspended" as seen by the primary; the LSN and sequence
+  bookkeeping for unplanned promotion is SQLOP-6.
+- Client NetworkPolicy stays on the instance set (all clients of a tier reach all members on 1433);
+  per-group client rules would multiply policies by 85 and are not needed for correctness.
+- The inherited `SQLServerAvailabilityGroup` kind is not removed here: since SQLOP-5 PR A it is not
+  installed or registered by default (`config/legacy`); deleting its code is a later clean-up.
+
 ## 9.6 SQLOP-6: failover and fencing
 
 Carried over from the SQLOP-4 review (see 04-operations.md section 4.9): automatic recovery of an outdated
