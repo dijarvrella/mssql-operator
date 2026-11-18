@@ -1,0 +1,219 @@
+# Testing the operator on a dev cluster (SQLOP-15)
+
+Status: kit ready; nothing installed on any real cluster. Date: 2026-11-18.
+
+## In plain words
+
+**What the kit does.** It installs this operator and a small SQL tier (three SQL Server pods, one per
+node, six example databases, two fake tenants with their own logins) into a cluster the owner
+chooses, keeps writing numbered rows into every database while it breaks things on purpose (kills
+pods, cuts network links, fills a disk, rolls a new SQL Server image, moves a database), and then
+proves for each test that no confirmed write was lost, that no database ever had two writable copies
+at once, and how long each customer would have been unable to write. It writes a report with one
+line per test.
+
+**What it costs.** Three nodes for the SQL pods (see "Footprint": with the operator as it is on main,
+each SQL pod must reserve 13 GiB of memory, so the 8 GB nodes of the candidate cluster are too small),
+three 20 GiB volumes, and a few small helper pods on other nodes. Everything it creates carries the
+label `app.kubernetes.io/part-of=sqlop-devkit` and is removed by `teardown.sh`, volumes included.
+
+**What it proves.** That the operator's rules hold on real Kubernetes with real SQL Server: groups
+are created and seeded, clients reach only their database's primary, tenant logins work, network
+rules let in only the allowed clients, nothing is lost or duplicated when pods, nodes or the operator
+die, the planned move keeps its promise (T01), the rollout refuses unsafe restarts.
+
+**What it does not prove.** Automatic failover after a crash (not built: SQLOP-6; those tests run
+their safety checks and mark the recovery check SKIP), anything at production size (T27), node pool
+upgrades by the provider, backups to S3 (the dev tier has no backup store), Standard edition mode.
+
+The same kit already runs on a throwaway kind cluster in GitHub Actions
+(`.github/workflows/devcluster-kind.yml`), so most of it has run once before anyone gives it a
+cluster. The kind run's findings are in "Defects found".
+
+## Decisions for the owner
+
+1. **Which cluster.** The candidate is `kubernetes-admin@ddlab-dev` (another platform's dev cluster,
+   33 namespaces of other workloads). Facts below. Alternative: a separate small MKS cluster used only
+   for this (no shared workloads, simplest teardown: delete the cluster).
+2. **Dedicated node pool of three nodes, or existing nodes.**
+   - With main as it is: every SQL pod is Guaranteed 2 CPU / 13 GiB (the smallest the operator
+     accepts, see "Sizing"). No existing node has that free (each has 5.8 GiB allocatable). So: a
+     dedicated pool of three nodes with at least ~14 GiB allocatable each. b3-16 (16 GB) is borderline
+     and unverified (allocatable not known before the pool exists); b3-32 / b2-30 certainly fit.
+     Tainted `sqlop.digitaldisruptors.tech/dev=true:NoSchedule` so nothing else lands there.
+   - After the validation change proposed in "Hooks the operator needs" (small members of 2 CPU /
+     3 GiB, overlay `deploy/dev/small-members`): a dedicated pool of three d2-8 nodes is enough.
+     Existing nodes still do not work: only one core node has 3 GiB of requests free today.
+3. **How the operator image pull secret is provided.** The operator and sqlkit images are private on
+   GHCR. Options: (a) a fine-grained, read-only `read:packages` token of a bot account, passed to
+   `install.sh --ghcr-user ... --ghcr-token-file ...` (stored only in the kit namespaces, removed by
+   teardown); (b) make the two images public; (c) mirror them into a registry the cluster can already
+   read. Recommendation: (a).
+4. **Whether privileged fault injection is allowed.** The network-split tests need a short-lived
+   privileged pod (hostPID) on the member's node to put iptables rules into the SQL pod's network
+   namespace (a NetworkPolicy cannot do it: see T11). Namespace `sqlop-dev-chaos` gets PodSecurity
+   `privileged`. Without it, T11, T11b and the second half of T13 are SKIPPED. Also: whether the
+   disk-fill test may write a file into a SQL volume through exec (`--allow-exec-fill`, T16).
+5. **The reclaim policy of the dev volumes.** The operator forces every member volume to `Retain`
+   (the API accepts nothing else). The kit keeps the provider class (`Delete`) and `teardown.sh` sets
+   the volumes back to `Delete` after stopping the operator. No StorageClass is created.
+
+## Cluster findings: `kubernetes-admin@ddlab-dev` (read-only, 2026-11-18)
+
+Every command ran with `kubectl --context kubernetes-admin@ddlab-dev --request-timeout=20s`
+(abbreviated `k` below). Nothing was created or changed; no Secret was read.
+
+| Fact | Finding | Command |
+|---|---|---|
+| Kubernetes | server v1.35.2 (OVH MKS 1.35.2-4) | `k version` |
+| Nodes | 9 x d2-8: pools ddlab-dev-d2-8-core (5), -core2 (1), -data (2), -ci-small (1); region UK1 | `k get nodes -o wide --show-labels` |
+| Allocatable per node | 3830m CPU, 5.77 GiB (capacity 7.57 GiB) | `k describe nodes` |
+| Requested / free (CPU, memory) | core-3de4ac 1.89 / 1.94 CPU, 4.55 GiB / 1.2 GiB free; core-3e3b8f 3.64 / 0.19, 4.31 / 1.46; core-7f141a 2.11 / 1.72, 3.51 / 2.26; core-c6ae39 2.13 / 1.70, 3.27 / 2.50; core-e64a39 1.31 / 2.52, 2.13 / 3.64; core2-9f1348 2.99 / 0.84, 3.78 / 1.99; data (x2) 0.46 / 3.37, 3.25 / 2.52; ci-small 1.52 / 2.31, 1.36 / 4.41 | `k describe nodes` (Allocated resources) |
+| Actual use | memory 48-65 % on core nodes, 95 % on both data nodes; CPU 2-26 % | `k top nodes` |
+| Taints | data pool `dd.io/data=true:NoSchedule`; ci-small `dd.io/ci-tier=small:NoSchedule`; core pools none | `k describe nodes` |
+| Labels | `nodepool=<pool>`, `dd.io/node-class=core|data`, `workload=ci-runners` on core and ci-small | `k get nodes --show-labels` |
+| DaemonSets per node | canal 250m CPU, kube-proxy 100m / 200 Mi, ovhcloud-apiserver-proxy 2m / 10 Mi; traefik on 6 nodes | `k get pods -A --field-selector spec.nodeName=<node>` |
+| CNI | canal (calico-node v3.31.4 + flannel); Calico CRDs only (`crd.projectcalico.org`), no Calico API server (`projectcalico.org/v3` absent), no GlobalNetworkPolicy, no AdminNetworkPolicy, tiers default only | `k -n kube-system get ds`, `k get globalnetworkpolicies,adminnetworkpolicies`, `k get --raw /apis/projectcalico.org` |
+| NetworkPolicies | per namespace in the other platform's namespaces (2-20 each); none cluster-wide: a new namespace starts with no policy | `k get networkpolicy -A` |
+| PodSecurity | other namespaces label enforce `baseline` or `restricted`; no admission default visible; no Kyverno or Gatekeeper (only cert-manager and CNPG webhooks) | `k get ns --show-labels`, `k get validatingwebhookconfigurations,mutatingwebhookconfigurations` |
+| Quotas | ResourceQuotas in 9 other namespaces; none cluster-wide | `k get resourcequota,limitrange -A` |
+| Storage classes | csi-cinder-high-speed-gen2 (default), -high-speed, -classic and three -luks: all `Delete`, `Immediate`, expansion allowed; `ddlab-retain`: `Retain`, `Immediate`, expansion allowed | `k get sc` |
+| Volumes | 23 PVs `Delete` (high-speed-gen2), 19 `Retain` (ddlab-retain) | `k get pv` |
+| API group clash | no CRD, no API resource under `sqlop.digitaldisruptors.tech` nor the old `sqlop.squiderp` group; no namespace sqlop*, sql-ag or tenant-* | `k get crd -o name`, `k api-resources --api-group=<group>`, `k get ns` |
+| GitOps | Argo CD (namespace argocd) with 48 Applications, almost all `prune: true, selfHeal: true` (repo digitaldisruptors/k8s-manifests and Helm sources). Argo prunes only what it tracks; objects applied by hand are not tracked and are not pruned. Do not add the kit to an Argo Application (design 13.2: never apply with pruning) | `k -n argocd get applications.argoproj.io -o custom-columns=...` |
+| DNS | CoreDNS pods in kube-system with label `k8s-app=kube-dns` (matches the generated egress rule); Service kube-dns 10.3.0.10 | `k -n kube-system get pods -l k8s-app=kube-dns --show-labels` |
+| API server address | the `kubernetes` Service endpoint is 10.3.0.1 (served on every node by the ovhcloud-apiserver-proxy DaemonSet) | `k -n default get endpointslices -l kubernetes.io/service-name=kubernetes` |
+| Egress to the internet / S3 | no policy object restricts egress cluster-wide (no GlobalNetworkPolicy); traffic was not tested | as above |
+| Priority classes | OVH defaults (resource-guaranteed 1e9, resource-burstable 9e8, ...) exist but are not assigned automatically | `k get priorityclass`, pods' priorityClassName |
+| Own rights | the kubeconfig user is in `system:masters` (can do everything): the kit must protect itself (preflight) | `k auth whoami`, `k auth can-i '*' '*' -A` |
+
+**Footprint the kit needs there (main as it is):** a new pool of three nodes of at least ~14 GiB
+allocatable (each SQL pod 2 CPU / 13 GiB Guaranteed + DaemonSets 352m / 210 Mi), three 20 GiB
+csi-cinder-high-speed-gen2 volumes, and about 250m CPU / 200 Mi of kit pods on existing nodes. With
+the small-members change: three d2-8 nodes (2 CPU / 3 GiB each for SQL, the rest free).
+
+## Sizing
+
+Main's validation (`internal/instanceset/validate.go`, CRD rules) requires:
+`maxServerMemoryMB >= 1024`, `maxServerMemoryMB <= memoryLimitMB - 8192` and
+`limits.memory >= memoryLimitMB + 4096 MiB`, with requests equal to limits. The smallest accepted
+member is therefore `memoryLimitMB 9216`, `maxServerMemoryMB 1024`, Guaranteed **13 GiB**. These
+margins are right for production (238 GiB pods) and impossible for a dev node of 8 GB.
+
+SQL Server needs at least 2000 MB of memory (memory.memorylimitmb >= 2048) and runs comfortably for
+these tests with a 1-1.5 GiB buffer pool. The kit's proposal for 4 vCPU / 8 GB nodes
+(`deploy/dev/small-members`): 2 CPU / 3 GiB Guaranteed, memorylimitmb 2048, max server memory 1536,
+leaving ~1.8 CPU and ~2.7 GiB of the node for DaemonSets and the kubelet. It needs the validation to
+scale the two margins with the size (for example headroom `min(4096, 25 % of the limit)` and margin
+`min(8192, 25 % of memorylimitmb)`). Until then the operator marks that set `Invalid`.
+
+## Install sequence
+
+Prerequisites on the tester's machine: kubectl, jq, yq (mikefarah v4), openssl, bash. On the cluster:
+the decisions above.
+
+1. Label the three member nodes and (dedicated pool) taint them:
+   `kubectl --context <ctx> label node <node> sqlop.digitaldisruptors.tech/member=a` (b, c) and
+   `kubectl --context <ctx> taint node <node> sqlop.digitaldisruptors.tech/dev=true:NoSchedule`.
+2. Pick the operator image digest from the image workflow's job summary on main, and the sqlkit
+   image (`docker build -f test/devcluster/Dockerfile .` and push to a registry the cluster can read;
+   the kind workflow builds it from the commit).
+3. `test/devcluster/install.sh --context <ctx> --variant base|existing-nodes --operator-image
+   ghcr.io/<owner>/mssql-operator@sha256:<digest> --kit-image <sqlkit image>
+   [--ghcr-user U --ghcr-token-file F] [--seed-mb 300]`. It runs the preflight; checks design 13.1;
+   applies CRDs and namespaces, then the operator and the set (server-side, never with prune);
+   creates the sa Secret (random, never printed); waits for the set (first image pull ~1.5 GB per
+   node); seeds the six databases on their preferred primaries; applies the groups; waits until
+   every group is Healthy; starts the watcher and the load generators. 15-30 minutes.
+4. `test/devcluster/run-tests.sh --context <ctx> [--allow-privileged] [--allow-exec-fill]`.
+5. For T01/LG01 and the rollout: apply `deploy/dev/rendered/planned-moves.yaml` (image filled in by
+   `make dev-manifest DEV_VARIANT=planned-moves DEV_OPERATOR_IMAGE=...`, only after the base run
+   passed, design 13.3), then `run-tests.sh --context <ctx> --only "T01 LG01 T03b T21"`.
+
+Every script refuses (exit 90) when: no `--context` is given; the context name contains `oms-prod`;
+the context's API server is in `test/devcluster/deny-servers.sha256` (stored as hashes, the
+production server is listed); the cluster has a `sql-ag` or `sql-on-k8s-operator-system` namespace or
+more than three `tenant-*` namespaces.
+
+## Test sequence and durations
+
+| Order | Test | What | Needs | Duration (est.) |
+|---|---|---|---|---|
+| 1 | T00 | smoke: set Ready, six groups Healthy at their preferred primary, Services, long and hyphenated names, tenant logins and Secrets, every database acknowledging writes | - | 2 min |
+| 2 | NP01 | allowed clients reach 1433; an outsider namespace cannot reach 1433 or 5022; a SQL pod cannot reach 1.1.1.1:443 but resolves names and reaches its peer | - | 2 min |
+| 3 | T02 | drain a member node: the PDB refuses the eviction; nobody interrupted (operator drain is SQLOP-6) | - | 3 min |
+| 4 | T03b | kill a member that holds no primary: no database interrupted | planned moves (to empty a member) | 5 min |
+| 5 | T13 | operator cut from member a: NetworkPolicy-only cut (observation: established flows survive), then iptables cut; a reported unreachable; no failover | privileged for part 2 | 5 min |
+| 6 | T08 | kill the operator leader during a group bootstrap (and during a planned move) | planned moves for part 2 | 5-10 min |
+| 7 | T11b | cut a <-> b on 5022: nobody interrupted, no role change | privileged | 3 min |
+| 8 | T11 | cut a from b and c on 5022: a's primaries stop committing for the cut; others untouched; no two primaries | privileged | 4 min |
+| 9 | T12 | member cut from the API server | SKIP until the fence agent (SQLOP-6) | - |
+| 10 | T16 | fill member a's data volume for 2 min (T16 primary side, T17 secondary side) | --allow-exec-fill | 5 min |
+| 11 | T03 | kill the pod of the member with most primaries (grace 0): safety now, recovery SKIP until SQLOP-6, then the documented manual recovery | - | 5-10 min |
+| 12 | T06 | node loss: cordon + delete the pod (or power off with node access) for 3 min | node access for the power variant | 8 min |
+| 13 | T20 | kill a member while it seeds a large new database; seeding restarts cleanly | - | 10-30 min |
+| 14 | T21 | new SQL image digest: without planned moves the restart must be refused; with them, staged rollout under load and rollback | planned moves for the rollout | 3 / 30-45 min |
+| 15 | T01 (+T03P) | planned move of one database under load: outage <= 15 s, others untouched; time from promotion to the first client-acknowledged write | planned moves | 3 min |
+| 16 | LG01 | the tenant login keeps working across a primary change, no login failure | planned moves | 3 min |
+| 17 | RG01 | Resource Governor CPU cap (20 %) holds under a CPU burn by a tenant login | SQLOP-14 in the build | 3 min |
+
+Not scripted (need what the kit cannot give): T04/T05 (signals to sqlservr need exec of kill into the
+SQL container; easy to add), T07 (node reboot: provider API), T09, T10, T14, T15 (asymmetric: same
+helper as T11, one direction), T18 (I/O throttle needs node cgroup access), T19 (backup job), T22,
+T23 (API server outage), T24-T26, T27 (production size), T28 (Standard), T29, T-MIG.
+
+## Reading the report
+
+`_out/devcluster/results/<run>/results.md` (and `results.json`, one `result.json` per test with its
+evidence next to it: group statuses every 2 s, set status every 5 s, operator log, events, the
+watcher's analysis, the consistency check per database). Verdicts:
+
+- **PASS**: every criterion passed. **PASS-PARTIAL**: some criteria SKIP (feature not built, opt-in
+  not given), the rest passed.
+- **SKIPPED**: nothing could run; the reason is the criterion "runnable".
+- **FAILING-KNOWN**: a failure listed in `test/devcluster/known-failures.tsv` with its defect; the
+  kind workflow stays green on these so the report stays honest and the build usable.
+- **FAIL**, **ERROR** (the script broke; the tier may need `tests/restore.sh --yes`).
+
+The criteria are the design's (10.2): no two primaries (two members accepting a probe write for one
+database within 1 s; the DMV view is reported beside it), no lost acknowledged write (every id the
+client was told is committed is on the current primary exactly once; rows committed without an
+acknowledgement are counted, allowed), bounded outage (per database, from the first failed write to
+the next acknowledged one, as the client saw it), only the affected databases interrupted,
+convergence within 15 minutes.
+
+## Teardown
+
+`test/devcluster/teardown.sh --context <ctx>` prints what it would do; add `--yes` to do it, and
+`--unlabel-nodes` to also remove the member labels and the taint. It deletes the groups and the set
+with the confirmation annotation (the operator releases the finalizers: nothing in SQL Server is
+touched), scales the operator to 0, sets the member volumes back to `Delete`, deletes the kit
+namespaces (claims and volumes go with them), then the kit's ClusterRoles, ClusterRoleBindings and
+CRDs (a CRD only when no object of it is left anywhere). Only objects with the kit label or in the
+kit namespaces are touched. A dedicated node pool is removed by the owner in the provider.
+
+## Tests that need a real cluster (not kind)
+
+- Anything about the provider: node power-off and reboot (T06 power variant, T07), node pool upgrade
+  with the PDB (T21 second half), volume attach/detach after a node loss (cinder Multi-Attach).
+- Calico specifics: whether established flows survive a NetworkPolicy change (kind's kindnet
+  enforces policies with a different implementation), the generated DNS rule against CoreDNS.
+- Real storage latency and capacity behaviour (T16 on cinder, T18).
+- Timings: kind on a 2-CPU runner makes every number slower and noisier; outage limits are judged
+  but only a real cluster gives the numbers the design's estimates need.
+- PodSecurity and admission of the target cluster.
+
+## Hooks the operator needs (listed, not added in SQLOP-15)
+
+- Sizing: scale the memory headroom (4096 MB) and the max-server-memory margin (8192 MB) with the
+  member size so a dev member of 3 GiB is valid (see "Sizing").
+- `SQLOP_FAULT_AT=<step>` fault points (design T08) so a leader kill can be placed at each step.
+- A SQL statement audit log (design 10.2 criterion 5: "never sends non-forced FAILOVER").
+- A signal for unplanned failover being available (the kit looks for a `FenceAgent` condition on the
+  set; `SQLOP_KIT_ASSUME_UNPLANNED=1` overrides).
+- PodSecurity "restricted" for the SQL pods (`runAsNonRoot`, `seccompProfile`, drop ALL,
+  `allowPrivilegeEscalation: false`): today they meet only "baseline".
+
+## Defects found when the operator first ran on Kubernetes
+
+(filled from the kind runs; see the PR for the run links)

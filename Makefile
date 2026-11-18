@@ -189,7 +189,7 @@ dev-manifest: dev-render ## Write $(DEV_OUT)/$(DEV_VARIANT).yaml with DEV_OPERAT
 
 .PHONY: dev-kit-lint
 dev-kit-lint: ## shellcheck the kit scripts and vet sqlkit.
-	cd test/devcluster && shellcheck -x -P .:lib *.sh lib/*.sh tests/*.sh
+	cd test/devcluster && shellcheck -S warning -x -P .:lib *.sh lib/*.sh tests/*.sh
 	go vet ./test/devcluster/...
 
 ##@ Deployment

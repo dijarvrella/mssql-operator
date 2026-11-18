@@ -17,6 +17,7 @@ for target in "$to" "$from"; do
   sleep 15
 done
 evaluate "$t0" "$(now)" "$g" 15
+crit_all_synchronized "$g"
 lf=$(jq -r '.[] | select(.name == "kit-alpha") | .loginFailures' "$RES_DIR/check.json")
 [ "${lf:-0}" = 0 ] && crit "no login failure for the tenant login" PASS "" || crit "no login failure for the tenant login" FAIL "$lf login failures in the ledger"
 crit_converges "$CONVERGE_SECONDS"

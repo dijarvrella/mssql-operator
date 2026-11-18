@@ -189,3 +189,17 @@ crit_converges() {
   if secs=$(wait_converged "$1"); then crit "converges (all groups Healthy, set Ready)" PASS "${secs}s"
   else crit "converges (all groups Healthy, set Ready)" FAIL "not converged after ${secs}s: $(groups_json | jq -c '[.[] | select(.phase != "Healthy" or .blocked != null) | {name, phase, blocked}]')"; fi
 }
+
+# crit_all_synchronized GROUP: every replica SYNCHRONIZED and connected from the primary's view
+# (after a move the third replica must not be left NOT SYNCHRONIZING; first real-SQL runs saw that).
+crit_all_synchronized() {
+  local g="$1" st bad
+  for _ in $(seq 1 24); do
+    st=$(k -n "$NS_SQL" get sqldatabasegroup "$g" -o json | jq -c '[.status.replicas[]? | {member, role, connected, synchronizationState}]')
+    bad=$(jq -r '[.[] | select(.synchronizationState != "SYNCHRONIZED" or .connected != true) | "\(.member) \(.role) \(.synchronizationState) connected=\(.connected)"] | join("; ")' <<<"$st")
+    [ -z "$bad" ] && [ "$(jq length <<<"$st")" -ge 3 ] && break
+    sleep 5
+  done
+  if [ -z "$bad" ] && [ "$(jq length <<<"$st")" -ge 3 ]; then crit "$g: every replica SYNCHRONIZED after the move" PASS "$st"
+  else crit "$g: every replica SYNCHRONIZED after the move" FAIL "${bad:-fewer than 3 replicas: $st}"; fi
+}
