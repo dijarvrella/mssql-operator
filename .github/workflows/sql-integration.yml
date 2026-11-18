@@ -181,7 +181,12 @@ jobs:
             # (sqlop-<set>-<member>-0); the alias is the endpoint URL host the operator writes.
             name="sqlop-$SQLOP_ITEST_SET-$m-0"
             alias="$name.sqlop-$SQLOP_ITEST_SET-hadr.$SQLOP_ITEST_NAMESPACE.svc.cluster.local"
-            docker run -d --name "$name" --hostname "$name" \
+            # Member a is also published on 127.0.0.1:14333 for the single-instance tests that
+            # read SQLOP_TEST_SQL_PORT (tenant logins).
+            publish=""
+            [ "$m" = a ] && publish="-p 127.0.0.1:14333:1433"
+            # shellcheck disable=SC2086
+            docker run -d --name "$name" --hostname "$name" $publish \
               --network "$SQLOP_ITEST_PEER_NETWORK" --network-alias "$alias" \
               --memory "${CONTAINER_MEMORY_MB}m" --env-file "$RUNNER_TEMP/sa.env" \
               -e ACCEPT_EULA=Y -e MSSQL_PID="$SQLOP_ITEST_EDITION" -e MSSQL_ENABLE_HADR=1 \
@@ -193,6 +198,8 @@ jobs:
             spec="${spec:+$spec,}$m=$name"
           done
           echo "SQLOP_ITEST_INSTANCES=$spec" >> "$GITHUB_ENV"
+          echo "SQLOP_TEST_SQL_PORT=14333" >> "$GITHUB_ENV"
+          echo "SQLOP_TEST_SQL_PASSWORD_FILE=$RUNNER_TEMP/sa.pw" >> "$GITHUB_ENV"
           echo "instances: $spec"
           docker stats --no-stream
 
