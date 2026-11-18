@@ -61,6 +61,10 @@ func TestSQLServerTraps(t *testing.T) {
 		k.Number("SET ROLE = SECONDARY on a primary", "%s", sqltest.Describe(err))
 		time.Sleep(2 * time.Second)
 		k.Step("after SET ROLE on the primary", ins...)
+		// Is an unguarded RESUME harmless on a secondary that is not suspended?
+		err2 := k.Run(s, "RESUME (unguarded) on a SYNCHRONIZED, not suspended secondary", UnguardedResumeSQL(k.Database))
+		k.Number("unguarded RESUME on a not-suspended secondary", "%s", sqltest.Describe(err2))
+		_ = k.Run(p, "RESUME (unguarded) on the primary", UnguardedResumeSQL(k.Database))
 		k.Observed("SET (ROLE = SECONDARY) on a primary: " + sqltest.Describe(err))
 	})
 
@@ -93,9 +97,10 @@ func TestSQLServerTraps(t *testing.T) {
 		for _, o := range ins[1:] {
 			followUp(k, o)
 		}
+		resumeAll(k, p, ins[1:])
 		probe = sqltest.ProbeWrite(p.Conn(), k.Database, 2_000_000, 20*time.Second)
 		k.Number("write after FORCE on the same replica + follow-up", "%s", probe.String())
-		d, ok, last := sqltest.Poll(2*time.Minute, synced(e, p, k.AG, ins[1:]...))
+		d, ok, last := sqltest.Poll(90*time.Second, synced(e, p, k.AG, ins[1:]...))
 		k.Number("SYNCHRONIZED again", "%v after %s (%s)", ok, d.Round(time.Second), last)
 		k.Step("end", ins...)
 		k.Observed("OFFLINE leaves the replica RESOLVING; FORCE_FAILOVER on it: " + sqltest.Describe(err))
@@ -147,7 +152,8 @@ func TestSQLServerTraps(t *testing.T) {
 					rest = append(rest, in)
 				}
 			}
-			d, ok, last := sqltest.Poll(2*time.Minute, synced(e, prim, k.AG, rest...))
+			resumeAll(k, prim, rest)
+			d, ok, last := sqltest.Poll(90*time.Second, synced(e, prim, k.AG, rest...))
 			k.Number("SYNCHRONIZED again under "+prim.Member, "%v after %s (%s)", ok, d.Round(time.Second), last)
 		}
 		k.Step("end", ins...)

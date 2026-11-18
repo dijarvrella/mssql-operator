@@ -80,8 +80,16 @@ func itestSet(e *sqltest.Env, members []*sqltest.Instance) *sqlv1alpha1.SQLInsta
 			Storage:             sqlv1alpha1.InstanceStorageSpec{Size: resource.MustParse("1Gi")},
 		},
 	}
+	// The API requires three members; a member without a container has no address in the status
+	// and is simply not in a group's placement.
+	names := []string{"a", "b", "c"}
 	for _, in := range members {
-		set.Spec.Members = append(set.Spec.Members, sqlv1alpha1.InstanceSetMember{Name: in.Member, NodeSelector: map[string]string{"m": in.Member}})
+		if !slices.Contains(names, in.Member) {
+			names = append(names, in.Member)
+		}
+	}
+	for _, n := range names {
+		set.Spec.Members = append(set.Spec.Members, sqlv1alpha1.InstanceSetMember{Name: n, NodeSelector: map[string]string{"m": n}})
 	}
 	return set
 }
@@ -245,8 +253,9 @@ func TestSQLServerSingleReplicaGroup(t *testing.T) {
 	k.Step("after CREATE", a)
 	k.Number("role after CREATE", "%s seq %s required %d", gi.LocalRole, gi.Sequence, gi.Required)
 
-	// The operator's Pool sets "connection timeout=5"; go-mssqldb may apply it to every read, which
-	// would cut any statement that runs longer than 5 s (OFFLINE, JOIN, CREATE on a busy instance).
+	// Regression check: with "connection timeout=5" the operator's Pool failed every statement that
+	// ran longer than 5 s (go-mssqldb applies it to every read), so OFFLINE, JOIN or CREATE on a busy
+	// instance would have been reported as failed while still running.
 	start := time.Now()
 	err = p.Exec(ctx, tgt(a), "WAITFOR DELAY '00:00:07';")
 	k.Number("operator Pool: a 7 s statement", "%s after %s", sqltest.Describe(err), time.Since(start).Round(time.Millisecond))
@@ -391,6 +400,11 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 		Spec: sqlv1alpha1.SQLDatabaseGroupSpec{InstanceSet: set.Name, DatabaseName: database,
 			Placement: sqlv1alpha1.GroupPlacement{PreferredPrimary: ins[0].Member}},
 	}
+	if len(ins) < 3 {
+		for _, in := range ins {
+			g.Spec.Placement.Members = append(g.Spec.Placement.Members, in.Member)
+		}
+	}
 	if err := k8sClient.Create(ctx, g); err != nil {
 		k.Stop("group: " + err.Error())
 	}
@@ -441,6 +455,9 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 			}
 			if c := cond(cur, CondBlocked); c != nil && c.Status == metav1.ConditionTrue {
 				k.Stop(fmt.Sprintf("%s: group Blocked %s: %s", what, c.Reason, c.Message))
+			}
+			if c := cond(cur, CondMove); c != nil && c.Reason == "Refused" && time.Since(start) > 30*time.Second {
+				k.Stop(fmt.Sprintf("%s: the operator refuses the move for 30 s: %s", what, c.Message))
 			}
 			if done(cur) {
 				return time.Since(start)
@@ -554,6 +571,37 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 			return cur.Status.Primary == to && cur.Status.Transition == nil && c != nil && c.Reason == "Done"
 		})
 		end := time.Now()
+		ackAfter := func(t0 time.Time) func() (bool, string) {
+			return func() (bool, string) {
+				for _, a := range w.Acks() {
+					if a.At.After(t0) {
+						return true, ""
+					}
+				}
+				return false, ""
+			}
+		}
+		if _, resumed, _ := sqltest.Poll(20*time.Second, ackAfter(end)); !resumed {
+			o := w.OutageIn(end, time.Now())
+			k.Step(fmt.Sprintf("move %s->%s reported Done, but the new primary accepts no writes", from, to), ins...)
+			k.Failf("after the planned move %s -> %s (controller: Done) the new primary accepted no write for 20 s: %v", from, to, o.ErrorCounts)
+			// HARNESS intervention, not the operator: the corrected follow-up, to show what is missing.
+			var secs []*sqltest.Instance
+			for _, in := range ins {
+				if in.Member != to {
+					secs = append(secs, in)
+				}
+			}
+			fixAt := time.Now()
+			ok := resumeAll(k, e.Member(to), secs)
+			d, resumed, _ := sqltest.Poll(30*time.Second, ackAfter(fixAt))
+			k.Note("HARNESS (not the operator): unguarded RESUME on every secondary: resumed=%v; writes accepted again: %v after %s", ok, resumed, d.Round(time.Millisecond))
+			k.Number(fmt.Sprintf("move %s->%s: writes after the harness's corrected RESUME", from, to), "%v after %s", resumed, d.Round(time.Millisecond))
+			if !resumed {
+				k.Stop("the new primary still accepts no writes after the corrected RESUME")
+			}
+			k.Step(fmt.Sprintf("move %s->%s after the harness's corrected RESUME", from, to), ins...)
+		}
 		time.Sleep(2 * time.Second) // writes resume on the new primary
 		o := w.OutageIn(start, end.Add(2*time.Second))
 		k.Number("move "+from+"->"+to+" duration", "%s", took.Round(time.Millisecond))

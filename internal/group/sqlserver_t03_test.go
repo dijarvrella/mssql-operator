@@ -59,6 +59,44 @@ func followUp(k *sqltest.Case, in *sqltest.Instance) {
 	_ = k.Run(in, "RESUME (follow-up)", ResumeSQL(k.Database))
 }
 
+// UnguardedResumeSQL is RESUME without the operator's guard. ResumeSQL resumes only when the
+// replica's OWN row says is_suspended = 1; after a forced failover the new primary showed the other
+// secondaries as SUSPEND_FROM_PARTNER while their own rows said not suspended, so the guarded
+// statement did nothing (first real run, T03).
+func UnguardedResumeSQL(database string) string {
+	return fmt.Sprintf("ALTER DATABASE %s SET HADR RESUME;", quoteName(database))
+}
+
+// resumeAll is the corrected follow-up the harness applies AFTER the operator's own statements: an
+// unguarded RESUME on every secondary, repeated every 3 s until the primary sees none of them
+// suspended (at most 30 s). It returns whether that state was reached.
+func resumeAll(k *sqltest.Case, prim *sqltest.Instance, secs []*sqltest.Instance) bool {
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		v := k.Env.Observe(prim, k.AG, k.Database)
+		for _, s := range secs {
+			if row := v.Row(s.Member); !row.Suspended && row.SyncState != "NOT SYNCHRONIZING" && row.SyncState != "NULL" {
+				continue
+			}
+			_ = k.Run(s, "corrected: RESUME without guard", UnguardedResumeSQL(k.Database))
+		}
+		time.Sleep(3 * time.Second)
+		v = k.Env.Observe(prim, k.AG, k.Database)
+		ok := true
+		for _, s := range secs {
+			if row := v.Row(s.Member); row.Suspended || row.SyncState == "NOT SYNCHRONIZING" || row.SyncState == "NULL" {
+				ok = false
+			}
+		}
+		if ok {
+			return true
+		}
+		if time.Now().After(deadline) {
+			return false
+		}
+	}
+}
+
 // higherLSN returns the secondary with the higher own last_hardened_lsn (the design's promotion
 // rule), preferring the planned target on a tie or when one cannot be read.
 func higherLSN(k *sqltest.Case, planned, other *sqltest.Instance) *sqltest.Instance {
@@ -145,23 +183,38 @@ func t03Variant(t *testing.T, e *sqltest.Env, id, ag, database, mode string, p *
 	bare := sqltest.ProbeWrite(target.Conn(), database, probeBase+500_000, 10*time.Second)
 	k.Number("write on the new primary with no follow-up (10 s)", "%s", bare.String())
 
+	// Design 3.6 step 5 with the operator's own builders on the remaining replicas (and on the
+	// demoted old primary when reachable), whether or not the new primary already accepts writes.
+	followAt := time.Now()
+	for _, o := range rest {
+		followUp(k, o)
+	}
+	if mode == modeReachable {
+		followUp(k, p)
+	}
 	firstWrite := time.Duration(0)
 	if bare.OK {
 		firstWrite = bare.After
 	} else {
-		followAt := time.Now()
-		for _, o := range rest {
-			followUp(k, o)
-		}
-		if mode == modeReachable {
-			followUp(k, p)
-		}
-		pr := sqltest.ProbeWrite(target.Conn(), database, probeBase+600_000, 30*time.Second)
-		k.Number("write after the follow-up (SET ROLE/RESUME on the remaining replicas)", "%s", pr.String())
+		pr := sqltest.ProbeWrite(target.Conn(), database, probeBase+600_000, 8*time.Second)
+		k.Number("write after the operator's follow-up (SET ROLE/guarded RESUME)", "%s", pr.String())
 		if pr.OK {
 			firstWrite = followAt.Sub(forceAt) + pr.After
+		} else {
+			secs := append([]*sqltest.Instance(nil), rest...)
+			if mode == modeReachable {
+				secs = append(secs, p)
+			}
+			fixAt := time.Now()
+			ok := resumeAll(k, target, secs)
+			pr = sqltest.ProbeWrite(target.Conn(), database, probeBase+650_000, 20*time.Second)
+			k.Number("write after the corrected RESUME (unguarded, until the primary sees no suspended secondary)", "%s; secondaries resumed: %v", pr.String(), ok)
+			if pr.OK {
+				firstWrite = time.Since(forceAt)
+				k.Number("time from the corrected RESUME to the first write", "%s", time.Since(fixAt).Round(time.Millisecond))
+			}
 		}
-		if !pr.OK && len(all) == 2 && mode != modeReachable {
+		if firstWrite == 0 && len(all) == 2 && mode != modeReachable {
 			firstWrite = twoReplicaUnblock(k, target, p, probeBase, forceAt)
 		}
 	}
@@ -224,7 +277,7 @@ func t03Variant(t *testing.T, e *sqltest.Env, id, ag, database, mode string, p *
 		k.Step("old primary reconnected, 20 s later", all...)
 	}
 	if mode != modeReachable {
-		rejoin(k, p)
+		rejoin(k, p, target)
 	}
 	newPrimary := target
 	if roleOf(e, target, ag) != rolePRIMARY {
@@ -236,7 +289,8 @@ func t03Variant(t *testing.T, e *sqltest.Env, id, ag, database, mode string, p *
 			rem = append(rem, in)
 		}
 	}
-	d, ok, last := sqltest.Poll(3*time.Minute, synced(e, target, ag, rem...))
+	resumeAll(k, target, rem)
+	d, ok, last := sqltest.Poll(90*time.Second, synced(e, target, ag, rem...))
 	k.Number("re-protected (all SYNCHRONIZED again)", "%v after %s (%s)", ok, d.Round(time.Second), last)
 	k.Step("end of the variant", all...)
 	k.Observed(fmt.Sprintf("first write on the new primary: %s", firstWriteText(firstWrite)))
@@ -253,23 +307,32 @@ func firstWriteText(d time.Duration) string {
 // rejoin brings a returned old primary back as a secondary, recording every refusal: SET (ROLE
 // = SECONDARY) first; if refused or it is still PRIMARY, OFFLINE (design 3.7) and again; then
 // RESUME.
-func rejoin(k *sqltest.Case, p *sqltest.Instance) {
+func rejoin(k *sqltest.Case, p, prim *sqltest.Instance) {
 	r := roleOf(k.Env, p, k.AG)
 	k.Note("old primary %s before rejoin: role %q", p.Member, r)
 	if r == "" {
 		k.Note("old primary has no group (removed); not rejoined here")
 		return
 	}
-	err := k.Run(p, "SET (ROLE = SECONDARY) on the returned old primary", SetRoleSecondarySQL(k.AG))
-	k.Number("SET ROLE = SECONDARY on the returned old primary", "%s", sqltest.Describe(err))
-	time.Sleep(2 * time.Second)
-	if r2 := roleOf(k.Env, p, k.AG); err != nil || r2 == rolePRIMARY || r2 == roleRESOLVING {
-		_ = k.Run(p, "OFFLINE on the returned old primary", OfflineSQL(k.AG))
+	if r != roleSECONDARY {
+		err := k.Run(p, "SET (ROLE = SECONDARY) on the returned old primary", SetRoleSecondarySQL(k.AG))
+		k.Number("SET ROLE = SECONDARY on the returned old primary", "%s", sqltest.Describe(err))
 		time.Sleep(2 * time.Second)
-		err = k.Run(p, "SET (ROLE = SECONDARY) after OFFLINE", SetRoleSecondarySQL(k.AG))
-		k.Number("SET ROLE = SECONDARY after OFFLINE", "%s", sqltest.Describe(err))
+		if r2 := roleOf(k.Env, p, k.AG); r2 == rolePRIMARY {
+			_ = k.Run(p, "OFFLINE on the returned old primary (design 3.7)", OfflineSQL(k.AG))
+			roles := watchRole(k, p, 16*time.Second)
+			k.Number("returned old primary's role after OFFLINE (16 s, no further statement)", "%s", strings.Join(roles, " -> "))
+			if roleOf(k.Env, p, k.AG) != roleSECONDARY {
+				err = k.Run(p, "SET (ROLE = SECONDARY) after OFFLINE", SetRoleSecondarySQL(k.AG))
+				k.Number("SET ROLE = SECONDARY after OFFLINE", "%s", sqltest.Describe(err))
+			}
+		}
 	}
-	_ = k.Run(p, "RESUME on the returned old primary", ResumeSQL(k.Database))
+	_ = k.Run(p, "RESUME (operator, guarded) on the returned old primary", ResumeSQL(k.Database))
+	if prim != nil {
+		ok := resumeAll(k, prim, []*sqltest.Instance{p})
+		k.Number("returned old primary resumed (corrected RESUME)", "%v", ok)
+	}
 }
 
 // twoReplicaUnblock runs the design 3.6 variants U1 and U2 on a two-replica group whose promoted

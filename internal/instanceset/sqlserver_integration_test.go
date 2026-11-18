@@ -80,8 +80,8 @@ func TestSQLServerConfigureMember(t *testing.T) {
 	k.Note("edition %q version %s primaries %d replicas %d", info.Edition, info.ProductVersion, info.Primaries, info.Replicas)
 	k.Number("edition", "%s %s", info.Edition, info.ProductVersion)
 
-	// The TDS client sets "connection timeout=5"; go-mssqldb may apply it to every read, which would
-	// cut any statement that runs longer than 5 s.
+	// Regression check: with "connection timeout=5" the TDS client failed every statement that ran
+	// longer than 5 s (go-mssqldb applies it to every read).
 	start := time.Now()
 	err = c.Exec(ctx, tg, "WAITFOR DELAY '00:00:07';")
 	k.Number("operator TDSClient: a 7 s statement", "%s after %s", sqltest.Describe(err), time.Since(start).Round(time.Millisecond))
