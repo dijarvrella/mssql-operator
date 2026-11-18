@@ -31,6 +31,7 @@ package group
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -40,6 +41,7 @@ import (
 	"testing"
 	"time"
 
+	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -48,6 +50,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
@@ -338,6 +341,8 @@ type recordingExec struct {
 	observed bool
 	// after runs after each operator statement (class, member): the T01 capture right after FORCE.
 	after func(kind, member string)
+	// joinError runs when a JOIN returns an error, before the operator reads the member again.
+	joinError func(member string, err error)
 }
 
 type stmtRecord struct {
@@ -364,6 +369,9 @@ func (x *recordingExec) Exec(ctx context.Context, t instanceset.Target, batch st
 	}
 	if x.after != nil {
 		x.after(k, member)
+	}
+	if k == kJoin && err != nil && x.joinError != nil {
+		x.joinError(member, err)
 	}
 	return err
 }
@@ -609,6 +617,70 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 		}
 	}
 	clocks("before the joins")
+	// Review of PR #37: on every JOIN error, every instance's group_id of the group and both views
+	// (the member's and the primary's), at the error and again at the next sampler tick (after the
+	// operator's own re-read); the slot and seed Lease timeline across a backoff (sampler).
+	groupIDs := func() map[string]string {
+		out := map[string]string{}
+		for _, in := range ins {
+			func() {
+				db, err := sqltest.OpenCap(in.Conn(), "master", 8*time.Second)
+				if err != nil {
+					out[in.Member] = "error: " + sqltest.Describe(err)
+					return
+				}
+				defer func() { _ = db.Close() }()
+				var id string
+				switch err := db.QueryRowContext(ctx, "SELECT CONVERT(nvarchar(40), group_id) FROM sys.availability_groups WHERE name = @p1", ag).Scan(&id); {
+				case errors.Is(err, sql.ErrNoRows):
+					out[in.Member] = "none"
+				case err != nil:
+					out[in.Member] = "error: " + sqltest.Describe(err)
+				default:
+					out[in.Member] = id
+				}
+			}()
+		}
+		return out
+	}
+	var joinErrMu sync.Mutex
+	joinErrPending := map[string]string{} // member -> error, to capture again at the next tick
+	joinErrCapture := func(moment, member, errText string) {
+		cur := &sqlv1alpha1.SQLDatabaseGroup{}
+		_ = k8sClient.Get(ctx, key, cur)
+		prim := cur.Status.Primary
+		views := map[string]sqltest.MemberView{member: e.Observe(e.Member(member), ag, database)}
+		if prim != "" && prim != member {
+			views[prim] = e.Observe(e.Member(prim), ag, database)
+		}
+		ids := groupIDs()
+		k.Data("join-error", fmt.Sprintf("JOIN error on %s (%s): group_id %v; error %s", member, moment, ids, errText),
+			map[string]any{"member": member, "moment": moment, "error": errText, "groupIDs": ids, "views": views, "primary": prim})
+	}
+	rec.joinError = func(member string, err error) {
+		joinErrCapture("at the error", member, err.Error())
+		joinErrMu.Lock()
+		joinErrPending[member] = err.Error()
+		joinErrMu.Unlock()
+	}
+	lastLeases := ""
+	leaseTimeline := func() {
+		list := &coordinationv1.LeaseList{}
+		if err := k8sClient.List(ctx, list, client.InNamespace(key.Namespace)); err != nil {
+			return
+		}
+		var held []string
+		for _, l := range list.Items {
+			if l.Labels[LabelGroup] == key.Name || l.Name == SeedLeaseName(g) {
+				held = append(held, l.Name)
+			}
+		}
+		slices.Sort(held)
+		if now := strings.Join(held, ","); now != lastLeases {
+			lastLeases = now
+			k.Data("leases", fmt.Sprintf("seeding slots and seed Lease held: [%s]", now), map[string]any{"held": held})
+		}
+	}
 	// From each JOIN until the member is SYNCHRONIZED on the primary, once per second: the
 	// primary's seeding rows toward it (state, start, completion) and transferred bytes, the
 	// primary's row for it, its own row and database (state, in group), and what the operator
@@ -742,6 +814,14 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 			case <-stopJoinSampler:
 				return
 			case <-tk.C:
+				joinErrMu.Lock()
+				pending := joinErrPending
+				joinErrPending = map[string]string{}
+				joinErrMu.Unlock()
+				for m, et := range pending {
+					joinErrCapture("next second, after the operator's re-read", m, et)
+				}
+				leaseTimeline()
 				cur := &sqlv1alpha1.SQLDatabaseGroup{}
 				if k8sClient.Get(ctx, key, cur) == nil { // never k.Stop off the test goroutine
 					sampleJoins(cur)
@@ -753,6 +833,15 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 	close(stopJoinSampler)
 	<-joinSamplerDone
 	clocks("after the joins")
+	joins := map[string]int{}
+	for _, s := range rec.records() {
+		if s.Kind == kJoin {
+			joins[s.Member]++
+		}
+	}
+	for _, in := range ins {
+		k.Number("JOIN statements on "+in.Member, "%d", joins[in.Member])
+	}
 	k.Number("bootstrap+joins to Healthy", "%s", took.Round(time.Second))
 	k.Number("seeding target seen in the operator snapshot", "%v", seedingSeen)
 	// Final seeding rows (completed operations) and the snapshot batch on every member.

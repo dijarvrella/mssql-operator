@@ -40,7 +40,7 @@ the error class (timeout, refused, reset, TLS) in the message.
   truncated name plus the 6-hex hash the design already uses for collisions (design 1.1), so long
   database names stay possible. Test: N01.
 
-## D2: the group phase stays Blocked after the Blocked condition clears
+## D2 (fixed by the SQLOP-5 join follow-up): the group phase stays Blocked after the Blocked condition clears
 
 - **Measured:** five of six groups showed `phase: Blocked`, condition `Blocked=False` (reason None),
   `Ready=False` "see condition Blocked", while the primary served (endpoint set), REQUIRED was 1 and
@@ -56,6 +56,11 @@ the error class (timeout, refused, reset, TLS) in the message.
 - **Proposed fix:** derive the phase from the conditions on every reconcile (reset it before the
   derivation, or have `drive` set it when it clears Blocked); envtest case: a block with a non-sticky
   reason followed by a healthy observation must end Healthy.
+- **Fixed:** `drive` (`clearBlocked`) resets the phase when it clears a non-sticky Blocked condition,
+  and summarize derives it from the replicas unless the same pass blocks again.
+  `TestJoinFailedThenJoinedPhaseRecovers`: Blocked JoinFailed after four failed JOINs, then a JOIN
+  that takes effect, ends phase Healthy with Blocked=False. The six T00 `D2` entries of
+  `test/devcluster/known-failures.tsv` can go once this is on main.
 
 ## D4: the operator logs nothing about what it does
 

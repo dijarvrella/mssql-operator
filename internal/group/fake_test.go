@@ -61,6 +61,8 @@ type fakeAG struct {
 	awaitingDB bool
 	// joinedAt: when JOIN was accepted (the start of its automatic seeding row).
 	joinedAt time.Time
+	// groupID is sys.availability_groups.group_id (CREATE assigns it, JOIN copies the primary's)
+	groupID string
 }
 
 // err41180 is the error a JOIN returned in run 44322899497.
@@ -150,6 +152,10 @@ type fakeCluster struct {
 	// 41180 (run 44322899497); joinErrNotJoined: the next n JOINs return 41180 without effect
 	// (-1: every JOIN).
 	joinErrJoined, joinErrNotJoined map[string]int
+	// joinErrResolving: the next n JOINs create the local replica but leave it RESOLVING (never
+	// connected) and return 41180.
+	joinErrResolving map[string]int
+	agSeq            int
 	// recoverFor: how long a stuck member recovers its database after SET ROLE before the primary
 	// suspends it (default 2 s; tests set it).
 	recoverFor time.Duration
@@ -170,7 +176,7 @@ type fakeCluster struct {
 func newFakeCluster() *fakeCluster {
 	return &fakeCluster{byHost: map[string]*fakeMember{}, byServer: map[string]*fakeMember{}, seedDone: true, disconnect: map[string]bool{},
 		users: map[string]map[string]*fakeUser{}, setRoleRefusedUntil: map[string]time.Time{}, setRoleIneffective: map[string]int{},
-		backups: map[string]fakeLogBackup{}, history: map[string][]fakeLogBackup{}, archive: map[string]int64{}, restored: map[string]map[string]int64{}, manualSeed: map[string]bool{}, logGap: map[string]bool{}, keptLSN: map[string]int64{}, recoverFor: 2 * time.Second, lostResumes: map[string]int{}, joinErrJoined: map[string]int{}, joinErrNotJoined: map[string]int{},
+		backups: map[string]fakeLogBackup{}, history: map[string][]fakeLogBackup{}, archive: map[string]int64{}, restored: map[string]map[string]int64{}, manualSeed: map[string]bool{}, logGap: map[string]bool{}, keptLSN: map[string]int64{}, recoverFor: 2 * time.Second, lostResumes: map[string]int{}, joinErrJoined: map[string]int{}, joinErrNotJoined: map[string]int{}, joinErrResolving: map[string]int{},
 		restoredFiles: map[string][]string{}, ignoreNext: map[string]int{}, keptAhead: map[string]bool{}}
 }
 
@@ -328,10 +334,15 @@ func (c *fakeCluster) execJoin(m *fakeMember, batch string) error {
 	}
 	if c.manualSeed[m.server] {
 		// manual seeding: the kept copy is attached later (SET HADR AVAILABILITY GROUP)
-		m.ags[ag] = &fakeAG{role: roleSECONDARY, seq: pa.seq, servers: pa.servers, lsn: 0, db: pa.db, awaitingDB: true}
+		m.ags[ag] = &fakeAG{role: roleSECONDARY, seq: pa.seq, servers: pa.servers, lsn: 0, db: pa.db, awaitingDB: true, groupID: pa.groupID}
 		return nil
 	}
-	m.ags[ag] = &fakeAG{role: roleSECONDARY, seq: pa.seq, servers: pa.servers, lsn: pa.lsn, db: pa.db, joinedAt: c.clock()}
+	m.ags[ag] = &fakeAG{role: roleSECONDARY, seq: pa.seq, servers: pa.servers, lsn: pa.lsn, db: pa.db, joinedAt: c.clock(), groupID: pa.groupID}
+	if c.joinErrResolving[m.server] > 0 {
+		c.joinErrResolving[m.server]--
+		m.ags[ag].role = roleRESOLVING
+		return errors.New(err41180)
+	}
 	m.dbs[pa.db] = DatabaseInfo{Name: pa.db, State: stateRESTORING, RecoveryModel: "FULL", Updateability: "READ_WRITE", InGroup: true, LogChain: true, SizeMB: prim.dbs[pa.db].SizeMB}
 	if c.joinErrJoined[m.server] > 0 {
 		c.joinErrJoined[m.server]--
@@ -354,7 +365,8 @@ func (c *fakeCluster) execAG(m *fakeMember, t instanceset.Target, k, batch strin
 		for _, r := range reps {
 			servers = append(servers, r[1])
 		}
-		m.ags[ag] = &fakeAG{role: rolePRIMARY, seq: 1, servers: servers, lsn: 1000, db: db}
+		c.agSeq++
+		m.ags[ag] = &fakeAG{role: rolePRIMARY, seq: 1, servers: servers, lsn: 1000, db: db, groupID: fmt.Sprintf("%08X-0000-0000-0000-%012d", c.agSeq, c.agSeq)}
 	case kJoin:
 		return c.execJoin(m, batch)
 	case kJoinDB:
@@ -730,7 +742,7 @@ func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*Member
 	snap.RG = m.rg
 	snap.RG.Groups = maps.Clone(m.rg.Groups)
 	for name, a := range m.ags {
-		gi := &GroupInfo{Name: name, Sequence: fmt.Sprint(a.seq), Required: a.required, LocalRole: a.role, Replicas: map[string]ReplicaInfo{}}
+		gi := &GroupInfo{Name: name, Sequence: fmt.Sprint(a.seq), Required: a.required, LocalRole: a.role, GroupID: a.groupID, Replicas: map[string]ReplicaInfo{}}
 		local := ReplicaInfo{Server: m.server, IsLocal: true, Role: a.role, Connected: connCONNECTED, LastHardened: fmt.Sprint(a.lsn), EndOfLog: fmt.Sprint(a.lsn), DBState: stateONLINE}
 		if a.recovering(c.clock()) {
 			local.DBState = stateRECOVERING

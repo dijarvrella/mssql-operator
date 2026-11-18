@@ -405,9 +405,14 @@ runs 44219312407, 44223843697, 44225792820, 44231864816, 44233465469, 4423507716
   (CREATE, once, on the preferred primary); join missing members (JOIN, automatic seeding, under the
   seeding slots, the backup Lease and the stale-copy rule; a JOIN that returns an error is not fatal
   by itself: the member is read again at once and before every retry, a member that reports the
-  group's replica locally is joined and never gets a second JOIN, otherwise up to 4 attempts 5 s,
-  15 s, 45 s apart in `status.joinAttempts`, then Blocked JoinFailed with the last error and both
-  views; run 44322899497: 41180 returned by a JOIN that took effect); adjust REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT
+  group's replica locally is joined and never gets a second JOIN, otherwise retried 5 s, 15 s, 45 s
+  apart and then at a doubling interval capped at 10 minutes (`status.joinAttempts`; one generation
+  per JOIN actually sent), Blocked JoinFailed from the 4th failure on with the count, the last error,
+  the next attempt and both views; no seeding slot and no seed Lease while a failed JOIN waits; a
+  member that created this group's replica but stays RESOLVING is "joined but not connected"; a
+  member holding another group of the same name (another `group_id` than the primary's) is Blocked
+  ForeignGroupSameName with both ids and never dropped by the operator; run 44322899497: 41180
+  returned by a JOIN that took effect); adjust REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT
   to the spec once enough secondaries are SYNCHRONIZED (never lowering it on a loss); keep the tenant
   login and its database user, and the Resource Governor configuration, as their own sections say
   (06, 15); and report (status, conditions, events). It sends no SET ROLE, RESUME, OFFLINE,

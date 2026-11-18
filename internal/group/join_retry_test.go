@@ -26,6 +26,9 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
+	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 )
 
 // sawBlocked reconciles n times and reports any Blocked condition seen.
@@ -45,7 +48,7 @@ func (h *harness) reconcileWatchBlocked(n int) []string {
 func TestJoinErrorButJoinedContinues(t *testing.T) {
 	h := newHarness(t, "")
 	h.fake.addDB(ipB, stateONLINE)
-	h.fake.joinErrJoined[ipToServer(h, ipA)] = 1
+	h.fake.joinErrJoined[instanceset.PodName(h.set, "a")] = 1
 	h.newGroup("g", "b", nil)
 	if blocked := h.reconcileWatchBlocked(10); len(blocked) > 0 {
 		t.Fatalf("never Blocked: %v", blocked)
@@ -68,7 +71,7 @@ func TestJoinErrorNotJoinedIsRetried(t *testing.T) {
 	h := newHarness(t, "")
 	h.tick = 3 * time.Second
 	h.fake.addDB(ipB, stateONLINE)
-	h.fake.joinErrNotJoined[ipToServer(h, ipA)] = 2
+	h.fake.joinErrNotJoined[instanceset.PodName(h.set, "a")] = 2
 	h.newGroup("g", "b", nil)
 	if blocked := h.reconcileWatchBlocked(30); len(blocked) > 0 {
 		t.Fatalf("not Blocked while retries remain: %v", blocked)
@@ -88,7 +91,7 @@ func TestJoinErrorBlocksAfterTheBound(t *testing.T) {
 	h := newHarness(t, "")
 	h.tick = 3 * time.Second
 	h.fake.addDB(ipB, stateONLINE)
-	h.fake.joinErrNotJoined[ipToServer(h, ipA)] = -1
+	h.fake.joinErrNotJoined[instanceset.PodName(h.set, "a")] = -1
 	h.newGroup("g", "b", nil)
 	var first string
 	for range 60 {
@@ -98,8 +101,8 @@ func TestJoinErrorBlocksAfterTheBound(t *testing.T) {
 			break
 		}
 	}
-	if !strings.HasPrefix(first, "JoinFailed") || !strings.Contains(first, "failed 4 times") || !strings.Contains(first, "41180") ||
-		!strings.Contains(first, "own view") || !strings.Contains(first, "the primary") {
+	if !strings.HasPrefix(first, "JoinFailed") || !strings.Contains(first, "failed 4 time(s)") || !strings.Contains(first, "41180") ||
+		!strings.Contains(first, "own view") || !strings.Contains(first, "the primary") || !strings.Contains(first, "next attempt at") {
 		t.Fatalf("JoinFailed after the bound with the last error and both views: %q", first)
 	}
 	if n := countOf(h.fake.kinds(ipA), kJoin); n != maxJoinAttempts {
@@ -107,11 +110,112 @@ func TestJoinErrorBlocksAfterTheBound(t *testing.T) {
 	}
 }
 
-// Unit: the backoff grows and is bounded.
+// Unit: the backoff grows and is capped at 10 minutes.
 func TestJoinBackoff(t *testing.T) {
-	if joinBackoff(1) != 5*time.Second || joinBackoff(2) != 15*time.Second || joinBackoff(3) != 45*time.Second || joinBackoff(9) != 45*time.Second {
-		t.Fatalf("backoff: %s %s %s %s", joinBackoff(1), joinBackoff(2), joinBackoff(3), joinBackoff(9))
+	want := []time.Duration{5 * time.Second, 15 * time.Second, 45 * time.Second, 90 * time.Second, 3 * time.Minute, 6 * time.Minute, 10 * time.Minute, 10 * time.Minute}
+	for i, w := range want {
+		if got := joinBackoff(int32(i + 1)); got != w {
+			t.Fatalf("after failure %d: %s, want %s", i+1, got, w)
+		}
+	}
+	if joinBackoff(100) != joinBackoffCap {
+		t.Fatalf("capped: %s", joinBackoff(100))
 	}
 }
 
-func ipToServer(h *harness, ip string) string { return h.fake.byHost[ip].server }
+// Review of PR #37, point 3 (D2): Blocked JoinFailed after four failures, then a JOIN that
+// succeeds: the Blocked condition clears AND the phase goes back to what the replicas show; the
+// retries after the fourth failure are spaced by the growing interval, one generation per JOIN sent.
+func TestJoinFailedThenJoinedPhaseRecovers(t *testing.T) {
+	h := newHarness(t, "")
+	h.tick = 10 * time.Second
+	h.fake.addDB(ipB, stateONLINE)
+	h.fake.joinErrNotJoined[instanceset.PodName(h.set, "a")] = 4
+	h.newGroup("g", "b", nil)
+	sawBlocked := false
+	for range 80 {
+		h.reconcile("g")
+		g := h.group("g")
+		if c := cond(g, CondBlocked); c != nil && c.Status == metav1.ConditionTrue && c.Reason == "JoinFailed" {
+			sawBlocked = true
+			if g.Status.Phase != PhaseBlocked {
+				t.Fatalf("while Blocked the phase says so: %s", g.Status.Phase)
+			}
+		}
+		if sawBlocked && g.Status.Phase == PhaseHealthy {
+			break
+		}
+	}
+	g := h.group("g")
+	if !sawBlocked {
+		t.Fatalf("setup: JoinFailed after four failures")
+	}
+	if c := cond(g, CondBlocked); g.Status.Phase != PhaseHealthy || c == nil || c.Status != metav1.ConditionFalse {
+		t.Fatalf("after the join the phase follows the replicas (D2): phase %s, Blocked %+v", g.Status.Phase, c)
+	}
+	if n := countOf(h.fake.kinds(ipA), kJoin); n != 5 {
+		t.Fatalf("four failed JOINs and the fifth that took effect: %d", n)
+	}
+}
+
+// Review of PR #37, point 2: while a failed JOIN waits out its backoff the member holds no seeding
+// slot and the group no seed Lease (the tenant's log backups run); the attempt that is sent takes
+// the slot again.
+func TestJoinBackoffHoldsNoSlotOrLease(t *testing.T) {
+	h := newHarness(t, "")
+	h.fake.addDB(ipB, stateONLINE)
+	h.fake.joinErrNotJoined[instanceset.PodName(h.set, "a")] = 1
+	h.newGroup("g", "b", func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Spec.Placement.Members = []string{"a", "b"} })
+	for range 8 {
+		h.reconcile("g")
+		if countOf(h.fake.kinds(ipA), kJoin) == 1 {
+			break
+		}
+	}
+	if countOf(h.fake.kinds(ipA), kJoin) != 1 || len(h.group("g").Status.JoinAttempts) != 1 {
+		t.Fatalf("setup: one failed JOIN on a: %v %+v", h.fake.kinds(ipA), h.group("g").Status.JoinAttempts)
+	}
+	h.reconcile("g") // within the backoff (frozen clock)
+	h.assertNoSeedHold(t)
+	h.now = h.now.Add(10 * time.Second)
+	h.reconcileN("g", 6)
+	if countOf(h.fake.kinds(ipA), kJoin) != 2 || h.group("g").Status.Phase != PhaseHealthy {
+		t.Fatalf("the retry joins: %v %s", h.fake.kinds(ipA), h.group("g").Status.Phase)
+	}
+}
+
+// Review of PR #37, point 1: a member holding another group of the same name (another group_id)
+// is reported as such, by name and both ids, and nothing is sent to it.
+func TestForeignSameNamedGroupIsReported(t *testing.T) {
+	h := newHarness(t, "")
+	ag := h.healthyThree()
+	h.fake.mu.Lock()
+	h.fake.byHost[ipA].ags[ag].groupID = "11111111-2222-3333-4444-555555555555"
+	h.fake.mu.Unlock()
+	n := len(h.fake.kinds(ipA))
+	h.reconcileN("g", 3)
+	c := cond(h.group("g"), CondBlocked)
+	if c == nil || c.Status != metav1.ConditionTrue || c.Reason != reasonForeignGroup ||
+		!strings.Contains(c.Message, "11111111-2222-3333-4444-555555555555") || !strings.Contains(c.Message, "does not drop it") {
+		t.Fatalf("ForeignGroupSameName with both ids: %+v", c)
+	}
+	if len(h.fake.kinds(ipA)) != n {
+		t.Fatalf("nothing is sent to a: %v", h.fake.kinds(ipA)[n:])
+	}
+}
+
+// Review of PR #37, point 1: a JOIN that created the local replica but left it RESOLVING (never
+// connected) and returned an error is "joined but not connected", not plain "joined"; no second JOIN.
+func TestJoinErrorResolvingIsJoinedNotConnected(t *testing.T) {
+	h := newHarness(t, "")
+	h.fake.addDB(ipB, stateONLINE)
+	h.fake.joinErrResolving[instanceset.PodName(h.set, "a")] = 1
+	h.newGroup("g", "b", nil)
+	h.reconcileN("g", 6)
+	if !strings.Contains(h.rec.all(), "joined but not connected") {
+		t.Fatalf("the event says joined but not connected: %s", h.rec.all())
+	}
+	if n := countOf(h.fake.kinds(ipA), kJoin); n != 1 {
+		t.Fatalf("no second JOIN on a member that is joined: %d", n)
+	}
+}

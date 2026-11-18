@@ -88,7 +88,10 @@ type GroupInfo struct {
 	Sequence  string
 	Required  int32
 	LocalRole string // PRIMARY, SECONDARY, RESOLVING
-	Replicas  map[string]ReplicaInfo
+	// GroupID is sys.availability_groups.group_id on this member: a member joined to the group
+	// shows the primary's id; another id is another group of the same name.
+	GroupID  string
+	Replicas map[string]ReplicaInfo
 	// SeedingTo holds the replica servers toward which this member has an OPEN automatic seeding
 	// row (sys.dm_hadr_automatic_seeding, source side, no completion_time, started within
 	// MaxSeedHold), in ANY current_state. It is not "being seeded": SQL Server opens such rows

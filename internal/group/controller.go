@@ -615,17 +615,26 @@ func (r *Reconciler) checkAnnotations(ctx context.Context, st *state) error {
 	return r.checkResumeAnnotation(ctx, st)
 }
 
+// clearBlocked: a Blocked state in which nobody may be primary stays until exactly one member is
+// observed PRIMARY; everything else is re-derived on every reconcile, the phase with it (D2,
+// docs/design/16: the phase stayed Blocked after the condition cleared; summarize derives it again
+// from the replicas unless this pass blocks anew).
+func clearBlocked(g *sqlv1alpha1.SQLDatabaseGroup, primaries int) {
+	if prev := findCond(g, CondBlocked); prev == nil || prev.Status != metav1.ConditionTrue || !stickyReasons[prev.Reason] || primaries == 1 {
+		setCond(g, CondBlocked, metav1.ConditionFalse, "None", "")
+		if g.Status.Phase == PhaseBlocked {
+			g.Status.Phase = ""
+		}
+		return
+	}
+	g.Status.Phase = PhaseBlocked
+}
+
 // drive runs at most one changing step per reconcile.
 func (r *Reconciler) drive(ctx context.Context, st *state) (time.Duration, error) {
 	g := st.g
 	prims := st.primaries()
-	// A Blocked state in which nobody may be primary stays until exactly one member is observed
-	// PRIMARY; everything else is re-derived on every reconcile.
-	if prev := findCond(g, CondBlocked); prev == nil || prev.Status != metav1.ConditionTrue || !stickyReasons[prev.Reason] || len(prims) == 1 {
-		setCond(g, CondBlocked, metav1.ConditionFalse, "None", "")
-	} else {
-		g.Status.Phase = PhaseBlocked
-	}
+	clearBlocked(g, len(prims))
 	if err := r.checkAnnotations(ctx, st); err != nil {
 		return 0, err
 	}
@@ -894,6 +903,7 @@ func (r *Reconciler) joinNext(ctx context.Context, st *state) (time.Duration, bo
 	g := st.g
 	setCond(g, CondJoinWaiting, metav1.ConditionFalse, "None", "")
 	roles := st.localRoles()
+	var waitFor time.Duration // the shortest backoff of a member waiting to retry its JOIN
 	for _, m := range st.members {
 		if m == g.Status.Primary {
 			continue
@@ -906,6 +916,12 @@ func (r *Reconciler) joinNext(ctx context.Context, st *state) (time.Duration, bo
 		}
 		switch roles[m] {
 		case roleRESOLVING, roleSECONDARY:
+			if msg := st.foreignGroup(m); msg != "" {
+				// a same-named group from an earlier CREATE never reached JOIN (it already has a
+				// local role): reported, never dropped by the operator
+				d, e := r.block(st, reasonForeignGroup, msg)
+				return d, true, e
+			}
 			st.clearJoinAttempt(m) // joined (a failed JOIN that took effect, or a retry)
 			continue               // suspended ones: the re-synchronization ladder (resyncSteady), bounded, only when connected
 		case "":
@@ -923,6 +939,16 @@ func (r *Reconciler) joinNext(ctx context.Context, st *state) (time.Duration, bo
 				d, e := r.block(st, "StaleCopy", msg)
 				return d, true, e
 			}
+			// The retry gate first: no seeding slot and no seed Lease while a failed JOIN waits out
+			// its backoff (the tenant's log backups run meanwhile); the other members still join.
+			if d, wait, e := r.joinRetryGate(ctx, st, m); e != nil {
+				return 0, true, e
+			} else if wait {
+				if waitFor == 0 || d < waitFor {
+					waitFor = d
+				}
+				continue
+			}
 			if seedingMode(g) == sqlv1alpha1.SeedingAutomatic {
 				if wait, why, err := r.seedingSlot(ctx, st, m); err != nil {
 					return 0, true, err
@@ -933,9 +959,6 @@ func (r *Reconciler) joinNext(ctx context.Context, st *state) (time.Duration, bo
 				}
 			}
 			setCond(g, CondSeedingQueue, metav1.ConditionFalse, "None", "")
-			if d, wait := r.joinRetryGate(ctx, st, m); wait {
-				return d, true, nil
-			}
 			if err := r.bump(ctx, st, sqlv1alpha1.GroupTransition{Kind: KindJoin, To: m, Step: "Join"}); err != nil {
 				return 0, true, err
 			}
@@ -956,15 +979,25 @@ func (r *Reconciler) joinNext(ctx context.Context, st *state) (time.Duration, bo
 			return 2 * time.Second, true, r.persistTransition(ctx, st, nil)
 		}
 	}
+	if waitFor > 0 {
+		return waitFor, true, nil
+	}
 	return 0, false, nil
 }
 
 // Join retries (SQLOP-5, run 44322899497): a JOIN returned sql error 41180 ("non-existent or
 // uninitialized availability group") although the member joined (its error log: RESOLVING_NORMAL ->
 // SECONDARY_NORMAL in the same 10 ms, then seeding started). On a single error the operator blocked.
-const maxJoinAttempts = 4
+// A failing JOIN is retried; the maxJoinAttempts-th failure sets Blocked JoinFailed, and the retries
+// go on (a transient cause heals) at a growing interval capped at joinBackoffCap.
+const (
+	maxJoinAttempts    = 4
+	joinBackoffCap     = 10 * time.Minute
+	reasonForeignGroup = "ForeignGroupSameName"
+)
 
-// joinBackoff is the wait after the n-th failed JOIN of a member before the next one.
+// joinBackoff is the wait after the n-th failed JOIN of a member before the next one: 5 s, 15 s,
+// 45 s, then doubling, at most joinBackoffCap.
 func joinBackoff(n int32) time.Duration {
 	switch {
 	case n <= 1:
@@ -972,39 +1005,61 @@ func joinBackoff(n int32) time.Duration {
 	case n == 2:
 		return 15 * time.Second
 	}
-	return 45 * time.Second
+	d := 45 * time.Second
+	for i := int32(3); i < n && d < joinBackoffCap; i++ {
+		d *= 2
+	}
+	return min(d, joinBackoffCap)
 }
 
-// joinRetryGate: after a failed JOIN of m, wait out the backoff; before the retry, read the member
-// again: never a second JOIN on a member that is joined. wait=false: send the JOIN.
-func (r *Reconciler) joinRetryGate(ctx context.Context, st *state, m string) (time.Duration, bool) {
+// joinMsg describes the failed JOINs of m with the time of the next attempt.
+func joinMsg(m string, a *sqlv1alpha1.JoinAttempt) string {
+	next := a.LastFailedAt.Add(joinBackoff(a.Attempts))
+	return fmt.Sprintf("JOIN on %s failed %d time(s) since %s; last error: %s; next attempt at %s", m, a.Attempts,
+		a.FirstFailedAt.UTC().Format(time.RFC3339), a.LastError, next.UTC().Format(time.RFC3339))
+}
+
+// joinRetryGate: after a failed JOIN of m, wait out the backoff (Blocked JoinFailed from the
+// maxJoinAttempts-th failure on, with the count and the next attempt); before the retry, read the
+// member again: never a second JOIN on a member that is joined. wait=false: send the JOIN.
+func (r *Reconciler) joinRetryGate(ctx context.Context, st *state, m string) (time.Duration, bool, error) {
 	a := st.joinAttempt(m)
 	if a == nil {
-		return 0, false
+		return 0, false, nil
 	}
 	if wait := joinBackoff(a.Attempts) - r.now().Sub(a.LastFailedAt.Time); wait > 0 {
-		setCond(st.g, CondJoinWaiting, metav1.ConditionTrue, "JoinRetrying", fmt.Sprintf(
-			"JOIN on %s failed %d time(s) since %s (last: %s); the next attempt in %s", m, a.Attempts,
-			a.FirstFailedAt.UTC().Format(time.RFC3339), a.LastError, wait.Round(time.Second)))
-		return wait, true
+		if a.Attempts >= maxJoinAttempts {
+			_, e := r.block(st, "JoinFailed", joinMsg(m, a))
+			return min(wait, time.Minute), true, e
+		}
+		setCond(st.g, CondJoinWaiting, metav1.ConditionTrue, "JoinRetrying", joinMsg(m, a))
+		return wait, true, nil
 	}
-	if joined, _ := r.memberJoined(ctx, st, m); joined {
+	switch js, desc := r.memberJoined(ctx, st, m); js {
+	case joinForeign:
+		d, e := r.block(st, reasonForeignGroup, desc)
+		return d, true, e
+	case joinYes, joinYesNotConnected:
 		st.clearJoinAttempt(m)
-		return 2 * time.Second, true
+		return 2 * time.Second, true, nil
 	}
-	return 0, false
+	return 0, false, nil
 }
 
 // joinFailed handles a JOIN that returned an error: the member's own view is read again at once; a
-// member that reports the group's replica locally is joined (the error is an event, done=false: the
-// join continues); otherwise the failure is recorded and retried after joinBackoff, and only the
+// member that reports this group's replica locally is joined (the error is an event, done=false:
+// the join continues); otherwise the failure is recorded and retried after joinBackoff, and the
 // maxJoinAttempts-th failure blocks, with the last error and both views.
 func (r *Reconciler) joinFailed(ctx context.Context, st *state, m string, joinErr error) (time.Duration, bool, error) {
 	g := st.g
-	joined, own := r.memberJoined(ctx, st, m)
-	if joined {
+	js, own := r.memberJoined(ctx, st, m)
+	switch js {
+	case joinForeign:
+		d, e := r.block(st, reasonForeignGroup, own+"; the JOIN returned: "+joinErr.Error())
+		return d, true, e
+	case joinYes, joinYesNotConnected:
 		r.event(g, corev1.EventTypeWarning, "JoinErrorButJoined", fmt.Sprintf(
-			"JOIN on %s returned an error but %s reports the group's replica locally (%s); the join continues: %v", m, m, own, joinErr))
+			"JOIN on %s returned an error but %s reports this group's replica locally (%s); the join continues: %v", m, m, own, joinErr))
 		return 0, false, nil
 	}
 	a := st.recordJoinFailure(m, joinErr, r.now())
@@ -1012,28 +1067,38 @@ func (r *Reconciler) joinFailed(ctx context.Context, st *state, m string, joinEr
 	if ri, ok := st.followerState(g.Status.Primary, m); ok {
 		primaryView = ri.view()
 	}
+	msg := fmt.Sprintf("%s (attempt %d; Blocked from attempt %d on, retries continue); %s's own view: %s; the primary %s's view: %s",
+		joinMsg(m, a), a.Attempts, maxJoinAttempts, m, own, g.Status.Primary, primaryView)
 	if a.Attempts >= maxJoinAttempts {
-		d, e := r.block(st, "JoinFailed", fmt.Sprintf("JOIN on %s failed %d times since %s; last error: %s; %s's own view: %s; the primary %s's view: %s",
-			m, a.Attempts, a.FirstFailedAt.UTC().Format(time.RFC3339), a.LastError, m, own, g.Status.Primary, primaryView))
-		return d, true, e
+		if err := r.persistTransition(ctx, st, nil); err != nil {
+			return 0, true, err
+		}
+		_, e := r.block(st, "JoinFailed", msg)
+		return min(joinBackoff(a.Attempts), time.Minute), true, e
 	}
-	setCond(g, CondJoinWaiting, metav1.ConditionTrue, "JoinRetrying", fmt.Sprintf(
-		"JOIN on %s failed (attempt %d of %d): %s; %s's own view: %s; the next attempt in %s", m, a.Attempts, maxJoinAttempts,
-		a.LastError, m, own, joinBackoff(a.Attempts)))
+	setCond(g, CondJoinWaiting, metav1.ConditionTrue, "JoinRetrying", msg)
 	return joinBackoff(a.Attempts), true, r.persistTransition(ctx, st, nil)
 }
 
-// memberJoined reads m's own snapshot again (not the cached one) and says whether it reports the
-// group's replica locally, with what it shows.
-func (r *Reconciler) memberJoined(ctx context.Context, st *state, m string) (bool, string) {
+// What a fresh read of a member says about its join.
+const (
+	joinNo              = iota // no local replica of the group
+	joinYes                    // joined: this group's id, a local role
+	joinYesNotConnected        // created the local replica of this group but RESOLVING: joined, not connected yet
+	joinForeign                // a local group of the same name with another group_id
+)
+
+// memberJoined reads m's own snapshot again (not the cached one) and says whether it holds this
+// group's replica locally (same group_id as the primary's group), with what it shows.
+func (r *Reconciler) memberJoined(ctx context.Context, st *state, m string) (int, string) {
 	t, ok := st.targets[m]
 	if !ok {
-		return false, "no address"
+		return joinNo, "no address"
 	}
 	r.Snapshots.Invalidate(t.Host)
 	snap, err := r.Snapshots.Snapshot(ctx, t)
 	if err != nil {
-		return false, "not readable: " + err.Error()
+		return joinNo, "not readable: " + err.Error()
 	}
 	st.snaps[m] = snap
 	db := "absent"
@@ -1042,9 +1107,33 @@ func (r *Reconciler) memberJoined(ctx context.Context, st *state, m string) (boo
 	}
 	gi := snap.Groups[st.ag]
 	if gi == nil || gi.LocalRole == "" {
-		return false, "group not present locally, database " + db
+		return joinNo, "group not present locally, database " + db
 	}
-	return true, fmt.Sprintf("local role %s, database %s", gi.LocalRole, db)
+	if msg := st.foreignGroup(m); msg != "" {
+		return joinForeign, msg
+	}
+	if gi.LocalRole == roleRESOLVING {
+		return joinYesNotConnected, fmt.Sprintf("joined but not connected: local role RESOLVING, group_id %s, database %s", nz(gi.GroupID, "?"), db)
+	}
+	return joinYes, fmt.Sprintf("local role %s, group_id %s, database %s", gi.LocalRole, nz(gi.GroupID, "?"), db)
+}
+
+// foreignGroup: m holds a local group of this name whose group_id differs from the primary's: it
+// is another group of the same name (an earlier CREATE), not this one. "" when the ids match or
+// either cannot be read. The operator never drops it.
+func (st *state) foreignGroup(m string) string {
+	ms, ps := st.snaps[m], st.snaps[st.g.Status.Primary]
+	if ms == nil || ps == nil || ms.Groups[st.ag] == nil || ps.Groups[st.ag] == nil || m == st.g.Status.Primary {
+		return ""
+	}
+	mine, theirs := ms.Groups[st.ag].GroupID, ps.Groups[st.ag].GroupID
+	if mine == "" || theirs == "" || strings.EqualFold(mine, theirs) {
+		return ""
+	}
+	return fmt.Sprintf("%s holds another availability group of the same name %s (group_id %s, local role %s); the primary %s's group has group_id %s. "+
+		"It is not this group's replica (an earlier CREATE?) and the operator does not drop it: a person checks it on %s and removes it "+
+		"(ALTER AVAILABILITY GROUP %s REMOVE REPLICA / DROP AVAILABILITY GROUP on %s) before %s can join",
+		m, st.ag, mine, ms.Groups[st.ag].LocalRole, st.g.Status.Primary, theirs, m, st.ag, m, m)
 }
 
 func (st *state) joinAttempt(m string) *sqlv1alpha1.JoinAttempt {

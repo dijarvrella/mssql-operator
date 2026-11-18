@@ -150,7 +150,10 @@ func (st *state) seedingMembers(slots map[string]*coordinationv1.Lease, now time
 			out[m] = true // being seeded, or unclear: hold
 			continue
 		}
-		if l := slots[m]; l != nil && l.Spec.AcquireTime != nil && now.Sub(l.Spec.AcquireTime.Time) < seedJoinGrace && sec[m].SyncState != stateSYNCED {
+		// the join grace bridges a JOIN that was sent until its seeding row appears; a member whose
+		// last JOIN failed (status.joinAttempts) is not being seeded: no slot, no seed Lease during
+		// its backoff
+		if l := slots[m]; l != nil && l.Spec.AcquireTime != nil && now.Sub(l.Spec.AcquireTime.Time) < seedJoinGrace && sec[m].SyncState != stateSYNCED && st.joinAttempt(m) == nil {
 			out[m] = true
 		}
 	}

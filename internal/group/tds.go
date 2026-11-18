@@ -52,7 +52,7 @@ LEFT JOIN sys.database_recovery_status rs ON rs.database_id = d.database_id
 WHERE d.database_id > 4;
 SELECT ag.name, CAST(ag.sequence_number AS nvarchar(30)),
        CAST(ISNULL(ag.required_synchronized_secondaries_to_commit, 0) AS int),
-       ISNULL(rs.role_desc, N'')
+       ISNULL(rs.role_desc, N''), CONVERT(nvarchar(40), ag.group_id)
 FROM sys.availability_groups ag
 LEFT JOIN sys.dm_hadr_availability_replica_states rs ON rs.group_id = ag.group_id AND rs.is_local = 1;
 SELECT ag.name, ar.replica_server_name, CAST(ISNULL(ars.is_local, 0) AS bit),
@@ -286,7 +286,7 @@ func (p *Pool) Snapshot(ctx context.Context, t instanceset.Target) (*MemberSnaps
 	}
 	for rows.Next() {
 		g := &GroupInfo{Replicas: map[string]ReplicaInfo{}}
-		if err := rows.Scan(&g.Name, &g.Sequence, &g.Required, &g.LocalRole); err != nil {
+		if err := rows.Scan(&g.Name, &g.Sequence, &g.Required, &g.LocalRole, &g.GroupID); err != nil {
 			return nil, sanitize(err)
 		}
 		snap.Groups[g.Name] = g
