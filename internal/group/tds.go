@@ -37,8 +37,9 @@ import (
 	"github.com/dijarvrella/mssql-operator/internal/rg"
 )
 
-// SnapshotSQL reads everything about databases, groups and SQL logins in one batch with six result
-// sets. The fifth carries SQL login password hashes: held in memory only, never logged.
+// SnapshotSQL reads everything about databases, groups and SQL logins in one batch: databases,
+// groups, replicas, open seeding rows, SQL logins (password hashes: held in memory only, never
+// logged), sessions, the Resource Governor (two sets) and last the instance's SYSUTCDATETIME().
 const SnapshotSQL = `SET NOCOUNT ON;
 SELECT d.name, d.state_desc, d.recovery_model_desc,
        CAST(CASE WHEN d.group_database_id IS NULL THEN 0 ELSE 1 END AS bit),
@@ -81,7 +82,8 @@ SELECT CONVERT(int, c.is_enabled),
        CONVERT(int, d.is_reconfiguration_pending)
 FROM sys.resource_governor_configuration AS c CROSS JOIN sys.dm_resource_governor_configuration AS d;
 SELECT g.name, p.name FROM sys.dm_resource_governor_workload_groups AS g
-JOIN sys.dm_resource_governor_resource_pools AS p ON p.pool_id = g.pool_id WHERE g.group_id > 2;`
+JOIN sys.dm_resource_governor_resource_pools AS p ON p.pool_id = g.pool_id WHERE g.group_id > 2;
+SELECT CONVERT(nvarchar(30), SYSUTCDATETIME(), 126);`
 
 // MaxSeedHold is the upper bound for treating an automatic seeding operation without a completion
 // time as running (the 120 minutes in the fourth result set of SnapshotSQL). The DMV has no
@@ -311,7 +313,23 @@ func (p *Pool) Snapshot(ctx context.Context, t instanceset.Target) (*MemberSnaps
 	if err := readResourceGovernor(rows, snap); err != nil {
 		return nil, err
 	}
+	readInstanceTime(rows, snap)
 	return snap, sanitize(rows.Err())
+}
+
+// readInstanceTime reads the last result set: the instance's SYSUTCDATETIME().
+func readInstanceTime(rows *sql.Rows, snap *MemberSnapshot) {
+	if !rows.NextResultSet() {
+		return
+	}
+	for rows.Next() {
+		var v sql.NullString
+		if rows.Scan(&v) == nil && v.Valid {
+			if at, err := time.Parse("2006-01-02T15:04:05.9999999", v.String); err == nil {
+				snap.NowUTC = at.UTC()
+			}
+		}
+	}
 }
 
 func readSeeding(rows *sql.Rows, snap *MemberSnapshot) error {
@@ -405,7 +423,7 @@ func (p *Pool) Query(ctx context.Context, t instanceset.Target, batch string, ar
 	return out, sanitize(rows.Err())
 }
 
-// readResourceGovernor reads the last two result sets: the EFFECTIVE state (classifier in effect
+// readResourceGovernor reads the two result sets before the instance time: the EFFECTIVE state (classifier in effect
 // and whether a reconfiguration is pending, from sys.dm_resource_governor_configuration; is_enabled
 // from the catalog, which DISABLE and RECONFIGURE change at once) and the workload groups in effect
 // with their pools (the join precondition, SQLOP-14).

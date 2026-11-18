@@ -106,7 +106,7 @@ const maxHistory = 8
 
 // record appends what the primary reports for m after an attempt to the remedy's history.
 func (st *state) record(rem *sqlv1alpha1.ReplicaRemedy, primary string, now time.Time, what string) {
-	pv := "no row"
+	pv := noRow
 	if ri, ok := st.followerState(primary, rem.Member); ok {
 		pv = ri.view()
 	}
@@ -289,6 +289,7 @@ const (
 	rcSuspendedOther // suspended for another reason than SUSPEND_FROM_PARTNER: reported only (D2)
 	rcRecovering     // its copy is RECOVERING: not done, not resumable yet; wait for it to settle
 	rcOther          // connected, not suspended, not synchronized yet (catching up), or not joined
+	rcSeedUnclear    // an open seeding row and the two views disagree or one cannot be read: nothing this pass
 )
 
 // replicaCase classifies m from the primary's rows. oldPrimary (during a move) is eligible while
@@ -302,14 +303,18 @@ func (st *state) replicaCase(primary, m, oldPrimary string, distrustSeeding bool
 		return rcUnobserved, ri
 	}
 	role := st.localRoles()[m]
-	if st.seedingNow(primary, m) {
-		// After the operator's own promotion, a replica the primary shows suspended with
-		// SUSPEND_FROM_PARTNER (or the move's RESOLVING old primary) is not left alone on a
-		// seeding belief beyond distrustSeedingAfter (run 44284994153): it is not being seeded.
+	switch cls, _ := st.seedClassOf(primary, m); cls {
+	case seedYes:
+		return rcSeeding, ri
+	case seedUnclear:
+		// Backstop only: after the operator's own promotion, a member the definition could not
+		// classify that the primary shows CONNECTED with SUSPEND_FROM_PARTNER (or the move's
+		// RESOLVING old primary) is not left alone beyond distrustSeedingAfter; the ladder
+		// records it. A member whose database is joined is never "seeding" (seedClassOf) and
+		// goes to the gated SET ROLE / RESUME path at once.
 		partner := ri.Suspended && ri.SuspendReason == suspendFromPartner && ri.Connected == connCONNECTED
-		believe := !distrustSeeding || (!partner && (role != roleRESOLVING || m != oldPrimary))
-		if believe {
-			return rcSeeding, ri
+		if !distrustSeeding || (!partner && (role != roleRESOLVING || m != oldPrimary)) {
+			return rcSeedUnclear, ri
 		}
 	}
 	if own := st.snaps[m].Groups[st.ag]; own != nil {
@@ -336,6 +341,19 @@ func (st *state) replicaCase(primary, m, oldPrimary string, distrustSeeding bool
 		return rcSuspendedOther, ri
 	}
 	return rcOther, ri
+}
+
+// seedNote records why an open seeding row did not stop the ladder for m ("" when there is none).
+func (st *state) seedNote(primary, m string, rc int, ri ReplicaInfo) string {
+	cls, why := st.seedClassOf(primary, m)
+	switch {
+	case cls == seedUnclear && rc != rcSeedUnclear:
+		return fmt.Sprintf("%s: backstop after the operator's own promotion (%s): treated as not being seeded: %s shows it %s; %s",
+			m, distrustSeedingAfter, primary, ri.view(), why)
+	case cls == seedNo && why != "" && rc != rcSynced:
+		return m + ": not being seeded (its database is joined): " + why
+	}
+	return ""
 }
 
 // ladder advances each replica by at most one rung per pass, oldPrimary first (during a move);
@@ -366,9 +384,8 @@ func (r *Reconciler) ladder(ctx context.Context, st *state, primary, oldPrimary 
 			continue
 		}
 		rc, ri := st.replicaCase(primary, m, oldPrimary, distrustSeeding)
-		if rc != rcSeeding && st.seedingNow(primary, m) {
-			lr.notes = append(lr.notes, fmt.Sprintf("%s: an open seeding row on %s is ignored: %s shows it %s after the operator's own promotion (no seeding runs to a suspended replica)",
-				m, primary, primary, ri.view()))
+		if note := st.seedNote(primary, m, rc, ri); note != "" {
+			lr.notes = append(lr.notes, note)
 		}
 		switch rc {
 		case rcSynced:
@@ -383,7 +400,11 @@ func (r *Reconciler) ladder(ctx context.Context, st *state, primary, oldPrimary 
 			lr.disconnected = append(lr.disconnected, fmt.Sprintf("%s (%s as seen from %s)", m, nz(ri.Connected, "not seen"), primary))
 			continue
 		case rcSeeding:
-			lr.notes = append(lr.notes, m+": seeding; nothing is sent to it")
+			lr.notes = append(lr.notes, m+": being seeded; nothing is sent to it")
+			continue
+		case rcSeedUnclear:
+			_, why := st.seedClassOf(primary, m)
+			lr.notes = append(lr.notes, m+": not actionable in this pass (seeding unclear): "+why)
 			continue
 		case rcSuspendedOther:
 			what := "a person checks it (redo, apply or another failure: disk or corruption); the operator never resumes or rejoins it"
@@ -785,10 +806,12 @@ func (r *Reconciler) rounds(ctx context.Context, st *state, primary, m string, l
 	return nil
 }
 
-// distrustSeedingAfter: after the operator's own promotion, an open seeding row toward a replica the
-// new primary shows SUSPEND_FROM_PARTNER (or the move's RESOLVING old primary) is believed for at
-// most this long, then the gated SET ROLE / RESUME path runs (run 44284994153: two minutes with
-// nothing sent, then WritesRefused).
+// distrustSeedingAfter is a recorded BACKSTOP only: after the operator's own promotion, a member
+// whose seeding the definition could not classify (seedUnclear: the views disagree or one cannot be
+// read) and that the new primary shows CONNECTED with SUSPEND_FROM_PARTNER (or the move's RESOLVING
+// old primary) is left alone for at most this long, then takes the gated SET ROLE / RESUME path.
+// A member whose database is joined never waits for it (run 44284994153: two minutes with nothing
+// sent, then WritesRefused).
 const distrustSeedingAfter = 10 * time.Second
 
 // awaitBound bounds one wait for the end of recovery and the primary's suspension.
@@ -1046,7 +1069,7 @@ func (r *Reconciler) rejoinStep(ctx context.Context, st *state, primary string, 
 		if err := advance(RungRejoinJoin, true); err != nil {
 			return err
 		}
-		st.recordJoin(m, r.now())
+		st.recordJoin(m)
 		lr.notes = append(lr.notes, m+": JOIN"+errNote(lr.exec(ctx, r, st, m, JoinSQL(st.ag))))
 	case RungRejoinJoin:
 		if ms == nil || ms.Groups[st.ag] == nil {
@@ -1438,8 +1461,8 @@ func (r *Reconciler) resync(ctx context.Context, st *state, t *sqlv1alpha1.Group
 	lr := &ladderResult{}
 	if st.resyncExit(to) != "" {
 		var err error
-		// the move's own resync; after distrustSeedingAfter an open seeding row toward a replica the
-		// new primary shows suspended is not believed (run 44284994153)
+		// the move's own resync; the backstop for an unclassified member applies after
+		// distrustSeedingAfter (run 44284994153)
 		if lr, err = r.ladder(ctx, st, to, from, true, age > distrustSeedingAfter); err != nil {
 			return 0, err
 		}

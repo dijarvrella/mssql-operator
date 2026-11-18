@@ -59,6 +59,8 @@ type fakeAG struct {
 	// awaitingDB: joined with manual seeding; the database is attached by SET HADR AVAILABILITY
 	// GROUP (only after its log was restored: restored).
 	awaitingDB bool
+	// joinedAt: when JOIN was accepted (the start of its automatic seeding row).
+	joinedAt time.Time
 }
 
 // testRejoinDisk is the rejoin backup directory of the tests' instance sets.
@@ -120,12 +122,17 @@ type fakeCluster struct {
 	// PRIMARY (the 2026-10-01 incident); otherwise it demotes it (run 44231864816).
 	failoverNoDemote bool
 	// staleSeedingAfterForce: after FORCE_FAILOVER the new primary's sys.dm_hadr_automatic_seeding
-	// keeps an open row (no completion_time, state staleSeedingState) toward every other replica, as
-	// run 44284994153 suggests (b's error log: seeding operations toward a and c open until the
-	// group was dropped). staleSeeding holds those rows: primary server -> replica server.
+	// has an open row (no completion_time, state staleSeedingState) toward every other replica. As
+	// observed (run 44308245665): NEW rows started at the FORCE, in CHECK_IF_SEEDING_NEEDED or
+	// CATCHUP, one open past Done. staleSeedingLeftover instead starts each row at that replica's
+	// JOIN (a row left over from its seeding). staleSeeding holds the rows: primary -> replica.
 	staleSeedingAfterForce bool
 	staleSeedingState      string
+	staleSeedingLeftover   bool
 	staleSeeding           map[string]map[string]time.Time
+	// seedState is the current_state of a genuine seed's row while seedDone is false ("" =
+	// SEEDING); the target's database is not joined on either view meanwhile.
+	seedState string
 	// restoredFiles: per server, the log backup files restored there (its msdb restore history).
 	restoredFiles map[string][]string
 	// ignoreNext: the next n statements of a kind on any host are accepted and have no effect.
@@ -322,7 +329,7 @@ func (c *fakeCluster) execAG(m *fakeMember, t instanceset.Target, k, batch strin
 			m.ags[ag] = &fakeAG{role: roleSECONDARY, seq: pa.seq, servers: pa.servers, lsn: 0, db: pa.db, awaitingDB: true}
 			return nil
 		}
-		m.ags[ag] = &fakeAG{role: roleSECONDARY, seq: pa.seq, servers: pa.servers, lsn: pa.lsn, db: pa.db}
+		m.ags[ag] = &fakeAG{role: roleSECONDARY, seq: pa.seq, servers: pa.servers, lsn: pa.lsn, db: pa.db, joinedAt: c.clock()}
 		m.dbs[pa.db] = DatabaseInfo{Name: pa.db, State: stateRESTORING, RecoveryModel: "FULL", Updateability: "READ_WRITE", InGroup: true, LogChain: true, SizeMB: prim.dbs[pa.db].SizeMB}
 	case kJoinDB:
 		return c.execAttach(m, batch)
@@ -431,7 +438,11 @@ func (c *fakeCluster) execRoles(m *fakeMember, k, batch string) error {
 			c.staleSeeding[m.server] = map[string]time.Time{}
 			for _, s := range a.servers {
 				if s != m.server {
-					c.staleSeeding[m.server][s] = c.clock()
+					at := c.clock()
+					if o := c.byServer[s]; c.staleSeedingLeftover && o != nil && o.ags[ag] != nil && !o.ags[ag].joinedAt.IsZero() {
+						at = o.ags[ag].joinedAt
+					}
+					c.staleSeeding[m.server][s] = at
 				}
 			}
 		}
@@ -640,6 +651,11 @@ func (c *fakeCluster) settle() {
 	}
 }
 
+// seedTarget: a secondary joined with automatic seeding while seeding has not finished.
+func (c *fakeCluster) seedTarget(a *fakeAG) bool {
+	return a != nil && !c.seedDone && a.role == roleSECONDARY && !a.awaitingDB && !a.suspended
+}
+
 // seedRow is one open sys.dm_hadr_automatic_seeding row (no completion_time) on the source, as
 // SnapshotSQL's fourth result set returns it.
 func (c *fakeCluster) seedRow(gi *GroupInfo, server, state string, start time.Time) {
@@ -678,7 +694,7 @@ func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*Member
 	if m == nil || m.down {
 		return nil, errors.New("connection refused")
 	}
-	snap := &MemberSnapshot{Databases: map[string]DatabaseInfo{}, Groups: map[string]*GroupInfo{}}
+	snap := &MemberSnapshot{Databases: map[string]DatabaseInfo{}, Groups: map[string]*GroupInfo{}, NowUTC: c.clock().UTC()}
 	maps.Copy(snap.Databases, m.dbs)
 	snap.Logins = map[string]logins.Observed{}
 	for n, l := range m.logins {
@@ -695,6 +711,23 @@ func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*Member
 		}
 		if c.nullLocalLSN[m.server] {
 			local.LastHardened, local.EndOfLog = "", ""
+		}
+		switch {
+		case a.role == rolePRIMARY:
+			local.SyncState = stateSYNCED
+		case c.seedTarget(a):
+			// being seeded: no local database-replica row; the copy is RESTORING, not in the group
+			local.SyncState = ""
+			if d, ok := snap.Databases[a.db]; ok {
+				d.State, d.InGroup = stateRESTORING, false
+				snap.Databases[a.db] = d
+			}
+		case a.awaitingDB:
+			local.SyncState = ""
+		case a.suspended || a.role != roleSECONDARY:
+			local.SyncState = syncNOT
+		default:
+			local.SyncState = stateSYNCED
 		}
 		gi.Replicas[m.server] = local
 		if a.role == rolePRIMARY {
@@ -715,8 +748,13 @@ func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*Member
 						ri.Suspended, ri.SyncState, ri.SuspendReason = true, syncNOT, nz(o.ags[name].suspendReason, suspendFromPartner)
 					} else if c.seedDone && o.ags[name].role == roleSECONDARY {
 						ri.SyncState = stateSYNCED
-					} else if !c.seedDone {
-						c.seedRow(gi, s, "SEEDING", c.clock())
+					} else if c.seedTarget(o.ags[name]) {
+						ri.SyncState, ri.LastHardened = syncNOT, "0"
+						at := o.ags[name].joinedAt
+						if at.IsZero() {
+							at = c.clock()
+						}
+						c.seedRow(gi, s, nz(c.seedState, "SEEDING"), at)
 					}
 					if at, ok := c.staleSeeding[m.server][s]; ok && a.role == rolePRIMARY {
 						c.seedRow(gi, s, nz(c.staleSeedingState, "SEEDING"), at)

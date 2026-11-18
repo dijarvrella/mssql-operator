@@ -261,6 +261,14 @@ type GroupReplicaStatus struct {
 	OwnView string `json:"ownView,omitempty"`
 	// +optional
 	PrimaryView string `json:"primaryView,omitempty"`
+	// Seeding is set when the primary has an open automatic seeding row toward this replica and
+	// says what the operator concludes from it: "being seeded" (its database is not joined on
+	// either view), "not being seeded (database joined)" (SQL Server opens such rows toward joined
+	// replicas at a forced failover, CHECK_IF_SEEDING_NEEDED / CATCHUP) or "unclear" (the views
+	// disagree or one cannot be read: held as being seeded for the seeding slots and the seed
+	// Lease), with the row's state and start and both views. An open row alone is not a seeding.
+	// +optional
+	Seeding string `json:"seeding,omitempty"`
 }
 
 // GroupTransition records a role or membership change in progress (design section 3.1, point 3).
@@ -468,8 +476,9 @@ type SQLDatabaseGroupStatus struct {
 	// +optional
 	FormerPrimaries []string `json:"formerPrimaries,omitempty"`
 	// MemberJoins records when the operator last sent JOIN for each member (the start of its current
-	// incarnation in the group): an automatic seeding row that started before it is not this
-	// incarnation's seeding.
+	// incarnation in the group), as the member's own SYSUTCDATETIME() read in the pass that sent
+	// the JOIN: an automatic seeding row that started before it is not this incarnation's seeding.
+	// No entry (the member's time could not be read) means no time filter.
 	// +optional
 	MemberJoins []MemberJoin `json:"memberJoins,omitempty"`
 	// PrimaryHistory records, per member that was primary, the epoch and the position at which it

@@ -580,8 +580,123 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 	// operator's snapshot on the primary (its fourth result set reports the seeding target).
 	seedingSeen := map[string]bool{}
 	seedRecords := 0
+	// Each instance's SYSUTCDATETIME() against the runner's clock (the join time recorded for a
+	// member is the member's own clock; seeding rows carry the primary's).
+	clocks := func(when string) {
+		for _, in := range ins {
+			func() {
+				db, err := sqltest.OpenCap(in.Conn(), "master", 8*time.Second)
+				if err != nil {
+					k.Note("clock %s %s: %v", in.Member, when, sqltest.Describe(err))
+					return
+				}
+				defer func() { _ = db.Close() }()
+				before := time.Now().UTC()
+				var v string
+				if err := db.QueryRowContext(ctx, "SELECT CONVERT(nvarchar(30), SYSUTCDATETIME(), 126)").Scan(&v); err != nil {
+					k.Note("clock %s %s: %v", in.Member, when, sqltest.Describe(err))
+					return
+				}
+				after := time.Now().UTC()
+				at, err := time.Parse("2006-01-02T15:04:05.9999999", v)
+				if err != nil {
+					k.Note("clock %s %s: unparsable %q", in.Member, when, v)
+					return
+				}
+				mid := before.Add(after.Sub(before) / 2)
+				k.Number(fmt.Sprintf("clock %s minus runner (%s)", in.Member, when), "%s (round trip %s)", at.Sub(mid).Round(time.Millisecond), after.Sub(before).Round(time.Millisecond))
+			}()
+		}
+	}
+	clocks("before the joins")
+	// From each JOIN until the member is SYNCHRONIZED on the primary, once per second: the
+	// primary's seeding rows toward it (state, start, completion) and transferred bytes, the
+	// primary's row for it, its own row and database (state, in group), and what the operator
+	// publishes (status.replicas[].seeding). It answers which states a genuine seed passes
+	// through and for how long, what both views show meanwhile, and whether a seed target ever
+	// shows CONNECTED with SUSPEND_FROM_PARTNER (review of PR #35).
+	var joinSampled time.Time
+	joinSynced := map[string]bool{}
+	sampleJoins := func(cur *sqlv1alpha1.SQLDatabaseGroup) {
+		if time.Since(joinSampled) < time.Second || cur.Status.Primary == "" {
+			return
+		}
+		joinedAt := map[string]time.Time{}
+		for _, s := range rec.records() {
+			if s.Kind == kJoin && s.Err == "" {
+				joinedAt[s.Member] = s.At
+			}
+		}
+		var targets []string
+		for m := range joinedAt {
+			if !joinSynced[m] {
+				targets = append(targets, m)
+			}
+		}
+		if len(targets) == 0 {
+			return
+		}
+		slices.Sort(targets)
+		joinSampled = time.Now()
+		prim := e.Member(cur.Status.Primary)
+		pv := e.Observe(prim, ag, database)
+		auto, phys, et := e.Seeding(prim, ag)
+		published := map[string]string{}
+		for _, r := range cur.Status.Replicas {
+			published[r.Member] = r.Seeding
+		}
+		per := map[string]any{}
+		var lines []string
+		for _, m := range targets {
+			var prow sqltest.ReplicaRow
+			for _, r := range pv.Rows {
+				if r.Replica == m {
+					prow = r
+				}
+			}
+			own := e.Observe(e.Member(m), ag, database)
+			var lrow sqltest.ReplicaRow
+			for _, r := range own.Rows {
+				if r.IsLocal {
+					lrow = r
+				}
+			}
+			inGroup := "?"
+			if sn, err := pool.Snapshot(ctx, tgt(e.Member(m))); err == nil {
+				if d, ok := sn.Databases[database]; ok {
+					inGroup = fmt.Sprint(d.InGroup)
+				} else {
+					inGroup = "absent"
+				}
+			}
+			var rows []sqltest.SeedingRow
+			states := []string{}
+			for _, r := range auto {
+				if r["remote_replica"] == m && r["is_source"] == "1" {
+					rows = append(rows, r)
+					states = append(states, r["current_state"]+"@"+r["start_time"]+"->"+r["completion_time"])
+				}
+			}
+			bytes := []string{}
+			for _, r := range phys {
+				if strings.Contains(r["remote_machine_name"], "-"+m+"-") {
+					bytes = append(bytes, r["internal_state_desc"]+":"+r["transferred_size_bytes"])
+				}
+			}
+			per[m] = map[string]any{"sinceJoin": time.Since(joinedAt[m]).Round(100 * time.Millisecond).String(), "seedingRows": rows, "transfer": bytes,
+				"primaryRow": prow, "ownRow": lrow, "ownDatabase": own.DBState, "ownInGroup": inGroup, "published": published[m], "ownError": own.Err}
+			lines = append(lines, fmt.Sprintf("%s +%s: rows %v; transfer %v; primary %s/%s susp=%v(%s) lsn %s; own row %s db %s inGroup %s; status %q",
+				m, time.Since(joinedAt[m]).Round(100*time.Millisecond), states, bytes, prow.Connected, prow.SyncState, prow.Suspended, prow.SuspendReason,
+				prow.LastHardened, lrow.SyncState, own.DBState, inGroup, published[m]))
+			if prow.SyncState == "SYNCHRONIZED" {
+				joinSynced[m] = true
+			}
+		}
+		k.Data("join-seeding", "join sample: "+strings.Join(lines, " | "), map[string]any{"targets": per, "seedingError": et, "primaryError": pv.Err})
+	}
 	everyJoin := func() {
 		cur := get()
+		sampleJoins(cur)
 		if cur.Status.Primary == "" || (cur.Status.Phase == PhaseHealthy && cur.Status.Transition == nil) {
 			return
 		}
@@ -617,6 +732,7 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 		return cur.Status.RequiredSynchronizedSecondaries == 1
 	}
 	took := drive("bootstrap and joins", 8*time.Minute, everyJoin, healthy)
+	clocks("after the joins")
 	k.Number("bootstrap+joins to Healthy", "%s", took.Round(time.Second))
 	k.Number("seeding target seen in the operator snapshot", "%v", seedingSeen)
 	// Final seeding rows (completed operations) and the snapshot batch on every member.
@@ -690,11 +806,11 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 				believed[in.Member] = "group not present"
 			default:
 				to := []string{}
-				for server := range s.Groups[ag].SeedingTo {
-					to = append(to, e.ByServer(server))
+				for server, row := range s.Groups[ag].Seeding {
+					to = append(to, e.ByServer(server)+"("+row.State+")")
 				}
 				slices.Sort(to)
-				believed[in.Member] = map[string]any{"role": s.Groups[ag].LocalRole, "seedingTo": to}
+				believed[in.Member] = map[string]any{"role": s.Groups[ag].LocalRole, "openSeedingRowsTo": to}
 				if len(to) > 0 {
 					seeding = append(seeding, in.Member+"->"+strings.Join(to, ","))
 				}
@@ -717,8 +833,16 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 				"seedingError": et, "modesError": mt}
 		}
 		payload["sqlServer"] = sqlSide
-		k.Data("capture", fmt.Sprintf("capture %s: phase %s; operator snapshot seeding %v; %d operator statement(s) since the previous capture",
-			moment, phase, seeding, len(stmts)), payload)
+		published := []string{}
+		if st, ok := payload["status"].(*sqlv1alpha1.SQLDatabaseGroupStatus); ok {
+			for _, r := range st.Replicas {
+				if r.Seeding != "" {
+					published = append(published, r.Member+": "+strings.SplitN(r.Seeding, ":", 2)[0])
+				}
+			}
+		}
+		k.Data("capture", fmt.Sprintf("capture %s: phase %s; open seeding rows in the operator snapshot %v; operator status seeding %v; %d operator statement(s) since the previous capture",
+			moment, phase, seeding, published, len(stmts)), payload)
 	}
 	rec.after = func(kind, member string) {
 		if kind == kForce {

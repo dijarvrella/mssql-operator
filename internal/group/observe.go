@@ -61,7 +61,7 @@ type ReplicaInfo struct {
 // view is a compact form of one row (both views are recorded in status, SQLOP-6 review).
 func (ri ReplicaInfo) view() string {
 	if ri.Server == "" && ri.Role == "" {
-		return "no row"
+		return noRow
 	}
 	return fmt.Sprintf("%s/%s/%s suspended=%v%s db=%s", nz(ri.Role, "-"), nz(ri.Connected, "-"), nz(ri.SyncState, "-"), ri.Suspended, func() string {
 		if ri.SuspendReason != "" && ri.SuspendReason != sqlNULL {
@@ -70,6 +70,11 @@ func (ri ReplicaInfo) view() string {
 		return ""
 	}(), nz(ri.DBState, "-"))
 }
+
+const (
+	noRow       = "no row"
+	notReadable = "not readable"
+)
 
 // SeedingInfo is one open automatic seeding operation (sys.dm_hadr_automatic_seeding).
 type SeedingInfo struct {
@@ -84,12 +89,13 @@ type GroupInfo struct {
 	Required  int32
 	LocalRole string // PRIMARY, SECONDARY, RESOLVING
 	Replicas  map[string]ReplicaInfo
-	// SeedingTo holds the replica servers this member is seeding to right now (automatic seeding
-	// with no completion time, started within MaxSeedHold; source side).
+	// SeedingTo holds the replica servers toward which this member has an OPEN automatic seeding
+	// row (sys.dm_hadr_automatic_seeding, source side, no completion_time, started within
+	// MaxSeedHold), in ANY current_state. It is not "being seeded": SQL Server opens such rows
+	// toward every other replica at a FORCE_FAILOVER (CHECK_IF_SEEDING_NEEDED, CATCHUP; one stayed
+	// open past Done; run 44308245665, n = 1 run, 3 moves). The controller decides with seedClass.
 	SeedingTo map[string]bool
-	// Seeding holds every open automatic seeding row on this member as the source, by replica server:
-	// its current_state and start time (UTC). An open row is not proof of a seeding in progress
-	// (run 44284994153): the controller decides with seedingNow.
+	// Seeding holds the same open rows by replica server: current_state and start time (UTC).
 	Seeding map[string]SeedingInfo
 }
 
@@ -136,6 +142,9 @@ type MemberSnapshot struct {
 	// RG is the member's Resource Governor state as far as joins depend on it.
 	RG    ResourceGovernorInfo
 	Taken time.Time
+	// NowUTC is the instance's own SYSUTCDATETIME() read in the same batch (zero when not read):
+	// the join time recorded for a member comes from the member itself, not the operator's clock.
+	NowUTC time.Time
 }
 
 // ResourceGovernorInfo: enabled, the classifier in effect (schema.name and the operator version

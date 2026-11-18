@@ -352,14 +352,26 @@ runs 44219312407, 44223843697, 44225792820, 44231864816, 44233465469, 4423507716
   on a replica the single recorded primary shows CONNECTED and SUSPEND_FROM_PARTNER (D2), never on one
   that is disconnected (endpoint, network or instance down) or seeding: such a replica is
   **reported** (condition `ReplicaDisconnected` with since when) and nothing is sent to it, no
-  generation, no transition. "Seeding" means a seeding of the replica's current incarnation: a row
-  of the primary's `sys.dm_hadr_automatic_seeding` in state SEEDING that started after the operator
-  last joined the member (`status.memberJoins`); a row in another state, or from before the last
-  JOIN, is not. After the operator's own promotion (planned move, more than 10 s after the step) the
-  seeding belief is not kept for a replica the primary shows CONNECTED and SUSPEND_FROM_PARTNER, nor
-  for the move's RESOLVING old primary: they take the gated SET ROLE / RESUME path, with a note (T01,
-  run 44284994153: open rows after FORCE kept a and c "seeding" and nothing was sent for two
-  minutes). The attempts are bounded, then the rejoin if allowed, otherwise
+  generation, no transition. "Being seeded" is decided by what the replica is, not by the seeding row
+  alone (one definition for the seeding slots, the seed Lease, joins and the ladder): an open row of
+  the primary's `sys.dm_hadr_automatic_seeding` toward the member in any non-terminal state (unknown
+  states count) that started after the member's last JOIN (`status.memberJoins`, the member's own
+  `SYSUTCDATETIME()` read in the pass that sent the JOIN; no entry = no time filter), AND the
+  member's database is not joined on both views (its own: no local database-replica row and the
+  database absent, or RESTORING and not in the group; the primary's: no row, or NOT SYNCHRONIZING,
+  not suspended, no hardened LSN). A member whose database is joined is not being seeded whatever
+  rows are open: observed in run 44308245665 (n = 1 run, 3 moves), at every FORCE SQL Server opens
+  NEW rows toward the other replicas, in CHECK_IF_SEEDING_NEEDED or CATCHUP, and one stayed open past
+  Done; in run 44284994153 such rows kept a and c "seeding" and nothing was sent for two minutes.
+  When the views disagree or one cannot be read, the slots and the seed Lease hold and the ladder
+  sends nothing to it in that pass; after the operator's own promotion a 10-second backstop (recorded)
+  lets such a member, shown CONNECTED and SUSPEND_FROM_PARTNER, take the gated path. A joined member
+  shown CONNECTED and SUSPEND_FROM_PARTNER takes it at once. `status.replicas[].seeding` says which
+  of the three it is, with the row and both views. **Unverified on real SQL Server** (the T01 capture
+  samples it every second from each JOIN): which states a genuine seed passes through and for how
+  long; what both views show for the target meanwhile (is the database in the group during CATCHUP?);
+  whether a seed target can show CONNECTED with SUSPEND_FROM_PARTNER; how long the rows opened at a
+  FORCE stay open and whether they complete. The attempts are bounded, then the rejoin if allowed, otherwise
   `ResyncNeedsRejoin`. Time during which a member cannot be read does not count against its attempts
   (item 4). More than `FlapLimit` remedy cycles of one replica within `FlapWindow` (default 3 in an
   hour; the cycles are kept after a remedy is cleared) stop automatic action for it: `ResyncFlapping`

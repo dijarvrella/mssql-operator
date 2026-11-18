@@ -129,10 +129,11 @@ func (r *Reconciler) leaseHeld(ctx context.Context, ns, name string) (bool, erro
 	return r.leaseValid(l), nil
 }
 
-// seedingMembers returns the members this group is seeding onto right now: the primary's
-// sys.dm_hadr_automatic_seeding shows an operation without a completion time (bounded to
-// MaxSeedHold in the query), or the member was joined less than seedJoinGrace ago (slot acquire
-// time) and is not SYNCHRONIZED yet. ok=false when the primary was not observed (decide nothing).
+// seedingMembers returns the members this group is seeding onto right now: being seeded or
+// unclear (seedClassOf: an open row toward a member whose database is not joined on both views,
+// or the views disagree), or joined less than seedJoinGrace ago (slot acquire time) and not
+// SYNCHRONIZED yet. A member whose database is joined holds no slot and no seed Lease whatever
+// rows are open (after a FORCE). ok=false when the primary was not observed (decide nothing).
 func (st *state) seedingMembers(slots map[string]*coordinationv1.Lease, now time.Time) (map[string]bool, bool) {
 	snap := st.snaps[st.g.Status.Primary]
 	if snap == nil || snap.Groups[st.ag] == nil {
@@ -144,8 +145,8 @@ func (st *state) seedingMembers(slots map[string]*coordinationv1.Lease, now time
 		if m == st.g.Status.Primary {
 			continue
 		}
-		if st.seedingNow(st.g.Status.Primary, m) {
-			out[m] = true
+		if cls, _ := st.seedClassOf(st.g.Status.Primary, m); cls != seedNo {
+			out[m] = true // being seeded, or unclear: hold
 			continue
 		}
 		if l := slots[m]; l != nil && l.Spec.AcquireTime != nil && now.Sub(l.Spec.AcquireTime.Time) < seedJoinGrace && sec[m].SyncState != stateSYNCED {
@@ -232,28 +233,126 @@ func (r *Reconciler) syncSeedLease(ctx context.Context, st *state, seeding bool)
 	return r.Update(ctx, l)
 }
 
-// seedingStates are the sys.dm_hadr_automatic_seeding current_state values of a seeding that is
-// actually running (data being transferred); an open row in another state (CHECK_IF_SEEDING_NEEDED,
-// WAIT_FOR_RESTART, PENDING, ...) is not.
-var seedingStates = map[string]bool{"SEEDING": true}
+// Being seeded (review of PR #35). A member is BEING SEEDED when the primary has an open automatic
+// seeding row toward it (no completion_time; any current_state except a terminal one, unknown
+// states included; started after the member's last JOIN, minus 1 min of clock slack, the join time
+// read from the member itself) AND its database is NOT yet joined to the group as BOTH views show
+// it: the member's own (no local database-replica row, and the database absent, or RESTORING and
+// not in the group) and the primary's (no row for it, or one NOT SYNCHRONIZING, not suspended,
+// with no hardened LSN). A member whose database is joined (the primary shows it suspended,
+// SYNCHRONIZING or SYNCHRONIZED, or with a hardened LSN, and the member reports the database in the
+// group with its own row) is not being seeded, whatever rows are open: that is the old primary and
+// the third replica after a FORCE_FAILOVER, toward which SQL Server opens new rows in
+// CHECK_IF_SEEDING_NEEDED / CATCHUP, one of which stayed open past Done (run 44308245665, n = 1
+// run, 3 moves). When the two views disagree or one cannot be read the answer is "unclear": the
+// seeding slots and the seed Lease hold, and the ladder sends nothing to the member in that pass.
+//
+// UNVERIFIED on real SQL Server (the T01 capture samples it every second from each JOIN):
+//   - which current_state values a genuine automatic seed passes through, and for how long;
+//   - what the primary's and the member's DMVs show for the target during each of them (in
+//     particular whether its database is in the group, group_database_id set, during CATCHUP);
+//   - whether a seed target can ever show CONNECTED with SUSPEND_FROM_PARTNER;
+//   - how long the rows opened at a FORCE stay open and whether they ever complete.
+type seedClass int
 
-// seedingNow: the primary has a seeding IN PROGRESS toward member m's CURRENT incarnation in the
-// group: an open row in a running state that started after the operator last joined m (1 min of
-// clock slack). Run 44284994153: an open row is not proof (after FORCE the new primary kept open
-// seeding rows toward the old secondaries while it showed them SUSPEND_FROM_PARTNER).
-func (st *state) seedingNow(primary, m string) bool {
+const (
+	seedNo      seedClass = iota // not being seeded
+	seedYes                      // being seeded
+	seedUnclear                  // an open row, but the views disagree or one cannot be read
+)
+
+// seedTerminal are current_state values that end an operation (the snapshot reads open rows only).
+var seedTerminal = map[string]bool{"COMPLETED": true, "FAILED": true}
+
+// openSeedRow is the primary's open seeding row toward m of m's current incarnation.
+func (st *state) openSeedRow(primary, m string) (SeedingInfo, bool) {
 	ps := st.snaps[primary]
 	if ps == nil || ps.Groups[st.ag] == nil {
-		return false
+		return SeedingInfo{}, false
 	}
 	row, ok := ps.Groups[st.ag].Seeding[instanceset.PodName(st.set, m)]
-	if !ok || !seedingStates[row.State] {
-		return false
+	if !ok || seedTerminal[row.State] {
+		return SeedingInfo{}, false
 	}
 	if j := st.lastJoin(m); j != nil && !row.StartUTC.IsZero() && row.StartUTC.Before(j.At.Add(-time.Minute)) {
-		return false // a row of an earlier incarnation
+		return SeedingInfo{}, false // a row of an earlier incarnation
 	}
-	return true
+	return row, true
+}
+
+// joinedView: 1 joined, 0 not joined, -1 unknown (unreadable or neither), with what was seen.
+func (st *state) ownJoined(m string) (int, string) {
+	s := st.snaps[m]
+	if s == nil {
+		return -1, notReadable
+	}
+	local := ""
+	if gi := s.Groups[st.ag]; gi != nil {
+		local = gi.Local().SyncState
+	}
+	d, has := s.Databases[st.g.Spec.DatabaseName]
+	desc := fmt.Sprintf("own row %s, database %s", nz(local, "none"), func() string {
+		if !has {
+			return "absent"
+		}
+		return fmt.Sprintf("%s in group %v", d.State, d.InGroup)
+	}())
+	switch {
+	case local != "" && has && d.InGroup:
+		return 1, desc
+	case local == "" && (!has || (d.State == stateRESTORING && !d.InGroup)):
+		return 0, desc
+	}
+	return -1, desc
+}
+
+func (st *state) primaryJoined(primary, m string) (int, string) {
+	ps := st.snaps[primary]
+	if ps == nil || ps.Groups[st.ag] == nil {
+		return -1, notReadable
+	}
+	ri, ok := ps.Groups[st.ag].Replicas[instanceset.PodName(st.set, m)]
+	if !ok {
+		return 0, noRow
+	}
+	hardened := ri.LastHardened != "" && strings.TrimLeft(ri.LastHardened, "0") != ""
+	if ri.Suspended || ri.SyncState == stateSYNCED || ri.SyncState == "SYNCHRONIZING" || hardened {
+		return 1, ri.view()
+	}
+	return 0, ri.view()
+}
+
+// seedClassOf decides whether m is being seeded from primary; why describes the evidence.
+func (st *state) seedClassOf(primary, m string) (seedClass, string) {
+	row, ok := st.openSeedRow(primary, m)
+	if !ok {
+		return seedNo, ""
+	}
+	own, ownWhy := st.ownJoined(m)
+	prim, primWhy := st.primaryJoined(primary, m)
+	why := fmt.Sprintf("open seeding row toward %s (state %s since %s); its own view: %s; %s's view: %s",
+		m, nz(row.State, "unknown"), row.StartUTC.Format(time.RFC3339), ownWhy, primary, primWhy)
+	switch {
+	case own == 1 && prim == 1:
+		return seedNo, why
+	case own == 0 && prim == 0:
+		return seedYes, why
+	}
+	return seedUnclear, why
+}
+
+// seedingStatus is what status.replicas[].seeding says (never "seeding" for a mere open row).
+func (st *state) seedingStatus(primary, m string) string {
+	cls, why := st.seedClassOf(primary, m)
+	switch {
+	case why == "":
+		return ""
+	case cls == seedYes:
+		return "being seeded: " + why
+	case cls == seedNo:
+		return "not being seeded (database joined): " + why
+	}
+	return "unclear, held as being seeded for the seeding slots and the seed Lease: " + why
 }
 
 // lastJoin is when the operator last joined m (nil when it never did, e.g. a group adopted by an
@@ -267,11 +366,22 @@ func (st *state) lastJoin(m string) *sqlv1alpha1.MemberJoin {
 	return nil
 }
 
-// recordJoin records that the operator joins m now (its new incarnation in the group).
-func (st *state) recordJoin(m string, now time.Time) {
-	if j := st.lastJoin(m); j != nil {
-		j.At = metav1.NewTime(now)
-		return
+// recordJoin records that the operator joins m in this pass (its new incarnation in the group),
+// at the member's own SYSUTCDATETIME() read in this pass's snapshot. Without it the record is
+// removed: a missing join time means no time filter.
+func (st *state) recordJoin(m string) {
+	var at time.Time
+	if s := st.snaps[m]; s != nil {
+		at = s.NowUTC
 	}
-	st.g.Status.MemberJoins = append(st.g.Status.MemberJoins, sqlv1alpha1.MemberJoin{Member: m, At: metav1.NewTime(now)})
+	joins := st.g.Status.MemberJoins[:0:0]
+	for _, j := range st.g.Status.MemberJoins {
+		if j.Member != m {
+			joins = append(joins, j)
+		}
+	}
+	if !at.IsZero() {
+		joins = append(joins, sqlv1alpha1.MemberJoin{Member: m, At: metav1.NewTime(at)})
+	}
+	st.g.Status.MemberJoins = joins
 }

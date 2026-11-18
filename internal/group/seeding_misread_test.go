@@ -18,102 +18,287 @@ package group
 
 // Run 44284994153 (T01 on real SQL Server, operator code bf0f346): after the operator's FORCE on b,
 // b showed a and c SUSPEND_FROM_PARTNER and the operator sent nothing for two minutes, then ended
-// WritesRefused. b's automatic seeding view kept open rows toward a and c; the snapshot read any open
-// row as "seeding to that replica", and the ladder sends nothing to a replica it believes is seeding.
+// WritesRefused: the snapshot read any open automatic seeding row as "seeding to that replica".
+// Run 44308245665 (n = 1 run, 3 moves) showed what those rows are: at every FORCE SQL Server opens
+// NEW rows toward the other replicas, in CHECK_IF_SEEDING_NEEDED or CATCHUP, and one stayed open
+// past Done. "Being seeded" is decided by what the replica is (seedClassOf), not by the row.
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
+
+	coordinationv1 "k8s.io/api/coordination/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-// The fake keeps a stale open seeding row on the new primary toward the old secondaries after FORCE
-// (the worst case: its state still reads SEEDING). The move must resynchronize them anyway and end
-// Done with writes accepted, never WritesRefused on a belief alone.
-func TestStaleSeedingRowAfterForceDoesNotStallTheMove(t *testing.T) {
-	for _, state := range []string{"SEEDING", "CHECK_IF_SEEDING_NEEDED"} {
-		t.Run(state, func(t *testing.T) {
+// Rows open at FORCE toward the joined replicas (new rows in each observed state, an unknown state,
+// and a row left over from the replica's own seeding) never stall the move: SET ROLE goes out at
+// once (well within the 10-second backstop), the move ends Done with writes accepted, status says
+// "not being seeded", and no seeding slot or seed Lease is held after it.
+func TestRowsOpenedAtForceDoNotStallTheMove(t *testing.T) {
+	for _, c := range []struct {
+		name, state string
+		leftover    bool
+	}{
+		{"new CHECK_IF_SEEDING_NEEDED", "CHECK_IF_SEEDING_NEEDED", false},
+		{"new CATCHUP", "CATCHUP", false},
+		{"new SEEDING", "SEEDING", false},
+		{"new unknown state", "SOME_FUTURE_STATE", false},
+		{"leftover CHECK_IF_SEEDING_NEEDED", "CHECK_IF_SEEDING_NEEDED", true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
 			h := newHarness(t, "")
 			h.tick = 3 * time.Second
 			ag := h.healthyThree()
 			h.setPlannedMoves()
-			h.fake.staleSeedingAfterForce, h.fake.staleSeedingState = true, state
+			h.fake.staleSeedingAfterForce, h.fake.staleSeedingState, h.fake.staleSeedingLeftover = true, c.state, c.leftover
+			var forceAt, setRoleAt time.Time
+			h.fake.onExec = func(_, kind string) {
+				switch {
+				case kind == kForce && forceAt.IsZero():
+					forceAt = h.now
+				case kind == kSetRole && setRoleAt.IsZero() && !forceAt.IsZero():
+					setRoleAt = h.now
+				}
+			}
 			h.annotate(AnnotationMovePrimaryTo, "c")
-			// Done is shown for one reconcile (the next one, with no request left, resets the
-			// condition to None); WritesRefused stays. So Done is recorded while it runs.
 			sawDone := false
+			var seeding []string
 			for range 60 {
 				h.reconcile("g")
-				if c := cond(h.group("g"), CondMove); c != nil && c.Reason == "Done" {
+				g := h.group("g")
+				if cd := cond(g, CondMove); cd != nil && cd.Reason == "Done" {
 					sawDone = true
+				}
+				for _, r := range g.Status.Replicas {
+					if r.Seeding != "" {
+						seeding = append(seeding, r.Member+": "+r.Seeding)
+					}
 				}
 			}
 			g := h.group("g")
 			if !sawDone || g.Status.Transition != nil || g.Status.Primary != "c" {
-				t.Fatalf("the move ends Done, not on a seeding belief: done=%v primary=%s %+v %+v %+v",
+				t.Fatalf("the move ends Done: done=%v primary=%s %+v %+v %+v",
 					sawDone, g.Status.Primary, g.Status.Transition, cond(g, CondMove), cond(g, CondBlocked))
 			}
-			if c := cond(g, CondMove); c != nil && c.Reason == ReasonWritesRefused {
-				t.Fatalf("never WritesRefused: %+v", c)
+			if cd := cond(g, CondMove); cd != nil && cd.Reason == ReasonWritesRefused {
+				t.Fatalf("never WritesRefused: %+v", cd)
 			}
 			for _, ip := range []string{ipA, ipB} {
 				if countOf(h.fake.kinds(ip), kSetRole) == 0 || countOf(h.fake.kinds(ip), kResume) == 0 {
 					t.Fatalf("%s gets SET ROLE and RESUME: %v", ip, h.fake.kinds(ip))
 				}
 			}
+			if forceAt.IsZero() || setRoleAt.IsZero() || setRoleAt.Sub(forceAt) >= distrustSeedingAfter {
+				t.Fatalf("SET ROLE at once after FORCE, not after the backstop: FORCE %v, first SET ROLE %v", forceAt, setRoleAt)
+			}
 			if err := h.fake.tryWrite(ag); err != nil {
 				t.Fatalf("writes accepted: %v", err)
 			}
-			if c := cond(g, CondBlocked); c != nil && strings.Contains(c.Reason, ReasonWritesRefused) {
-				t.Fatalf("never WritesRefused: %+v", c)
+			if len(seeding) == 0 {
+				t.Fatalf("status must report the open rows")
+			}
+			for _, s := range seeding {
+				if !strings.Contains(s, "not being seeded (database joined)") {
+					t.Fatalf("status must not call a joined replica seeded: %s", s)
+				}
+			}
+			h.assertNoSeedHold(t)
+		})
+	}
+}
+
+// assertNoSeedHold: the group holds neither a seeding slot nor the seed Lease.
+func (h *harness) assertNoSeedHold(t *testing.T) {
+	t.Helper()
+	g := h.group("g")
+	if err := k8sClient.Get(context.Background(), types.NamespacedName{Name: SeedLeaseName(g), Namespace: h.ns}, &coordinationv1.Lease{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("no seed Lease (log backups run): %v", err)
+	}
+	if n := h.slots("g", ""); n != 0 {
+		t.Fatalf("no seeding slot held: %d", n)
+	}
+}
+
+// slots counts the seeding slot Leases the group holds (of one member when member != "").
+func (h *harness) slots(group, member string) int {
+	h.t.Helper()
+	labels := client.MatchingLabels{LabelGroup: group, labelSeedSlot: "true"}
+	if member != "" {
+		labels[labelMember] = member
+	}
+	list := &coordinationv1.LeaseList{}
+	if err := k8sClient.List(context.Background(), list, client.InNamespace(h.ns), labels); err != nil {
+		h.t.Fatal(err)
+	}
+	return len(list.Items)
+}
+
+// A genuine seed whose row is in CHECK_IF_SEEDING_NEEDED, CATCHUP, SEEDING or an unknown state, its
+// database not joined on either view, keeps its seeding slot and the seed Lease past the join grace,
+// is reported "being seeded", and gets no SET ROLE / RESUME (automatic resync on).
+func TestGenuineSeedKeepsSlotAndLeasePastTheGrace(t *testing.T) {
+	for _, state := range []string{"CHECK_IF_SEEDING_NEEDED", "CATCHUP", "SEEDING", "SOME_FUTURE_STATE"} {
+		t.Run(state, func(t *testing.T) {
+			h := newHarness(t, "")
+			h.r.AllowAutomaticResync = true
+			h.fake.addDB(ipB, stateONLINE)
+			h.fake.seedDone, h.fake.seedState = false, state
+			h.newGroup("g", "b", nil)
+			h.reconcileN("g", 8)
+			if !strings.Contains(strings.Join(h.fake.kinds(ipA), ","), kJoin) || !strings.Contains(strings.Join(h.fake.kinds(ipC), ","), kJoin) {
+				t.Fatalf("setup: a and c joined: %v", h.fake.all())
+			}
+			h.now = h.now.Add(2 * seedJoinGrace)
+			h.reconcileN("g", 3)
+			g := h.group("g")
+			if err := k8sClient.Get(context.Background(), types.NamespacedName{Name: SeedLeaseName(g), Namespace: h.ns}, &coordinationv1.Lease{}); err != nil {
+				t.Fatalf("the seed Lease is held past the join grace: %v", err)
+			}
+			for _, m := range []string{"a", "c"} {
+				if h.slots("g", m) != 1 {
+					t.Fatalf("%s keeps its seeding slot past the join grace", m)
+				}
+			}
+			for _, ip := range []string{ipA, ipC} {
+				if countOf(h.fake.kinds(ip), kSetRole)+countOf(h.fake.kinds(ip), kResume) != 0 {
+					t.Fatalf("nothing is sent to a replica being seeded: %v", h.fake.kinds(ip))
+				}
+			}
+			for _, r := range g.Status.Replicas {
+				if r.Member != "b" && !strings.HasPrefix(r.Seeding, "being seeded") {
+					t.Fatalf("status of %s: %q", r.Member, r.Seeding)
+				}
+			}
+			h.fake.seedDone = true
+			h.reconcileN("g", 4)
+			h.assertNoSeedHold(t)
+		})
+	}
+}
+
+// Unit: the definition, decided by what the replica is.
+func TestBeingSeededIsDecidedByTheReplica(t *testing.T) {
+	joined := time.Date(2026, 11, 18, 10, 0, 0, 0, time.UTC)
+	notJoinedOwn := func(st *state) {
+		gi := st.snaps["a"].Groups[st.ag]
+		l := gi.Replicas[podOf(st, "a")]
+		l.SyncState = ""
+		gi.Replicas[podOf(st, "a")] = l
+		delete(st.snaps["a"].Databases, db)
+	}
+	restoringOwn := func(st *state) {
+		notJoinedOwn(st)
+		st.snaps["a"].Databases[db] = DatabaseInfo{Name: db, State: stateRESTORING}
+	}
+	joinedOwn := func(st *state) {
+		gi := st.snaps["a"].Groups[st.ag]
+		l := gi.Replicas[podOf(st, "a")]
+		l.SyncState = syncNOT
+		gi.Replicas[podOf(st, "a")] = l
+		st.snaps["a"].Databases[db] = DatabaseInfo{Name: db, State: stateONLINE, InGroup: true}
+	}
+	primaryNot := func(st *state) {
+		gi := st.snaps["b"].Groups[st.ag]
+		gi.Replicas[podOf(st, "a")] = ReplicaInfo{Server: podOf(st, "a"), Role: roleSECONDARY, Connected: connCONNECTED, SyncState: syncNOT, LastHardened: "0"}
+	}
+	primaryAbsent := func(st *state) { delete(st.snaps["b"].Groups[st.ag].Replicas, podOf(st, "a")) }
+	primarySuspended := func(st *state) {
+		gi := st.snaps["b"].Groups[st.ag]
+		gi.Replicas[podOf(st, "a")] = ReplicaInfo{Server: podOf(st, "a"), Role: roleSECONDARY, Connected: connCONNECTED, SyncState: syncNOT,
+			Suspended: true, SuspendReason: suspendFromPartner, LastHardened: "0"}
+	}
+	for _, c := range []struct {
+		name  string
+		row   *SeedingInfo
+		setup []func(*state)
+		want  seedClass
+	}{
+		{"no row", nil, []func(*state){notJoinedOwn, primaryAbsent}, seedNo},
+		{"SEEDING, not joined", &SeedingInfo{"SEEDING", joined.Add(time.Second)}, []func(*state){notJoinedOwn, primaryAbsent}, seedYes},
+		{"CHECK_IF_SEEDING_NEEDED, not joined", &SeedingInfo{"CHECK_IF_SEEDING_NEEDED", joined.Add(time.Second)}, []func(*state){notJoinedOwn, primaryNot}, seedYes},
+		{"CATCHUP, RESTORING not in group", &SeedingInfo{"CATCHUP", joined.Add(time.Second)}, []func(*state){restoringOwn, primaryNot}, seedYes},
+		{"unknown state, not joined", &SeedingInfo{"SOME_FUTURE_STATE", joined.Add(time.Second)}, []func(*state){notJoinedOwn, primaryNot}, seedYes},
+		{"empty state, not joined", &SeedingInfo{"", joined.Add(time.Second)}, []func(*state){notJoinedOwn, primaryNot}, seedYes},
+		{"CHECK_IF_SEEDING_NEEDED after FORCE, joined", &SeedingInfo{"CHECK_IF_SEEDING_NEEDED", joined.Add(time.Hour)}, []func(*state){joinedOwn, primarySuspended}, seedNo},
+		{"SEEDING, joined", &SeedingInfo{"SEEDING", joined.Add(time.Hour)}, []func(*state){joinedOwn, primarySuspended}, seedNo},
+		{"views disagree (own joined, primary not)", &SeedingInfo{"CATCHUP", joined.Add(time.Second)}, []func(*state){joinedOwn, primaryNot}, seedUnclear},
+		{"views disagree (own not joined, primary suspended)", &SeedingInfo{"CATCHUP", joined.Add(time.Second)}, []func(*state){notJoinedOwn, primarySuspended}, seedUnclear},
+		{"member unreadable", &SeedingInfo{"SEEDING", joined.Add(time.Second)}, []func(*state){primaryNot, func(st *state) { st.snaps["a"] = nil }}, seedUnclear},
+		{"an earlier incarnation", &SeedingInfo{"SEEDING", joined.Add(-time.Hour)}, []func(*state){notJoinedOwn, primaryNot}, seedNo},
+		{"terminal state", &SeedingInfo{"COMPLETED", joined.Add(time.Second)}, []func(*state){notJoinedOwn, primaryNot}, seedNo},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			st := unitState(t) // b is the primary
+			st.g.Status.Primary = "b"
+			st.snaps["a"].NowUTC = joined
+			st.recordJoin("a")
+			gi := st.snaps["b"].Groups[st.ag]
+			gi.Seeding = map[string]SeedingInfo{}
+			if c.row != nil {
+				gi.Seeding[podOf(st, "a")] = *c.row
+			}
+			for _, f := range c.setup {
+				f(st)
+			}
+			got, why := st.seedClassOf("b", "a")
+			if got != c.want {
+				t.Fatalf("class %d, want %d (%s)", got, c.want, why)
+			}
+			seeding, ok := st.seedingMembers(nil, joined.Add(24*time.Hour))
+			if hold := got != seedNo; !ok || seeding["a"] != hold {
+				t.Fatalf("slots and the seed Lease hold=%v for class %d: %v", seeding["a"], got, seeding)
 			}
 		})
 	}
 }
 
-// Unit: "seeding" means a running seeding toward the member's CURRENT incarnation: an open row in a
-// running state that started after the operator last joined it; a row in another state, or one from
-// before the last join, is not.
-func TestSeedingNowIsTheCurrentIncarnation(t *testing.T) {
-	st := unitState(t) // b is the primary
-	joined := time.Date(2026, 11, 18, 10, 0, 0, 0, time.UTC)
-	st.recordJoin("a", joined)
-	gi := st.snaps["b"].Groups[st.ag]
-	pod := func(m string) string { return podOf(st, m) }
-	for _, c := range []struct {
-		name string
-		row  *SeedingInfo
-		want bool
-	}{
-		{"no row", nil, false},
-		{"running, after the join", &SeedingInfo{State: "SEEDING", StartUTC: joined.Add(time.Second)}, true},
-		{"waiting state", &SeedingInfo{State: "CHECK_IF_SEEDING_NEEDED", StartUTC: joined.Add(time.Second)}, false},
-		{"running, an earlier incarnation", &SeedingInfo{State: "SEEDING", StartUTC: joined.Add(-time.Hour)}, false},
-	} {
-		gi.Seeding = map[string]SeedingInfo{}
-		if c.row != nil {
-			gi.Seeding[pod("a")] = *c.row
-		}
-		if got := st.seedingNow("b", "a"); got != c.want {
-			t.Errorf("%s: %v, want %v", c.name, got, c.want)
-		}
+// Unit: the join time comes from the member's own clock; without it there is no time filter.
+func TestJoinTimeIsTheMembersClock(t *testing.T) {
+	st := unitState(t)
+	at := time.Date(2026, 11, 18, 10, 0, 0, 0, time.UTC)
+	st.snaps["a"].NowUTC = at
+	st.recordJoin("a")
+	if j := st.lastJoin("a"); j == nil || !j.At.Time.Equal(at) {
+		t.Fatalf("join time from the member: %+v", j)
+	}
+	st.snaps["a"].NowUTC = time.Time{}
+	st.recordJoin("a")
+	if j := st.lastJoin("a"); j != nil {
+		t.Fatalf("an unreadable member clock removes the record (no time filter): %+v", j)
 	}
 }
 
-// Unit: after the operator's own promotion, a seeding belief is not kept beyond the distrust bound
-// for a replica the primary shows SUSPEND_FROM_PARTNER, nor for the move's RESOLVING old primary.
-func TestSeedingBeliefIsDistrustedAfterOwnPromotion(t *testing.T) {
+// Unit (ladder): after the operator's own promotion a JOINED member the primary shows CONNECTED and
+// SUSPEND_FROM_PARTNER goes to the gated path at once, open row or not; an unclassifiable member
+// waits for the 10-second backstop.
+func TestJoinedSuspendedMemberIsActionableAtOnce(t *testing.T) {
 	st := unitState(t)
 	gi := st.snaps["b"].Groups[st.ag]
-	gi.Seeding = map[string]SeedingInfo{podOf(st, "c"): {State: "SEEDING", StartUTC: time.Now()}}
+	gi.Seeding = map[string]SeedingInfo{podOf(st, "c"): {State: "CHECK_IF_SEEDING_NEEDED", StartUTC: time.Now()}}
 	ri := gi.Replicas[podOf(st, "c")]
 	ri.Suspended, ri.SuspendReason, ri.SyncState = true, suspendFromPartner, syncNOT
 	gi.Replicas[podOf(st, "c")] = ri
-	if rc, _ := st.replicaCase("b", "c", "a", false); rc != rcSeeding {
-		t.Fatalf("within the bound the belief holds: %d", rc)
+	own := st.snaps["c"].Groups[st.ag]
+	l := own.Replicas[podOf(st, "c")]
+	l.SyncState = syncNOT
+	own.Replicas[podOf(st, "c")] = l
+	st.snaps["c"].Databases[db] = DatabaseInfo{Name: db, State: stateONLINE, InGroup: true}
+	if rc, _ := st.replicaCase("b", "c", "a", false); rc != rcSuspended {
+		t.Fatalf("a joined SUSPEND_FROM_PARTNER member is actionable at once: %d", rc)
+	}
+	st.snaps["c"].Databases[db] = DatabaseInfo{Name: db, State: stateRESTORING} // views disagree
+	l.SyncState = ""
+	own.Replicas[podOf(st, "c")] = l
+	if rc, _ := st.replicaCase("b", "c", "a", false); rc != rcSeedUnclear {
+		t.Fatalf("unclassified: nothing this pass: %d", rc)
 	}
 	if rc, _ := st.replicaCase("b", "c", "a", true); rc != rcSuspended {
-		t.Fatalf("after the bound a SUSPEND_FROM_PARTNER replica goes to the gated path: %d", rc)
+		t.Fatalf("after the backstop the gated path: %d", rc)
 	}
 }
 

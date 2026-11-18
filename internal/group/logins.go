@@ -474,7 +474,7 @@ func (r *Reconciler) applyLogins(ctx context.Context, st *state, c *creds, base 
 		ms := sqlv1alpha1.LoginMemberStatus{Member: m.Name, Ready: true}
 		snap := snaps[m.Name]
 		if snap == nil {
-			ms.Ready, ms.Message = false, "not readable"
+			ms.Ready, ms.Message = false, notReadable
 			members = append(members, ms)
 			continue
 		}
