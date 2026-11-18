@@ -1,0 +1,12 @@
+# The whole dev kit in one apply: operator (namespace sqlop-dev-system), SQL tier (sqlop-dev),
+# fake tenants (sqlop-dev-tenant-a, -b) and client namespaces. Dedicated-pool variant: SQL members
+# tolerate sqlop.digitaldisruptors.tech/dev=true:NoSchedule. Apply with plain server-side apply, never with
+# --prune (docs/design/13-deployment-notes.md 13.2).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../operator
+- ../tier
+- ../tenants/a
+- ../tenants/b
+- ../clients

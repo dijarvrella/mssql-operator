@@ -1,0 +1,70 @@
+# Six databases, two per preferred primary (a, b, c). The kit's seed job creates each database on its
+# preferred primary first (bootstrap Adopt needs it ONLINE, FULL recovery, with a log chain).
+# kit-alpha and kit-charlie have tenant logins (Secrets in sqlop-dev-tenant-a / -b).
+apiVersion: sqlop.digitaldisruptors.tech/v1alpha1
+kind: SQLDatabaseGroup
+metadata:
+  name: kit-alpha
+  namespace: sqlop-dev
+spec:
+  instanceSet: dev
+  databaseName: KIT_Alpha
+  placement: {preferredPrimary: a}
+  login:
+    secret: {namespace: sqlop-dev-tenant-a}
+---
+# Hyphen in the database name: availability group AG_KIT_Bravo_Shop.
+apiVersion: sqlop.digitaldisruptors.tech/v1alpha1
+kind: SQLDatabaseGroup
+metadata:
+  name: kit-bravo-shop
+  namespace: sqlop-dev
+spec:
+  instanceSet: dev
+  databaseName: KIT_Bravo-Shop
+  placement: {preferredPrimary: a}
+---
+apiVersion: sqlop.digitaldisruptors.tech/v1alpha1
+kind: SQLDatabaseGroup
+metadata:
+  name: kit-charlie
+  namespace: sqlop-dev
+spec:
+  instanceSet: dev
+  databaseName: KIT_Charlie
+  placement: {preferredPrimary: b}
+  login:
+    secret: {namespace: sqlop-dev-tenant-b}
+---
+# Long names: the object name is 59 characters, the longest whose client Service "sql-<name>" still
+# fits the 63-character Service name limit; the database name is 101 characters, the longest the CRD
+# accepts, so the defaulted availability group name (AG_ + 101) is 104 characters.
+apiVersion: sqlop.digitaldisruptors.tech/v1alpha1
+kind: SQLDatabaseGroup
+metadata:
+  name: kit-delta-long-name-0123456789-0123456789-0123456789-012345
+  namespace: sqlop-dev
+spec:
+  instanceSet: dev
+  databaseName: KIT_Delta_Long_Name_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_012345678901234
+  placement: {preferredPrimary: b}
+---
+apiVersion: sqlop.digitaldisruptors.tech/v1alpha1
+kind: SQLDatabaseGroup
+metadata:
+  name: kit-echo
+  namespace: sqlop-dev
+spec:
+  instanceSet: dev
+  databaseName: KIT_Echo
+  placement: {preferredPrimary: c}
+---
+apiVersion: sqlop.digitaldisruptors.tech/v1alpha1
+kind: SQLDatabaseGroup
+metadata:
+  name: kit-foxtrot
+  namespace: sqlop-dev
+spec:
+  instanceSet: dev
+  databaseName: KIT_Foxtrot
+  placement: {preferredPrimary: c}

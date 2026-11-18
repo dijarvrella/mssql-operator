@@ -1,0 +1,11 @@
+# Client namespaces of the kit: sqlop-dev-load is allowed to reach the SQL tier on 1433 (load
+# generator for the databases without a tenant login, as sa); sqlop-dev-outsider is NOT allowed and
+# is used by the network policy checks.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- namespaces.yaml
+labels:
+- pairs:
+    app.kubernetes.io/part-of: sqlop-devkit
+  includeSelectors: false

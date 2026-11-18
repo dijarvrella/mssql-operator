@@ -1,0 +1,175 @@
+#!/usr/bin/env bash
+# shellcheck shell=bash
+# Prelude of every test script: preflight, result file, fault-injection helpers.
+# shellcheck source=lib/common.sh
+source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
+# shellcheck source=lib/result.sh
+source "$KIT_DIR/lib/result.sh"
+# shellcheck source=lib/kitpods.sh
+source "$KIT_DIR/lib/kitpods.sh"
+
+NETSHOOT_IMAGE="${NETSHOOT_IMAGE:-docker.io/nicolaka/netshoot@sha256:a20c2531bf35436ed3766cd6cfe89d352b050ccc4d7005ce6400adf97503da1b}" # v0.13
+STEADY_SECONDS="${STEADY_SECONDS:-20}"
+CONVERGE_SECONDS="${CONVERGE_SECONDS:-900}"
+CLEANUPS=()
+
+test_init() { # test_init TID TITLE "$@"
+  local tid="$1" title="$2"; shift 2
+  kit_init "$@"
+  result_begin "$tid" "$title"
+  trap 'run_cleanups' EXIT
+}
+
+on_exit() { CLEANUPS+=("$*"); }
+run_cleanups() {
+  local i
+  for (( i=${#CLEANUPS[@]}-1; i>=0; i-- )); do eval "${CLEANUPS[$i]}" || log "cleanup failed: ${CLEANUPS[$i]}"; done
+  CLEANUPS=()
+  stop_samplers
+}
+
+# require_load: the load generators and the watcher must be running (they hold the ledgers).
+require_load() {
+  local np
+  for np in "$NS_SQL/kit-watch" "$NS_LOAD/kit-load" "$NS_TA/kit-load" "$NS_TB/kit-load"; do
+    [ "$(k -n "${np%/*}" get pod "${np#*/}" -o jsonpath='{.status.phase}' 2>/dev/null)" = Running ] ||
+      result_skip "$np is not running: start it with test/devcluster/load.sh --context $CONTEXT start"
+  done
+}
+
+# require_converged: a test starts only from a healthy tier.
+require_converged() {
+  local s
+  s=$(wait_converged 300) || result_skip "the tier is not healthy before the test (${s}s): $(groups_json | jq -c '[.[] | select(.phase != "Healthy" or .blocked != null) | {name, phase, blocked}]')"
+}
+
+steady() { log "steady state ${1:-$STEADY_SECONDS}s"; sleep "${1:-$STEADY_SECONDS}"; }
+
+# evaluate FROM TO AFFECTED LIMIT: criteria 1-3 for the window.
+evaluate() {
+  crit_no_two_primaries "$1" "$2"
+  crit_no_lost_writes "$1" "$2"
+  if [ -n "$4" ]; then crit_outage "$3" "$4"; fi
+}
+
+# ---- network cuts ---------------------------------------------------------------------------------
+# NetworkPolicy only ADDS allows: it cannot take away what the operator's generated policies allow,
+# and Calico (like kube-network-policies in kind) keeps established flows. A cut that must also stop
+# an existing replication or probe connection therefore runs iptables INSIDE the target pod's network
+# namespace, from a short-lived privileged pod (hostPID) on the target's node in namespace
+# sqlop-dev-chaos (PodSecurity "privileged"). Rights: create privileged pods with hostPID there and
+# exec into them. Opt-in with --allow-privileged.
+
+require_privileged() {
+  [ "$ALLOW_PRIVILEGED" = 1 ] || result_skip "needs a privileged pod on the member's node (iptables in the pod network namespace); re-run with --allow-privileged (owner decision: docs/dev-cluster-testing.md)"
+}
+
+# netcut_pod NODE: the privileged helper pod on NODE (created once per node).
+netcut_pod() {
+  local node="$1" name
+  name="kit-netcut-$(printf '%s' "$node" | tr -c 'a-z0-9-' '-' | cut -c1-40 | sed 's/-*$//')"
+  if ! k -n "$NS_CHAOS" get pod "$name" >/dev/null 2>&1; then
+    cat <<EOF | k apply --server-side --field-manager=sqlop-devkit -f - >/dev/null
+apiVersion: v1
+kind: Pod
+metadata:
+  name: $name
+  namespace: $NS_CHAOS
+  labels: {$KIT_LABEL_KEY: $KIT_LABEL_VAL, sqlop-devkit/component: netcut}
+spec:
+  nodeName: $node
+  hostPID: true
+  restartPolicy: Never
+  tolerations: [{operator: Exists}]
+  terminationGracePeriodSeconds: 1
+  containers:
+  - name: netcut
+    image: $NETSHOOT_IMAGE
+    command: [sleep, "86400"]
+    securityContext: {privileged: true}
+    resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {memory: 128Mi}}
+EOF
+    k -n "$NS_CHAOS" wait --for=condition=Ready --timeout=180s pod/"$name" >/dev/null
+  fi
+  echo "$name"
+}
+
+# netns_exec NS POD PROCESS_PATTERN SCRIPT: run SCRIPT (sh) inside the network namespace of POD.
+netns_exec() {
+  local ns="$1" pod="$2" pat="$3" script="$4" node uid helper
+  node=$(k -n "$ns" get pod "$pod" -o jsonpath='{.spec.nodeName}')
+  uid=$(k -n "$ns" get pod "$pod" -o jsonpath='{.metadata.uid}')
+  helper=$(netcut_pod "$node")
+  k -n "$NS_CHAOS" exec "$helper" -- sh -c '
+    uid="$1"; u2=$(echo "$uid" | tr - _); pat="$2"; pid=""
+    for p in $(pgrep -f "$pat"); do
+      if grep -qE "$uid|$u2" /proc/$p/cgroup 2>/dev/null; then pid=$p; break; fi
+    done
+    [ -n "$pid" ] || { echo "no process matching $pat in pod $uid" >&2; exit 1; }
+    nsenter -t "$pid" -n sh -c "$3"' _ "$uid" "$pat" "$script"
+}
+
+# netcut_add NS POD PATTERN RULES: RULES are iptables arguments for chain KITIN/KITOUT lines,
+# e.g. "KITIN -s 10.0.0.5 -p tcp --dport 5022 -j DROP".
+netcut_add() {
+  local ns="$1" pod="$2" pat="$3"; shift 3
+  local script='iptables -N KITIN 2>/dev/null; iptables -N KITOUT 2>/dev/null;
+    iptables -C INPUT -j KITIN 2>/dev/null || iptables -I INPUT 1 -j KITIN;
+    iptables -C OUTPUT -j KITOUT 2>/dev/null || iptables -I OUTPUT 1 -j KITOUT;'
+  local r
+  for r in "$@"; do script+=" iptables -A $r;"; done
+  script+=' iptables -S KITIN; iptables -S KITOUT'
+  netns_exec "$ns" "$pod" "$pat" "$script" >> "$RES_DIR/netcut.log" 2>&1
+  note "network cut on $ns/$pod: $*"
+}
+
+netcut_clear() { # netcut_clear NS POD PATTERN
+  netns_exec "$1" "$2" "$3" 'iptables -F KITIN 2>/dev/null; iptables -F KITOUT 2>/dev/null; true' >> "$RES_DIR/netcut.log" 2>&1 || true
+  note "network cut on $1/$2 removed"
+}
+
+# ---- node access (kind only) ----------------------------------------------------------------------
+node_power() { # node_power NODE stop|start
+  case "$NODE_ACCESS" in
+    kind) docker "$2" "$1" >/dev/null ;;
+    *) return 1 ;;
+  esac
+}
+
+# ---- SQL on a member through exec (sa from the container's own environment; never printed) ---------
+member_sql() { # member_sql MEMBER "T-SQL": prints rows as tab-separated text
+  k -n "$NS_SQL" exec "$(member_pod "$1")" -c mssql -- bash -c '
+    s=/opt/mssql-tools18/bin/sqlcmd; [ -x "$s" ] || s=/opt/mssql-tools/bin/sqlcmd
+    SQLCMDPASSWORD="$MSSQL_SA_PASSWORD" "$s" -S localhost -U sa -C -b -h -1 -W -s "	" -Q "SET NOCOUNT ON; $1"' _ "$2"
+}
+
+# restore_no_primary: dev-only manual recovery of groups that nobody is primary for (design 13.4:
+# what the Blocked message tells a person to do). Promotes the member with the highest local
+# last_hardened_lsn with FORCE_FAILOVER_ALLOW_DATA_LOSS, then sets the others SECONDARY and resumes.
+# Only for groups Blocked with NoPrimary while EVERY member answers (so no hidden primary exists).
+restore_no_primary() {
+  local g ag db best bestlsn m lsn
+  for g in $(groups_json | jq -r '.[] | select(.blocked == "NoPrimary") | .name'); do
+    ag=$(k -n "$NS_SQL" get sqldatabasegroup "$g" -o jsonpath='{.status.availabilityGroupName}')
+    db=$(k -n "$NS_SQL" get sqldatabasegroup "$g" -o jsonpath='{.spec.databaseName}')
+    best=""; bestlsn=""
+    for m in "${MEMBERS[@]}"; do
+      lsn=$(member_sql "$m" "SELECT CAST(drs.last_hardened_lsn AS nvarchar(40)) FROM sys.dm_hadr_database_replica_states drs
+        JOIN sys.availability_groups ag ON ag.group_id = drs.group_id WHERE drs.is_local = 1 AND ag.name = N'$ag'" 2>/dev/null | tr -d '\r ' | head -1) ||
+        { note "restore: member $m does not answer; $g left Blocked"; best=""; break; }
+      if [ -n "$lsn" ] && { [ -z "$bestlsn" ] || [ "$(printf '%s\n%s\n' "$lsn" "$bestlsn" | sort -n | tail -1)" = "$lsn" ]; }; then
+        best=$m; bestlsn=$lsn
+      fi
+    done
+    [ -n "$best" ] || continue
+    note "restore: $g ($ag) FORCE_FAILOVER_ALLOW_DATA_LOSS on $best (last_hardened_lsn $bestlsn, highest of all members)"
+    member_sql "$best" "EXEC sp_set_session_context @key = N'external_cluster', @value = N'yes'; ALTER AVAILABILITY GROUP [$ag] FORCE_FAILOVER_ALLOW_DATA_LOSS;" >/dev/null
+    for m in "${MEMBERS[@]}"; do
+      [ "$m" = "$best" ] && continue
+      member_sql "$m" "EXEC sp_set_session_context @key = N'external_cluster', @value = N'yes';
+        IF EXISTS (SELECT 1 FROM sys.dm_hadr_availability_replica_states ars JOIN sys.availability_groups ag ON ag.group_id = ars.group_id
+          WHERE ars.is_local = 1 AND ag.name = N'$ag' AND ars.role_desc = N'RESOLVING') ALTER AVAILABILITY GROUP [$ag] SET (ROLE = SECONDARY);
+        ALTER DATABASE [$db] SET HADR RESUME;" >/dev/null 2>&1 || note "restore: $m: SET ROLE/RESUME for $g failed (operator may finish it)"
+    done
+  done
+}

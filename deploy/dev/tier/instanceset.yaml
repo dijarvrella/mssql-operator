@@ -1,0 +1,54 @@
+# Dev SQLInstanceSet. Sizing: the SMALLEST that main's validation accepts (see
+# docs/dev-cluster-testing.md, "Sizing"): maxServerMemoryMB >= 1024 (CRD minimum) and
+# <= memoryLimitMB - 8192, so memoryLimitMB >= 9216, and limits.memory >= memoryLimitMB + 4096 MiB,
+# so every member needs a Guaranteed 13 GiB. SQL Server itself stays near 1.0-1.5 GiB resident
+# because max server memory caps the buffer pool at 1 GiB. The smaller 3 GiB member of
+# deploy/dev/small-members needs the validation change listed in the doc.
+apiVersion: sqlop.digitaldisruptors.tech/v1alpha1
+kind: SQLInstanceSet
+metadata:
+  name: dev
+  namespace: sqlop-dev
+spec:
+  edition: EnterpriseDeveloper
+  acceptEula: true
+  # mcr.microsoft.com/mssql/server:2025-latest (= 2025-CU11-ubuntu-24.04) on 2026-11-18.
+  image: mcr.microsoft.com/mssql/server@sha256:05644dad1266ca3d445d1e8f6d2ebb9a6a03df9a39376e0f7b48917356dca9d9
+  saPasswordSecretRef: {name: sqlop-dev-sa, key: password}
+  # The tester labels one node per member: kubectl label node <node> sqlop.digitaldisruptors.tech/member=a (b, c).
+  members:
+  - name: a
+    nodeSelector: {sqlop.digitaldisruptors.tech/member: a}
+  - name: b
+    nodeSelector: {sqlop.digitaldisruptors.tech/member: b}
+  - name: c
+    nodeSelector: {sqlop.digitaldisruptors.tech/member: c}
+  # Dedicated pool: its nodes carry the taint sqlop.digitaldisruptors.tech/dev=true:NoSchedule so nothing else
+  # lands there. The existing-nodes overlay removes this toleration.
+  tolerations:
+  - {key: sqlop.digitaldisruptors.tech/dev, operator: Equal, value: "true", effect: NoSchedule}
+  resources:
+    requests: {cpu: "2", memory: 13Gi}
+    limits: {cpu: "2", memory: 13Gi}
+  memory:
+    memoryLimitMB: 9216
+    maxServerMemoryMB: 1024
+  sqlConfig:
+    maxDegreeOfParallelism: 2
+    costThresholdForParallelism: 50
+  storage:
+    # Provider class (reclaim Delete). The operator patches every member PV to Retain anyway (the API
+    # accepts only Retain); test/devcluster/teardown.sh sets them back to Delete after stopping the
+    # operator, so deleting the claims removes the volumes.
+    storageClassName: csi-cinder-high-speed-gen2
+    size: 20Gi
+    reclaimPolicy: Retain
+  failover:
+    plannedMoves: false
+  network:
+    clients:
+    - name: tenants
+      namespaceSelector: {matchLabels: {sqlop-devkit/tenant: "true"}}
+    - name: load
+      namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: sqlop-dev-load}}
+    # No backupEgress: the dev tier has no backup store. Egress is DNS and the peers only.

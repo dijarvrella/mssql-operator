@@ -1,0 +1,28 @@
+# OPTIONAL: Resource Governor (SQLOP-14, docs/design/15-resource-governor.md) on the dev tier, for
+# test RG01 (test/devcluster/tests/rg01-cpu-cap.sh). Two pools: rgp_kit_default (no cap) for every
+# tenant and rgp_kit_capped (hard cap 20 % CPU) for class "capped", which kit-charlie uses. Workload
+# groups are named like the tenant login, so the cap applies to kit-charlie's tenant login only.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../base
+patches:
+- target: {kind: SQLInstanceSet, name: dev}
+  patch: |-
+    - op: add
+      path: /spec/resourceGovernor
+      value:
+        enabled: true
+        stages: {capCPU: true, perQueryLimits: false, requestsAtOnce: false}
+        pools:
+        - {name: rgp_kit_default, capCPUPercent: 100}
+        - {name: rgp_kit_capped, capCPUPercent: 20}
+        classes:
+        - {name: standard, pool: rgp_kit_default}
+        - {name: capped, pool: rgp_kit_capped}
+        defaultClass: standard
+- target: {kind: SQLDatabaseGroup, name: kit-charlie}
+  patch: |-
+    - op: add
+      path: /spec/resourceClass
+      value: capped

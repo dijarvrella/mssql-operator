@@ -1,0 +1,21 @@
+# PROPOSAL, REFUSED BY THE OPERATOR ON MAIN TODAY (phase Invalid): members of 2 CPU / 3 GiB that fit
+# a 4 vCPU / 8 GB node (d2-8, about 5.8 GiB allocatable) and leave it usable. SQL Server needs at
+# least 2000 MB of memory (memory.memorylimitmb 2048); max server memory 1536 MB leaves ~500 MB for
+# the rest of sqlservr inside the limit, and 1 GiB between memorylimitmb and the container limit.
+# It needs the validation change listed in docs/dev-cluster-testing.md (headroom and margin
+# proportional instead of fixed 4096 / 8192 MB).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../base
+patches:
+- target: {kind: SQLInstanceSet, name: dev}
+  patch: |-
+    - op: replace
+      path: /spec/resources
+      value:
+        requests: {cpu: "2", memory: 3Gi}
+        limits: {cpu: "2", memory: 3Gi}
+    - op: replace
+      path: /spec/memory
+      value: {memoryLimitMB: 2048, maxServerMemoryMB: 1536}

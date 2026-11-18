@@ -1,0 +1,11 @@
+# SQL Server runs as uid 10001 with fsGroup 10001 and needs no privilege, but the pod the operator
+# builds does not set runAsNonRoot, seccompProfile or drop capabilities, so it meets "baseline",
+# not "restricted" (finding in docs/dev-cluster-testing.md). warn/audit stay on restricted to show it.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sqlop-dev
+  labels:
+    pod-security.kubernetes.io/enforce: baseline
+    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/audit: restricted

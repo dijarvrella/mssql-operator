@@ -1,0 +1,24 @@
+# Fake tenant namespace a for group kit-alpha: the tenant Role of config/tenant-rbac (13.6 step 2), which
+# lets the operator write the login Secret oms-sql-login here. The label sqlop-devkit/tenant=true
+# makes the namespace a client of the SQL tier (spec.network.clients "tenants").
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: sqlop-dev-tenant-a
+resources:
+- namespace.yaml
+- ../../../../config/tenant-rbac
+labels:
+- pairs:
+    app.kubernetes.io/part-of: sqlop-devkit
+  includeSelectors: false
+patches:
+- target: {kind: Role, name: mssql-operator-tenant-login}
+  patch: |-
+    - op: replace
+      path: /metadata/annotations/sqlop.digitaldisruptors.tech~1login-for
+      value: sqlop-dev/kit-alpha
+- target: {kind: RoleBinding, name: mssql-operator-tenant-login}
+  patch: |-
+    - op: replace
+      path: /subjects/0/namespace
+      value: sqlop-dev-system

@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sqlop-dev-tenant-b
+  labels:
+    sqlop-devkit/tenant: "true"
+    pod-security.kubernetes.io/enforce: restricted

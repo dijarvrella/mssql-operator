@@ -1,0 +1,198 @@
+#!/usr/bin/env bash
+# shellcheck shell=bash
+# Shared code of the dev-cluster test kit (SQLOP-15). Sourced by every script; never run directly.
+#
+# Every script takes --context <kube context> (required: the current context is never used) and
+# calls kit_init, which runs the preflight (lib/preflight.sh) before anything touches a cluster.
+
+set -euo pipefail
+
+KIT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO_DIR="$(cd "$KIT_DIR/../.." && pwd)"
+
+# The operator's API group: the ONLY place the kit spells it. Every apiVersion, label, annotation
+# and CRD name below is derived from it.
+API_GROUP=sqlop.digitaldisruptors.tech
+API_VERSION="$API_GROUP/v1alpha1"
+L_MEMBER="$API_GROUP/member"
+L_INSTANCE_SET="$API_GROUP/instance-set"
+L_ROLE="$API_GROUP/role"
+L_GROUP="$API_GROUP/group"
+A_CONFIRM_DELETE="$API_GROUP/confirm-delete"
+A_MOVE_PRIMARY_TO="$API_GROUP/move-primary-to"
+CRD_SETS="sqlinstancesets.$API_GROUP"
+CRD_GROUPS="sqldatabasegroups.$API_GROUP"
+CRD_MOVES="sqldatabasemoves.$API_GROUP"
+# The group before the 2026-11-18 rename: must not exist on a cluster the kit installs into either.
+# Spelled in two parts so a repository-wide search for the old name finds only real leftovers.
+OLD_API_GROUP="sqlop.squiderp"".net"
+
+# Names fixed by deploy/dev (keep in sync).
+NS_OP=sqlop-dev-system
+NS_SQL=sqlop-dev
+NS_LOAD=sqlop-dev-load
+NS_OUT=sqlop-dev-outsider
+NS_TA=sqlop-dev-tenant-a
+NS_TB=sqlop-dev-tenant-b
+NS_CHAOS=sqlop-dev-chaos
+KIT_NAMESPACES=("$NS_SQL" "$NS_TA" "$NS_TB" "$NS_LOAD" "$NS_OUT" "$NS_CHAOS" "$NS_OP")
+SET=dev
+MEMBERS=(a b c)
+SA_SECRET=sqlop-dev-sa
+KIT_LABEL_KEY=app.kubernetes.io/part-of
+KIT_LABEL_VAL=sqlop-devkit
+KIT_SELECTOR="$KIT_LABEL_KEY=$KIT_LABEL_VAL"
+# group name -> database name, and which load generator writes to it
+declare -A GROUP_DB=(
+  [kit-alpha]=KIT_Alpha
+  [kit-bravo-shop]=KIT_Bravo-Shop
+  [kit-charlie]=KIT_Charlie
+  [kit-delta-long-name-0123456789-0123456789-0123456789-012345]=KIT_Delta_Long_Name_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_012345678901234
+  [kit-echo]=KIT_Echo
+  [kit-foxtrot]=KIT_Foxtrot
+)
+KIT_GROUPS=(kit-alpha kit-bravo-shop kit-charlie kit-delta-long-name-0123456789-0123456789-0123456789-012345 kit-echo kit-foxtrot)
+declare -A GROUP_PREFERRED=(
+  [kit-alpha]=a [kit-bravo-shop]=a [kit-charlie]=b
+  [kit-delta-long-name-0123456789-0123456789-0123456789-012345]=b [kit-echo]=c [kit-foxtrot]=c
+)
+# load generator pods: <namespace>/<pod>
+declare -A GROUP_LOADER=(
+  [kit-alpha]="$NS_TA/kit-load"
+  [kit-charlie]="$NS_TB/kit-load"
+  [kit-bravo-shop]="$NS_LOAD/kit-load"
+  [kit-delta-long-name-0123456789-0123456789-0123456789-012345]="$NS_LOAD/kit-load"
+  [kit-echo]="$NS_LOAD/kit-load"
+  [kit-foxtrot]="$NS_LOAD/kit-load"
+)
+
+CONTEXT=""
+RESULTS_ROOT="${RESULTS_ROOT:-$REPO_DIR/_out/devcluster/results}"
+KIT_IMAGE="${KIT_IMAGE:-}"
+ALLOW_PRIVILEGED="${ALLOW_PRIVILEGED:-0}"   # opt-in: privileged fault-injection pods
+ALLOW_EXEC_FILL="${ALLOW_EXEC_FILL:-0}"     # opt-in: fill a SQL data volume through exec
+NODE_ACCESS="${NODE_ACCESS:-none}"          # none | kind (docker on the runner)
+ASSUME_YES=0
+KIT_ARGS=()
+
+log() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
+die() { log "ERROR: $*"; exit 1; }
+# RFC3339 UTC with milliseconds where date supports %N (GNU), whole seconds otherwise (BSD/macOS).
+if [ "$(date +%N)" = N ]; then now() { date -u +%Y-%m-%dT%H:%M:%SZ; }; else now() { date -u +%Y-%m-%dT%H:%M:%S.%3NZ; }; fi
+epoch() { date -u +%s; }
+
+# k runs kubectl against the context given with --context, never the current one.
+k() { kubectl --context "$CONTEXT" --request-timeout=30s "$@"; }
+
+usage_common() {
+  cat >&2 <<EOF
+common options:
+  --context NAME        kube context (required; the current context is never used)
+  --results DIR         where results go (default _out/devcluster/results)
+  --kit-image IMAGE     sqlkit image (default from the install record)
+  --allow-privileged    allow privileged fault-injection pods (network cuts)
+  --allow-exec-fill     allow filling a SQL data volume through exec (disk pressure)
+  --node-access MODE    none | kind (stop/start kind node containers with docker)
+  --yes                 act (teardown); without it teardown is a dry run
+EOF
+}
+
+# parse_common consumes the common options and leaves the rest in KIT_ARGS.
+parse_common() {
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --context) CONTEXT="${2:-}"; shift 2 ;;
+      --context=*) CONTEXT="${1#*=}"; shift ;;
+      --results) RESULTS_ROOT="$2"; shift 2 ;;
+      --kit-image) KIT_IMAGE="$2"; shift 2 ;;
+      --allow-privileged) ALLOW_PRIVILEGED=1; shift ;;
+      --allow-exec-fill) ALLOW_EXEC_FILL=1; shift ;;
+      --node-access) NODE_ACCESS="$2"; shift 2 ;;
+      --yes) ASSUME_YES=1; shift ;;
+      -h|--help) usage_common; exit 0 ;;
+      *) KIT_ARGS+=("$1"); shift ;;
+    esac
+  done
+}
+
+# kit_init: parse, preflight, and load the install record (kit image).
+kit_init() {
+  parse_common "$@"
+  [ -n "$CONTEXT" ] || { usage_common; die "--context is required"; }
+  # shellcheck source=lib/preflight.sh
+  source "$KIT_DIR/lib/preflight.sh"
+  preflight "$CONTEXT"
+  if [ -z "$KIT_IMAGE" ]; then
+    KIT_IMAGE=$(k -n "$NS_SQL" get configmap sqlop-devkit-install -o jsonpath='{.data.kitImage}' 2>/dev/null || true)
+  fi
+}
+
+require_kit_image() { [ -n "$KIT_IMAGE" ] || die "no sqlkit image: pass --kit-image or install with test/devcluster/install.sh"; }
+
+member_pod() { echo "sqlop-$SET-$1-0"; }
+member_host() { echo "sqlop-$SET-$1-0.sqlop-$SET-hadr.$NS_SQL.svc.cluster.local"; }
+member_node() { k -n "$NS_SQL" get pod "$(member_pod "$1")" -o jsonpath='{.spec.nodeName}' 2>/dev/null || true; }
+member_ip() { k -n "$NS_SQL" get pod "$(member_pod "$1")" -o jsonpath='{.status.podIP}' 2>/dev/null || true; }
+group_service_host() { echo "sql-$1.$NS_SQL.svc.cluster.local"; }
+
+# groups_json: the groups' current status, compact.
+groups_json() {
+  k -n "$NS_SQL" get sqldatabasegroups -o json | jq -c '[.items[] | {name: .metadata.name, phase: .status.phase,
+    primary: .status.primary, endpoint: .status.endpointTarget, generation: .status.generation,
+    blocked: ((.status.conditions // []) | map(select(.type == "Blocked" and .status == "True")) | .[0].reason // null),
+    move: ((.status.conditions // []) | map(select(.type == "PlannedMove")) | .[0] | if . then {status, reason} else null end),
+    logins: ((.status.conditions // []) | map(select(.type == "LoginsReady")) | .[0].status // null)}]'
+}
+
+# groups_with_primary_on MEMBER: names of the groups whose recorded primary is MEMBER.
+groups_with_primary_on() { groups_json | jq -r --arg m "$1" '.[] | select(.primary == $m) | .name'; }
+
+# member_with_most_primaries / member_without_primaries
+member_with_most_primaries() {
+  groups_json | jq -r '[.[] | .primary // empty] | group_by(.) | map({m: .[0], n: length}) | sort_by(-.n) | .[0].m // empty'
+}
+member_without_primaries() {
+  local p m
+  p=$(groups_json | jq -r '[.[] | .primary // empty] | unique | join(" ")')
+  for m in "${MEMBERS[@]}"; do
+    case " $p " in *" $m "*) ;; *) echo "$m"; return 0 ;; esac
+  done
+  return 0
+}
+
+# wait_converged TIMEOUT_SECONDS: every kit group Healthy (not Blocked) and the set Ready.
+# Prints the seconds it took; returns 1 on timeout.
+wait_converged() {
+  local timeout="$1" start; start=$(epoch)
+  while :; do
+    local setp bad
+    setp=$(k -n "$NS_SQL" get sqlinstanceset "$SET" -o jsonpath='{.status.phase}' 2>/dev/null || true)
+    bad=$(groups_json 2>/dev/null | jq -r '[.[] | select(.phase != "Healthy" or .blocked != null)] | length' 2>/dev/null || echo 99)
+    if [ "$setp" = Ready ] && [ "$bad" = 0 ]; then
+      echo $(( $(epoch) - start )); return 0
+    fi
+    if [ $(( $(epoch) - start )) -ge "$timeout" ]; then
+      echo $(( $(epoch) - start )); return 1
+    fi
+    sleep 5
+  done
+}
+
+# feature detection: tests for features that are not built yet SKIP with a clear message.
+feature_planned_moves() {
+  local args flag
+  args=$(k -n "$NS_OP" get deploy mssql-operator-controller-manager -o jsonpath='{.spec.template.spec.containers[0].args}' 2>/dev/null || true)
+  flag=$(k -n "$NS_SQL" get sqlinstanceset "$SET" -o jsonpath='{.spec.failover.plannedMoves}' 2>/dev/null || true)
+  [[ "$args" == *"--allow-planned-moves=true"* ]] && [ "$flag" = true ]
+}
+# Unplanned failover and fencing (SQLOP-6) are not built: detected by the fence agent's condition
+# on the set or forced with SQLOP_KIT_ASSUME_UNPLANNED=1 once SQLOP-6 documents another signal.
+feature_unplanned_failover() {
+  [ "${SQLOP_KIT_ASSUME_UNPLANNED:-0}" = 1 ] && return 0
+  k -n "$NS_SQL" get sqlinstanceset "$SET" -o json 2>/dev/null | jq -e '(.status.conditions // []) | any(.type == "FenceAgent")' >/dev/null
+}
+feature_resource_governor() {
+  k get crd "$CRD_SETS" -o json 2>/dev/null |
+    jq -e '.spec.versions[] | select(.name == "v1alpha1") | .schema.openAPIV3Schema.properties.spec.properties | has("resourceGovernor")' >/dev/null
+}
+feature_move_controller() { k get crd "$CRD_MOVES" >/dev/null 2>&1; }

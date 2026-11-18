@@ -1,0 +1,4 @@
+# Kit scripts source lib/common.sh, whose variables are used by the sourcing scripts (SC2034);
+# "test && pass || fail" is used on purpose for criteria (SC2015); single-quoted remote scripts (SC2016).
+disable=SC2015,SC2034,SC2016
+external-sources=true

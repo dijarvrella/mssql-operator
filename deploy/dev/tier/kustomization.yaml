@@ -1,0 +1,28 @@
+# The SQL tier of the dev kit: namespace sqlop-dev, the three-member SQLInstanceSet "dev", six
+# SQLDatabaseGroups (two per preferred primary) and the login-credentials Role of
+# config/sql-namespace-rbac. The sa password Secret (sqlop-dev-sa) is NOT in git: install.sh
+# generates it.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: sqlop-dev
+resources:
+- namespace.yaml
+- ../../../config/sql-namespace-rbac
+- instanceset.yaml
+- groups.yaml
+labels:
+- pairs:
+    app.kubernetes.io/part-of: sqlop-devkit
+  includeSelectors: false
+patches:
+# One resourceName per group that sets spec.login (13.6 step 1), and the operator's dev namespace.
+- target: {kind: Role, name: mssql-operator-login-credentials}
+  patch: |-
+    - op: replace
+      path: /rules/0/resourceNames
+      value: [sqlop-login-kit-alpha, sqlop-login-kit-charlie]
+- target: {kind: RoleBinding, name: mssql-operator-login-credentials}
+  patch: |-
+    - op: replace
+      path: /subjects/0/namespace
+      value: sqlop-dev-system

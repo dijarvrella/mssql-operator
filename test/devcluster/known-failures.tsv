@@ -1,0 +1,4 @@
+# Failures that are known defects of the operator (docs/dev-cluster-testing.md "Defects found").
+# A FAIL of <test id> <criterion name> listed here is reported FAILING-KNOWN with the defect text, so
+# the kind workflow stays green while the report stays honest. Remove a line when the defect is fixed.
+# test-id<TAB>criterion name (or *)<TAB>defect id<TAB>short text

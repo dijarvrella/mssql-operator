@@ -1,0 +1,18 @@
+# OPTIONAL, for T01 (planned move) and T03 (write after promotion) only: the operator flag
+# --allow-planned-moves AND spec.failover.plannedMoves on the set (both are needed; design 13.3).
+# Apply this overlay instead of base when the runbook says so; apply base again to turn it off.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../base
+patches:
+- target: {kind: Deployment, name: mssql-operator-controller-manager}
+  patch: |-
+    - op: replace
+      path: /spec/template/spec/containers/0/args/4
+      value: --allow-planned-moves=true
+- target: {kind: SQLInstanceSet, name: dev}
+  patch: |-
+    - op: replace
+      path: /spec/failover/plannedMoves
+      value: true

@@ -1,0 +1,7 @@
+# API servers the kit must never touch, as SHA-256 of the normalized server URL ("url": lower case,
+# no trailing slash, e.g. https://host:6443) or of the bare host ("host": no scheme, no port). Hashes
+# rather than addresses so the production endpoint is not written into this repository.
+# Add one with: printf '%s' "<url or host>" | shasum -a 256
+# production OMS cluster (context kubernetes-admin@oms-prod-us-east-va), added 2026-11-18
+url 0233499256484f6b5c8a3add9561edf52df6903463b63666b53ca674b61f38bd
+host 1bc41d97abf846b85483bc9cc41699f0f9b94a26a1a5edcbd8900d4b25dc6fd7

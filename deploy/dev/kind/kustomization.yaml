@@ -1,0 +1,33 @@
+# The dev kit on the kind cluster of .github/workflows/devcluster-kind.yml (GitHub-hosted runner,
+# 2 CPU / ~7.6 GB). The members keep the smallest sizing main accepts (13 GiB Guaranteed): the
+# workflow gives each kind node a fake /proc/meminfo of 32 GiB so the requests schedule, and SQL
+# Server stays near 1-1.5 GiB each because max server memory is 1024 MB. CPU 1 per member (the
+# runner has 2). Storage: kind's local-path class.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../base
+patches:
+- target: {kind: SQLInstanceSet, name: dev}
+  patch: |-
+    - op: replace
+      path: /spec/resources
+      value:
+        requests: {cpu: "1", memory: 13Gi}
+        limits: {cpu: "1", memory: 13Gi}
+    - op: replace
+      path: /spec/storage/storageClassName
+      value: standard
+    - op: replace
+      path: /spec/storage/size
+      value: 4Gi
+    - op: replace
+      path: /spec/sqlConfig/maxDegreeOfParallelism
+      value: 1
+- target: {kind: Deployment, name: mssql-operator-controller-manager}
+  patch: |-
+    - op: replace
+      path: /spec/template/spec/containers/0/resources
+      value:
+        requests: {cpu: 20m, memory: 64Mi}
+        limits: {cpu: 500m, memory: 256Mi}

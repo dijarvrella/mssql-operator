@@ -1,0 +1,23 @@
+# Operator for the dev tier: the CRDs, RBAC and Deployment of config/default (the same manifests as
+# the production installer), moved to namespace sqlop-dev-system, with dev patches only.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: sqlop-dev-system
+resources:
+- ../../../config/default
+labels:
+- pairs:
+    app.kubernetes.io/part-of: sqlop-devkit
+  includeSelectors: false
+images:
+# The digest is a placeholder: make dev-manifest DEV_OPERATOR_IMAGE=<repo>@sha256:<digest> (or
+# test/devcluster/install.sh --operator-image) replaces the whole reference; install.sh refuses the
+# zero digest.
+- name: ghcr.io/dijarvrella/mssql-operator
+  newName: ghcr.io/dijarvrella/mssql-operator
+  digest: sha256:0000000000000000000000000000000000000000000000000000000000000000
+patches:
+- path: manager-dev.yaml
+  target:
+    kind: Deployment
+    name: mssql-operator-controller-manager

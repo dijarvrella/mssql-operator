@@ -1,0 +1,22 @@
+# Every flag the tests depend on is spelled out, so the rendered manifest shows what is on.
+# --allow-planned-moves stays false here; the planned-moves overlay turns it on for T01/T03.
+- op: replace
+  path: /spec/template/spec/containers/0/args
+  value:
+  - --metrics-bind-address=:8443
+  - --leader-elect=true
+  - --health-probe-bind-address=:8081
+  - --enable-legacy-controllers=false
+  - --allow-planned-moves=false
+- op: replace
+  path: /spec/template/spec/containers/0/imagePullPolicy
+  value: IfNotPresent
+- op: add
+  path: /spec/template/spec/imagePullSecrets
+  value:
+  - name: sqlop-dev-ghcr
+- op: replace
+  path: /spec/template/spec/containers/0/resources
+  value:
+    requests: {cpu: 50m, memory: 64Mi}
+    limits: {cpu: 500m, memory: 256Mi}

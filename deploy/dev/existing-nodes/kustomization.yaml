@@ -1,0 +1,12 @@
+# Variant: SQL members on three existing nodes (no dedicated pool, no taint). The tester still labels
+# one node per member (sqlop.digitaldisruptors.tech/member=a|b|c). The members' Guaranteed requests must fit
+# the free allocatable of those nodes: see docs/dev-cluster-testing.md "Footprint".
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../base
+patches:
+- target: {kind: SQLInstanceSet, name: dev}
+  patch: |-
+    - op: remove
+      path: /spec/tolerations

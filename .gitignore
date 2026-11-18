@@ -35,3 +35,5 @@ testing/logs/
 # Task notes and plans
 tasks/*
 logs/*
+# Dev cluster kit output (make dev-manifest, test/devcluster results)
+_out/
