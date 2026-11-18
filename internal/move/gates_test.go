@@ -37,6 +37,12 @@ func (h *harness) startCutover() {
 	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) { mv.Spec.Cutover.TenantStopped = true })
 }
 
+func (h *harness) startCutoverNoReady() {
+	h.t.Helper()
+	h.requestCutover(true)
+	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) { mv.Spec.Cutover.TenantStopped = true })
+}
+
 func blockedReason(mv *sqlv1alpha1.SQLDatabaseMove) string {
 	if c := cond(mv, CondBlocked); c != nil && c.Status == metav1.ConditionTrue {
 		return c.Reason
@@ -250,22 +256,20 @@ func TestG3NotInGroupWithoutRemoveIsNotRemoved(t *testing.T) {
 	h := newHarness(t, nil)
 	h.until("ready", 40, ready)
 	h.requestCutover(true)
-	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) { mv.Spec.Cutover.TenantStopped = true })
-	h.until("past capture", 30, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
-		return mv.Status.Cutover != nil && mv.Status.Cutover.Step == StepCapture
-	})
+	h.until("waiting for the marker", 3, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Cutover != nil })
 	h.fake.mu.Lock()
 	h.fake.host(srcHost).dbs[tdb].group = "" // someone removed it, or another standalone copy
 	h.fake.host(srcHost).dbs[tdb].role = ""
 	h.fake.mu.Unlock()
-	for range 4 {
+	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) { mv.Spec.Cutover.TenantStopped = true })
+	for range 5 {
 		h.step()
 	}
 	mv := h.get()
 	if len(sourceWrites(h.fake)) != 0 {
 		t.Fatalf("source statements: %v", sourceWrites(h.fake))
 	}
-	if r := blockedReason(mv); r != "SourceNotInGroup" && r != ReasonSourceIdentity {
+	if r := blockedReason(mv); r != "SourceNotInGroup" {
 		t.Fatalf("want SourceNotInGroup, got %q", r)
 	}
 }
@@ -349,21 +353,33 @@ func TestG5WindowMustHoldAtEverySourceStatement(t *testing.T) {
 	}
 }
 
-// G5: REMOVE is not sent while the marker is unset or sessions remain.
+// G5: REMOVE is not sent while the marker is unset, even after the earlier steps passed with it.
 func TestG5RemoveNeedsMarkerAndNoSessionsInTheSamePass(t *testing.T) {
 	h := newHarness(t, nil)
 	h.until("ready", 40, ready)
-	h.requestCutover(true)
-	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) { mv.Spec.Cutover.TenantStopped = true })
-	h.until("at remove", 30, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+	h.fake.mu.Lock()
+	h.fake.failChecks = true // holds the cutover at Capture
+	h.fake.mu.Unlock()
+	h.startCutoverNoReady()
+	h.until("at capture", 30, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
 		return mv.Status.Cutover != nil && mv.Status.Cutover.Step == StepCapture
 	})
 	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) { mv.Spec.Cutover.TenantStopped = false })
+	h.fake.mu.Lock()
+	h.fake.failChecks = false
+	h.fake.mu.Unlock()
+	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) {
+		mv.Annotations = map[string]string{AnnotationRetry: "1"}
+	})
 	for range 4 {
 		h.step()
 	}
+	mv := h.get()
 	if len(sourceWrites(h.fake)) != 0 {
 		t.Fatalf("REMOVE sent without the marker: %v", sourceWrites(h.fake))
+	}
+	if r := blockedReason(mv); r != "SourceWriteNotAllowed" {
+		t.Fatalf("want SourceWriteNotAllowed, got %q", r)
 	}
 }
 

@@ -46,6 +46,8 @@ type fakeSQL struct {
 	// guardIdentity, when set for a host, is what SQL Server itself sees in a statement's batch
 	// (models a change between the read and the write).
 	guardIdentity map[string][2]string
+	// failChecks makes TableChecks fail.
+	failChecks bool
 	// reads counts every read per host.
 	reads map[string]int
 	// after is called (locked) after a statement was applied.
@@ -301,7 +303,7 @@ func (f *fakeSQL) TableChecks(_ context.Context, t Target, db string, _ []string
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	d := f.host(t.Host).dbs[db]
-	if d == nil {
+	if d == nil || f.failChecks {
 		return nil, errors.New("no database")
 	}
 	return []TableCheck{{Table: "dbo.Orders", Rows: d.rows}}, nil
