@@ -187,6 +187,10 @@ dev-manifest: dev-render ## Write $(DEV_OUT)/$(DEV_VARIANT).yaml with DEV_OPERAT
 	@sed 's#$(DEV_PLACEHOLDER_IMAGE)#$(DEV_OPERATOR_IMAGE)#' deploy/dev/rendered/$(DEV_VARIANT).yaml > $(DEV_OUT)/$(DEV_VARIANT).yaml
 	@echo "wrote $(DEV_OUT)/$(DEV_VARIANT).yaml (operator image $(DEV_OPERATOR_IMAGE))"
 
+.PHONY: dev-kit-test
+dev-kit-test: ## Offline test of the kit's preflight (stubbed kubectl, no cluster).
+	bash test/devcluster/hack/test-preflight.sh
+
 .PHONY: dev-kit-lint
 dev-kit-lint: ## shellcheck the kit scripts and vet sqlkit.
 	cd test/devcluster && shellcheck -S warning -x -P .:lib *.sh lib/*.sh tests/*.sh

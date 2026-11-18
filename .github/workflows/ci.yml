@@ -107,6 +107,7 @@ jobs:
         run: |
           make dev-render-check
           make dev-kit-lint
+          make dev-kit-test
           go install github.com/yannh/kubeconform/cmd/kubeconform@v0.7.0
           PATH="$(go env GOPATH)/bin:$PATH" test/devcluster/hack/validate-rendered.sh
 

@@ -4,6 +4,19 @@ Status: kit ready; nothing installed on any real cluster. Date: 2026-11-18.
 
 ## Safety rules (enforced by the scripts)
 
+**Conditions before the kit runs on a dev cluster (reviewer, PR #24 round 2):**
+
+- [ ] A kubeconfig file that holds ONLY the dev cluster (one cluster, one context), passed as
+      `--kubeconfig`.
+- [ ] The owner has created the marker ConfigMap `kube-public/sqlop-devkit-allowed` (`allowed=true`)
+      once on that cluster.
+- [ ] The first pass uses the `base` variant: all operator flags off (planned moves, automatic
+      resync, automatic rejoin) and no `--allow-privileged`, `--allow-exec-fill` or `--node-access`.
+- [ ] `teardown.sh` and `cleanup.sh` are run as dry runs first, and their output read.
+- [ ] Drain and cordon tests (T02, T06) only on dedicated, labelled member nodes that carry no other
+      workload.
+- [ ] A SKIPPED, PASS-PARTIAL or FAILING-KNOWN result is not evidence that the behaviour works.
+
 **First step, always: write a kubeconfig file that holds ONLY the dev cluster** (one cluster, one
 context, nothing named like production), for example with
 `kubectl config view --minify --flatten --context <dev ctx> > ~/.kube/sqlop-dev.kubeconfig` and
@@ -19,7 +32,9 @@ context, nothing named like production), for example with
   - a context whose name contains `oms-prod` or `prod-us-east`;
   - a kubeconfig file with more than one cluster, or any context or cluster named like production;
   - an API server address on `test/devcluster/deny-servers.sha256` (the production server is listed,
-    as hashes of its URL and host), or a cluster whose kube-system namespace UID is listed there;
+    as hashes of its URL and host), or a cluster whose kube-system namespace UID is listed there (the
+    production cluster's is, read 2026-11-18); `make dev-kit-test` checks these refusals offline with
+    a stubbed kubectl;
   - a cluster with the namespace `sql-ag` or `sql-on-k8s-operator-system`, more than three
     `tenant-*` namespaces, or any CRD of the production operator's API group
     (`sql.mssql.microsoft.com`) or of this operator's pre-rename group (the CRD alone is enough,

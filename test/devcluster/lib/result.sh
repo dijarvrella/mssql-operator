@@ -212,26 +212,38 @@ crit_outage() {
 }
 
 # crit_converges TIMEOUT: criterion 4. With --allow-automatic-resync OFF (base variant) the operator
-# does not repair a replica by itself; it REPORTS what it would do. A tier that has not converged then
-# passes "remedy reported" when every group that is not healthy carries AutomaticRemedyOff,
-# ReplicaSuspendedNotResumed or TwoPrimaries (True), and "converges" is SKIP (needs the
-# planned-moves-resync variant). A group that is neither healthy nor reported is a FAIL.
+# does not repair a replica by itself; it REPORTS what it would do. A group that has not converged is
+# accepted as "reported" only when the report explains THIS group's state: no Blocked condition is
+# True on it (any Blocked reason, JoinFailed, CreateFailed, TwoPrimaries ... is a FAIL), and every
+# member that is not joined-and-synchronized is named ("<member>: ...") in its AutomaticRemedyOff or
+# ReplicaSuspendedNotResumed message. TwoPrimaries is never an acceptable report here (no kit test
+# has it as its declared subject). Anything else unhealthy is a FAIL; "converges" is then SKIP only
+# when every unhealthy group is explained.
 crit_converges() {
-  local secs bad unreported
+  local secs bad verdicts unexplained
   if secs=$(wait_converged "$1"); then crit "converges (all groups Healthy, set Ready)" PASS "${secs}s"; return 0; fi
-  bad=$(groups_json | jq -c '[.[] | select((.phase == "Healthy" or (.blocked == null and (.endpoint // "") != "" and .synced)) | not) | {name, phase, blocked}]')
+  bad=$(groups_json | jq -c '[.[] | select((.phase == "Healthy" or (.blocked == null and (.endpoint // "") != "" and .synced)) | not) | .name]')
   if feature_automatic_resync; then
-    crit "converges (all groups Healthy, set Ready)" FAIL "not converged after ${secs}s: $bad"
+    crit "converges (all groups Healthy, set Ready)" FAIL "not converged after ${secs}s: $(groups_json | jq -c --argjson b "$bad" '[.[] | select(.name as $n | $b | index($n)) | {name, phase, blocked}]')"
     return 0
   fi
-  unreported=$(k -n "$NS_SQL" get sqldatabasegroups -o json | jq -r --argjson bad "$bad" '[$bad[].name] as $b | [.items[] | select(.metadata.name as $n | $b | index($n)) |
-    select([(.status.conditions // [])[] | select(.status == "True" and (.type == "AutomaticRemedyOff" or .type == "ReplicaSuspendedNotResumed" or .type == "TwoPrimaries" or .reason == "TwoPrimaries"))] | length == 0) | .metadata.name] | join(" ")')
-  k -n "$NS_SQL" get sqldatabasegroups -o json | jq -c '[.items[] | {name: .metadata.name, reports: [(.status.conditions // [])[] | select(.status == "True" and (.type == "AutomaticRemedyOff" or .type == "ReplicaSuspendedNotResumed" or .reason == "TwoPrimaries")) | {type, reason, message: (.message | .[0:300])}]} | select(.reports | length > 0)]' > "$RES_DIR/remedy-reports.json" 2>/dev/null || true
-  if [ -z "$unreported" ]; then
-    crit "remedy reported while automatic resync is off" PASS "$(jq -c '[.[] | {name, types: [.reports[].type]}]' "$RES_DIR/remedy-reports.json")"
-    crit "converges (all groups Healthy, set Ready)" SKIP "the operator's automatic resync is off (base variant): it reported instead of repairing; run in planned-moves-resync to check the repair"
+  verdicts=$(k -n "$NS_SQL" get sqldatabasegroups -o json | jq -c --argjson bad "$bad" '
+    [.items[] | select(.metadata.name as $n | $bad | index($n)) |
+      ((.status.conditions // []) | map(select(.status == "True"))) as $true |
+      ([$true[] | select(.type == "Blocked") | .reason] | first) as $blocked |
+      ([$true[] | select(.type == "AutomaticRemedyOff" or .type == "ReplicaSuspendedNotResumed") | .message] | join("; ")) as $report |
+      [(.status.replicas // [])[] | select((.joined == true and (.role == "PRIMARY" or .synchronizationState == "SYNCHRONIZED")) | not) | .member] as $unhealthy |
+      [$unhealthy[] | select(. as $m | $report | test("(^|; |nothing is sent; )" + $m + ": ") | not)] as $unnamed |
+      {name: .metadata.name, blocked: $blocked, unhealthy: $unhealthy, unnamed: $unnamed,
+       explained: ($blocked == null and ($unhealthy | length) > 0 and ($unnamed | length) == 0),
+       report: ($report | .[0:400])}]')
+  printf '%s\n' "$verdicts" > "$RES_DIR/remedy-reports.json"
+  unexplained=$(jq -r '[.[] | select(.explained | not) | "\(.name): blocked=\(.blocked // "none") unhealthy=\(.unhealthy | join(",")) not named in a report=\(.unnamed | join(","))"] | join("; ")' <<<"$verdicts")
+  if [ -z "$unexplained" ]; then
+    crit "remedy reported while automatic resync is off" PASS "$(jq -c '[.[] | {name, unhealthy}]' <<<"$verdicts")"
+    crit "converges (all groups Healthy, set Ready)" SKIP "the operator's automatic resync is off (base variant): it reported exactly the replicas it would repair; run in planned-moves-resync to check the repair"
   else
-    crit "converges (all groups Healthy, set Ready)" FAIL "not converged after ${secs}s and nothing reported for: $unreported ($bad)"
+    crit "converges (all groups Healthy, set Ready)" FAIL "not converged after ${secs}s and not explained by the operator's report: $unexplained"
   fi
 }
 

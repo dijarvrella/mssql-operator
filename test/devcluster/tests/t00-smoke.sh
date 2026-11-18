@@ -22,7 +22,7 @@ for g in "${KIT_GROUPS[@]}"; do
   else
     crit "group $g serves from its preferred primary, all replicas SYNCHRONIZED" FAIL "$row"
   fi
-  sig=other; [ -z "$bl" ] && [ "$sy" = true ] && [ -n "$ep" ] && sig=blocked-false-synced
+  sig=other; [ "$ph" = Blocked ] && [ -z "$bl" ] && [ "$sy" = true ] && [ -n "$ep" ] && sig=blocked-false-synced
   [ "$ph" = Healthy ] && crit "group $g phase Healthy" PASS "" || crit "group $g phase Healthy" FAIL "phase $ph (Blocked condition: ${bl:-none}, synchronized: $sy, address: ${ep:-none})" "" "$sig"
   svc=$(k -n "$NS_SQL" get service "sql-$g" -o name 2>/dev/null || true)
   [ -n "$svc" ] && crit "client Service sql-$g exists" PASS "" || crit "client Service sql-$g exists" FAIL "missing"

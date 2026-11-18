@@ -131,12 +131,14 @@ for m in "${MEMBERS[@]}"; do
 done
 
 log "7/8 the SQLDatabaseGroups"
-# Automatic rejoin stays off: every kit group sets spec.resync.automaticRejoin=false (deploy/dev), and
-# no variant passes --allow-automatic-rejoin=true. Refuse a manifest that does.
-if [ "$(yq ea '[select(.kind == "SQLDatabaseGroup") | .spec.resync.automaticRejoin == false] | all' "$OUT/groups.yaml")" != true ]; then
-  die "a kit group does not set spec.resync.automaticRejoin=false"
+# Automatic rejoin stays off. Refused: any group whose spec.resync.automaticRejoin is not exactly the
+# boolean false, and any container in the manifest whose args carry the rejoin flag in any form other
+# than an explicit "=false" (the bare flag is true for a Go bool flag; =true, =1, =t, any case).
+if [ "$(yq ea '[select(.kind == "SQLDatabaseGroup") | (.spec.resync.automaticRejoin | type) == "!!bool" and .spec.resync.automaticRejoin == false] | all' "$OUT/groups.yaml")" != true ]; then
+  die "a kit group does not set spec.resync.automaticRejoin to the boolean false"
 fi
-if grep -q -- '--allow-automatic-rejoin=true' "$OUT/manifest.yaml"; then die "the manifest switches on --allow-automatic-rejoin; no kit variant may"; fi
+bad_flags=$(yq ea '[.. | select(tag == "!!map") | select(has("args")) | .args[] | select(test("(?i)^-{1,2}allow-automatic-rejoin(=|$)")) | select(test("(?i)^-{1,2}allow-automatic-rejoin=false$") | not)] | join(" ")' "$OUT/manifest.yaml")
+[ -z "$bad_flags" ] || die "the manifest switches on automatic rejoin ($bad_flags); no kit variant may"
 k apply --server-side --field-manager=sqlop-devkit -f "$OUT/groups.yaml"
 if secs=$(wait_converged "${CONVERGE_TIMEOUT:-1800}"); then
   log "all groups Healthy after ${secs}s"

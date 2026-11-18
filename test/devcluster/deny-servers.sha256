@@ -6,3 +6,5 @@
 # production OMS cluster (context kubernetes-admin@oms-prod-us-east-va), added 2026-11-18
 url 0233499256484f6b5c8a3add9561edf52df6903463b63666b53ca674b61f38bd
 host 1bc41d97abf846b85483bc9cc41699f0f9b94a26a1a5edcbd8900d4b25dc6fd7
+# kube-system namespace UID of the production cluster, read 2026-11-18 (read-only, by the coordinator)
+uid 52f79853e6f8e055c07b80026f6a2099692b0a3faa1c5b44307f04eb95ec1cd1
