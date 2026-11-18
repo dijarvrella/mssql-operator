@@ -78,6 +78,12 @@ func (r *Reconciler) failed(st *state, what string, err error) {
 	st.want(time.Minute)
 }
 
+// exhausted reports a step whose attempts are used up, without counting another one.
+func (r *Reconciler) exhausted(st *state, what string) {
+	r.cutoverBlocked(st, "StepFailed", fmt.Sprintf("%s failed %d times; not retried until annotation %s gets a new value, or roll back (spec.rollback.requested)", what, maxAttempts, AnnotationRetry))
+	st.want(time.Minute)
+}
+
 func (st *state) mayTry() bool {
 	return st.mv.Status.Cutover.Attempts < maxAttempts
 }
@@ -414,7 +420,7 @@ func (r *Reconciler) stepRemoveFromSourceGroup(ctx context.Context, st *state) e
 		return nil
 	}
 	if !st.mayTry() {
-		r.failed(st, "ALTER AVAILABILITY GROUP REMOVE DATABASE", fmt.Errorf("attempts exhausted"))
+		r.exhausted(st, "ALTER AVAILABILITY GROUP REMOVE DATABASE")
 		return nil
 	}
 	if err := r.persist(ctx, st); err != nil {
@@ -490,7 +496,7 @@ func (r *Reconciler) stepTail(ctx context.Context, st *state) error {
 		return nil
 	}
 	if !st.mayTry() {
-		r.failed(st, "BACKUP LOG ... WITH NORECOVERY on the source", fmt.Errorf("attempts exhausted"))
+		r.exhausted(st, "BACKUP LOG ... WITH NORECOVERY on the source")
 		return nil
 	}
 	c.TailAttempt++
@@ -591,7 +597,7 @@ func (r *Reconciler) stepRecover(ctx context.Context, st *state) error {
 		}
 	}
 	if !st.mayTry() {
-		r.failed(st, "RESTORE DATABASE WITH RECOVERY on "+pp, fmt.Errorf("attempts exhausted"))
+		r.exhausted(st, "RESTORE DATABASE WITH RECOVERY on "+pp)
 		return nil
 	}
 	r.start(st, key, "recovery", 0, t, RecoverSQL(mv.Spec.DatabaseName))

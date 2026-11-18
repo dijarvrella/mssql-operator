@@ -69,6 +69,11 @@ func (r *Reconciler) rbFailed(st *state, what string, err error) {
 	st.want(time.Minute)
 }
 
+func (r *Reconciler) rbExhausted(st *state, what string) {
+	r.rbBlocked(st, "StepFailed", fmt.Sprintf("%s failed %d times; not retried until annotation %s gets a new value", what, maxAttempts, AnnotationRetry))
+	st.want(time.Minute)
+}
+
 func rollbackState(st *state) string {
 	rb := st.mv.Status.Rollback
 	db := quoteName(st.mv.Spec.DatabaseName)
@@ -182,11 +187,11 @@ func (r *Reconciler) choosePath(ctx context.Context, st *state) (string, string,
 			}
 			continue
 		}
-		tdb, err := r.SQL.TargetDatabase(ctx, t, mv.Spec.DatabaseName, "", time.Time{})
+		ndb, err := r.SQL.SourceDatabase(ctx, t, mv.Spec.DatabaseName)
 		if err != nil {
 			return "", "", fmt.Errorf("member %s not readable: %v", m, err)
 		}
-		if tdb.Exists && tdb.State == stateONLINE {
+		if writable(ndb) {
 			online = append(online, m)
 		}
 	}
@@ -287,7 +292,7 @@ func (r *Reconciler) rRemoveFromNewGroup(ctx context.Context, st *state) error {
 		return nil
 	}
 	if mv.Status.Rollback.Attempts >= maxAttempts {
-		r.rbFailed(st, "REMOVE DATABASE on the new primary", errors.New("attempts exhausted"))
+		r.rbExhausted(st, "REMOVE DATABASE on the new primary")
 		return nil
 	}
 	if err := r.SQL.Exec(ctx, t, "", RemoveFromGroupSQL(ndb.Group, mv.Spec.DatabaseName), statementTimeout); err != nil {
@@ -343,7 +348,7 @@ func (r *Reconciler) rNewTierTail(ctx context.Context, st *state) error {
 		return nil
 	}
 	if rb.Attempts >= maxAttempts {
-		r.rbFailed(st, "BACKUP LOG WITH NORECOVERY on "+rb.NewTierPrimary, errors.New("attempts exhausted"))
+		r.rbExhausted(st, "BACKUP LOG WITH NORECOVERY on "+rb.NewTierPrimary)
 		return nil
 	}
 	rb.NewTierTailURL = TailDevice(mv.Spec.Backup.URLPrefix, mv.Spec.DatabaseName, "newtier", st.now.UTC().Format("20060102T150405Z"), rb.Attempts+1)
@@ -428,7 +433,7 @@ func (r *Reconciler) rShipBack(ctx context.Context, st *state) error {
 		return nil
 	}
 	if rb.Attempts >= maxAttempts {
-		r.rbFailed(st, "RESTORE LOG on the source", errors.New("attempts exhausted"))
+		r.rbExhausted(st, "RESTORE LOG on the source")
 		return nil
 	}
 	stmt := RestoreLogSQL(mv.Spec.DatabaseName, next.Devices, IsDisk(next.Devices[0]))
@@ -474,7 +479,7 @@ func (r *Reconciler) rRecoverSource(ctx context.Context, st *state) error {
 		return nil
 	}
 	if rb.Attempts >= maxAttempts {
-		r.rbFailed(st, "RESTORE DATABASE WITH RECOVERY on the source", errors.New("attempts exhausted"))
+		r.rbExhausted(st, "RESTORE DATABASE WITH RECOVERY on the source")
 		return nil
 	}
 	stmt := RecoverSQL(mv.Spec.DatabaseName)
@@ -523,7 +528,7 @@ func (r *Reconciler) rReadd(ctx context.Context, st *state) error {
 		return nil
 	}
 	if rb.Attempts >= maxAttempts {
-		r.rbFailed(st, "ADD DATABASE on the source", errors.New("attempts exhausted"))
+		r.rbExhausted(st, "ADD DATABASE on the source")
 		return nil
 	}
 	if err := r.sourceRecoveryWrite(ctx, st, AddToGroupSQL(ag, mv.Spec.DatabaseName)); err != nil {
@@ -534,4 +539,10 @@ func (r *Reconciler) rReadd(ctx context.Context, st *state) error {
 	r.event(mv, corev1.EventTypeNormal, "ReaddedToSourceGroup", fmt.Sprintf("%s added back to %s on %s; its old secondary must rejoin (see status.cleanup after finalize)", mv.Spec.DatabaseName, ag, sdb.Server))
 	r.setRStep(st, RStepDone)
 	return nil
+}
+
+// writable: ONLINE and either in no availability group or its primary (a joined secondary is not
+// writable whatever sys.databases shows for it).
+func writable(d *SourceDB) bool {
+	return d.Exists && d.State == stateONLINE && (d.Group == "" || d.GroupRole == "PRIMARY")
 }
