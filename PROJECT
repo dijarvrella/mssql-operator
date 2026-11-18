@@ -3,7 +3,7 @@
 # and allow the plugins properly work.
 # More info: https://book.kubebuilder.io/reference/project-config.html
 cliVersion: 4.13.1
-domain: squiderp.net
+domain: digitaldisruptors.tech
 layout:
 - go.kubebuilder.io/v4
 projectName: mssql-operator
@@ -13,7 +13,7 @@ resources:
     crdVersion: v1
     namespaced: true
   controller: true
-  domain: squiderp.net
+  domain: digitaldisruptors.tech
   group: sqlop
   kind: SQLServerInstance
   path: github.com/dijarvrella/mssql-operator/api/v1alpha1
@@ -25,7 +25,7 @@ resources:
     crdVersion: v1
     namespaced: true
   controller: true
-  domain: squiderp.net
+  domain: digitaldisruptors.tech
   group: sqlop
   kind: SQLServerAvailabilityGroup
   path: github.com/dijarvrella/mssql-operator/api/v1alpha1

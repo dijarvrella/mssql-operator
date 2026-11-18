@@ -1,7 +1,7 @@
 # This rule is not used by the project mssql-operator itself.
 # It is provided to allow the cluster admin to help manage permissions for users.
 #
-# Grants full permissions ('*') over sqlop.squiderp.net.
+# Grants full permissions ('*') over sqlop.digitaldisruptors.tech.
 # This role is intended for users authorized to modify roles and bindings within the cluster,
 # enabling them to delegate specific permissions to other users or groups as needed.
 
@@ -14,13 +14,13 @@ metadata:
   name: sqlserverinstance-admin-role
 rules:
 - apiGroups:
-  - sqlop.squiderp.net
+  - sqlop.digitaldisruptors.tech
   resources:
   - sqlserverinstances
   verbs:
   - '*'
 - apiGroups:
-  - sqlop.squiderp.net
+  - sqlop.digitaldisruptors.tech
   resources:
   - sqlserverinstances/status
   verbs:

@@ -4,12 +4,12 @@
 
 | Item | Value | Why |
 |---|---|---|
-| API group / version | `sqlop.squiderp.net/v1alpha1` | Disjoint from v0.46 `sql.mssql.microsoft.com` (`api/v1alpha1/groupversion_info.go:30`). The two operators can never watch each other's objects. |
+| API group / version | `sqlop.digitaldisruptors.tech/v1alpha1` | Disjoint from v0.46 `sql.mssql.microsoft.com` (`api/v1alpha1/groupversion_info.go:30`). The two operators can never watch each other's objects. |
 | Kinds | `SQLInstanceSet` (short `sqlis`), `SQLDatabaseGroup` (`sqldg`), `SQLDatabaseMove` (`sqldm`, SQLOP-9) | One set of instances, many groups on it, one move object per tenant migration. |
 | Operator namespace | `sqlop-system` | v0.46 runs in `sql-on-k8s-operator-system`. |
 | SQL tier namespace | `sqlop` | v0.46 objects live in `sql-ag`. |
-| Label / annotation / finalizer prefix | `sqlop.squiderp.net/` | v0.46 uses `sql.mssql.microsoft.com/ag-role` (`internal/controller/sqlserveravailabilitygroup_controller.go:82`). |
-| Leader election Lease | `mssql-operator.sqlop.squiderp.net` in `sqlop-system` | v0.46 uses `0b2d3a99.mssql.microsoft.com` (`cmd/main.go:167`). |
+| Label / annotation / finalizer prefix | `sqlop.digitaldisruptors.tech/` | v0.46 uses `sql.mssql.microsoft.com/ag-role` (`internal/controller/sqlserveravailabilitygroup_controller.go:82`). |
+| Leader election Lease | `mssql-operator.sqlop.digitaldisruptors.tech` in `sqlop-system` | v0.46 uses `0b2d3a99.mssql.microsoft.com` (`cmd/main.go:167`). |
 | StatefulSets | `sqlop-<set>-<member>`, e.g. `sqlop-tier1-a`, one replica each | One StatefulSet per member, so each can be pinned, upgraded and replaced on its own. |
 | Pods / SQL server names | `sqlop-tier1-a-0`, `-b-0`, `-c-0` (hostname = `@@SERVERNAME` = replica name) | |
 | Headless Service | `sqlop-tier1-hadr` (ports 1433, 5022), `publishNotReadyAddresses: true` | Endpoint URLs `TCP://sqlop-tier1-a-0.sqlop-tier1-hadr.sqlop.svc.cluster.local:5022`. |
@@ -21,8 +21,8 @@ Owner references: none from `SQLInstanceSet` to StatefulSets, PVCs or Services, 
 `SQLDatabaseGroup` to its client Service or EndpointSlice. Deleting a custom resource (or its CRD) must
 never garbage-collect a running SQL pod or a client address. v0.46 sets controller references on its
 StatefulSet (`sqlserveravailabilitygroup_controller.go:334`), so deleting its CR deletes the pods; we do not
-repeat that. Child objects carry the label `sqlop.squiderp.net/instance-set=<name>` or
-`sqlop.squiderp.net/group=<name>` and are cleaned up by finalizers that require explicit confirmation
+repeat that. Child objects carry the label `sqlop.digitaldisruptors.tech/instance-set=<name>` or
+`sqlop.digitaldisruptors.tech/group=<name>` and are cleaned up by finalizers that require explicit confirmation
 (section 4.6).
 
 ## 1.2 SQLInstanceSet
@@ -34,7 +34,7 @@ NetworkPolicies ([12-network-isolation.md](12-network-isolation.md)), the PodDis
 staged rollout.
 
 ```yaml
-apiVersion: sqlop.squiderp.net/v1alpha1
+apiVersion: sqlop.digitaldisruptors.tech/v1alpha1
 kind: SQLInstanceSet
 metadata:
   name: tier1
@@ -50,11 +50,11 @@ spec:
   saPasswordSecretRef: {name: sqlop-tier1-sa, key: password}   # operator use only
   members:                         # exactly 3 in this design; names are permanent
   - name: a
-    nodeSelector: {sqlop.squiderp.net/member: a}
+    nodeSelector: {sqlop.digitaldisruptors.tech/member: a}
   - name: b
-    nodeSelector: {sqlop.squiderp.net/member: b}
+    nodeSelector: {sqlop.digitaldisruptors.tech/member: b}
   - name: c
-    nodeSelector: {sqlop.squiderp.net/member: c}
+    nodeSelector: {sqlop.digitaldisruptors.tech/member: c}
   tolerations:
   - {key: workload, operator: Equal, value: sqlop, effect: NoSchedule}
   resources:                        # Guaranteed QoS: requests == limits (validated)
@@ -183,12 +183,12 @@ membership in it, the client Service and EndpointSlice, the tenant login(s), and
 the NetworkPolicy client list.
 
 ```yaml
-apiVersion: sqlop.squiderp.net/v1alpha1
+apiVersion: sqlop.digitaldisruptors.tech/v1alpha1
 kind: SQLDatabaseGroup
 metadata:
   name: oms-skoolkraft
   namespace: sqlop
-  finalizers: [sqlop.squiderp.net/group]
+  finalizers: [sqlop.digitaldisruptors.tech/group]
 spec:
   instanceSet: tier1
   databaseName: OMS_SkoolKraft          # immutable
@@ -197,7 +197,7 @@ spec:
   placement:
     members: [a, b, c]                   # one replica per member. Standard mode: exactly 2 members
     preferredPrimary: b
-  requiredSynchronizedSecondaries: 1     # steady-state value; 0 only with annotation sqlop.squiderp.net/allow-unprotected
+  requiredSynchronizedSecondaries: 1     # steady-state value; 0 only with annotation sqlop.digitaldisruptors.tech/allow-unprotected
   readableSecondary: false               # available on Enterprise, off by default (nothing reads the standby); rejected on Standard
   seeding:
     mode: Automatic                      # Automatic | Manual (pre-restored copies, used by moves)

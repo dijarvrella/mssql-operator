@@ -65,7 +65,7 @@ func TestBuildStatefulSetPinnedOnDeleteNoOwner(t *testing.T) {
 			t.Fatalf("PVC retention must be Retain/Retain: %+v", ret)
 		}
 		ps := sts.Spec.Template.Spec
-		if ps.NodeSelector["sqlop.squiderp.net/member"] != m.Name || len(ps.NodeSelector) != 1 {
+		if ps.NodeSelector["sqlop.digitaldisruptors.tech/member"] != m.Name || len(ps.NodeSelector) != 1 {
 			t.Fatalf("member %s node selector %v", m.Name, ps.NodeSelector)
 		}
 		aa := ps.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution
@@ -192,7 +192,7 @@ func TestValidate(t *testing.T) {
 			s.Spec.MSSQLConf = map[string]string{"memory.memorylimitmb": "1"}
 		},
 		"same node selector": func(s *sqlv1alpha1.SQLInstanceSet) {
-			s.Spec.Members[1].NodeSelector = map[string]string{"sqlop.squiderp.net/member": "a"}
+			s.Spec.Members[1].NodeSelector = map[string]string{"sqlop.digitaldisruptors.tech/member": "a"}
 		},
 		"duplicate member":      func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Members[2].Name = "a" },
 		"two members":           func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Members = s.Spec.Members[:2] },

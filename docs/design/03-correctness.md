@@ -104,7 +104,7 @@ P5 not blocked: status condition Blocked is False
 ```
 
 If P3 fails the group goes to `Blocked` and the operator does nothing more for it. A human can force
-with data loss by annotating `sqlop.squiderp.net/force-promote: "<member>/<generation>"`; the operator
+with data loss by annotating `sqlop.digitaldisruptors.tech/force-promote: "<member>/<generation>"`; the operator
 then records the loss window (LSN difference) in an Event.
 
 ## 3.4 Fencing

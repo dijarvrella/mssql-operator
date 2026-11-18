@@ -31,7 +31,7 @@ const (
 	// this AG. Kubernetes owner references already handle the StatefulSet/Service
 	// tear-down, so the finalizer does not issue any SQL (the pods may already
 	// be gone).
-	agFinalizer = "sqlop.squiderp.net/ag-finalizer"
+	agFinalizer = sqlv1alpha1.FinalizerAG
 )
 
 // clearAllRecoveryState removes every entry in the shared sync.Map that was

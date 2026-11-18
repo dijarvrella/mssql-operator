@@ -6,7 +6,7 @@ availability group per database, built to run the OMS SQL tier.
 - **Origin.** Derived from [sql-on-k8s-operator](https://github.com/nocentino/sql-on-k8s-operator) at tag
   v0.46 (Apache License 2.0). See [NOTICE](NOTICE) and [LICENSE](LICENSE). No upstream code after v0.46 is
   included.
-- **Names.** Go module `github.com/dijarvrella/mssql-operator`, API group `sqlop.squiderp.net`, operator
+- **Names.** Go module `github.com/dijarvrella/mssql-operator`, API group `sqlop.digitaldisruptors.tech`, operator
   namespace `sqlop-system`, image `ghcr.io/<owner>/<repo>` of the repository that builds it (for
   example `ghcr.io/dijarvrella/mssql-operator`), deployed by digest
   (`make build-installer IMG=ghcr.io/<owner>/mssql-operator@sha256:<digest>`). The API group is deliberately
@@ -50,8 +50,8 @@ The operator provides two custom resources:
 
 | Kind | API | Purpose |
 |------|-----|---------|
-| `SQLServerInstance` | `sqlop.squiderp.net/v1alpha1` | Standalone SQL Server — one pod, one PVC, one Service |
-| `SQLServerAvailabilityGroup` | `sqlop.squiderp.net/v1alpha1` | Multi-replica AG with automatic T-SQL bootstrap, certificate-based endpoint auth, and read-write / read-only listener Services |
+| `SQLServerInstance` | `sqlop.digitaldisruptors.tech/v1alpha1` | Standalone SQL Server — one pod, one PVC, one Service |
+| `SQLServerAvailabilityGroup` | `sqlop.digitaldisruptors.tech/v1alpha1` | Multi-replica AG with automatic T-SQL bootstrap, certificate-based endpoint auth, and read-write / read-only listener Services |
 
 ### What the operator manages:
 
@@ -591,8 +591,8 @@ kubectl annotate sqlag mssql-ag reconcile-trigger="$(date +%s)" --overwrite
 
 ```sh
 # Re-apply CRDs after editing *_types.go
-kubectl apply -f config/crd/bases/sqlop.squiderp.net_sqlserveravailabilitygroups.yaml
-kubectl apply -f config/crd/bases/sqlop.squiderp.net_sqlserverinstances.yaml
+kubectl apply -f config/crd/bases/sqlop.digitaldisruptors.tech_sqlserveravailabilitygroups.yaml
+kubectl apply -f config/crd/bases/sqlop.digitaldisruptors.tech_sqlserverinstances.yaml
 ```
 
 ## Development

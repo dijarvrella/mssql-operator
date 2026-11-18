@@ -45,9 +45,9 @@ type SQLServerInstanceReconciler struct {
 	Scheme *runtime.Scheme
 }
 
-// +kubebuilder:rbac:groups=sqlop.squiderp.net,resources=sqlserverinstances,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=sqlop.squiderp.net,resources=sqlserverinstances/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=sqlop.squiderp.net,resources=sqlserverinstances/finalizers,verbs=update
+// +kubebuilder:rbac:groups=sqlop.digitaldisruptors.tech,resources=sqlserverinstances,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=sqlop.digitaldisruptors.tech,resources=sqlserverinstances/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=sqlop.digitaldisruptors.tech,resources=sqlserverinstances/finalizers,verbs=update
 // +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=configmaps,verbs=get;list;watch;create;update;patch;delete

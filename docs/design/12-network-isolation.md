@@ -23,8 +23,8 @@ outbound connections except what SQL needs. Today `sql-ag` has no NetworkPolicy.
 > The endpoint certificates the policies protect are created inside SQL Server; their rotation is SQLOP-6
 > (see 09-code-plan.md, SQLOP-4 step 5).
 
-All in namespace `sqlop`, selecting the set's SQL pods (`sqlop.squiderp.net/instance-set: tier1`),
-labelled `sqlop.squiderp.net/instance-set: tier1`, no owner reference (section 1.1):
+All in namespace `sqlop`, selecting the set's SQL pods (`sqlop.digitaldisruptors.tech/instance-set: tier1`),
+labelled `sqlop.digitaldisruptors.tech/instance-set: tier1`, no owner reference (section 1.1):
 
 | NetworkPolicy | Content |
 |---|---|
@@ -37,7 +37,7 @@ labelled `sqlop.squiderp.net/instance-set: tier1`, no owner reference (section 1
 | `sqlop-tier1-apiserver` | egress TCP to the API server endpoints for the fence agent (`ipBlock` from the `kubernetes` EndpointSlice in `default`, refreshed by the operator) |
 
 Ingress from the backup and maintenance jobs in `sqlop` is a fixed client entry
-(`podSelector: {sqlop.squiderp.net/role: sql-job}`).
+(`podSelector: {sqlop.digitaldisruptors.tech/role: sql-job}`).
 
 Apply order on first creation: all allow policies first, then `default-deny`, so there is never a moment where
 only the deny exists.
@@ -50,10 +50,10 @@ kind: NetworkPolicy
 metadata:
   name: sqlop-tier1-clients
   namespace: sqlop
-  labels: {sqlop.squiderp.net/instance-set: tier1}
-  annotations: {sqlop.squiderp.net/sources: "instance-set:monitoring,group:oms-skoolkraft,group:oms-crusters,..."}
+  labels: {sqlop.digitaldisruptors.tech/instance-set: tier1}
+  annotations: {sqlop.digitaldisruptors.tech/sources: "instance-set:monitoring,group:oms-skoolkraft,group:oms-crusters,..."}
 spec:
-  podSelector: {matchLabels: {sqlop.squiderp.net/instance-set: tier1}}
+  podSelector: {matchLabels: {sqlop.digitaldisruptors.tech/instance-set: tier1}}
   policyTypes: [Ingress]
   ingress:
   - from:
@@ -61,7 +61,7 @@ spec:
     - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: crusters}}
     - namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: monitoring}}
       podSelector: {matchLabels: {app.kubernetes.io/name: mssql-exporter}}
-    - podSelector: {matchLabels: {sqlop.squiderp.net/role: sql-job}}
+    - podSelector: {matchLabels: {sqlop.digitaldisruptors.tech/role: sql-job}}
     ports:
     - {protocol: TCP, port: 1433}
 ```
@@ -117,7 +117,7 @@ it can see every flow it depends on itself (peers, its own probes, DNS, S3) and 
 - Peer, operator, DNS and fence rules are generated and cannot be removed through the spec.
 - Every policy update is applied as: write new objects, then within 30 s check `PeerLinks`,
   `OperatorReachability`, `BackupEndpoint`. If any turned False because of the change, restore the previous
-  content (kept in annotation `sqlop.squiderp.net/previous-spec`) and set `NetworkPolicyApplied=False`
+  content (kept in annotation `sqlop.digitaldisruptors.tech/previous-spec`) and set `NetworkPolicyApplied=False`
   with the reason.
 - The SQL pods' kubelet exec probes (readiness/liveness) are local to the node and not affected by
   NetworkPolicy.

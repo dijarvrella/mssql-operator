@@ -56,9 +56,9 @@ func newTestSet(ns string) *sqlv1alpha1.SQLInstanceSet {
 			ImagePullSecrets:    []corev1.LocalObjectReference{{Name: "ghcr-pull-secret"}},
 			SAPasswordSecretRef: corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "sqlop-tier1-sa"}, Key: "password"},
 			Members: []sqlv1alpha1.InstanceSetMember{
-				{Name: "a", NodeSelector: map[string]string{"sqlop.squiderp.net/member": "a"}},
-				{Name: "b", NodeSelector: map[string]string{"sqlop.squiderp.net/member": "b"}},
-				{Name: "c", NodeSelector: map[string]string{"sqlop.squiderp.net/member": "c"}},
+				{Name: "a", NodeSelector: map[string]string{"sqlop.digitaldisruptors.tech/member": "a"}},
+				{Name: "b", NodeSelector: map[string]string{"sqlop.digitaldisruptors.tech/member": "b"}},
+				{Name: "c", NodeSelector: map[string]string{"sqlop.digitaldisruptors.tech/member": "c"}},
 			},
 			Tolerations: []corev1.Toleration{{Key: "workload", Operator: corev1.TolerationOpEqual, Value: "sqlop", Effect: corev1.TaintEffectNoSchedule}},
 			Resources:   corev1.ResourceRequirements{Requests: res, Limits: res.DeepCopy()},

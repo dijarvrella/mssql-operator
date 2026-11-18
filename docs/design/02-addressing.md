@@ -15,7 +15,7 @@ needs an address that follows the primary of its own database.
 | **A. One selector-less Service per database + operator-managed EndpointSlice** (chosen) | `Service sql-oms-skoolkraft` with no selector; the operator writes one EndpointSlice with the primary pod's IP:1433 | Stable ClusterIP and DNS name per tenant; no extra network hop; no app change beyond the host name; moves in one API write; per-database granularity; works the same on both editions | ~85 Services and EndpointSlices (trivial for the API server); routing depends on the operator for moves (but not for steady-state traffic, which is kube-proxy) |
 | B. Per-instance Services + lookup | `sqlop-a`, `sqlop-b`, `sqlop-c`; the app asks "where is my primary" (a table, DNS TXT, or a ConfigMap) | Three Services only | OMS builds its connection string from `MSSQL_HOST` in the tenant secret (`tenant-mssql-hosts.txt`); a lookup means application code changes in OMS, Android API, QB, ECP and every script; a stale lookup sends writes to a standby |
 | C. Proxy (HAProxy/Envoy TCP per database, or a TDS-aware router) | Clients connect to the proxy; the proxy forwards to the primary | Could hide failover longer (hold new connections) | Extra hop on every query for ~1,350 connections; a new component that must itself be highly available; no mature open-source TDS router [unverified]; a plain TCP proxy needs per-database ports or SNI, which TDS pre-login does not give us; ends up equal to option A plus a hop |
-| D. Labels per database on pods (`sqlop.squiderp.net/primary-<db>=true`) with per-database selector Services | Operator patches ~85 labels on pods | Uses ordinary selectors | Pod label churn; a label patch and a Service selector change are two separate eventually consistent steps; same operator dependency as A with more moving parts |
+| D. Labels per database on pods (`sqlop.digitaldisruptors.tech/primary-<db>=true`) with per-database selector Services | Operator patches ~85 labels on pods | Uses ordinary selectors | Pod label churn; a label patch and a Service selector change are two separate eventually consistent steps; same operator dependency as A with more moving parts |
 
 **Decision: A.** It changes nothing for the application except the host name, keeps the data path
 identical to today (ClusterIP -> kube-proxy -> pod), and gives the operator one atomic switch per
@@ -29,7 +29,7 @@ kind: Service
 metadata:
   name: sql-oms-skoolkraft
   namespace: sqlop
-  labels: {sqlop.squiderp.net/group: oms-skoolkraft}
+  labels: {sqlop.digitaldisruptors.tech/group: oms-skoolkraft}
 spec:
   type: ClusterIP
   ports:
@@ -43,10 +43,10 @@ metadata:
   namespace: sqlop
   labels:
     kubernetes.io/service-name: sql-oms-skoolkraft
-    endpointslice.kubernetes.io/managed-by: sqlop.squiderp.net   # not endpointslice-controller.k8s.io
-    sqlop.squiderp.net/group: oms-skoolkraft
+    endpointslice.kubernetes.io/managed-by: sqlop.digitaldisruptors.tech   # not endpointslice-controller.k8s.io
+    sqlop.digitaldisruptors.tech/group: oms-skoolkraft
   annotations:
-    sqlop.squiderp.net/generation: "12"
+    sqlop.digitaldisruptors.tech/generation: "12"
 addressType: IPv4
 ports:
 - {name: mssql, port: 1433, protocol: TCP}

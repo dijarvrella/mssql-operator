@@ -1,7 +1,7 @@
 # NOT installed by default and not supported for our deployment: the RBAC, webhooks and helper roles
 # of the two controllers inherited from v0.46 (SQLServerInstance, SQLServerAvailabilityGroup).
 # They run only with the manager flag --enable-legacy-controllers. Their CRDs are generated into
-# config/crd/bases (sqlop.squiderp.net_sqlserverinstances.yaml, _sqlserveravailabilitygroups.yaml)
+# config/crd/bases (sqlop.digitaldisruptors.tech_sqlserverinstances.yaml, _sqlserveravailabilitygroups.yaml)
 # and must be applied separately. The webhooks additionally need cert-manager (config/certmanager)
 # and the manager patch manager_webhook_patch.yaml in this directory.
 #

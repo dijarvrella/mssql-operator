@@ -65,7 +65,7 @@ rules:
   - update
   - watch
 - apiGroups:
-  - sqlop.squiderp.net
+  - sqlop.digitaldisruptors.tech
   resources:
   - sqlserveravailabilitygroups
   - sqlserverinstances
@@ -78,14 +78,14 @@ rules:
   - update
   - watch
 - apiGroups:
-  - sqlop.squiderp.net
+  - sqlop.digitaldisruptors.tech
   resources:
   - sqlserveravailabilitygroups/finalizers
   - sqlserverinstances/finalizers
   verbs:
   - update
 - apiGroups:
-  - sqlop.squiderp.net
+  - sqlop.digitaldisruptors.tech
   resources:
   - sqlserveravailabilitygroups/status
   - sqlserverinstances/status

@@ -47,7 +47,7 @@ type InstanceSetMember struct {
 	Name string `json:"name"`
 
 	// NodeSelector that pins this member's pod to its node,
-	// for example {sqlop.squiderp.net/member: a}.
+	// for example {sqlop.digitaldisruptors.tech/member: a}.
 	// +kubebuilder:validation:MinProperties=1
 	NodeSelector map[string]string `json:"nodeSelector"`
 

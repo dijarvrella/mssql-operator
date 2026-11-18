@@ -42,6 +42,11 @@ jobs:
                -- api cmd internal config dist test Makefile PROJECT go.mod Dockerfile; then
             echo "::error::old API group or module path found"; exit 1
           fi
+          # SQLOP-16: the API group is sqlop.digitaldisruptors.tech. The previous group may appear only
+          # in NOTICE's history paragraph.
+          if git grep -n -I -e 'squiderp\.net' -e 'squiderp[-]net' -- . ':!NOTICE'; then
+            echo "::error::the previous API group found (allowed only in NOTICE's history paragraph)"; exit 1
+          fi
 
       - name: Generated files are up to date
         run: |

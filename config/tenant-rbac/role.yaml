@@ -20,7 +20,7 @@ metadata:
   labels:
     app.kubernetes.io/name: mssql-operator
   annotations:
-    sqlop.squiderp.net/login-for: SQL_NAMESPACE/GROUP
+    sqlop.digitaldisruptors.tech/login-for: SQL_NAMESPACE/GROUP
 rules:
 - apiGroups: [""]
   resources: [secrets]

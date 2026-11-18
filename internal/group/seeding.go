@@ -39,8 +39,8 @@ const SeedLeaseDuration = 2 * time.Minute
 const seedJoinGrace = 2 * time.Minute
 
 const (
-	labelMember   = "sqlop.squiderp.net/member"
-	labelSeedSlot = "sqlop.squiderp.net/seed-slot"
+	labelMember   = sqlv1alpha1.LabelMember
+	labelSeedSlot = sqlv1alpha1.LabelSeedSlot
 	operatorID    = "mssql-operator"
 )
 

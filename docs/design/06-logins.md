@@ -69,19 +69,19 @@ The operator writes Secret `oms-sql-login` (name from `spec.logins[].secret`) in
 It is a new Secret next to the existing tenant secret, not an edit of it. The tenant chart chooses which one
 the pods read (`sql.secretName` value), so the cutover and the rollback are both one values change
 (section 8). RBAC: the operator gets `create/update/get` on Secrets with the name pattern used here in
-namespaces labelled `sqlop.squiderp.net/tenant=true`, nothing else. Values are never printed; the
+namespaces labelled `sqlop.digitaldisruptors.tech/tenant=true`, nothing else. Values are never printed; the
 operator's Events mention only the Secret name and the slot.
 
 ## 6.4 Rotation
 
 SQL Server has one password per login, so rotation alternates two logins (slots A and B), both mapped to
 users in `db_owner`:
-1. `kubectl annotate sqldg oms-skoolkraft sqlop.squiderp.net/rotate-login=<time>`.
+1. `kubectl annotate sqldg oms-skoolkraft sqlop.digitaldisruptors.tech/rotate-login=<time>`.
 2. Operator generates a new password for the inactive slot, `ALTER LOGIN [..._b] WITH PASSWORD = N'..'` (or
    CREATE with its own fixed SID) on every member, enables it.
 3. Operator switches the tenant Secret to slot B and records `rotation.slot: B`.
 4. The tenant workloads pick it up on their next rollout (the operator adds annotation
-   `sqlop.squiderp.net/login-rotated` on the Secret; a chart checksum annotation or a manual
+   `sqlop.digitaldisruptors.tech/login-rotated` on the Secret; a chart checksum annotation or a manual
    `rollout restart` triggers it). Existing pooled connections stay valid; authentication happens only at
    connect.
 5. After `rotation.graceMinutes` (default 60) and when `sys.dm_exec_sessions` shows no session for slot A
@@ -92,8 +92,8 @@ users in `db_owner`:
 **API.** `SQLDatabaseGroup.spec.login` (optional; without it nothing changes and the tenant keeps
 connecting as before): `name` (default below, immutable once set), `secret.namespace` and
 `secret.name` (default `oms-sql-login`), `hideOtherDatabases` (default **false**, see below).
-Annotations: `sqlop.squiderp.net/rotate-login=<new value>` starts a rotation;
-`sqlop.squiderp.net/disable-previous-login=<token from the PreviousLoginEnabled condition>` confirms the old slot may be disabled; `confirmAfterMinutes` (default 15) is the minimum time after the switch before that is accepted. Status
+Annotations: `sqlop.digitaldisruptors.tech/rotate-login=<new value>` starts a rotation;
+`sqlop.digitaldisruptors.tech/disable-previous-login=<token from the PreviousLoginEnabled condition>` confirms the old slot may be disabled; `confirmAfterMinutes` (default 15) is the minimum time after the switch before that is accepted. Status
 `status.login` (name, active slot and login, Secret, switch time, per-member readiness, user check);
 conditions `LoginsReady` and `PreviousLoginEnabled`.
 
@@ -184,7 +184,7 @@ mistake could send tenant A's password to tenant B. Two checks, neither needing 
 right: (1) at most one group of a set writes into a given tenant namespace (the newer group gets
 `LoginConflict`); (2) before every write, the operator reads the tenant Role `mssql-operator-tenant-login`
 in that namespace (the Role grants `get` on itself by name): its annotation
-`sqlop.squiderp.net/login-for` must name `<group namespace>/<group>`, and it must grant `update` on the
+`sqlop.digitaldisruptors.tech/login-for` must name `<group namespace>/<group>`, and it must grant `update` on the
 Secret name the group uses (a custom `secret.name` therefore needs the Role generated with that
 name). A person makes the pairing at onboarding in the tenant namespace; a wrong namespace in the
 group then finds no matching Role and nothing is written.

@@ -79,7 +79,7 @@ func effectiveClusterType(ct sqlv1alpha1.AGClusterType) string {
 const (
 	// labelAGRole is set on every AG pod to reflect its current SQL Server AG role.
 	// Values: "primary", "readable-secondary", "secondary".
-	labelAGRole = "sqlop.squiderp.net/ag-role"
+	labelAGRole = sqlv1alpha1.LabelAGRole
 	// agRolePrimary is the SQL Server AG role string returned by DMV queries for the primary replica.
 	agRolePrimary = "PRIMARY"
 	// agRoleSecondary is the SQL Server AG role string returned by DMV queries for secondary replicas.
@@ -115,9 +115,9 @@ type bilateralRestartState struct {
 	lastAttempt time.Time
 }
 
-// +kubebuilder:rbac:groups=sqlop.squiderp.net,resources=sqlserveravailabilitygroups,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups=sqlop.squiderp.net,resources=sqlserveravailabilitygroups/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=sqlop.squiderp.net,resources=sqlserveravailabilitygroups/finalizers,verbs=update
+// +kubebuilder:rbac:groups=sqlop.digitaldisruptors.tech,resources=sqlserveravailabilitygroups,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=sqlop.digitaldisruptors.tech,resources=sqlserveravailabilitygroups/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=sqlop.digitaldisruptors.tech,resources=sqlserveravailabilitygroups/finalizers,verbs=update
 // +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=core,resources=configmaps,verbs=get;list;watch;create;update;patch;delete
@@ -397,7 +397,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileAGHeadlessService(ctx co
 }
 
 // reconcileListenerService creates or updates the read-write AG listener Service.
-// The selector targets only pods labelled sqlop.squiderp.net/ag-role=primary so
+// The selector targets only pods labelled sqlop.digitaldisruptors.tech/ag-role=primary so
 // that all client traffic is always directed at the current primary replica, regardless
 // of which pod holds that role after a failover.
 func (r *SQLServerAvailabilityGroupReconciler) reconcileListenerService(ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup) error {
@@ -453,7 +453,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileListenerService(ctx cont
 }
 
 // reconcileReadOnlyListenerService creates or updates the read-only AG listener Service.
-// It selects only pods labelled sqlop.squiderp.net/ag-role=readable-secondary and
+// It selects only pods labelled sqlop.digitaldisruptors.tech/ag-role=readable-secondary and
 // enables ClientIP session affinity so each client connection is pinned to the same
 // replica for the lifetime of the connection (important for read-scale workloads).
 func (r *SQLServerAvailabilityGroupReconciler) reconcileReadOnlyListenerService(ctx context.Context, ag *sqlv1alpha1.SQLServerAvailabilityGroup) error {
@@ -510,7 +510,7 @@ func (r *SQLServerAvailabilityGroupReconciler) reconcileReadOnlyListenerService(
 	return r.Patch(ctx, existing, patch)
 }
 
-// reconcilePodLabels patches the sqlop.squiderp.net/ag-role label on every AG replica pod
+// reconcilePodLabels patches the sqlop.digitaldisruptors.tech/ag-role label on every AG replica pod
 // so that the listener and read-only Services route to the correct pods.
 // Label values:
 //   - "primary"            — the pod currently holding the PRIMARY role

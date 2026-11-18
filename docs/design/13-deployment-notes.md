@@ -5,23 +5,23 @@ automated; the person applying checks it.
 
 ## 13.1 Before the first apply to any cluster
 
-1. **Confirm that no objects of the legacy kinds exist under `sqlop.squiderp.net`.** The inherited kinds
+1. **Confirm that no objects of the legacy kinds exist under `sqlop.digitaldisruptors.tech`.** The inherited kinds
    (`SQLServerInstance`, `SQLServerAvailabilityGroup`) were renamed into this API group in SQLOP-3 and
    are no longer installed by default (SQLOP-5 PR A, `config/legacy`). If a cluster already has these
    CRDs or objects (from a test install of an earlier build), applying the default installer neither
    manages nor removes them, but someone could later enable the legacy controllers against them. Check:
 
    ```
-   kubectl --context <ctx> get crd -o name | grep sqlop.squiderp.net
-   kubectl --context <ctx> get sqlserverinstances.sqlop.squiderp.net,sqlserveravailabilitygroups.sqlop.squiderp.net -A
+   kubectl --context <ctx> get crd -o name | grep sqlop.digitaldisruptors.tech
+   kubectl --context <ctx> get sqlserverinstances.sqlop.digitaldisruptors.tech,sqlserveravailabilitygroups.sqlop.digitaldisruptors.tech -A
    ```
 
    Expected: only `sqlinstancesets` and `sqldatabasegroups` CRDs (or none), and the second command
    reports that the resource types do not exist. Anything else: stop and ask; do not delete those
    objects as part of the install.
 2. Confirm that the objects of the operator running today (the existing availability group and its
-   pods) are in a different API group than `sqlop.squiderp.net` and carry neither label
-   `sqlop.squiderp.net/instance-set` nor `sqlop.squiderp.net/group`; the new operator's caches select by
+   pods) are in a different API group than `sqlop.digitaldisruptors.tech` and carry neither label
+   `sqlop.digitaldisruptors.tech/instance-set` nor `sqlop.digitaldisruptors.tech/group`; the new operator's caches select by
    those labels and must see nothing of the old installation.
 3. Pass `--context` explicitly on every command; never rely on the current context.
 
@@ -111,7 +111,7 @@ dedicated class before the first tier is built (cluster change, owner decision),
 The availability group name is pinned when CREATE AVAILABILITY GROUP is first attempted
 (`status.bootstrapAvailabilityGroupName`, then `status.availabilityGroupName`); the CRD refuses later
 edits of `spec.availabilityGroupName`. If it really must change, the way is to delete the group object
-and create a new one: annotate `sqlop.squiderp.net/confirm-delete=<group name>`, delete the
+and create a new one: annotate `sqlop.digitaldisruptors.tech/confirm-delete=<group name>`, delete the
 SQLDatabaseGroup, then create it again with the new name. The deletion touches only the Kubernetes
 object: the availability group, the database on every member, the client Service and EndpointSlice, the
 tenant login and its Secrets all stay in place, and no statement runs. Consequently the new object
@@ -127,15 +127,15 @@ Onboarding a tenant to its own login:
 1. In the SQL namespace: add `sqlop-login-<group>` to the `resourceNames` of `config/sql-namespace-rbac`
    and apply it.
 2. In the tenant namespace: apply `config/tenant-rbac` with the namespace set, the annotation
-   `sqlop.squiderp.net/login-for: <sql namespace>/<group>`, and the Secret name the group uses.
+   `sqlop.digitaldisruptors.tech/login-for: <sql namespace>/<group>`, and the Secret name the group uses.
 3. Set `spec.login` on the group; wait for `LoginsReady=True`.
 4. Switch the tenant: add the Secret as a second `envFrom` source of the app components (after the
    tenant env Secret). Roll back by removing it. Never apply any of this with pruning.
 
-Rotation: annotate the group `sqlop.squiderp.net/rotate-login=<new value>`; wait for the tenant Secret
+Rotation: annotate the group `sqlop.digitaldisruptors.tech/rotate-login=<new value>`; wait for the tenant Secret
 to change (`LoginsReady` names the new login); roll the tenant's workloads; when every pod reading the
 Secret has restarted, set the annotation the `PreviousLoginEnabled` condition shows
-(`sqlop.squiderp.net/disable-previous-login=<token the operator generated at the switch>`). It is
+(`sqlop.digitaldisruptors.tech/disable-previous-login=<token the operator generated at the switch>`). It is
 accepted at the earliest `spec.login.confirmAfterMinutes` (default 15) after the switch, and the old
 login is disabled only once no member shows a session of it.
 

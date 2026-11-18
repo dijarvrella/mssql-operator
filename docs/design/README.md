@@ -72,7 +72,7 @@ tenant moves.
 
 ## Decisions taken in this document (engineering)
 
-1. API group `sqlop.squiderp.net`, version `v1alpha1`, kinds `SQLInstanceSet`, `SQLDatabaseGroup`,
+1. API group `sqlop.digitaldisruptors.tech`, version `v1alpha1`, kinds `SQLInstanceSet`, `SQLDatabaseGroup`,
    `SQLDatabaseMove` (migration). Namespaces `sqlop-system` (operator) and `sqlop` (SQL tier).
 2. One StatefulSet of one pod per member (a, b, c), each pinned to its own node. No owner references
    from custom resources to StatefulSets, PVCs or client Services.

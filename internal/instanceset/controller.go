@@ -69,7 +69,7 @@ const PlannedMovesRefusedMessage = "spec.failover.plannedMoves=true is refused: 
 
 // AnnotationEndpointFenced lists members (comma separated) whose database mirroring endpoint is
 // stopped on purpose (fencing, SQLOP-6). The operator never starts or alters their endpoint.
-const AnnotationEndpointFenced = "sqlop.squiderp.net/endpoint-fenced"
+const AnnotationEndpointFenced = sqlv1alpha1.AnnotationEndpointFenced
 
 // reconcileState carries one reconcile's view of the set: orig is what the API server holds (as of
 // the last successful write of this reconcile) and set is the working copy with new observations.
@@ -142,9 +142,9 @@ func (r *Reconciler) resetConflicts(key types.NamespacedName) { r.conflicts.Dele
 // maxConflictBackoff caps the requeue delay after repeated status write conflicts.
 const maxConflictBackoff = 30 * time.Second
 
-// +kubebuilder:rbac:groups=sqlop.squiderp.net,resources=sqlinstancesets,verbs=get;list;watch;update;patch
-// +kubebuilder:rbac:groups=sqlop.squiderp.net,resources=sqlinstancesets/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=sqlop.squiderp.net,resources=sqlinstancesets/finalizers,verbs=update
+// +kubebuilder:rbac:groups=sqlop.digitaldisruptors.tech,resources=sqlinstancesets,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups=sqlop.digitaldisruptors.tech,resources=sqlinstancesets/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=sqlop.digitaldisruptors.tech,resources=sqlinstancesets/finalizers,verbs=update
 // +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;delete
 // +kubebuilder:rbac:groups="",resources=services;configmaps,verbs=get;list;watch;create;update;patch

@@ -4,9 +4,9 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.20.1
-  name: sqlinstancesets.sqlop.squiderp.net
+  name: sqlinstancesets.sqlop.digitaldisruptors.tech
 spec:
-  group: sqlop.squiderp.net
+  group: sqlop.digitaldisruptors.tech
   names:
     kind: SQLInstanceSet
     listKind: SQLInstanceSetList
@@ -225,7 +225,7 @@ spec:
                         type: string
                       description: |-
                         NodeSelector that pins this member's pod to its node,
-                        for example {sqlop.squiderp.net/member: a}.
+                        for example {sqlop.digitaldisruptors.tech/member: a}.
                       minProperties: 1
                       type: object
                   required:

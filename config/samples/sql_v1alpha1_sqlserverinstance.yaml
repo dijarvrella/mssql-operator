@@ -2,7 +2,7 @@
 # Prerequisites:
 #   kubectl create secret generic mssql-secret \
 #     --from-literal=SA_PASSWORD='YourStrong!Passw0rd'
-apiVersion: sqlop.squiderp.net/v1alpha1
+apiVersion: sqlop.digitaldisruptors.tech/v1alpha1
 kind: SQLServerInstance
 metadata:
   name: mssql-standalone

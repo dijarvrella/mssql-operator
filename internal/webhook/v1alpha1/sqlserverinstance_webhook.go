@@ -42,7 +42,7 @@ func SetupSQLServerInstanceWebhookWithManager(mgr ctrl.Manager) error {
 		Complete()
 }
 
-// +kubebuilder:webhook:path=/validate-sqlop-squiderp-net-v1alpha1-sqlserverinstance,mutating=false,failurePolicy=fail,sideEffects=None,groups=sqlop.squiderp.net,resources=sqlserverinstances,verbs=create;update,versions=v1alpha1,name=vsqlserverinstance-v1alpha1.kb.io,admissionReviewVersions=v1
+// +kubebuilder:webhook:path=/validate-sqlop-digitaldisruptors-tech-v1alpha1-sqlserverinstance,mutating=false,failurePolicy=fail,sideEffects=None,groups=sqlop.digitaldisruptors.tech,resources=sqlserverinstances,verbs=create;update,versions=v1alpha1,name=vsqlserverinstance-v1alpha1.kb.io,admissionReviewVersions=v1
 
 // SQLServerInstanceCustomValidator enforces admission-time invariants for the
 // SQLServerInstance CRD. CRD OpenAPI schema covers required fields and basic
@@ -52,7 +52,7 @@ type SQLServerInstanceCustomValidator struct {
 	Client client.Client
 }
 
-var sqlInstanceGK = schema.GroupKind{Group: "sqlop.squiderp.net", Kind: "SQLServerInstance"}
+var sqlInstanceGK = schema.GroupKind{Group: sqlv1alpha1.GroupName, Kind: "SQLServerInstance"}
 
 // ValidateCreate runs the shared spec checks at admission time.
 func (v *SQLServerInstanceCustomValidator) ValidateCreate(_ context.Context, obj *sqlv1alpha1.SQLServerInstance) (admission.Warnings, error) {

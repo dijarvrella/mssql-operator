@@ -89,9 +89,9 @@ type Reconciler struct {
 	Sleep func(time.Duration)
 }
 
-// +kubebuilder:rbac:groups=sqlop.squiderp.net,resources=sqlinstancesets,verbs=get;list;watch
-// +kubebuilder:rbac:groups=sqlop.squiderp.net,resources=sqlinstancesets/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=sqlop.squiderp.net,resources=sqldatabasegroups,verbs=get;list;watch
+// +kubebuilder:rbac:groups=sqlop.digitaldisruptors.tech,resources=sqlinstancesets,verbs=get;list;watch
+// +kubebuilder:rbac:groups=sqlop.digitaldisruptors.tech,resources=sqlinstancesets/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=sqlop.digitaldisruptors.tech,resources=sqldatabasegroups,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 

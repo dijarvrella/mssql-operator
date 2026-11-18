@@ -119,10 +119,10 @@ type Reconciler struct {
 	AllowPlannedMoves bool
 }
 
-// +kubebuilder:rbac:groups=sqlop.squiderp.net,resources=sqldatabasegroups,verbs=get;list;watch;update;patch
-// +kubebuilder:rbac:groups=sqlop.squiderp.net,resources=sqldatabasegroups/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups=sqlop.squiderp.net,resources=sqldatabasegroups/finalizers,verbs=update
-// +kubebuilder:rbac:groups=sqlop.squiderp.net,resources=sqlinstancesets,verbs=get;list;watch
+// +kubebuilder:rbac:groups=sqlop.digitaldisruptors.tech,resources=sqldatabasegroups,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups=sqlop.digitaldisruptors.tech,resources=sqldatabasegroups/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=sqlop.digitaldisruptors.tech,resources=sqldatabasegroups/finalizers,verbs=update
+// +kubebuilder:rbac:groups=sqlop.digitaldisruptors.tech,resources=sqlinstancesets,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=discovery.k8s.io,resources=endpointslices,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;list;create;update;delete

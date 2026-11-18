@@ -1,6 +1,6 @@
 # Example SQLInstanceSet (docs/design/01-resources.md). Enterprise is the production mode.
-# Nodes must carry sqlop.squiderp.net/member=a|b|c (one node per member).
-apiVersion: sqlop.squiderp.net/v1alpha1
+# Nodes must carry sqlop.digitaldisruptors.tech/member=a|b|c (one node per member).
+apiVersion: sqlop.digitaldisruptors.tech/v1alpha1
 kind: SQLInstanceSet
 metadata:
   name: tier1
@@ -14,11 +14,11 @@ spec:
   saPasswordSecretRef: {name: sqlop-tier1-sa, key: password}
   members:
   - name: a
-    nodeSelector: {sqlop.squiderp.net/member: a}
+    nodeSelector: {sqlop.digitaldisruptors.tech/member: a}
   - name: b
-    nodeSelector: {sqlop.squiderp.net/member: b}
+    nodeSelector: {sqlop.digitaldisruptors.tech/member: b}
   - name: c
-    nodeSelector: {sqlop.squiderp.net/member: c}
+    nodeSelector: {sqlop.digitaldisruptors.tech/member: c}
   tolerations:
   - {key: workload, operator: Equal, value: sqlop, effect: NoSchedule}
   resources:

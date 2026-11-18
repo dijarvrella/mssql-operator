@@ -30,7 +30,7 @@ the old copy: reverse log shipping is the rollback path.
 ## 8.2 SQLDatabaseMove
 
 ```yaml
-apiVersion: sqlop.squiderp.net/v1alpha1
+apiVersion: sqlop.digitaldisruptors.tech/v1alpha1
 kind: SQLDatabaseMove
 metadata: {name: move-oms-skoolkraft, namespace: sqlop}
 spec:

@@ -231,7 +231,7 @@ func TestEnvCreatesThreePinnedMembersWithoutOwnerReferences(t *testing.T) {
 	}
 	for _, m := range []string{"a", "b", "c"} {
 		sts := objs["sts/sqlop-tier1-"+m].(*appsv1.StatefulSet)
-		if sts.Spec.Template.Spec.NodeSelector["sqlop.squiderp.net/member"] != m {
+		if sts.Spec.Template.Spec.NodeSelector["sqlop.digitaldisruptors.tech/member"] != m {
 			t.Fatalf("member %s not pinned", m)
 		}
 		if sts.Spec.UpdateStrategy.Type != appsv1.OnDeleteStatefulSetStrategyType {
@@ -915,7 +915,7 @@ func TestEnvNetworkDisabledRemovesOnlyOwnPolicies(t *testing.T) {
 // when it was omitted at creation.
 func TestEnvEndpointOmittedAtCreationStaysImmutable(t *testing.T) {
 	h := newHarness(t)
-	raw := []byte(`{"apiVersion":"sqlop.squiderp.net/v1alpha1","kind":"SQLInstanceSet","metadata":{"name":"noep","namespace":"` + h.ns + `"},
+	raw := []byte(`{"apiVersion":"sqlop.digitaldisruptors.tech/v1alpha1","kind":"SQLInstanceSet","metadata":{"name":"noep","namespace":"` + h.ns + `"},
 "spec":{"acceptEula":true,"image":"` + testDigest + `","saPasswordSecretRef":{"name":"x","key":"password"},
 "members":[{"name":"a","nodeSelector":{"m":"a"}},{"name":"b","nodeSelector":{"m":"b"}},{"name":"c","nodeSelector":{"m":"c"}}],
 "resources":{},"memory":{"memoryLimitMB":20000,"maxServerMemoryMB":10000},"storage":{"size":"1Gi"}}}`)

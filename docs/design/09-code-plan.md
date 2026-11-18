@@ -76,11 +76,11 @@ test/chaos/                   failure-test harness (SQLOP-8)
 Scope: mechanical rename and CI. No behaviour change.
 - `go.mod` module `github.com/dijarvrella/mssql-operator`; update all imports (20 Go files import
   `github.com/anocentino/sql-on-k8s-operator`).
-- `PROJECT`: domain `squiderp.net`, group `sqlop`, projectName `mssql-operator`, repo path.
-- API group `sqlop.squiderp.net` in `api/v1alpha1/groupversion_info.go:30`; regenerate CRDs and RBAC
+- `PROJECT`: domain `digitaldisruptors.tech`, group `sqlop`, projectName `mssql-operator`, repo path.
+- API group `sqlop.digitaldisruptors.tech` in `api/v1alpha1/groupversion_info.go:30`; regenerate CRDs and RBAC
   (`make manifests generate`); rename `config/crd/bases/*` accordingly.
-- Every string `mssql.microsoft.com` (81 occurrences in `.go`/`.yaml`) to `sqlop.squiderp.net`:
-  finalizer, labels (`ag-role`), leader election ID `mssql-operator.sqlop.squiderp.net`.
+- Every string `mssql.microsoft.com` (81 occurrences in `.go`/`.yaml`) to `sqlop.digitaldisruptors.tech`:
+  finalizer, labels (`ag-role`), leader election ID `mssql-operator.sqlop.digitaldisruptors.tech`.
 - Namespace `sqlop-system`, name prefix `mssql-operator-` in `config/default/kustomization.yaml`.
 - Image `ghcr.io/dijarvrella/mssql-operator` (Q11), pinned by digest in deploy manifests.
 - NOTICE: keep the upstream Apache-2.0 attribution and add "Modified by ..."; keep `LICENSE`.
@@ -90,7 +90,7 @@ Scope: mechanical rename and CI. No behaviour change.
   returns nothing outside `NOTICE` and `docs/`. `release.yaml`: on tag `v*`, build and push the image,
   attach `dist/install.yaml` with the digest.
 Acceptance: CI green on the PR; `make deploy` into a kind cluster creates CRDs only in group
-`sqlop.squiderp.net`; the old kinds still compile (deleted in SQLOP-4/5).
+`sqlop.digitaldisruptors.tech`; the old kinds still compile (deleted in SQLOP-4/5).
 
 ## 9.4 SQLOP-4: instance set controller
 
@@ -106,7 +106,7 @@ logic lands in SQLOP-6), NetworkPolicies.
    `terminationGracePeriodSeconds: 600`, Guaranteed resources, env `MSSQL_PID`, `ACCEPT_EULA`,
    `MSSQL_ENABLE_HADR=1`, `MSSQL_SA_PASSWORD` from secret, imagePullSecrets, fence-agent sidecar, preStop
    calling the agent's `/drain`). Readiness = a local TCP connect to 1433 (no credentials); no liveness and no startup probe (the kubelet never restarts SQL Server). No owner references; label
-   `sqlop.squiderp.net/instance-set`.
+   `sqlop.digitaldisruptors.tech/instance-set`.
 4. Headless Service `sqlop-<set>-hadr` (1433, 5022, `publishNotReadyAddresses`), ConfigMap with mssql.conf
    (`memory.memorylimitmb`, `hadr.hadrenabled=1`, `spec.mssqlConf`), PDB `maxUnavailable: 0`.
 5. Instance bootstrap per member, idempotent: master key (password in Secret `sqlop-<set>-dmk`).
@@ -183,7 +183,7 @@ statement); selector-less Service `sql-<group>` and EndpointSlice `sql-<group>-p
 address (emptied on two primaries, a database not ONLINE/READ_WRITE, or any transition); seeding bound
 and Lease handshake (section 5.7); planned move OFFLINE -> FORCE_FAILOVER_ALLOW_DATA_LOSS -> SET ROLE =
 SECONDARY -> RESUME only with `SQLInstanceSet.spec.failover.plannedMoves=true` (default false), requested
-by annotation `sqlop.squiderp.net/move-primary-to=<member>` or by the restart coordinator
+by annotation `sqlop.digitaldisruptors.tech/move-primary-to=<member>` or by the restart coordinator
 (`move-primary-off`); an aborted move is not retried by itself. The real restart coordinator replaces the
 stub: it counts primaries from the groups' recorded status (written from each member's own role), treats
 stale (> 2 min), in-transition or unrecorded state as unknown and refuses, refuses when the member's own

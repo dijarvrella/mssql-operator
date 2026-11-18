@@ -147,7 +147,7 @@ func TestDefaultInstallationHasNoLegacyPieces(t *testing.T) {
 		}
 	}
 	slices.Sort(crds)
-	if !slices.Equal(crds, []string{"sqldatabasegroups.sqlop.squiderp.net", "sqlinstancesets.sqlop.squiderp.net"}) {
+	if !slices.Equal(crds, []string{"sqldatabasegroups.sqlop.digitaldisruptors.tech", "sqlinstancesets.sqlop.digitaldisruptors.tech"}) {
 		t.Errorf("default installer CRDs: %v", crds)
 	}
 	for _, r := range roles {
@@ -413,7 +413,7 @@ func TestSecretRightsAreNarrow(t *testing.T) {
 		if r.Kind != kindRole {
 			t.Fatalf("tenant grant must be a namespaced Role, got %s", r.Kind)
 		}
-		if r.Annotations["sqlop.squiderp.net/login-for"] == "" {
+		if r.Annotations["sqlop.digitaldisruptors.tech/login-for"] == "" {
 			t.Errorf("the tenant Role must carry the pairing annotation")
 		}
 		for _, rule := range r.Rules {

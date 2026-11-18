@@ -27,7 +27,7 @@ in about 4 batches. Order: heavy writers (`weight` 3) first, then by size.
 
 ## 4.2 Planned failover of one database (with demotion)
 
-Trigger: `kubectl annotate sqldg oms-skoolkraft sqlop.squiderp.net/move-primary-to=c` (one-shot; the
+Trigger: `kubectl annotate sqldg oms-skoolkraft sqlop.digitaldisruptors.tech/move-primary-to=c` (one-shot; the
 operator removes the annotation and records the result in status and an Event). Sequence in section 3.5.
 Refused (condition and Event, no action) when: target not promotable, a seeding or backup lease is held
 for the database, the group is Exposed, or another transition is in progress. Outside a maintenance window a
@@ -47,7 +47,7 @@ Trigger: `spec.members[].drain: true` or the preStop path (below).
 
 preStop: the v0.46 hook that picks a target with `SELECT TOP 1` and issues `FAILOVER`
 (`internal/controller/ag_helpers.go:69-98`) is removed. The new preStop calls the fence agent at
-`localhost:8090/drain`; the agent sets annotation `sqlop.squiderp.net/drain-requested=<time>` on the pod and
+`localhost:8090/drain`; the agent sets annotation `sqlop.digitaldisruptors.tech/drain-requested=<time>` on the pod and
 waits (up to `terminationGracePeriodSeconds: 600`) until the operator reports `primaries == 0` for the member.
 If the operator does not answer in time the hook returns and SQL Server shuts down cleanly; the operator later
 handles it as an unplanned failure. The preStop never runs role-changing SQL itself.
@@ -62,7 +62,7 @@ wait for or override PDBs is [unverified]; T21 checks with a scratch node pool u
 Every group still has two copies (primary + one synchronous secondary) and REQUIRED 1 is satisfied.
 Nothing is urgent and there is no third node to re-seed onto anyway: the third copy comes back with the
 member. If a second member is lost before that, the affected groups go Exposed (section 3.2). When a replacement node
-is labelled `sqlop.squiderp.net/member=X`, the pod starts with either its old PVC (catch-up from the log)
+is labelled `sqlop.digitaldisruptors.tech/member=X`, the pod starts with either its old PVC (catch-up from the log)
 or an empty PVC (each group: `REMOVE REPLICA` then `ADD REPLICA` and automatic seeding, two at a time).
 
 ### Standard mode (2 replicas per group)
@@ -143,8 +143,8 @@ Placement is chosen as in section 1.3 if not given. The group creation does not 
 
 ## 4.6 Removing a database
 
-Deleting a `SQLDatabaseGroup` is blocked by finalizer `sqlop.squiderp.net/group` until the object carries
-`sqlop.squiderp.net/confirm-delete: <databaseName>` (exact name). Then:
+Deleting a `SQLDatabaseGroup` is blocked by finalizer `sqlop.digitaldisruptors.tech/group` until the object carries
+`sqlop.digitaldisruptors.tech/confirm-delete: <databaseName>` (exact name). Then:
 1. Final `BACKUP DATABASE ... TO URL ... WITH COPY_ONLY, CHECKSUM` and `RESTORE VERIFYONLY FROM URL`.
 2. EndpointSlice emptied; Service deleted; tenant login Secret deleted; logins disabled on all members.
 3. On every secondary, then the primary: `DROP AVAILABILITY GROUP [ag]`.
@@ -160,7 +160,7 @@ the finalizer holds.
 A group not on its `preferredPrimary` has condition `AtPreferredPrimary=False`. The rebalancer moves it back
 only:
 - inside a `maintenance.windows` entry (default proposal: Saturday 06:00-10:00 UTC, i.e. 01:00-05:00 US
-  Eastern; owner decision Q3), or on an explicit annotation `sqlop.squiderp.net/rebalance-now=<RFC3339>`
+  Eastern; owner decision Q3), or on an explicit annotation `sqlop.digitaldisruptors.tech/rebalance-now=<RFC3339>`
   less than 1 hour old set by a person;
 - one group at a time per target member, at most `maxPrimaryMovesPerWindow`;
 - only when both replicas are SYNCHRONIZED and promotable, no seeding or backup lease is held, and the
@@ -200,5 +200,5 @@ one Warning event per new blocked state. After the manual delete the rollout con
 **Endpoint repair (R3, for SQLOP-5/6):** repair a member's mirroring endpoint for at most one member per
 reconcile, and only when the other members are healthy. SQLOP-4 already never alters the endpoint of a
 member that holds primaries, whose primary count is unknown, or that is listed as fenced
-(`sqlop.squiderp.net/endpoint-fenced`), and reports the drift as condition `EndpointDrift`.
+(`sqlop.digitaldisruptors.tech/endpoint-fenced`), and reports the drift as condition `EndpointDrift`.
 

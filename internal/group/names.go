@@ -24,19 +24,19 @@ import (
 
 const (
 	// LabelGroup marks the client Service and EndpointSlice of a group.
-	LabelGroup = "sqlop.squiderp.net/group"
+	LabelGroup = sqlv1alpha1.LabelGroup
 	// Finalizer guards SQLDatabaseGroup deletion.
-	Finalizer = "sqlop.squiderp.net/group"
+	Finalizer = sqlv1alpha1.FinalizerGroup
 	// AnnotationConfirmDelete must equal the group's name before deletion is let through; the
 	// availability group, the database and the client Service are left in place either way.
-	AnnotationConfirmDelete = "sqlop.squiderp.net/confirm-delete"
+	AnnotationConfirmDelete = sqlv1alpha1.AnnotationConfirmDelete
 	// AnnotationMovePrimaryTo requests a planned move of the primary to the named member (only
 	// with SQLInstanceSet spec.failover.plannedMoves). Removed when done or refused.
-	AnnotationMovePrimaryTo = "sqlop.squiderp.net/move-primary-to"
+	AnnotationMovePrimaryTo = sqlv1alpha1.AnnotationMovePrimaryTo
 	// AnnotationMovePrimaryOff is set by the restart coordinator: move the primary off this member.
-	AnnotationMovePrimaryOff = "sqlop.squiderp.net/move-primary-off"
+	AnnotationMovePrimaryOff = sqlv1alpha1.AnnotationMovePrimaryOff
 	// EndpointSliceManager is the managed-by value of the operator's EndpointSlices.
-	EndpointSliceManager = "sqlop.squiderp.net"
+	EndpointSliceManager = sqlv1alpha1.EndpointSliceManager
 	// SQLPort is the client port.
 	SQLPort = 1433
 )

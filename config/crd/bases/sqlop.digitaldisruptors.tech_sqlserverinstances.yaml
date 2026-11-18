@@ -4,9 +4,9 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.20.1
-  name: sqlserverinstances.sqlop.squiderp.net
+  name: sqlserverinstances.sqlop.digitaldisruptors.tech
 spec:
-  group: sqlop.squiderp.net
+  group: sqlop.digitaldisruptors.tech
   names:
     kind: SQLServerInstance
     listKind: SQLServerInstanceList

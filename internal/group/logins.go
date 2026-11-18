@@ -45,18 +45,18 @@ import (
 // Tenant login (design section 6) constants.
 const (
 	// AnnotationRotateLogin requests a rotation: any new value starts one (slot A <-> B).
-	AnnotationRotateLogin = "sqlop.squiderp.net/rotate-login"
+	AnnotationRotateLogin = sqlv1alpha1.AnnotationRotateLogin
 	// AnnotationLoginSlot and AnnotationLoginRotated are set on the tenant Secret (names, never values).
-	AnnotationLoginSlot    = "sqlop.squiderp.net/login-slot"
-	AnnotationLoginRotated = "sqlop.squiderp.net/login-rotated"
+	AnnotationLoginSlot    = sqlv1alpha1.AnnotationLoginSlot
+	AnnotationLoginRotated = sqlv1alpha1.AnnotationLoginRotated
 	// LabelGroupNamespace marks a tenant Secret with the namespace of the group that writes it.
-	LabelGroupNamespace = "sqlop.squiderp.net/group-namespace"
+	LabelGroupNamespace = sqlv1alpha1.LabelGroupNamespace
 	// AnnotationDisablePreviousLogin, set by a person to the current rotation token, confirms that
 	// every pod reading the tenant Secret has restarted, so the previous slot may be disabled.
-	AnnotationDisablePreviousLogin = "sqlop.squiderp.net/disable-previous-login"
+	AnnotationDisablePreviousLogin = sqlv1alpha1.AnnotationDisablePreviousLogin
 	// AnnotationLoginFor is set on the tenant Role (config/tenant-rbac) to "<group namespace>/<group>":
 	// the pairing a person makes at onboarding; no Secret is written into a namespace without it.
-	AnnotationLoginFor = "sqlop.squiderp.net/login-for"
+	AnnotationLoginFor = sqlv1alpha1.AnnotationLoginFor
 	// TenantRoleName is the Role the operator reads in the tenant namespace to check the pairing.
 	TenantRoleName = "mssql-operator-tenant-login"
 	// CondLogins reports the tenant login.

@@ -28,27 +28,27 @@ import (
 const (
 	// LabelInstanceSet marks every object that belongs to a set. Children are found by this
 	// label; there are no owner references (deleting the set must never delete a database pod).
-	LabelInstanceSet = "sqlop.squiderp.net/instance-set"
+	LabelInstanceSet = sqlv1alpha1.LabelInstanceSet
 	// LabelMember marks the member (a, b, c) of a StatefulSet, pod or PVC.
-	LabelMember = "sqlop.squiderp.net/member"
+	LabelMember = sqlv1alpha1.LabelMember
 	// LabelRole distinguishes the SQL pods ("sql") from the set's jobs ("sql-job").
-	LabelRole = "sqlop.squiderp.net/role"
+	LabelRole = sqlv1alpha1.LabelRole
 	// RoleSQL is the LabelRole value of SQL Server pods.
 	RoleSQL = "sql"
 	// RoleSQLJob is the LabelRole value of job pods (backups) that may reach the SQL pods.
 	RoleSQLJob = "sql-job"
 
 	// AnnotationTemplateHash on a StatefulSet records the hash of the desired pod template.
-	AnnotationTemplateHash = "sqlop.squiderp.net/template-hash"
+	AnnotationTemplateHash = sqlv1alpha1.AnnotationTemplateHash
 	// AnnotationConfigHash on the pod template records the hash of mssql.conf, so a change of
 	// the configuration produces a new revision that the staged rollout applies.
-	AnnotationConfigHash = "sqlop.squiderp.net/mssql-conf-hash"
+	AnnotationConfigHash = sqlv1alpha1.AnnotationConfigHash
 	// AnnotationConfirmDelete must equal the set's name before the finalizer lets a deletion
 	// through. Even then the children (StatefulSets, PVCs, Services) are left in place.
-	AnnotationConfirmDelete = "sqlop.squiderp.net/confirm-delete"
+	AnnotationConfirmDelete = sqlv1alpha1.AnnotationConfirmDelete
 
 	// Finalizer guards SQLInstanceSet deletion.
-	Finalizer = "sqlop.squiderp.net/instance-set"
+	Finalizer = sqlv1alpha1.FinalizerInstanceSet
 
 	// ContainerName is the SQL Server container in every member pod.
 	ContainerName = "mssql"
