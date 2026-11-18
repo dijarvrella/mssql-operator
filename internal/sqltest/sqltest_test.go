@@ -167,3 +167,44 @@ func TestIsShortID(t *testing.T) {
 		t.Fatal("isShortID")
 	}
 }
+
+func TestGuardServerName(t *testing.T) {
+	for _, ok := range []string{"sqlop-itest-a-0", "SQLOP-ITEST-B-0", "sqlop-itest-old-0", "sqlop-itest-production-a-0"} {
+		if err := CheckServerName(ok); err != nil {
+			t.Errorf("%q must be accepted: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"", "mssql-0", "sqlop-tier1-a-0", "oms-ag-0", "prod03", "itest-sqlop-a-0", "sqlop-itestX"} {
+		err := CheckServerName(bad)
+		if err == nil || !strings.Contains(err.Error(), "refusing to run") || !strings.Contains(err.Error(), TestServerPrefix) {
+			t.Errorf("%q must be refused with a reason: %v", bad, err)
+		}
+	}
+}
+
+func TestGuardContainerName(t *testing.T) {
+	if err := CheckContainerName("sqlop-itest-c-0"); err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"sqlop-old-0", "sql-ag-0", "SQLOP-ITEST-A-0", ""} {
+		if err := CheckContainerName(bad); err == nil {
+			t.Errorf("container %q must be refused", bad)
+		}
+	}
+}
+
+func TestGuardDockerEndpoint(t *testing.T) {
+	for _, ok := range []string{"", "unix:///var/run/docker.sock", "unix:///Users/x/.colima/default/docker.sock"} {
+		if err := CheckDockerEndpoint(ok, false); err != nil {
+			t.Errorf("%q must be accepted locally: %v", ok, err)
+		}
+	}
+	for _, bad := range []string{"tcp://10.0.0.5:2376", "ssh://admin@prod-host", "npipe:////./pipe/docker_engine", "unknown (docker: not found)"} {
+		if err := CheckDockerEndpoint(bad, false); err == nil || !strings.Contains(err.Error(), "refusing to run") {
+			t.Errorf("%q must be refused off GitHub Actions: %v", bad, err)
+		}
+		if err := CheckDockerEndpoint(bad, true); err != nil {
+			t.Errorf("%q is allowed on a GitHub Actions runner: %v", bad, err)
+		}
+	}
+}

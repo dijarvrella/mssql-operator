@@ -34,7 +34,9 @@ import (
 	"fmt"
 	"os"
 	"sort"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -53,7 +55,7 @@ func TestSQLServerRemedyRate(t *testing.T) {
 	}
 	ins := e.Need(t, 3)
 	configureEndpoints(t, e.Instances)
-	const reps = 5
+	reps := repetitions(5)
 	for _, wait := range []time.Duration{0, time.Second, 2 * time.Second, 3 * time.Second, 5 * time.Second, 10 * time.Second} {
 		t.Run(fmt.Sprintf("wait-%ds", int(wait/time.Second)), func(t *testing.T) {
 			id := fmt.Sprintf("RR wait %s: SET ROLE, wait, RESUME after a move in move.go's order, %d fresh groups", wait, reps)
@@ -258,4 +260,92 @@ func TestSQLServerLargeRejoin(t *testing.T) {
 	_ = d
 	k.Step("end", ins...)
 	k.Observed(fmt.Sprintf("500 MB (%d MB data): copy-preserving rejoin SYNCHRONIZED %v after %s", sizeMB, ok, time.Since(rejoinAt).Round(time.Second)))
+}
+
+// repetitions is SQLOP_ITEST_REPETITIONS (workflow_dispatch input `repetitions`) or def.
+func repetitions(def int) int {
+	if n, err := strconv.Atoi(os.Getenv("SQLOP_ITEST_REPETITIONS")); err == nil && n > 0 {
+		return n
+	}
+	return def
+}
+
+// RC (OBSERVATION, dispatch-only): the race PR #27's gate rests on. On a database with recovery
+// work (150 MB, a writer committing during the move), the move in move.go's order with the
+// operator's own statements, then at once a RESUME on the old primary while its database may still
+// be recovering; then the gated RESUME: wait until the member's own database is out of recovery and
+// the new primary shows it SUSPEND_FROM_PARTNER (or SYNCHRONIZED), RESUME once, and check whether
+// that first attempt synchronizes it. The third replica gets SET ROLE and the same gate.
+func TestSQLServerRemedyRace(t *testing.T) {
+	e := sqltest.Load(t)
+	if !e.Enterprise() {
+		t.Skip("three replicas need Enterprise")
+	}
+	ins := e.Need(t, 3)
+	configureEndpoints(t, e.Instances)
+	reps := repetitions(5)
+	k := e.NewCase(t, fmt.Sprintf("RC immediate vs gated RESUME after a move with recovery work, %d fresh groups", reps), "", "", true)
+	immediate, gated, gatedTries := 0, 0, 0
+	for rep := range reps {
+		database := fmt.Sprintf("OMS_ItestRC%d", rep)
+		ag := DefaultAGName(database)
+		g := e.NewCase(t, fmt.Sprintf("RC repetition %d (setup)", rep+1), ag, database, true)
+		setupGroup(g, ins, 150, 1)
+		g.Observed("group ready")
+		k.AG, k.Database = ag, database
+		a, b, c := ins[0], ins[1], ins[2]
+		var primary atomic.Pointer[sqltest.Instance]
+		primary.Store(a)
+		w := sqltest.NewWriter(database, 0, func() (sqltest.Conn, bool) { return primary.Load().Conn(), true })
+		w.Start()
+		time.Sleep(3 * time.Second)
+		_ = k.Run(a, "OFFLINE", OfflineSQL(ag))
+		sqltest.Poll(10*time.Second, func() (bool, string) { r := roleOf(e, a, ag); return r != rolePRIMARY, r })
+		_ = k.Run(b, "FORCE_FAILOVER_ALLOW_DATA_LOSS", ForceFailoverSQL(ag))
+		primary.Store(b)
+		_ = k.Run(a, "operator: SET (ROLE = SECONDARY) on the old primary", SetRoleSecondarySQL(ag))
+		_ = k.Run(a, "operator: guarded RESUME on the old primary", ResumeSQL(database))
+		_ = k.Run(c, "operator: guarded RESUME on the third replica", ResumeSQL(database))
+		stateAtResume := e.Observe(a, ag, database).DBState
+		_ = k.Run(a, "immediate RESUME (unguarded) on the old primary", UnguardedResumeSQL(database))
+		_, tookImmediately, _ := sqltest.Poll(15*time.Second, func() (bool, string) { return primaryRowOK(e, b, ag, database, a.Member), "" })
+		if tookImmediately {
+			immediate++
+		}
+		_ = k.Run(c, "SET (ROLE = SECONDARY) on the third replica", SetRoleSecondarySQL(ag))
+		gate := func(in *sqltest.Instance) (bool, string) {
+			own := e.Observe(in, ag, database)
+			r := e.Observe(b, ag, database).Row(in.Member)
+			synced := r.Connected == connCONNECTED && r.SyncState == stateSYNCED && !r.Suspended
+			ready := own.DBState != "RECOVERING" && (r.SuspendReason == "SUSPEND_FROM_PARTNER" || synced)
+			return ready, fmt.Sprintf("own database %s; primary's row %s/%s %s", own.DBState, r.Connected, r.SyncState, r.SuspendReason)
+		}
+		results := []string{}
+		for _, in := range []*sqltest.Instance{a, c} {
+			if primaryRowOK(e, b, ag, database, in.Member) {
+				results = append(results, in.Member+": already SYNCHRONIZED")
+				continue
+			}
+			d, ready, st := sqltest.Poll(60*time.Second, func() (bool, string) { return gate(in) })
+			if !ready {
+				results = append(results, fmt.Sprintf("%s: gate never opened in %s (%s)", in.Member, d.Round(time.Second), st))
+				continue
+			}
+			gatedTries++
+			_ = k.Run(in, "gated RESUME (unguarded)", UnguardedResumeSQL(database))
+			_, ok, _ := sqltest.Poll(15*time.Second, func() (bool, string) { return primaryRowOK(e, b, ag, database, in.Member), "" })
+			if ok {
+				gated++
+			}
+			results = append(results, fmt.Sprintf("%s: gate open after %s (%s); first gated RESUME synchronized it: %v", in.Member, d.Round(100*time.Millisecond), st, ok))
+		}
+		w.Stop()
+		k.Note("repetition %d: old primary's database when the immediate RESUME was sent: %s; immediate RESUME synchronized it: %v; %s",
+			rep+1, stateAtResume, tookImmediately, strings.Join(results, "; "))
+		k.Step(fmt.Sprintf("repetition %d end", rep+1), ins...)
+		cleanupGroup(e.Instances, ag, database)
+	}
+	k.Number("immediate RESUME on the old primary synchronized it", "%d of %d", immediate, reps)
+	k.Number("gated RESUME synchronized at the first attempt", "%d of %d attempts", gated, gatedTries)
+	k.Observed(fmt.Sprintf("immediate %d/%d; gated first attempt %d/%d", immediate, reps, gated, gatedTries))
 }

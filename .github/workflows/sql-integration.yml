@@ -3,32 +3,51 @@
 # Starts SQL Server 2025 containers on the runner and runs the opt-in tests behind the build tag
 # `sqlserver`: the instance-set SQL between real instances, the operator's own group controller
 # (bootstrap, seeding joins, planned moves = T01) against an envtest API server, the tenant-login
-# and Resource Governor tests, and observations of SQL Server behaviour the design depends on (T03,
-# traps, T28, remedies, FAILOVER boundary). Results go to the job summary and an artifact.
+# and Resource Governor tests, and observation studies of SQL Server behaviour the design depends
+# on. Results go to the job summary and an artifact.
 #
 # When it runs (runner minutes are metered on this private repository):
-# The part "planned-move-under-load-known-defect-issue-20" runs the operator's own controller through
-# planned moves (T01). main's planned-move code fails it with a write outage after Done (issue #20,
-# docs/design/14-real-sql-findings.md 14.2); it stays red, and is never skipped, until the fix lands.
+# - smoke (one instance: ConfigureMember, the single-replica group, tenant logins): a pull request
+#   that touches the SQL packages listed in the gate. Expected ~9 billed minutes (gate 1, build 3,
+#   smoke 5).
+# - labelled run: adding the label `sql-integration` to a pull request runs the pass/fail parts
+#   once (core, planned-move-under-load-issue-20, t03-three, t03-two, standard-pass), then removes
+#   the label; later pushes run the smoke job only; to run the labelled set again, add the label
+#   again. Expected ~42 billed minutes (gate 1, build 3, core 8, planned-move 4, t03-three 7,
+#   t03-two 12, standard-pass 6, unlabel 1).
+# - workflow_dispatch: with `parts` empty, the labelled set; with `parts`, exactly those parts of the
+#   catalogue, including the observation studies that never run otherwise (one question = one
+#   part); `tests` overrides the -run regex of the group tests, `repetitions` sets
+#   SQLOP_ITEST_REPETITIONS. Expected ~4 billed minutes plus the part's own duration (4-25 min).
+# - no schedule: a nightly comes back after the owner sets an Actions budget; it will compare with
+#   the commit of the last COMPLETED nightly and run only when the SQL packages changed.
 #
-# - full matrix (about 90 runner-minutes, ~25 min wall): workflow_dispatch; a pull request that
-#   carries the label `sql-integration`; the nightly schedule, but only when main changed since the
-#   last successful nightly;
-# - smoke (one instance, the tests that verify operator code against SQL: ConfigureMember, the
-#   single-replica group, tenant logins; ~6 min): a pull request that touches the SQL code paths
-#   listed in the gate;
-# - nothing else: every other pull request only runs the gate (seconds).
+# The part "planned-move-under-load-issue-20" runs the operator's own controller through planned
+# moves (T01). main's planned-move code fails it, either with the known defect of issue #20 (one
+# replica left suspended, the next move refused) or with a write outage after Done; both fail the
+# job and the summary names which one. It is not a required check (it stays red until SQLOP-6's fix
+# lands), and it is never skipped.
 name: sql-integration
 
 on:
   workflow_dispatch:
     inputs:
+      parts:
+        description: Comma-separated parts of the catalogue (empty = the labelled set)
+        type: string
+        default: ''
+      tests:
+        description: Regex for -test.run of the group tests in the selected parts (empty = each part's own)
+        type: string
+        default: ''
+      repetitions:
+        description: Repetitions for the repetition studies (SQLOP_ITEST_REPETITIONS; empty = their default)
+        type: string
+        default: ''
       old_tier:
         description: Also start a fourth Enterprise instance acting as the old tier (database-move tests)
         type: boolean
         default: false
-  schedule:
-    - cron: '17 2 * * *'
   pull_request:
     types: [opened, synchronize, reopened, labeled]
 
@@ -42,7 +61,6 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
-      actions: read
     outputs:
       matrix: ${{ steps.decide.outputs.matrix }}
     steps:
@@ -51,75 +69,130 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           EVENT: ${{ github.event_name }}
-          SHA: ${{ github.sha }}
           PR: ${{ github.event.pull_request.number }}
           ACTION: ${{ github.event.action }}
           ADDED_LABEL: ${{ github.event.label.name }}
-          HAS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'sql-integration') }}
+          PARTS: ${{ inputs.parts }}
+          TESTS: ${{ inputs.tests }}
         run: |
-          full='[
-            {"edition":"EnterpriseDeveloper","instances":3,"part":"core","tests":"TestSQLServer(SingleReplica|TenantLogin|Traps)","instanceset":"TestSQLServer","rg":true,"envtest":true},
-            {"edition":"EnterpriseDeveloper","instances":3,"part":"planned-move-under-load-known-defect-issue-20","tests":"TestSQLServerOperatorBootstrapJoinMove","instanceset":"","rg":false,"envtest":true},
-            {"edition":"EnterpriseDeveloper","instances":3,"part":"t03-three","tests":"TestSQLServerT03ThreeReplicas","instanceset":"","rg":false,"envtest":false},
-            {"edition":"EnterpriseDeveloper","instances":3,"part":"t03-two","tests":"TestSQLServerT03TwoReplicas","instanceset":"","rg":false,"envtest":false},
-            {"edition":"EnterpriseDeveloper","instances":3,"part":"resync","tests":"TestSQLServerResyncAfterMove","instanceset":"","rg":false,"envtest":false},
-            {"edition":"EnterpriseDeveloper","instances":3,"part":"remedy-rate-1","tests":"^TestSQLServerRemedyRate$/^wait-(0|1|2)s$","instanceset":"","rg":false,"envtest":false},
-            {"edition":"EnterpriseDeveloper","instances":3,"part":"remedy-rate-2","tests":"^TestSQLServerRemedyRate$/^wait-(3|5|10)s$","instanceset":"","rg":false,"envtest":false},
-            {"edition":"EnterpriseDeveloper","instances":3,"part":"stale-primary","tests":"TestSQLServer(StalePrimaryWait|LargeRejoin)","instanceset":"","rg":false,"envtest":false},
-            {"edition":"EnterpriseDeveloper","instances":3,"part":"failover-boundary","tests":"TestSQLServerFailoverBoundary","instanceset":"","rg":false,"envtest":false},
-            {"edition":"StandardDeveloper","instances":2,"part":"all","tests":"TestSQLServer","instanceset":"TestSQLServer","rg":false,"envtest":true}
+          # The catalogue. set: pr = the labelled set; dispatch = observation studies that run only
+          # when named in `parts`; smoke = the path-triggered job. timeout: measured duration plus a
+          # margin (minutes).
+          catalogue='[
+            {"part":"smoke","set":"smoke","edition":"EnterpriseDeveloper","instances":1,"tests":"TestSQLServer(SingleReplicaGroup|TenantLogin)","instanceset":"TestSQLServerConfigureMember","rg":false,"envtest":false,"longname":false,"timeout":10},
+            {"part":"core","set":"pr","edition":"EnterpriseDeveloper","instances":3,"tests":"TestSQLServer(SingleReplicaGroup|TenantLogin|Traps)","instanceset":"TestSQLServer","rg":true,"envtest":false,"longname":false,"timeout":18},
+            {"part":"planned-move-under-load-issue-20","set":"pr","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerOperatorBootstrapJoinMove$","instanceset":"","rg":false,"envtest":true,"longname":false,"timeout":12},
+            {"part":"t03-three","set":"pr","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerT03ThreeReplicas$","instanceset":"","rg":false,"envtest":false,"longname":false,"timeout":14},
+            {"part":"t03-two","set":"pr","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerT03TwoReplicas$","instanceset":"","rg":false,"envtest":false,"longname":false,"timeout":20},
+            {"part":"standard-pass","set":"pr","edition":"StandardDeveloper","instances":2,"tests":"TestSQLServer(SingleReplicaGroup|OperatorBootstrapJoinMove|TenantLogin)","instanceset":"TestSQLServer","rg":false,"envtest":true,"longname":false,"timeout":14},
+            {"part":"standard-observations","set":"dispatch","edition":"StandardDeveloper","instances":2,"tests":"TestSQLServer(T03TwoReplicas|T28BasicGroupStandard)","instanceset":"","rg":false,"envtest":false,"longname":true,"timeout":22},
+            {"part":"resync","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerResyncAfterMove$","instanceset":"","rg":false,"envtest":false,"longname":false,"timeout":25},
+            {"part":"remedy-rate-1","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerRemedyRate$/^wait-(0|1|2)s$","instanceset":"","rg":false,"envtest":false,"longname":false,"timeout":24},
+            {"part":"remedy-rate-2","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerRemedyRate$/^wait-(3|5|10)s$","instanceset":"","rg":false,"envtest":false,"longname":false,"timeout":24},
+            {"part":"remedy-race","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerRemedyRace$","instanceset":"","rg":false,"envtest":false,"longname":false,"timeout":25},
+            {"part":"stale-primary","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServer(StalePrimaryWait|LargeRejoin)$","instanceset":"","rg":false,"envtest":false,"longname":false,"timeout":20},
+            {"part":"failover-boundary","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerFailoverBoundary$","instanceset":"","rg":false,"envtest":false,"longname":false,"timeout":30}
           ]'
-          smoke='[{"edition":"EnterpriseDeveloper","instances":1,"part":"smoke","tests":"TestSQLServer(SingleReplicaGroup|TenantLogin)","instanceset":"TestSQLServerConfigureMember","rg":false,"envtest":false}]'
-          choice=none
+          pick() { printf '%s' "$catalogue" | jq -c "$1"; }
+          m='[]'
           case "$EVENT" in
-            workflow_dispatch) choice=full ;;
-            schedule)
-              last=$(gh api "repos/$REPO/actions/workflows/sql-integration.yml/runs?event=schedule&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // ""')
-              if [ "$last" = "$SHA" ]; then echo "main unchanged since the last successful nightly ($SHA)"; else choice=full; fi ;;
+            workflow_dispatch)
+              if [ -z "$PARTS" ]; then
+                m=$(pick '[.[] | select(.set == "pr")]')
+              else
+                wanted=$(printf '%s' "$PARTS" | jq -R -c 'split(",") | map(gsub("^ +| +$"; ""))')
+                m=$(printf '%s' "$catalogue" | jq -c --argjson w "$wanted" '[.[] | select(.part as $p | $w | index($p))]')
+                unknown=$(printf '%s' "$catalogue" | jq -r --argjson w "$wanted" '[.[].part] as $all | $w - $all | join(",")')
+                if [ -n "$unknown" ]; then echo "::error::unknown parts: $unknown"; exit 1; fi
+              fi
+              if [ -n "$TESTS" ]; then
+                m=$(printf '%s' "$m" | jq -c --arg t "$TESTS" 'map(.tests = $t)')
+              fi ;;
             pull_request)
-              if [ "$ACTION" = labeled ] && [ "$ADDED_LABEL" != sql-integration ]; then
-                echo "another label was added; nothing to do"
-              elif [ "$HAS_LABEL" = true ]; then
-                choice=full
+              if [ "$ACTION" = labeled ]; then
+                if [ "$ADDED_LABEL" = sql-integration ]; then
+                  m=$(pick '[.[] | select(.set == "pr")]')
+                else
+                  echo "another label was added; nothing to do"
+                fi
               else
                 files=$(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[].filename')
+                # The SQL packages as a whole (the operator's SQL is spread over many files), the
+                # harness and this workflow.
                 if printf '%s\n' "$files" | grep -E -q \
-                    '^internal/.*/sql[^/]*\.go$|^internal/.*/tds\.go$|^internal/group/(ladder|stale|move|controller|observe|sql)\.go$|^internal/(rg|logins|move|sqltest)/|^\.github/workflows/sql-integration\.yml$'; then
-                  choice=smoke
+                    '^internal/(group|instanceset|rg|logins|move|sqltest|sqlutil)/[^/]*\.go$|^\.github/workflows/sql-integration\.yml$'; then
+                  m=$(pick '[.[] | select(.set == "smoke")]')
                 fi
               fi ;;
           esac
-          echo "decision: $choice"
-          case "$choice" in
-            full) m="$full" ;;
-            smoke) m="$smoke" ;;
-            *) m='[]' ;;
-          esac
-          echo "matrix=$(printf '%s' "$m" | tr -d '\n' | tr -s ' ')" >> "$GITHUB_OUTPUT"
+          echo "parts: $(printf '%s' "$m" | jq -r 'map(.part) | join(", ")')"
+          echo "matrix=$m" >> "$GITHUB_OUTPUT"
+
+  # Builds the test binaries and fetches the envtest binaries once for every part.
+  build:
+    needs: gate
+    if: ${{ needs.gate.outputs.matrix != '[]' && needs.gate.outputs.matrix != '' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Cache tool binaries
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: bin
+          key: tools-${{ runner.os }}-${{ hashFiles('Makefile', '.custom-gcl.yml', 'go.mod') }}
+
+      - name: Build the test binaries and fetch the envtest binaries
+        run: |
+          out="$RUNNER_TEMP/itest"
+          mkdir -p "$out"
+          go test -c -tags sqlserver -o "$out/itest-instanceset" ./internal/instanceset
+          go test -c -tags sqlserver -o "$out/itest-group" ./internal/group
+          go test -c -tags sqlserver -o "$out/itest-rg" ./internal/rg
+          assets=$(make -s setup-envtest | tail -1)
+          test -x "$assets/kube-apiserver" || { echo "::error::envtest binaries missing: $assets"; exit 1; }
+          cp -r "$assets" "$out/envtest"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: itest-binaries
+          path: ${{ runner.temp }}/itest
+          retention-days: 1
 
   sql:
-    needs: gate
+    needs: [gate, build]
     if: ${{ needs.gate.outputs.matrix != '[]' && needs.gate.outputs.matrix != '' }}
     name: sql (${{ matrix.edition }}, ${{ matrix.part }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
-    # Per job, so a new push to the same pull request replaces only the same part, and a label event
-    # that the gate rejects cancels nothing.
+    timeout-minutes: ${{ matrix.timeout }}
+    # One group per branch and part: a pull request run and a manual run of the same branch replace
+    # each other part by part; a label event the gate rejects starts no job and cancels nothing.
     concurrency:
-      group: sql-integration-${{ github.event.pull_request.number || github.ref }}-${{ matrix.part }}
+      group: sql-integration-${{ github.head_ref || github.ref_name }}-${{ matrix.part }}
       cancel-in-progress: true
     strategy:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.gate.outputs.matrix) }}
     env:
-      IMAGE: mcr.microsoft.com/mssql/server:2025-latest
+      # SQL Server 2025 RTM-CU11 17.0.5065.9, the tag 2025-latest when the findings were measured
+      # (docs/design/14-real-sql-findings.md 14.0). Pinned: a moving tag would change the evidence.
+      IMAGE: mcr.microsoft.com/mssql/server@sha256:05644dad1266ca3d445d1e8f6d2ebb9a6a03df9a39376e0f7b48917356dca9d9
       SQLOP_ITEST_EDITION: ${{ matrix.edition }}
       SQLOP_ITEST_NAMESPACE: sqlop
       SQLOP_ITEST_SET: itest
       SQLOP_ITEST_PEER_NETWORK: sqlop-peer
       SQLOP_ITEST_CONTROL_NETWORK: bridge
       SQLOP_ITEST_MAX_SERVER_MEMORY_MB: '640'
+      SQLOP_ITEST_REPETITIONS: ${{ inputs.repetitions || '' }}
       # SQL Server refuses to start below 2000 MB; the container cap is a little above that.
       CONTAINER_MEMORY_MB: '2304'
     steps:
@@ -127,7 +200,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Runner resources and instance count
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: itest-binaries
+          path: ${{ runner.temp }}/itest
+
+      - name: Runner resources, instance count, binaries
         run: |
           echo "nproc: $(nproc)"
           free -m
@@ -149,31 +227,15 @@ jobs:
           echo "N_INSTANCES=$n" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/report"
           echo "SQLOP_ITEST_REPORT_DIR=$RUNNER_TEMP/report" >> "$GITHUB_ENV"
+          chmod -R +x "$RUNNER_TEMP/itest"
+          if [ "${{ matrix.envtest }}" = true ]; then
+            echo "KUBEBUILDER_ASSETS=$RUNNER_TEMP/itest/envtest" >> "$GITHUB_ENV"
+          fi
 
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Cache tool binaries
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: bin
-          key: tools-${{ runner.os }}-${{ hashFiles('Makefile', '.custom-gcl.yml', 'go.mod') }}
-
-      - name: Envtest binaries
-        if: ${{ matrix.envtest }}
+      - name: Let host iptables see bridged traffic (pairwise cuts between members)
         run: |
-          assets=$(make -s setup-envtest | tail -1)
-          test -x "$assets/kube-apiserver" || { echo "::error::envtest binaries missing: $assets"; exit 1; }
-          echo "KUBEBUILDER_ASSETS=$assets" >> "$GITHUB_ENV"
-
-      - name: Vet and build the test binaries (before SQL Server takes the memory)
-        run: |
-          go vet -tags sqlserver ./internal/sqltest/ ./internal/instanceset/ ./internal/group/ ./internal/rg/
-          go test -c -tags sqlserver -o "$RUNNER_TEMP/itest-instanceset" ./internal/instanceset
-          go test -c -tags sqlserver -o "$RUNNER_TEMP/itest-group" ./internal/group
-          go test -c -tags sqlserver -o "$RUNNER_TEMP/itest-rg" ./internal/rg
+          sudo modprobe br_netfilter
+          sudo sysctl -q -w net.bridge.bridge-nf-call-iptables=1
 
       - name: Pull the SQL Server image
         run: |
@@ -251,7 +313,7 @@ jobs:
           if [ "${{ inputs.old_tier || false }}" = true ]; then
             # The old tier for database-move tests: one more Enterprise instance on the peer network,
             # published on 127.0.0.1:14334, not part of SQLOP_ITEST_INSTANCES.
-            old="sqlop-old-0"
+            old="sqlop-itest-old-0"
             docker run -d --name "$old" --hostname "$old" -p 127.0.0.1:14334:1433 \
               --network "$SQLOP_ITEST_PEER_NETWORK" --memory "${CONTAINER_MEMORY_MB}m" --env-file "$RUNNER_TEMP/sa.env" \
               -v sqlop-shared:/var/opt/mssql/shared \
@@ -268,7 +330,7 @@ jobs:
         working-directory: internal/instanceset
         run: |
           set -o pipefail
-          "$RUNNER_TEMP/itest-instanceset" -test.v -test.timeout 10m -test.run '${{ matrix.instanceset }}' 2>&1 | tee "$RUNNER_TEMP/report/instanceset.log"
+          "$RUNNER_TEMP/itest/itest-instanceset" -test.v -test.timeout 10m -test.run '${{ matrix.instanceset }}' 2>&1 | tee "$RUNNER_TEMP/report/instanceset.log"
 
       # Expected failure bound to SQLOP-14 #10: TestSQLServerClassificationAndCap and
       # TestSQLServerSlowClassifierRescue fail with "connection failed" from LoginProbe against
@@ -280,7 +342,7 @@ jobs:
         run: |
           log="$RUNNER_TEMP/report/rg.log"
           status=0
-          "$RUNNER_TEMP/itest-rg" -test.v -test.timeout 10m -test.run 'TestSQLServer' > "$log" 2>&1 || status=$?
+          "$RUNNER_TEMP/itest/itest-rg" -test.v -test.timeout 10m -test.run 'TestSQLServer' > "$log" 2>&1 || status=$?
           cat "$log"
           failed=$(grep -E '^--- FAIL: ' "$log" | awk '{print $3}' | sort | tr '\n' ' ')
           conn=$(grep -cE 'sqlserver_integration_test.go:[0-9]+: connection failed$' "$log" || true)
@@ -302,14 +364,31 @@ jobs:
         working-directory: internal/group
         run: |
           set -o pipefail
-          "$RUNNER_TEMP/itest-group" -test.v -test.timeout 28m -test.run '${{ matrix.tests }}' 2>&1 | tee "$RUNNER_TEMP/report/group.log"
+          "$RUNNER_TEMP/itest/itest-group" -test.v -test.timeout "$(( ${{ matrix.timeout }} - 5 ))m" -test.run '${{ matrix.tests }}' 2>&1 | tee "$RUNNER_TEMP/report/group.log"
 
-      - name: Long host name (OBSERVATION, Standard job only)
-        if: ${{ !cancelled() && matrix.edition == 'StandardDeveloper' }}
+      - name: Name the planned-move outcome
+        if: ${{ !cancelled() && startsWith(matrix.part, 'planned-move') }}
+        run: |
+          python3 - "$RUNNER_TEMP/report/evidence.jsonl" <<'PY'
+          import json, sys
+          found = False
+          for line in open(sys.argv[1]):
+              r = json.loads(line)
+              if r.get("kind") == "result" and r["case"].startswith("T01"):
+                  found = True
+                  s = r["summary"].replace("\n", " ")
+                  kind = "notice" if r["result"] == "PASS" else "error"
+                  print(f"::{kind} title=T01 {r['result']}::{s}")
+          if not found:
+              print("::error title=T01::no result recorded")
+          PY
+
+      - name: Long host name (OBSERVATION)
+        if: ${{ !cancelled() && matrix.longname }}
         run: |
           # Does @@SERVERNAME keep a host name longer than 15 characters? The operator uses the pod
           # name (sqlop-<set>-<member>-0) as the replica name.
-          name="sqlop-production-a-0"
+          name="sqlop-itest-production-a-0"
           docker run -d --name "$name" --hostname "$name" --memory "${CONTAINER_MEMORY_MB}m" --env-file "$RUNNER_TEMP/sa.env" \
             -e ACCEPT_EULA=Y -e MSSQL_PID="$SQLOP_ITEST_EDITION" -e MSSQL_ENABLE_HADR=1 -e MSSQL_MEMORY_LIMIT_MB=2048 "$IMAGE" >/dev/null
           for i in $(seq 1 90); do
@@ -387,3 +466,19 @@ jobs:
           path: ${{ runner.temp }}/report
           retention-days: 90
           if-no-files-found: ignore
+
+  # The label asks for one labelled run; remove it so later pushes do not repeat the full set.
+  unlabel:
+    needs: [gate, sql]
+    if: ${{ always() && github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name == 'sql-integration' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+      issues: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: gh pr edit "$PR" -R "$REPO" --remove-label sql-integration

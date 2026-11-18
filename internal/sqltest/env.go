@@ -30,6 +30,7 @@ limitations under the License.
 package sqltest
 
 import (
+	"fmt"
 	"os"
 	"strings"
 	"sync"
@@ -80,6 +81,7 @@ var (
 	loadOnce sync.Once
 	loaded   *Env
 	loadErr  string
+	guardErr string
 )
 
 // Load returns the environment, or skips the test when the workflow variables are not set.
@@ -113,8 +115,27 @@ func Load(t testing.TB) *Env {
 			e.Instances = append(e.Instances, &Instance{Member: member, Container: container, env: e})
 		}
 		e.Report = newReport(os.Getenv(EnvReportDir))
+		// The safety guard (guard.go): local Docker engine, test container names, and every
+		// instance proving it is a test container before any statement is sent to it.
+		if err := CheckDockerEndpoint(dockerEndpoint(), os.Getenv("GITHUB_ACTIONS") == "true"); err != nil {
+			guardErr = err.Error()
+			return
+		}
+		for _, in := range e.Instances {
+			if err := CheckContainerName(in.Container); err != nil {
+				guardErr = err.Error()
+				return
+			}
+			if err := GuardServer(in.Conn()); err != nil {
+				guardErr = fmt.Sprintf("member %s: %v", in.Member, err)
+				return
+			}
+		}
 		loaded = e
 	})
+	if guardErr != "" {
+		t.Fatal(guardErr)
+	}
 	if loaded == nil {
 		t.Skip(loadErr)
 	}

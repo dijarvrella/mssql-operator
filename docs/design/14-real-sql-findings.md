@@ -9,7 +9,7 @@ runners (2 CPUs, 7.9 GB, ~13 GB free disk; three SQL Server instances per runner
 resident each with `max server memory` 640 MB), SQL Server 2025 RTM-CU11 17.0.5065.9
 (`mcr.microsoft.com/mssql/server@sha256:05644dad1266ca3d445d1e8f6d2ebb9a6a03df9a39376e0f7b48917356dca9d9`),
 Enterprise Developer (three instances) and Standard Developer (two). Databases are small: 5 MB in
-most cases, 150 MB in T01, 1 GB in LR. Single-host containers on one Docker bridge: no cluster, no
+most cases, 150 MB in T01, 520 MB in LR (a 1 GB attempt filled the runner disk and produced no result). Single-host containers on one Docker bridge: no cluster, no
 pod networking, no storage latency of a real tier.
 
 **Evidence levels** (column "Level" below):
@@ -24,6 +24,7 @@ days from N on, and the key tables are copied into this document.
 |---|---|---|---|
 | H | https://github.com/dijarvrella/mssql-operator/actions/runs/44239666531 | eb7ac9b | core, t03-three, t03-two, resync, failover-boundary, Standard (all green at the time; the core job's T01 XFAIL hid a write outage, 14.2 item 2) |
 | N | https://github.com/dijarvrella/mssql-operator/actions/runs/44244193150 | eeb0dc1 | the matrix after the review: remedy-rate, stale-primary added (its core job FAILED on a harness bug in T01, fixed in 52bee47; its 1 GB LR case filled the disk, see C18) |
+| R2 | https://github.com/dijarvrella/mssql-operator/actions/runs/44246701128 | 2734008 | T01 failed with a write outage; source of the old primary's error-log timeline (14.2) |
 | N3 | https://github.com/dijarvrella/mssql-operator/actions/runs/44248535460 | 8904a16 | the matrix with T01 in its own part (T01 XFAIL on the exact #20 signature in this run; resync job not started, runner refusal; remedy-rate-1 INCOMPLETE on a JOIN race, msg 41180) |
 
 Earlier exploratory runs (44219312407 ... 44235077160) were made from commits that were rebased
@@ -39,24 +40,25 @@ partial-partition and COPY_ONLY rejoin cases are in the follow-up PR #28 and its
 | C3 | The operator's TDS clients failed every statement silent for more than 5 s (`connection timeout=5` caps every read); JOIN takes 8-13 s | ASSERTED (a 7 s statement) | G1, IS1; unit tests of PR #26 | fixed on main (eb3f8eb) |
 | C4 | The controller bootstraps around a 150 MB database and joins two replicas by automatic seeding; its snapshot query reports the seeding targets | ASSERTED | `TestSQLServerOperatorBootstrapJoinMove` (T01) | H, N |
 | C5 | The planned move as coded promotes and loses no acknowledged write | ASSERTED (ledger check) | T01 | H: 0 of 494 lost |
-| C6 | **The planned move as coded can stop all writes after Done**: in H the old primary AND the third replica were left suspended, the new primary refused every commit (msg 988), client outage 27.1 s | RECORDED (H); a FAIL of T01 from N on | T01 (outage limit 15 s) | H: 1 of 1 moves |
-| C7 | The planned move as coded leaves the replica that took no part SUSPEND_FROM_PARTNER on the new primary while its own row says `is_suspended = 0`, and the next move to it is refused | ASSERTED from N on (exact signature, XFAIL SQLOP-6 #20) | T01 | N |
+| C6 | **The planned move as coded can stop all writes after Done**: the old primary AND the third replica left suspended, the new primary refuses every commit (msg 988); client outage measured once at 27.1 s (H) | RECORDED; a FAIL of T01 from N on | T01 (outage limit 15 s) | write outage in 2 of the last 3 runs at controller speed (R2 and #28's run 44246857446; not in N3); 27.1 s is one measurement (H) |
+| C7 | The planned move as coded leaves the replica that took no part SUSPEND_FROM_PARTNER on the new primary while its own row says `is_suspended = 0`, and the next move to it is refused | ASSERTED (exact signature; the test FAILS naming "KNOWN DEFECT #20") | T01 | N, N3 |
 | C8 | After FORCE_FAILOVER with REQUIRED 1 and three replicas the new primary refuses commits with msg 988 until a secondary is resumed and SYNCHRONIZED; before that its database is inaccessible ~2-3 s (msg 983) | ASSERTED (988) from N on; RECORDED (983) | T03 three replicas | H, N: 3 variants each |
 | C9 | When the primary is gone (killed, cut), both remaining secondaries report a readable own `last_hardened_lsn`, and the higher one holds every acknowledged write | ASSERTED from N on | T03 three replicas | H: values equal in 3 of 3; N |
 | C10 | A killed and restarted primary comes back RESOLVING and never PRIMARY; with three replicas it became SECONDARY of the new primary by itself | RECORDED | T03b | H, N |
 | C11 | An isolated old primary (REQUIRED 1, three replicas, network cut) acknowledges no write after the promotion | RECORDED (T03c); 9 cases in PR #28 (FN) | T03c, FN | H, N; PR #28 |
 | C12 | Two replicas, old primary lost: the promoted database is inaccessible (msg 983) until `REMOVE REPLICA` (39.6-39.8 s in H); `REQUIRED = 0` did not help (bounded at 20 s, timed out) | RECORDED | T03-2b/c | H, N |
-| C13 | Standard (Standard Developer) refuses `REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT` with msg 41199; the operator's Standard mode blocks at `SetRequiredFailed` | ASSERTED (XFAIL, exact 41199) | T01 Standard, T28 | H, N |
+| C13 | Standard (Standard Developer) refuses `REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT` with msg 41199; the operator's Standard mode blocks at `SetRequiredFailed` | ASSERTED (XFAIL, exact 41199) | T01 Standard (part standard-pass), T28 | H, N, N3 |
 | C14 | After OFFLINE the old primary's `end_of_log_lsn` is lower than its own `last_hardened_lsn` (58000000591200003 < 58000000592000001 in H) | RECORDED | T01 events and tables | H (1 move) |
-| C15 | A plain, non-forced FAILOVER on a SYNCHRONIZED target can leave two primaries, the target one epoch ahead (the 2026-10-01 state) | RECORDED | TR4, FB matrix | H: two primaries in TR4 and in 6 of 14 FB cases, including a fresh healthy three-replica group (FBa) |
+| C15 | A plain, non-forced FAILOVER on a SYNCHRONIZED target can leave two primaries, the target one epoch ahead (the 2026-10-01 state) | RECORDED | TR4, FB matrix | H, counting every non-forced FAILOVER statement of TR4 and the 16 FB cases (17): two primaries 7 (TR4, FBa, FBc, FBe1, FBf, FBg1, FBg2), demoted 7 (FBb, FBd, FBe2, FBh, FBh3, FBk, FBl), refused 3 (FBi and FBi-h 41142, FBj 47104); one run |
 | C16 | No DMV-checkable precondition separates the FAILOVER cases that demote from those that do not | RECORDED, weak | FB before-state tables | one run per case; the same case gave different results in an earlier run |
-| C17 | The post-promotion step "SET (ROLE = SECONDARY), wait W, RESUME" resynchronizes a suspended replica; back to back (W = 0) it does not | RECORDED, rate measured | `TestSQLServerRemedyRate` (5 fresh groups per W) | N: W = 0 s: 0 of 5; W = 1, 2, 3, 5, 10 s: 5 of 5 each (30 fresh groups, 5 MB) |
-| C18 | Rejoin keeping the left-behind copy (REMOVE REPLICA, RESTORE LOG WITH NORECOVERY, ADD REPLICA with manual seeding, JOIN, SET HADR AVAILABILITY GROUP) resynchronizes without a re-seed | RECORDED | RS7 (5 MB), LR (1 GB) | H: 16.0 s on 5 MB; N3: 34 s on 520 MB (copy-only tail); 1 GB filled the runner disk in N |
-| C19 | Its time follows the log since the replica's position, not the database size, so a 67 GB database needs no full re-seed | EXTRAPOLATED from 5 MB and 1 GB | RS7, LR | nothing above 1 GB was run (runner disk) |
+| C17 | The post-promotion step "SET (ROLE = SECONDARY), wait W, RESUME" resynchronizes a suspended replica that is already out of recovery; back to back (W = 0) it does not | RECORDED, rate measured | `TestSQLServerRemedyRate` (5 fresh groups per W) | N: W = 0 s: 0 of 5; W = 1, 2, 3, 5, 10 s: 5 of 5 each (30 fresh groups, 5 MB). The remedy started 10 s after the move, after the replicas' recovery had ended: it does NOT cover a RESUME that arrives during recovery (C24; dispatch-only case RC) |
+| C18 | Rejoin keeping the left-behind copy (REMOVE REPLICA, RESTORE LOG WITH NORECOVERY, ADD REPLICA with manual seeding, JOIN, SET HADR AVAILABILITY GROUP) resynchronizes without a re-seed | RECORDED | RS7 (5 MB), LR (520 MB) | H: 16.0 s on 5 MB; N3: 34 s on 520 MB (copy-only tail); one sample each |
+| C19 | Its time follows the log since the replica's position, not the database size, so a 67 GB database needs no full re-seed | EXTRAPOLATED from 5 MB and 520 MB | RS7, LR | nothing above 520 MB produced a result (a 1 GB run filled the runner disk) |
 | C20 | A returned isolated old primary (still PRIMARY) refuses SET ROLE (41104); after OFFLINE it accepts SET ROLE once enough time has passed | RECORDED, threshold measured | `TestSQLServerStalePrimaryWait` | N: SET ROLE after OFFLINE + 2 s and + 4 s: 41104 (new primary still showed it DISCONNECTED); + 8, 12, 16 s: accepted; waiting until the new primary showed it CONNECTED: 4.2 s, accepted, SYNCHRONIZED. One sample per wait |
 | C21 | On Enterprise, REQUIRED and OFFLINE are accepted without the `external_cluster` context; FAILOVER is not (msg 47104) | RECORDED | TR2, FBj | H |
 | C22 | `SET (ROLE = SECONDARY)` on a healthy primary, and on a RESOLVING replica while nobody is PRIMARY, is refused (41104); FORCE_FAILOVER on the replica that went OFFLINE brings it back | RECORDED | TR1, TR3 | H |
-| C23 | Host names longer than 15 characters are kept whole in `@@SERVERNAME` | RECORDED | L1 (Standard job) | H, N |
+| C23 | Host names longer than 15 characters are kept whole in `@@SERVERNAME` | RECORDED | L1 (part standard-observations) | H, N |
+| C24 | After the operator's SET ROLE the old primary is suspended (SUSPEND_FROM_PARTNER) only at the END of its database recovery, here 4.5 s later; a RESUME sent before that is lost, so a fixed wait is not a sufficient rule (RESUME only when the member is out of recovery and the new primary shows it suspended, verify, repeat) | RECORDED, one run | T01 error logs (14.2 timeline) | R2: one move, 150 MB, writer running |
 
 ## 14.2 What the evidence contradicts in the design
 
@@ -85,9 +87,13 @@ partial-partition and COPY_ONLY rejoin cases are in the follow-up PR #28 and its
 7. **The old primary's `end_of_log_lsn` is not its log end** (C14); keep it evidence only (3.5.1).
 8. **The non-forced FAILOVER is unsafe** (C15, C16): rejected (coordinator decision 2026-11-18).
 
-**main's planned-move code fails T01** (matrix part `planned-move-under-load-known-defect-issue-20`,
-red until SQLOP-6's fix lands; `--allow-planned-moves` is off by default and no manifest sets it).
-Timeline of the failing move a -> b in run 44246701128 (150 MB database, writer running), from the
+**main's planned-move code fails T01** (matrix part `planned-move-under-load-issue-20`, red until
+SQLOP-6's fix lands; it is NOT a required check; the job fails on both outcomes and the summary names
+which one: "KNOWN DEFECT #20 (signature ...)" or "WRITE OUTAGE (signature ..., seconds refused)";
+anything else fails as "UNEXPECTED (...)"; `--allow-planned-moves` is off by default and no manifest
+sets it).
+
+Timeline (C24, one run) of the failing move a -> b in run R2 44246701128 (150 MB database, writer running), from the
 old primary a's error log:
 
 | Time | Event |
@@ -121,7 +127,7 @@ every state.
 | 2 | none | b's own `last_hardened_lsn` >= c's (equal in H) | proven, H; C9 asserted from N |
 | 3 | on b: `FORCE_FAILOVER_ALLOW_DATA_LOSS` | b PRIMARY (106 ms in H) | proven, H |
 | 4 | on a and on c: `SET (ROLE = SECONDARY)`; wait until the member's own database is no longer RECOVERING and b shows it SUSPEND_FROM_PARTNER (or SYNCHRONIZED); `ALTER DATABASE [db] SET HADR RESUME` without a local guard | exit condition from b's rows; repeat | C17 (fixed W: 0 s failed 5/5, >= 1 s 25/25 on 5 MB); 14.2 timeline (recovery took 5 s on 150 MB) |
-| 5 | if step 4 keeps failing: rejoin keeping the copy (14.4) | exit condition | proven on 5 MB (H) and 1 GB (N) |
+| 5 | if step 4 keeps failing: rejoin keeping the copy (14.4) | exit condition | recorded on 5 MB (H) and 520 MB (N3), one sample each |
 | 6 | publish b's address | — | operator |
 
 **Unplanned failover, three replicas, Enterprise (primary a lost).**
@@ -164,7 +170,9 @@ One planned move per remedy, writer running, 5 MB database, all on one group in 
 
 These are one sample each, and every remedy after a failed one ran on a group repaired by rejoin.
 The repetition test RR (a fresh group per repetition, 5 per wait, after a move with the operator's
-own statements) gives the rate in N:
+own statements) gives the rate in N. The remedy started 10 s after the move, when the replicas'
+recovery had ended, so these rows do NOT cover a RESUME that arrives during recovery (C24); the
+dispatch-only case RC (`TestSQLServerRemedyRace`) measures that race and has not run yet:
 
 | Wait W between SET ROLE and RESUME | Remedy succeeded (exit condition within 20 s) | Time from SET ROLE to SYNCHRONIZED |
 |---|---|---|
@@ -223,7 +231,9 @@ run; the 67 GB case stays EXTRAPOLATED.
 
 No acknowledged pre-FAILOVER write was missing on the target in any case. Recovery of the
 two-primary state that worked in every FB case of H: SET ROLE on the stale primary (41104), OFFLINE,
-wait 16 s, SET ROLE, RESUME. In an earlier exploratory run FBa, FBe1 and FBg2 demoted and FBi gave
+then SET ROLE once the new primary shows the stale one CONNECTED (the gated rule of 14.3 step 5b; the
+FB recovery used a fixed 16 s, and the stale-primary timings of C20 are one sample per wait), then
+RESUME with the gate of step 4. In an earlier exploratory run FBa, FBe1 and FBg2 demoted and FBi gave
 two primaries instead of 41142: the outcome is not stable for the same before-state, which is why
 C16 is weak and why the path is rejected rather than guarded.
 
@@ -231,21 +241,34 @@ C16 is weak and why the path is rejected rather than guarded.
 
 **No.** In H the move as coded ended in a 27 s total write outage (C6), and otherwise it leaves a
 replica suspended while reporting Done (C7). Before the flag: the post-promotion step of 14.3 with
-its exit condition implemented (SQLOP-6, PR #27), and T01 green here (it FAILS on a write outage and
-is XFAIL only on the exact #20 signature, so it turns red when either changes). Outside SQL: the
+its exit condition implemented (SQLOP-6, PR #27), and T01 passing here (it fails on either outcome
+and names it). Outside SQL: the
 client address switch on a real cluster, pod networking and NetworkPolicies, and T03 with the
 fence agent.
 
 ## 14.7 The harness
 
 `internal/sqltest` (pure parts unit-tested): Docker control of each instance (kill, stop, start,
-pause, disconnect from and reconnect to the peer network while the tests still read it over the
-control network), DMV recording per step (role, operational, connected and synchronization state,
-`last_hardened_lsn`, `end_of_log_lsn`, `last_commit_lsn`, sequence number, REQUIRED, the primary's
-view of each replica), seeding DMVs, error-log reading, a ledger writer and write probes, and the
-evidence report. When it runs: full matrix on `workflow_dispatch`, on pull requests labelled
-`sql-integration`, and nightly when main changed; a one-instance smoke job on pull requests that
-touch the SQL code paths. Variables for other tests: `SQLOP_TEST_SQL_PORT=14333`,
+pause, disconnect from and reconnect to the peer network, pairwise cuts by host iptables, while the
+tests still read every instance over the control network), DMV recording per step (role,
+operational, connected and synchronization state, `last_hardened_lsn`, `end_of_log_lsn`,
+`last_commit_lsn`, sequence number, REQUIRED, the primary's view of each replica), seeding DMVs,
+error-log reading, a ledger writer and write probes, and the evidence report.
+
+**Safety guard.** Every sqlserver-tagged test proves, in its first batch and before any other
+statement, that the instance is a test container: `@@SERVERNAME` must start with `sqlop-itest-`
+(the workflow names every container so). The env-driven tests (`SQLOP_TEST_SQL_PORT`: tenant logins,
+Resource Governor) call the same check. The Docker-driven harness refuses container names without
+that prefix and refuses a Docker endpoint other than the local engine (a unix socket) unless it runs
+under GitHub Actions. A port-forward to a live instance is therefore refused, with the reason.
+
+**When it runs** (the workflow header has the expected billed minutes): a smoke job (one instance)
+on pull requests that touch the SQL packages; the pass/fail parts (core, planned-move-under-load-
+issue-20, t03-three, t03-two, standard-pass) once when the label `sql-integration` is added (the
+label is removed afterwards); every observation study only by workflow_dispatch with `parts` (one
+question = one part); no nightly until the owner sets an Actions budget. The SQL Server image is
+pinned by the digest of 14.0. Variables for other tests: `SQLOP_TEST_SQL_PORT=14333`,
 `SQLOP_TEST_SQL_PASSWORD_FILE` (member a on 127.0.0.1), `SQLOP_ITEST_SHARED_PATH=/var/opt/mssql/shared`
-(a volume in every SQL container), and with the `old_tier` input a fourth instance `sqlop-old-0` on
-127.0.0.1:14334 (`SQLOP_ITEST_OLD_TIER_CONTAINER`, `SQLOP_TEST_SQL_PORT_OLD`).
+(a volume in every SQL container), `SQLOP_ITEST_REPETITIONS`, and with the `old_tier` input a fourth
+instance `sqlop-itest-old-0` on 127.0.0.1:14334 (`SQLOP_ITEST_OLD_TIER_CONTAINER`,
+`SQLOP_TEST_SQL_PORT_OLD`).

@@ -598,13 +598,13 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 	//     starting; otherwise the test FAILS with full evidence (a write outage is not the known
 	//     defect);
 	// (2) every other replica must be SYNCHRONIZED and not suspended as the new primary sees it.
-	// Known defect (SQLOP-6 #20), XFAIL only on its exact signature: writes are acknowledged, EXACTLY
-	// one replica shows SUSPEND_FROM_PARTNER on the new primary while every other replica is
-	// SYNCHRONIZED, that replica's own row says is_suspended = 0, and the next move to it is refused.
-	// Anything else is a FAIL; a run where every move ends fully synchronized is XPASS (fails).
-	const knownIssue = "SQLOP-6 #20"
+	// Every outcome other than a clean pass FAILS, and the result names which one:
+	// "KNOWN DEFECT #20 (signature ...)": writes are acknowledged, EXACTLY one replica shows
+	//   SUSPEND_FROM_PARTNER on the new primary while every other replica is SYNCHRONIZED, that
+	//   replica's own row says is_suspended = 0, and the next move to it is refused;
+	// "WRITE OUTAGE (signature ..., seconds refused)": no acknowledged write within the outage limit;
+	// "UNEXPECTED (...)": anything else.
 	const outageLimit = 15 * time.Second
-	knownDefect := ""
 	evidence := func(what string, since time.Time) {
 		k.Step(what, ins...)
 		cur := get()
@@ -682,7 +682,7 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 			}
 			sig = append(sig, fmt.Sprintf("writes refused with msg 988: %d; no acknowledged write for %s since the move started", n988, time.Since(start).Round(time.Second)))
 			k.Number("signature seen", "%s", strings.Join(sig, "; "))
-			k.Failf("WRITE OUTAGE after the planned move %s -> %s (controller: Done after %s; known defect issue #20 if the signature shows the old primary SUSPEND_FROM_PARTNER after its recovery): %s",
+			k.Failf("WRITE OUTAGE (signature: move %s -> %s, controller Done after %s; %s)",
 				from, to, took.Round(time.Millisecond), strings.Join(sig, "; "))
 			// Diagnostic only (the test has failed): does the corrected follow-up restore writes?
 			var secs []*sqltest.Instance
@@ -696,7 +696,6 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 			d, resumed, _ := sqltest.Poll(30*time.Second, ackAfter(fixAt))
 			k.Note("diagnostic (harness, not the operator): corrected follow-up on every secondary: resumed=%v; writes accepted again: %v after %s", ok, resumed, d.Round(time.Millisecond))
 			k.Step(fmt.Sprintf("move %s->%s after the harness's diagnostic follow-up", from, to), ins...)
-			knownDefect = "" // a write outage is never the known defect
 			t.FailNow()
 		}
 		time.Sleep(2 * time.Second) // writes resume on the new primary
@@ -751,8 +750,8 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 			desc = append(desc, fmt.Sprintf("%s %s/%s suspended=%v %s", r.Replica, r.Connected, r.SyncState, r.Suspended, r.SuspendReason))
 		}
 		if !sig {
-			k.Failf("after the move %s -> %s the replicas are not synchronized and this is NOT the known signature of %s: primary's view %v; own row of the first %+v",
-				from, to, knownIssue, desc, own)
+			k.Failf("UNEXPECTED (after the move %s -> %s the replicas are not synchronized, not the signature of #20: primary's view %v; own row of the first %+v)",
+				from, to, desc, own)
 			t.FailNow()
 		}
 		k.Number("known defect: the stuck replica's own row", "is_suspended=%v sync=%s (primary's view: SUSPEND_FROM_PARTNER)", own.Suspended, own.SyncState)
@@ -778,17 +777,15 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 			time.Sleep(500 * time.Millisecond)
 		}
 		if !strings.Contains(refused, "not a connected, SYNCHRONIZED") {
-			k.Failf("the next move to the stuck replica %s was not refused as expected (condition %q)", next, refused)
+			k.Failf("UNEXPECTED (after the move %s -> %s one replica %s is suspended as in #20, but the next move to it was not refused: condition %q)", from, to, desc[0], refused)
 			t.FailNow()
 		}
 		k.Number("known defect: next move to the stuck replica", "refused: %s", refused)
-		knownDefect = fmt.Sprintf("after the move %s -> %s (controller: Done, writes acknowledged) the new primary shows exactly one replica %s SUSPEND_FROM_PARTNER, its own row is_suspended=0, the next move to it is refused", from, to, desc[0])
+		k.Failf("KNOWN DEFECT #20 (signature: after the move %s -> %s, controller Done and writes acknowledged, the new primary shows exactly one replica %s, its own row is_suspended=0, the next move to it is refused)", from, to, desc[0])
+		t.FailNow()
 	}
 	for _, in := range append(append([]*sqltest.Instance(nil), ins[1:]...), ins[0]) {
 		moveTo(in.Member)
-		if knownDefect != "" {
-			break
-		}
 	}
 	w.Stop()
 	finalPrimary := e.Member(get().Status.Primary)
@@ -801,13 +798,7 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 	if slices.ContainsFunc(rec.records(), func(s stmtRecord) bool { return s.NonForced }) {
 		k.Failf("the operator sent a non-forced FAILOVER (design 10.2 criterion 5)")
 	}
-	switch {
-	case t.Failed():
-	case knownDefect != "":
-		k.ExpectedFailure(knownIssue, knownDefect)
-	case len(ins) < 3:
+	if !t.Failed() {
 		k.Pass(fmt.Sprintf("bootstrap, %d seeding join(s) and %d planned moves driven by the controller; every replica SYNCHRONIZED after each; no acknowledged write lost", len(ins)-1, len(ins)))
-	default:
-		k.UnexpectedPass(knownIssue, fmt.Sprintf("bootstrap, %d seeding joins and %d planned moves, every replica SYNCHRONIZED after each move", len(ins)-1, len(ins)))
 	}
 }

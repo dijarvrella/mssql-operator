@@ -47,6 +47,7 @@ import (
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 	"github.com/dijarvrella/mssql-operator/internal/logins"
+	"github.com/dijarvrella/mssql-operator/internal/sqltest"
 )
 
 func target(t *testing.T) instanceset.Target {
@@ -60,7 +61,12 @@ func target(t *testing.T) instanceset.Target {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return instanceset.Target{Host: "127.0.0.1", Port: port, User: "sa", Password: strings.TrimSpace(string(raw))}
+	tg := instanceset.Target{Host: "127.0.0.1", Port: port, User: "sa", Password: strings.TrimSpace(string(raw))}
+	// Safety guard (internal/sqltest/guard.go): the first batch proves this is a test container.
+	if err := sqltest.GuardServer(sqltest.Conn{Host: tg.Host, Port: tg.Port, User: tg.User, Password: tg.Password}); err != nil {
+		t.Fatal(err)
+	}
+	return tg
 }
 
 func dbAs(t instanceset.Target, user, pw, database, app string) (*sql.DB, error) {
