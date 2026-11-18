@@ -18,399 +18,566 @@ limitations under the License.
 
 package group
 
-// Opt-in tests against real SQL Server containers (never run in CI).
+// Opt-in tests against real SQL Server containers (build tag sqlserver), run by the workflow
+// .github/workflows/sql-integration.yml (SQLOP-8). The workflow starts the containers, sets the
+// SQLOP_ITEST_* variables (internal/sqltest) and KUBEBUILDER_ASSETS, so the operator-driven test
+// runs the real Reconciler against an envtest API server and real SQL Servers.
 //
-// One container (single-replica EXTERNAL group around an existing database, the snapshot batch,
-// statement idempotence):
-//
-//	docker network create sqlop-itest
-//	docker run -d --name sqlop-a --hostname sqlop-a --network sqlop-itest -m 2560m \
-//	  -e ACCEPT_EULA=Y -e MSSQL_PID=EnterpriseDeveloper -e MSSQL_ENABLE_HADR=1 -e MSSQL_MEMORY_LIMIT_MB=2048 \
-//	  -e MSSQL_SA_PASSWORD=... -p 127.0.0.1:14333:1433 mcr.microsoft.com/mssql/server:2025-latest
-//	SQLOP_TEST_SQL_PORT=14333 SQLOP_TEST_SQL_ENDPOINT_A=tcp://sqlop-a:5022 SQLOP_TEST_SQL_PASSWORD_FILE=... \
-//	  go test -tags sqlserver ./internal/group/ -run TestSQLServer -v
-//
-// Two containers (T01: two-replica EXTERNAL join and the planned move): a second container
-// sqlop-b on the same network, published on 14334, plus SQLOP_TEST_SQL_PORT_B=14334 and
-// SQLOP_TEST_SQL_ENDPOINT_B=tcp://sqlop-b:5022.
+// Files: this one (helpers, single-replica group, the operator-driven bootstrap, joins and planned
+// moves = T01), sqlserver_t03_test.go (promotion after loss of the primary, observations),
+// sqlserver_t28_test.go (Standard edition basic groups), sqlserver_traps_test.go (observations of
+// refused and dangerous statements).
 
 import (
 	"context"
-	"database/sql"
 	"fmt"
-	"net"
-	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+
+	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
+	"github.com/dijarvrella/mssql-operator/internal/sqltest"
 )
 
-type itestMember struct {
-	name     string // member name a / b
-	target   instanceset.Target
-	endpoint string
-	server   string // @@SERVERNAME
+func tgt(in *sqltest.Instance) instanceset.Target {
+	c := in.Conn()
+	return instanceset.Target{Host: c.Host, Port: c.Port, User: c.User, Password: c.Password}
 }
 
-func itestMembers(t *testing.T) []itestMember {
-	t.Helper()
-	pwFile := os.Getenv("SQLOP_TEST_SQL_PASSWORD_FILE")
-	port, _ := strconv.Atoi(os.Getenv("SQLOP_TEST_SQL_PORT"))
-	if pwFile == "" || port == 0 || os.Getenv("SQLOP_TEST_SQL_ENDPOINT_A") == "" {
-		t.Skip("SQLOP_TEST_SQL_PORT, SQLOP_TEST_SQL_ENDPOINT_A and SQLOP_TEST_SQL_PASSWORD_FILE not set")
+func maxServerMemoryMB() int64 {
+	if v, err := strconv.ParseInt(os.Getenv("SQLOP_ITEST_MAX_SERVER_MEMORY_MB"), 10, 64); err == nil && v > 0 {
+		return v
 	}
-	raw, err := os.ReadFile(pwFile)
-	if err != nil {
-		t.Fatal(err)
-	}
-	pw := strings.TrimSpace(string(raw))
-	out := []itestMember{{name: "a", target: instanceset.Target{Host: "127.0.0.1", Port: port, User: "sa", Password: pw}, endpoint: os.Getenv("SQLOP_TEST_SQL_ENDPOINT_A")}}
-	if pb, _ := strconv.Atoi(os.Getenv("SQLOP_TEST_SQL_PORT_B")); pb != 0 && os.Getenv("SQLOP_TEST_SQL_ENDPOINT_B") != "" {
-		out = append(out, itestMember{name: "b", target: instanceset.Target{Host: "127.0.0.1", Port: pb, User: "sa", Password: pw}, endpoint: os.Getenv("SQLOP_TEST_SQL_ENDPOINT_B")})
-	}
-	for i := range out {
-		var s string
-		if err := query(t, out[i].target, "master", "SELECT @@SERVERNAME", &s); err != nil {
-			t.Fatalf("member %s: %v", out[i].name, err)
-		}
-		out[i].server = s
-	}
-	return out
+	return 768
 }
 
-func open(t instanceset.Target, database string) (*sql.DB, error) {
-	u := &url.URL{Scheme: "sqlserver", User: url.UserPassword(t.User, t.Password), Host: net.JoinHostPort(t.Host, strconv.Itoa(t.Port))}
-	q := url.Values{}
-	q.Set("database", database)
-	q.Set("encrypt", "true")
-	q.Set("TrustServerCertificate", "true")
-	u.RawQuery = q.Encode()
-	return sql.Open("sqlserver", u.String())
-}
-
-func query(t *testing.T, tg instanceset.Target, database, q string, dest ...any) error {
-	t.Helper()
-	db, err := open(tg, database)
-	if err != nil {
-		return err
+// itestSet is the SQLInstanceSet the container names and endpoint aliases were derived from.
+func itestSet(e *sqltest.Env, members []*sqltest.Instance) *sqlv1alpha1.SQLInstanceSet {
+	// Only the members, edition and endpoint matter to the group controller; the rest satisfies the
+	// API's validation rules (the containers' real limits are set by the workflow).
+	res := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2"), corev1.ResourceMemory: resource.MustParse("32Gi")}
+	set := &sqlv1alpha1.SQLInstanceSet{
+		ObjectMeta: metav1.ObjectMeta{Name: e.SetName, Namespace: e.Namespace},
+		Spec: sqlv1alpha1.SQLInstanceSetSpec{
+			Edition: sqlv1alpha1.SQLEdition(e.Edition), AcceptEULA: true, Image: "mcr.microsoft.com/mssql/server@sha256:" + strings.Repeat("a", 64),
+			SAPasswordSecretRef: corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "sa"}, Key: "password"},
+			Resources:           corev1.ResourceRequirements{Requests: res, Limits: res.DeepCopy()},
+			Memory:              sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 20000, MaxServerMemoryMB: 10000},
+			Storage:             sqlv1alpha1.InstanceStorageSpec{Size: resource.MustParse("1Gi")},
+		},
 	}
-	defer func() { _ = db.Close() }()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	return db.QueryRowContext(ctx, q).Scan(dest...)
-}
-
-func execIn(t *testing.T, tg instanceset.Target, database, q string) error {
-	t.Helper()
-	db, err := open(tg, database)
-	if err != nil {
-		return err
+	for _, in := range members {
+		set.Spec.Members = append(set.Spec.Members, sqlv1alpha1.InstanceSetMember{Name: in.Member, NodeSelector: map[string]string{"m": in.Member}})
 	}
-	defer func() { _ = db.Close() }()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	_, err = db.ExecContext(ctx, q)
-	return err
+	return set
 }
 
-// configureEndpoints runs the instance set's real member configuration on every member, twice:
-// once to create each endpoint certificate, then again with the peers' public certificates.
-func configureEndpoints(t *testing.T, ms []itestMember) {
+// replicaDefs are the replicas exactly as the controller's bootstrap writes them.
+func replicaDefs(e *sqltest.Env, ins []*sqltest.Instance) []ReplicaDef {
+	set := itestSet(e, ins)
+	defs := make([]ReplicaDef, 0, len(ins))
+	for _, in := range ins {
+		defs = append(defs, ReplicaDef{ServerName: instanceset.PodName(set, in.Member), EndpointURL: instanceset.EndpointURL(set, in.Member)})
+	}
+	return defs
+}
+
+// configureEndpoints runs the instance set's real member configuration on every member: once to
+// create each endpoint certificate, again with the peers' public certificates, and a third time
+// that must change nothing.
+func configureEndpoints(t *testing.T, ins []*sqltest.Instance) {
 	t.Helper()
 	ctx := context.Background()
 	c := instanceset.TDSClient{}
 	certs := map[string][]byte{}
-	for pass := range 2 {
-		for _, m := range ms {
+	for pass := range 3 {
+		for _, in := range ins {
 			peers := map[string][]byte{}
 			for n, der := range certs {
-				if n != m.name {
+				if n != in.Member {
 					peers[n] = der
 				}
 			}
-			info, err := c.Probe(ctx, m.target)
+			info, err := c.Probe(ctx, tgt(in))
 			if err != nil {
-				t.Fatalf("probe %s: %v", m.name, err)
+				t.Fatalf("probe %s: %s", in.Member, sqltest.Describe(err))
 			}
-			res, err := instanceset.ConfigureMember(ctx, c, m.target, instanceset.MemberConfig{
-				Member: m.name, SetName: "itest", MasterKeyPassword: "Dmk-Itest-Passw0rd-1", EndpointPort: 5022,
+			res, err := instanceset.ConfigureMember(ctx, c, tgt(in), instanceset.MemberConfig{
+				Member: in.Member, SetName: "itest", MasterKeyPassword: "Dmk-Itest-Passw0rd-1", EndpointPort: 5022,
 				CertValidity: 365 * 24 * time.Hour, PeerCerts: peers, Primaries: info.Primaries, Replicas: info.Replicas,
+				SPConfigure:           map[string]int64{"max server memory (MB)": maxServerMemoryMB()},
 				EndpointRepairAllowed: true,
 			}, time.Now())
 			if err != nil {
-				t.Fatalf("configure %s (pass %d): %v", m.name, pass, err)
+				t.Fatalf("configure %s (pass %d): %s", in.Member, pass, sqltest.Describe(err))
 			}
-			certs[m.name] = res.Certificate.DER
+			certs[in.Member] = res.Certificate.DER
 		}
 	}
 }
 
-func createDatabase(t *testing.T, tg instanceset.Target, name string) {
+// createDatabase creates a FULL-recovery database with the ledger, fillerMB of data, and a full
+// backup (which starts the log chain the bootstrap requires).
+func createDatabase(t *testing.T, in *sqltest.Instance, name string, fillerMB int) {
 	t.Helper()
-	q := fmt.Sprintf("IF DB_ID(N'%[1]s') IS NULL CREATE DATABASE [%[1]s];\nALTER DATABASE [%[1]s] SET RECOVERY FULL;\n"+
-		"BACKUP DATABASE [%[1]s] TO DISK = N'/var/opt/mssql/data/%[1]s.bak' WITH INIT, FORMAT;", name)
-	if err := execIn(t, tg, "master", q); err != nil {
-		t.Fatalf("create database: %v", err)
+	run := func(database, q string) {
+		t.Helper()
+		if d, err := sqltest.ExecTimed(in.Conn(), database, q, 5*time.Minute); err != nil {
+			t.Fatalf("create database %s on %s: %s (after %s)", name, in.Member, sqltest.Describe(err), d)
+		}
 	}
-	if err := execIn(t, tg, name, "IF OBJECT_ID(N'dbo.t') IS NULL CREATE TABLE dbo.t (id int IDENTITY PRIMARY KEY, at datetime2 NOT NULL DEFAULT SYSUTCDATETIME(), who sysname NOT NULL DEFAULT @@SERVERNAME);"); err != nil {
-		t.Fatalf("create table: %v", err)
+	run("master", fmt.Sprintf("IF DB_ID(N'%[1]s') IS NULL CREATE DATABASE [%[1]s];\nALTER DATABASE [%[1]s] SET RECOVERY FULL;", name))
+	run(name, sqltest.LedgerSQL)
+	if fillerMB > 0 {
+		run(name, fmt.Sprintf(`IF OBJECT_ID(N'dbo.filler') IS NULL CREATE TABLE dbo.filler (id int IDENTITY PRIMARY KEY, pad char(1000) NOT NULL DEFAULT 'x');
+INSERT dbo.filler (pad) SELECT TOP (%d) 'x' FROM sys.all_columns a CROSS JOIN sys.all_columns b;`, fillerMB*900))
 	}
+	run("master", fmt.Sprintf("BACKUP DATABASE [%[1]s] TO DISK = N'/var/opt/mssql/data/%[1]s.bak' WITH INIT, FORMAT;", name))
 }
 
-func cleanup(t *testing.T, ms []itestMember, ag, database string) {
-	t.Helper()
-	for _, m := range ms {
-		_ = execIn(t, m.target, "master", fmt.Sprintf(
+// cleanupGroup drops the group and the database on every member.
+func cleanupGroup(ins []*sqltest.Instance, ag, database string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	for _, in := range ins {
+		_ = sqltest.Exec(ctx, in.Conn(), "master", fmt.Sprintf(
 			"IF EXISTS (SELECT 1 FROM sys.availability_groups WHERE name = N'%[1]s') DROP AVAILABILITY GROUP [%[1]s];", ag))
 	}
-	for _, m := range ms {
-		_ = execIn(t, m.target, "master", fmt.Sprintf(
+	for _, in := range ins {
+		_ = sqltest.Exec(ctx, in.Conn(), "master", fmt.Sprintf(
 			"IF DB_ID(N'%[1]s') IS NOT NULL BEGIN IF DATABASEPROPERTYEX(N'%[1]s','Status') = 'ONLINE' ALTER DATABASE [%[1]s] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [%[1]s]; END", database))
 	}
 }
 
-func snap(t *testing.T, p *Pool, m itestMember) *MemberSnapshot {
-	t.Helper()
-	s, err := p.Snapshot(context.Background(), m.target)
-	if err != nil {
-		t.Fatalf("snapshot %s: %v", m.name, err)
-	}
-	return s
-}
-
-func mustExec(t *testing.T, p *Pool, m itestMember, step, batch string) time.Duration {
-	t.Helper()
-	start := time.Now()
-	if err := p.Exec(context.Background(), m.target, batch); err != nil {
-		t.Fatalf("%s on %s: %v\n%s", step, m.name, err, batch)
-	}
-	d := time.Since(start)
-	t.Logf("%-28s on %s: ok in %s", step, m.name, d.Round(time.Millisecond))
-	return d
-}
-
-// waitFor polls cond until it returns true or the timeout passes.
-func waitFor(t *testing.T, what string, timeout time.Duration, cond func() (bool, string)) {
-	t.Helper()
-	start := time.Now()
-	last := ""
-	for time.Since(start) < timeout {
-		ok, state := cond()
-		last = state
-		if ok {
-			t.Logf("%-28s after %s (%s)", what, time.Since(start).Round(time.Millisecond), state)
-			return
+// synced reports whether the primary sees every listed secondary CONNECTED and SYNCHRONIZED.
+func synced(e *sqltest.Env, prim *sqltest.Instance, ag string, secs ...*sqltest.Instance) func() (bool, string) {
+	return func() (bool, string) {
+		v := e.Observe(prim, ag, "")
+		if v.Err != "" || v.LocalRole != rolePRIMARY {
+			return false, fmt.Sprintf("%s: role %q %s", prim.Member, v.LocalRole, v.Err)
 		}
-		time.Sleep(time.Second)
+		parts := []string{}
+		ok := true
+		for _, s := range secs {
+			r := v.Row(s.Member)
+			parts = append(parts, fmt.Sprintf("%s %s/%s/%s", s.Member, r.Role, r.Connected, r.SyncState))
+			if r.Connected != connCONNECTED || r.SyncState != stateSYNCED || r.Suspended {
+				ok = false
+			}
+		}
+		return ok, strings.Join(parts, ", ")
 	}
-	t.Fatalf("%s: not reached in %s; last state: %s", what, timeout, last)
+}
+
+// setupGroup builds a healthy group with the operator's statement builders: CREATE on the first
+// instance, JOIN (and SET ROLE = SECONDARY when a joined replica is RESOLVING) on the others,
+// wait until all are SYNCHRONIZED, then REQUIRED = required.
+func setupGroup(k *sqltest.Case, ins []*sqltest.Instance, fillerMB int, required int32) {
+	t := k.T.(*testing.T)
+	e, ag, database := k.Env, k.AG, k.Database
+	cleanupGroup(e.Instances, ag, database)
+	t.Cleanup(func() { cleanupGroup(e.Instances, ag, database) })
+	createDatabase(t, ins[0], database, fillerMB)
+	k.Must(ins[0], "CREATE AVAILABILITY GROUP", CreateGroupSQL(ag, database, !e.Enterprise(), "Automatic", false, replicaDefs(e, ins)))
+	for _, in := range ins[1:] {
+		k.Must(in, "JOIN", JoinSQL(ag))
+		if e.Role(in, ag) == roleRESOLVING {
+			k.Must(in, "SET (ROLE = SECONDARY) after JOIN", SetRoleSecondarySQL(ag))
+		}
+	}
+	k.WaitFor("all secondaries SYNCHRONIZED", 5*time.Minute, synced(e, ins[0], ag, ins[1:]...))
+	if required > 0 {
+		k.Must(ins[0], fmt.Sprintf("REQUIRED=%d", required), SetRequiredSQL(ag, required))
+	}
+	k.Step("group healthy", ins...)
 }
 
 func TestSQLServerSingleReplicaGroup(t *testing.T) {
-	ms := itestMembers(t)[:1]
-	a := ms[0]
+	e := sqltest.Load(t)
+	a := e.Need(t, 1)[0]
 	const database = "OMS_ItestSingle"
 	ag := DefaultAGName(database)
-	cleanup(t, ms, ag, database)
-	t.Cleanup(func() { cleanup(t, ms, ag, database) })
-	configureEndpoints(t, ms)
-	createDatabase(t, a.target, database)
+	k := e.NewCase(t, "G1 single-replica EXTERNAL group around an existing database (statement builders, snapshot)", ag, database, false)
+	cleanupGroup(e.Instances, ag, database)
+	t.Cleanup(func() { cleanupGroup(e.Instances, ag, database) })
+	configureEndpoints(t, e.Instances)
+	createDatabase(t, a, database, 0)
 	p := &Pool{}
+	ctx := context.Background()
 
-	s := snap(t, p, a)
+	s, err := p.Snapshot(ctx, tgt(a))
+	if err != nil {
+		k.Stop("snapshot (SnapshotSQL) failed: " + err.Error())
+	}
 	d, ok := s.Databases[database]
 	if !ok || d.State != stateONLINE || d.RecoveryModel != "FULL" || !d.LogChain || d.InGroup || d.Updateability != "READ_WRITE" {
-		t.Fatalf("adoption view of the database: %+v", d)
+		k.Stop(fmt.Sprintf("adoption view of the database: %+v", d))
 	}
-	t.Logf("snapshot before: database %+v, %d groups", d, len(s.Groups))
+	k.Note("snapshot before CREATE: database %+v (LogChain true after a full backup)", d)
 
-	mustExec(t, p, a, "CREATE AVAILABILITY GROUP", CreateGroupSQL(ag, database, false, "Automatic", false,
-		[]ReplicaDef{{ServerName: a.server, EndpointURL: a.endpoint}}))
-	s = snap(t, p, a)
+	k.Must(a, "CREATE AVAILABILITY GROUP", CreateGroupSQL(ag, database, !e.Enterprise(), "Automatic", false, replicaDefs(e, []*sqltest.Instance{a})))
+	s, err = p.Snapshot(ctx, tgt(a))
+	if err != nil {
+		k.Stop("snapshot after CREATE: " + err.Error())
+	}
 	gi := s.Groups[ag]
 	if gi == nil || gi.LocalRole != rolePRIMARY || gi.Sequence == "" || !s.Databases[database].InGroup {
-		t.Fatalf("after create: group %+v database %+v", gi, s.Databases[database])
+		k.Stop(fmt.Sprintf("after create: group %+v database %+v", gi, s.Databases[database]))
 	}
-	t.Logf("snapshot after: role %s sequence %s required %d replicas %v", gi.LocalRole, gi.Sequence, gi.Required, gi.Replicas)
+	k.Step("after CREATE", a)
+	k.Number("role after CREATE", "%s seq %s required %d", gi.LocalRole, gi.Sequence, gi.Required)
 
 	// Idempotence of the statements the controller may repeat.
-	mustExec(t, p, a, "REQUIRED=0", SetRequiredSQL(ag, 0))
-	mustExec(t, p, a, "REQUIRED=0 again", SetRequiredSQL(ag, 0))
-	mustExec(t, p, a, "RESUME (guarded no-op)", ResumeSQL(database))
-	mustExec(t, p, a, "RESUME again", ResumeSQL(database))
+	k.Must(a, "REQUIRED=0", SetRequiredSQL(ag, 0))
+	k.Must(a, "REQUIRED=0 again", SetRequiredSQL(ag, 0))
+	k.Must(a, "RESUME (guarded no-op)", ResumeSQL(database))
+	k.Must(a, "RESUME again", ResumeSQL(database))
 	// CREATE is not idempotent; the controller runs it only when the group exists on no member.
-	if err := p.Exec(context.Background(), a.target, CreateGroupSQL(ag, database, false, "Automatic", false,
-		[]ReplicaDef{{ServerName: a.server, EndpointURL: a.endpoint}})); err == nil {
-		t.Fatalf("a second CREATE must fail")
-	} else {
-		t.Logf("second CREATE fails as expected: %v", err)
+	if err := k.Run(a, "second CREATE (must fail)", CreateGroupSQL(ag, database, !e.Enterprise(), "Automatic", false,
+		replicaDefs(e, []*sqltest.Instance{a}))); err == nil {
+		k.Failf("a second CREATE must fail")
 	}
-	// Without the session context the statement is refused on an EXTERNAL group.
-	if err := p.Exec(context.Background(), a.target, strings.TrimPrefix(SetRequiredSQL(ag, 0), externalCluster)); err != nil {
-		t.Logf("REQUIRED without external_cluster context: %v", err)
-	} else {
-		t.Logf("REQUIRED without external_cluster context: accepted")
+	// Without the session context the statement is refused on an EXTERNAL group (observation).
+	err = k.Run(a, "REQUIRED=0 WITHOUT the external_cluster session context", strings.TrimPrefix(SetRequiredSQL(ag, 0), externalCluster))
+	k.Number("REQUIRED without session context", "%s", sqltest.Describe(err))
+	if err := k.RunIn(a, database, "INSERT on the single-replica group", "INSERT dbo.ledger (id) VALUES (1);"); err != nil {
+		k.Failf("write on the single-replica group: %s", sqltest.Describe(err))
 	}
-	if err := execIn(t, a.target, database, "INSERT dbo.t DEFAULT VALUES;"); err != nil {
-		t.Fatalf("write on the single-replica group: %v", err)
-	}
+	k.Pass("CREATE around an existing database, snapshot batch, idempotent REQUIRED/RESUME, second CREATE refused")
 }
 
-func TestSQLServerTwoReplicaJoinAndPlannedMove(t *testing.T) {
-	ms := itestMembers(t)
-	if len(ms) < 2 {
-		t.Skip("SQLOP_TEST_SQL_PORT_B / SQLOP_TEST_SQL_ENDPOINT_B not set")
+// ---- operator-driven test: the real Reconciler against an envtest API server and real SQL ----
+
+// recordingExec wraps the operator's executor: every statement is recorded with its duration and
+// outcome (the SQL audit log of design 10.2), and the members' DMVs are recorded right after every
+// role-changing statement.
+type recordingExec struct {
+	inner    Executor
+	k        *sqltest.Case
+	byHost   map[string]string
+	mu       sync.Mutex
+	log      []stmtRecord
+	ins      []*sqltest.Instance
+	observed bool
+}
+
+type stmtRecord struct {
+	Member, Kind string
+	At           time.Time
+	Took         time.Duration
+	Err          string
+	NonForced    bool
+}
+
+func (x *recordingExec) Exec(ctx context.Context, t instanceset.Target, batch string) error {
+	start := time.Now()
+	err := x.inner.Exec(ctx, t, batch)
+	d := time.Since(start)
+	member := x.byHost[t.Host]
+	k := kind(batch)
+	nonForced := strings.Contains(batch, " FAILOVER;") && !strings.Contains(batch, "FORCE_FAILOVER")
+	x.mu.Lock()
+	x.log = append(x.log, stmtRecord{Member: member, Kind: k, At: start, Took: d, Err: errText(err), NonForced: nonForced})
+	x.mu.Unlock()
+	x.k.Env.Report.Statement(x.k.T, x.k.ID, member, "operator: "+k, d, err)
+	if x.observed && (k == kOffline || k == kForce || k == "SETROLE") {
+		x.k.Step("right after operator "+k+" on "+member, x.ins...)
 	}
-	a, b := ms[0], ms[1]
+	return err
+}
+
+func errText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+func (x *recordingExec) records() []stmtRecord {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return append([]stmtRecord(nil), x.log...)
+}
+
+// caseRecorder turns the operator's Events into notes of the case.
+type caseRecorder struct{ k *sqltest.Case }
+
+func (c caseRecorder) Eventf(_ runtime.Object, _ runtime.Object, eventtype, reason, _, note string, args ...any) {
+	c.k.Note("event %s %s: %s", eventtype, reason, fmt.Sprintf(note, args...))
+}
+
+// TestSQLServerOperatorBootstrapJoinMove runs the operator's own group controller (Reconcile,
+// bootstrap, joinNext with automatic seeding, adjustRequired, maybeStartMove, continueMove,
+// promote, demoteOld) against real SQL Servers: bootstrap around a database with data, join of the
+// other members by automatic seeding with rows inserted during seeding, then the planned move
+// (T01) a -> b and back, with a ledger writer that connects to whatever address the operator
+// publishes in the EndpointSlice, as a client behind the Service would.
+func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
+	e := sqltest.Load(t)
+	ins := e.Need(t, 2)
+	if len(e.Instances) >= 3 && e.Enterprise() {
+		ins = e.Instances[:3]
+	}
 	const database = "OMS_ItestT01"
 	ag := DefaultAGName(database)
-	cleanup(t, ms, ag, database)
-	t.Cleanup(func() { cleanup(t, ms, ag, database) })
-	configureEndpoints(t, ms)
-	createDatabase(t, a.target, database)
-	p := &Pool{}
+	k := e.NewCase(t, fmt.Sprintf("T01 operator-driven bootstrap, seeding joins and planned moves (%d replicas, %s)", len(ins), e.Edition), ag, database, false)
+	if k8sClient == nil {
+		k.Stop("KUBEBUILDER_ASSETS not set: the operator-driven test needs the envtest API server")
+	}
+	ctx := context.Background()
+	cleanupGroup(e.Instances, ag, database)
+	t.Cleanup(func() { cleanupGroup(e.Instances, ag, database) })
+	configureEndpoints(t, e.Instances)
+	createStart := time.Now()
+	createDatabase(t, ins[0], database, 150)
+	k.Note("database %s created on %s with ~150 MB of data and a full backup in %s", database, ins[0].Member, time.Since(createStart).Round(time.Second))
 
-	// Bootstrap on a, join b with automatic seeding.
-	mustExec(t, p, a, "CREATE AVAILABILITY GROUP", CreateGroupSQL(ag, database, false, "Automatic", false,
-		[]ReplicaDef{{ServerName: a.server, EndpointURL: a.endpoint}, {ServerName: b.server, EndpointURL: b.endpoint}}))
-	mustExec(t, p, b, "JOIN", JoinSQL(ag))
-	syncedOn := func(prim, sec itestMember) func() (bool, string) {
-		return func() (bool, string) {
-			s, err := p.Snapshot(context.Background(), prim.target)
-			if err != nil {
-				return false, err.Error()
+	// API objects: namespace, sa Secret, the instance set with its members' addresses, the group.
+	ns := e.Namespace
+	pw := ins[0].Conn().Password
+	if err := k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil && !apierrors.IsAlreadyExists(err) {
+		k.Stop("namespace: " + err.Error())
+	}
+	if err := k8sClient.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "sa", Namespace: ns},
+		Data: map[string][]byte{"password": []byte(pw)}}); err != nil && !apierrors.IsAlreadyExists(err) {
+		k.Stop("secret: " + err.Error())
+	}
+	set := itestSet(e, ins)
+	set.Spec.Failover.PlannedMoves = true
+	if err := k8sClient.Create(ctx, set); err != nil {
+		k.Stop("instance set: " + err.Error())
+	}
+	t.Cleanup(func() { _ = k8sClient.Delete(context.Background(), set) })
+	for _, in := range ins {
+		set.Status.Members = append(set.Status.Members, sqlv1alpha1.MemberStatus{Name: in.Member, PodIP: in.Conn().Host, Ready: true, Reachable: true, Configured: true})
+	}
+	if err := k8sClient.Status().Update(ctx, set); err != nil {
+		k.Stop("instance set status: " + err.Error())
+	}
+	g := &sqlv1alpha1.SQLDatabaseGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "t01", Namespace: ns},
+		Spec: sqlv1alpha1.SQLDatabaseGroupSpec{InstanceSet: set.Name, DatabaseName: database,
+			Placement: sqlv1alpha1.GroupPlacement{PreferredPrimary: ins[0].Member}},
+	}
+	if err := k8sClient.Create(ctx, g); err != nil {
+		k.Stop("group: " + err.Error())
+	}
+	t.Cleanup(func() {
+		cur := &sqlv1alpha1.SQLDatabaseGroup{}
+		if k8sClient.Get(context.Background(), types.NamespacedName{Name: "t01", Namespace: ns}, cur) == nil {
+			cur.Finalizers = nil
+			_ = k8sClient.Update(context.Background(), cur)
+			_ = k8sClient.Delete(context.Background(), cur)
+		}
+	})
+
+	pool := &Pool{}
+	byHost := map[string]string{}
+	for _, in := range ins {
+		byHost[in.Conn().Host] = in.Member
+	}
+	rec := &recordingExec{inner: pool, k: k, byHost: byHost, ins: ins}
+	r := &Reconciler{Client: k8sClient, Snapshots: &SnapshotCache{Observer: pool, TTL: 100 * time.Millisecond},
+		Exec: rec, Recorder: caseRecorder{k}, AllowPlannedMoves: true}
+	key := types.NamespacedName{Name: "t01", Namespace: ns}
+	get := func() *sqlv1alpha1.SQLDatabaseGroup {
+		cur := &sqlv1alpha1.SQLDatabaseGroup{}
+		if err := k8sClient.Get(ctx, key, cur); err != nil {
+			k.Stop("get group: " + err.Error())
+		}
+		return cur
+	}
+	label := func(cur *sqlv1alpha1.SQLDatabaseGroup) string {
+		if tr := cur.Status.Transition; tr != nil {
+			return fmt.Sprintf("%s %s->%s step %s (generation %d)", tr.Kind, tr.From, tr.To, tr.Step, cur.Status.Generation)
+		}
+		return fmt.Sprintf("phase %s primary %s required %d (generation %d)", cur.Status.Phase, cur.Status.Primary, cur.Status.RequiredSynchronizedSecondaries, cur.Status.Generation)
+	}
+	// drive reconciles every 500 ms (as watch events and requeues would) until done holds, and
+	// records every member's DMVs whenever the recorded transition step changes.
+	drive := func(what string, timeout time.Duration, every func(), done func(*sqlv1alpha1.SQLDatabaseGroup) bool) time.Duration {
+		start := time.Now()
+		last := ""
+		for {
+			if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+				k.Note("reconcile error (retried): %v", err)
 			}
-			gi := s.Groups[ag]
-			if gi == nil {
-				return false, "no group on " + prim.name
+			cur := get()
+			if l := label(cur); l != last {
+				k.Step(what+": "+l, ins...)
+				last = l
 			}
-			r := gi.Replicas[sec.server]
-			return r.Connected == connCONNECTED && r.SyncState == stateSYNCED, fmt.Sprintf("%s sees %s: %+v", prim.name, sec.name, r)
+			if c := cond(cur, CondBlocked); c != nil && c.Status == metav1.ConditionTrue {
+				k.Stop(fmt.Sprintf("%s: group Blocked %s: %s", what, c.Reason, c.Message))
+			}
+			if done(cur) {
+				return time.Since(start)
+			}
+			if time.Since(start) > timeout {
+				k.Stop(fmt.Sprintf("%s: not done after %s; status %s", what, timeout, label(cur)))
+			}
+			if every != nil {
+				every()
+			}
+			time.Sleep(500 * time.Millisecond)
 		}
 	}
-	waitFor(t, "b SYNCHRONIZED (seeded)", 5*time.Minute, syncedOn(a, b))
-	mustExec(t, p, a, "REQUIRED=1", SetRequiredSQL(ag, 1))
-	if err := execIn(t, a.target, database, "INSERT dbo.t DEFAULT VALUES;"); err != nil {
-		t.Fatalf("write on a with REQUIRED=1: %v", err)
-	}
-	sa, sb := snap(t, p, a), snap(t, p, b)
-	t.Logf("before move: a role %s seq %s required %d; b role %s seq %s; b database %+v",
-		sa.Groups[ag].LocalRole, sa.Groups[ag].Sequence, sa.Groups[ag].Required, sb.Groups[ag].LocalRole, sb.Groups[ag].Sequence, sb.Databases[database])
-	if sa.Groups[ag].Sequence != sb.Groups[ag].Sequence {
-		t.Logf("NOTE: sequence numbers differ before the move: a %s b %s", sa.Groups[ag].Sequence, sb.Groups[ag].Sequence)
-	}
 
-	plannedMove(t, p, ag, database, a, b)
-	if err := execIn(t, b.target, database, "INSERT dbo.t DEFAULT VALUES;"); err != nil {
-		t.Fatalf("write on the new primary b: %v", err)
-	}
-	var n int
-	var who string
-	if err := query(t, b.target, database, "SELECT COUNT(*), MAX(who) FROM dbo.t", &n, &who); err != nil || n != 2 {
-		t.Fatalf("rows on b after the move: %d %v", n, err)
-	}
-	t.Logf("rows on b after the move: %d (the row written on a before the move is there)", n)
-
-	// And back, to show the sequence is repeatable.
-	plannedMove(t, p, ag, database, b, a)
-	if err := query(t, a.target, database, "SELECT COUNT(*) FROM dbo.t", &n); err != nil || n != 2 {
-		t.Fatalf("rows on a after moving back: %d %v", n, err)
-	}
-	if err := execIn(t, a.target, database, "INSERT dbo.t DEFAULT VALUES;"); err != nil {
-		t.Fatalf("write on a after moving back: %v", err)
-	}
-	t.Logf("moved back to a; 3 rows, writes accepted")
-}
-
-// logLSNs records, for T01, every member's own row (role, last_hardened_lsn, end_of_log_lsn,
-// NULL shown as NULL) and the primary's view of every replica, so the first real run settles what
-// these values are on a synchronous-commit primary and on a replica that has just gone RESOLVING.
-func logLSNs(t *testing.T, p *Pool, ag, step string, ms ...itestMember) {
-	t.Helper()
-	null := func(v string) string {
-		if v == "" {
-			return "NULL"
+	// The writer connects to the address the operator publishes, as a client of the Service would.
+	resolve := func() (sqltest.Conn, bool) {
+		es := &discoveryv1.EndpointSlice{}
+		if err := k8sClient.Get(ctx, types.NamespacedName{Name: EndpointSliceName(g), Namespace: ns}, es); err != nil {
+			return sqltest.Conn{}, false
 		}
-		return v
+		for _, ep := range es.Endpoints {
+			for _, a := range ep.Addresses {
+				return sqltest.Conn{Host: a, Port: SQLPort, User: "sa", Password: pw}, true
+			}
+		}
+		return sqltest.Conn{}, false
 	}
-	for _, m := range ms {
-		s, err := p.Snapshot(context.Background(), m.target)
+	w := sqltest.NewWriter(database, 0, resolve)
+	w.Start()
+	defer w.Stop()
+
+	// Bootstrap and joins. While a join seeds, read the seeding DMVs on every member and the
+	// operator's snapshot on the primary (its fourth result set reports the seeding target).
+	seedingSeen := map[string]bool{}
+	seedRecords := 0
+	everyJoin := func() {
+		cur := get()
+		if cur.Status.Primary == "" || (cur.Status.Phase == PhaseHealthy && cur.Status.Transition == nil) {
+			return
+		}
+		prim := e.Member(cur.Status.Primary)
+		if s, err := pool.Snapshot(ctx, tgt(prim)); err == nil && s.Groups[ag] != nil {
+			for server := range s.Groups[ag].SeedingTo {
+				seedingSeen[e.ByServer(server)] = true
+			}
+		}
+		if seedRecords < 6 {
+			seedRecords++
+			per, errs := map[string][2][]sqltest.SeedingRow{}, map[string]string{}
+			for _, in := range ins {
+				a, p, et := e.Seeding(in, ag)
+				per[in.Member] = [2][]sqltest.SeedingRow{a, p}
+				if et != "" {
+					errs[in.Member] = et
+				}
+			}
+			e.Report.Seeding(t, k.ID, fmt.Sprintf("during %s", label(cur)), per, errs)
+		}
+	}
+	healthy := func(cur *sqlv1alpha1.SQLDatabaseGroup) bool {
+		return cur.Status.Phase == PhaseHealthy && cur.Status.Transition == nil && cur.Status.RequiredSynchronizedSecondaries == 1
+	}
+	took := drive("bootstrap and joins", 8*time.Minute, everyJoin, healthy)
+	k.Number("bootstrap+joins to Healthy", "%s", took.Round(time.Second))
+	k.Number("seeding target seen in the operator snapshot", "%v", seedingSeen)
+	// Final seeding rows (completed operations) and the snapshot batch on every member.
+	per, errs := map[string][2][]sqltest.SeedingRow{}, map[string]string{}
+	for _, in := range ins {
+		a, p, et := e.Seeding(in, ag)
+		per[in.Member] = [2][]sqltest.SeedingRow{a, p}
+		if et != "" {
+			errs[in.Member] = et
+		}
+	}
+	e.Report.Seeding(t, k.ID, "after the joins", per, errs)
+	if len(errs) > 0 {
+		k.Failf("seeding DMV query failed: %v", errs)
+	}
+	for _, in := range ins {
+		s, err := pool.Snapshot(ctx, tgt(in))
 		if err != nil {
-			t.Logf("LSN %-24s %s: snapshot error %v", step, m.name, err)
+			k.Failf("operator snapshot batch on %s failed: %v", in.Member, err)
 			continue
 		}
 		gi := s.Groups[ag]
-		if gi == nil {
-			t.Logf("LSN %-24s %s: no group", step, m.name)
+		if gi == nil || gi.LocalHardenedLSN() == "" {
+			k.Failf("operator snapshot on %s: group %+v has no local last_hardened_lsn", in.Member, gi)
 			continue
 		}
-		l := gi.Local()
-		t.Logf("LSN %-24s %s: role %s local last_hardened_lsn=%s end_of_log_lsn=%s seq %s", step, m.name, gi.LocalRole, null(l.LastHardened), null(l.EndOfLog), gi.Sequence)
-		if gi.LocalRole == rolePRIMARY {
-			for server, r := range gi.Replicas {
-				if !r.IsLocal {
-					t.Logf("LSN %-24s %s: primary's view of %s: %s %s last_hardened_lsn=%s end_of_log_lsn=%s", step, m.name, server, r.Connected, r.SyncState, null(r.LastHardened), null(r.EndOfLog))
+		k.Note("operator snapshot on %s: role %s seq %s required %d local last_hardened_lsn %s end_of_log_lsn %s database %+v",
+			in.Member, gi.LocalRole, gi.Sequence, gi.Required, gi.LocalHardenedLSN(), gi.Local().EndOfLog, s.Databases[database])
+	}
+	rec.observed = true
+
+	// T01: planned move to each other member in turn and back to the first.
+	moveTo := func(to string) {
+		k.Note("---- planned move %s -> %s ----", get().Status.Primary, to)
+		cur := get()
+		if cur.Annotations == nil {
+			cur.Annotations = map[string]string{}
+		}
+		cur.Annotations[AnnotationMovePrimaryTo] = to
+		if err := k8sClient.Update(ctx, cur); err != nil {
+			k.Stop("annotate: " + err.Error())
+		}
+		from := cur.Status.Primary
+		time.Sleep(time.Second) // a second of steady writes before the move
+		start := time.Now()
+		took := drive("move "+from+"->"+to, 3*time.Minute, nil, func(cur *sqlv1alpha1.SQLDatabaseGroup) bool {
+			c := cond(cur, CondMove)
+			return cur.Status.Primary == to && cur.Status.Transition == nil && c != nil && c.Reason == "Done"
+		})
+		end := time.Now()
+		time.Sleep(2 * time.Second) // writes resume on the new primary
+		o := w.OutageIn(start, end.Add(2*time.Second))
+		k.Number("move "+from+"->"+to+" duration", "%s", took.Round(time.Millisecond))
+		k.Number("move "+from+"->"+to+" write outage (writer, via EndpointSlice)", "%s (%d failed writes)", o.MaxGap.Round(time.Millisecond), o.Failed)
+		k.Note("move %s -> %s: %s; writer outage %s between %s and %s; failed writes %d: %v", from, to, took.Round(time.Millisecond),
+			o.MaxGap.Round(time.Millisecond), o.GapFrom.Format("15:04:05.000"), o.GapTo.Format("15:04:05.000"), o.Failed, o.ErrorCounts)
+		for _, s := range rec.records() {
+			if s.At.After(start) && (s.Kind == kOffline || s.Kind == kForce || s.Kind == "SETROLE" || s.Kind == "RESUME") {
+				k.Number(fmt.Sprintf("move %s->%s %s on %s", from, to, s.Kind, s.Member), "%s %s", s.Took.Round(time.Millisecond), s.Err)
+				if s.Kind == kOffline && s.Took > 10*time.Second {
+					k.Failf("OFFLINE on %s took %s (T01 limit 10 s)", s.Member, s.Took)
 				}
 			}
 		}
+		if o.MaxGap > 15*time.Second {
+			k.Failf("write outage %s during move %s -> %s exceeds the T01 limit of 15 s", o.MaxGap, from, to)
+		}
+		missing, unacked, err := sqltest.Missing(e.Member(to).Conn(), database, w.Acks())
+		switch {
+		case err != nil:
+			k.Failf("reading the ledger on the new primary %s: %s", to, sqltest.Describe(err))
+		case len(missing) > 0:
+			k.Failf("LOST WRITES: %d acknowledged ids missing on the new primary %s: %v", len(missing), to, missing[:min(len(missing), 20)])
+		default:
+			k.Note("every one of %d acknowledged writes is on the new primary %s (%d more rows present that the client never saw acknowledged)", len(w.Acks()), to, unacked)
+		}
 	}
-}
-
-// plannedMove runs the design 3.5 sequence exactly as the controller does: OFFLINE on the old
-// primary, wait for RESOLVING, FORCE_FAILOVER on the synchronized target, SET ROLE = SECONDARY on
-// the old primary, RESUME, then wait for SYNCHRONIZED again.
-func plannedMove(t *testing.T, p *Pool, ag, database string, from, to itestMember) {
-	t.Helper()
-	t.Logf("---- planned move %s -> %s ----", from.name, to.name)
-	start := time.Now()
-	role := func(m itestMember) string {
-		s, err := p.Snapshot(context.Background(), m.target)
-		if err != nil {
-			return "error: " + err.Error()
-		}
-		if gi := s.Groups[ag]; gi != nil {
-			return gi.LocalRole
-		}
-		return "absent"
+	for _, in := range ins[1:] {
+		moveTo(in.Member)
 	}
-	logLSNs(t, p, ag, "before OFFLINE", from, to)
-	mustExec(t, p, from, "OFFLINE", OfflineSQL(ag))
-	logLSNs(t, p, ag, "right after OFFLINE", from, to)
-	waitFor(t, from.name+" left PRIMARY", time.Minute, func() (bool, string) {
-		r := role(from)
-		return r == roleRESOLVING || r == roleSECONDARY, r
-	})
-	logLSNs(t, p, ag, "old primary left PRIMARY", from, to)
-	mustExec(t, p, to, "FORCE_FAILOVER_ALLOW_DATA_LOSS", ForceFailoverSQL(ag))
-	waitFor(t, to.name+" PRIMARY", time.Minute, func() (bool, string) { r := role(to); return r == rolePRIMARY, r })
-	logLSNs(t, p, ag, "after FORCE", from, to)
-	mustExec(t, p, from, "SET (ROLE = SECONDARY)", SetRoleSecondarySQL(ag))
-	waitFor(t, from.name+" SECONDARY", time.Minute, func() (bool, string) { r := role(from); return r == roleSECONDARY, r })
-	logLSNs(t, p, ag, "after SET ROLE", from, to)
-	mustExec(t, p, from, "RESUME", ResumeSQL(database))
-	waitFor(t, from.name+" SYNCHRONIZED again", 3*time.Minute, func() (bool, string) {
-		s, err := p.Snapshot(context.Background(), to.target)
-		if err != nil {
-			return false, err.Error()
-		}
-		gi := s.Groups[ag]
-		if gi == nil {
-			return false, "no group"
-		}
-		r := gi.Replicas[from.server]
-		return r.Connected == connCONNECTED && r.SyncState == stateSYNCED, fmt.Sprintf("%+v", r)
-	})
-	logLSNs(t, p, ag, "SYNCHRONIZED again", from, to)
-	st, sf := snap(t, p, to), snap(t, p, from)
-	t.Logf("after move: %s role %s seq %s required %d database %s/%s; %s role %s seq %s database %s",
-		to.name, st.Groups[ag].LocalRole, st.Groups[ag].Sequence, st.Groups[ag].Required, st.Databases[database].State, st.Databases[database].Updateability,
-		from.name, sf.Groups[ag].LocalRole, sf.Groups[ag].Sequence, sf.Databases[database].State)
-	if st.Databases[database].State != stateONLINE || st.Databases[database].Updateability != "READ_WRITE" {
-		t.Fatalf("the new primary's database is not ONLINE/READ_WRITE: %+v", st.Databases[database])
+	moveTo(ins[0].Member)
+	w.Stop()
+	missing, _, err := sqltest.Missing(ins[0].Conn(), database, w.Acks())
+	if err != nil || len(missing) > 0 {
+		k.Failf("final ledger check on %s: missing %v (%v)", ins[0].Member, missing, err)
 	}
-	t.Logf("planned move %s -> %s total %s", from.name, to.name, time.Since(start).Round(time.Millisecond))
+	k.Number("acknowledged writes", "%d", len(w.Acks()))
+	k.Number("lost acknowledged writes", "%d", len(missing))
+	if slices.ContainsFunc(rec.records(), func(s stmtRecord) bool { return s.NonForced }) {
+		k.Failf("the operator sent a non-forced FAILOVER (design 10.2 criterion 5)")
+	}
+	if !t.Failed() {
+		k.Pass(fmt.Sprintf("bootstrap, %d seeding joins and %d planned moves driven by the controller; no acknowledged write lost", len(ins)-1, len(ins)))
+	}
 }
