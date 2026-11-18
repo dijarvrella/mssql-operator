@@ -201,7 +201,11 @@ func setupGroup(k *sqltest.Case, ins []*sqltest.Instance, fillerMB int, required
 	}
 	k.WaitFor("all secondaries SYNCHRONIZED", 5*time.Minute, synced(e, ins[0], ag, ins[1:]...))
 	if required > 0 {
-		k.Must(ins[0], fmt.Sprintf("REQUIRED=%d", required), SetRequiredSQL(ag, required))
+		if e.Enterprise() {
+			k.Must(ins[0], fmt.Sprintf("REQUIRED=%d", required), SetRequiredSQL(ag, required))
+		} else if err := k.Run(ins[0], fmt.Sprintf("REQUIRED=%d", required), SetRequiredSQL(ag, required)); err != nil {
+			k.Note("REQUIRED is not available on %s (%s): the group runs with the edition's default", e.Edition, sqltest.Describe(err))
+		}
 	}
 	k.Step("group healthy", ins...)
 }
@@ -241,9 +245,23 @@ func TestSQLServerSingleReplicaGroup(t *testing.T) {
 	k.Step("after CREATE", a)
 	k.Number("role after CREATE", "%s seq %s required %d", gi.LocalRole, gi.Sequence, gi.Required)
 
+	// The operator's Pool sets "connection timeout=5"; go-mssqldb may apply it to every read, which
+	// would cut any statement that runs longer than 5 s (OFFLINE, JOIN, CREATE on a busy instance).
+	start := time.Now()
+	err = p.Exec(ctx, tgt(a), "WAITFOR DELAY '00:00:07';")
+	k.Number("operator Pool: a 7 s statement", "%s after %s", sqltest.Describe(err), time.Since(start).Round(time.Millisecond))
+	if err != nil {
+		k.Failf("the operator's Pool fails a statement that runs 7 s: %v (after %s)", err, time.Since(start).Round(time.Millisecond))
+	}
+
 	// Idempotence of the statements the controller may repeat.
-	k.Must(a, "REQUIRED=0", SetRequiredSQL(ag, 0))
-	k.Must(a, "REQUIRED=0 again", SetRequiredSQL(ag, 0))
+	if e.Enterprise() {
+		k.Must(a, "REQUIRED=0", SetRequiredSQL(ag, 0))
+		k.Must(a, "REQUIRED=0 again", SetRequiredSQL(ag, 0))
+	} else {
+		err := k.Run(a, "REQUIRED=0 (Standard edition)", SetRequiredSQL(ag, 0))
+		k.Number("REQUIRED on "+e.Edition, "%s", sqltest.Describe(err))
+	}
 	k.Must(a, "RESUME (guarded no-op)", ResumeSQL(database))
 	k.Must(a, "RESUME again", ResumeSQL(database))
 	// CREATE is not idempotent; the controller runs it only when the group exists on no member.

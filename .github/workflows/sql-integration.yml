@@ -67,6 +67,9 @@ jobs:
     name: sql (${{ matrix.edition }})
     runs-on: ubuntu-24.04
     timeout-minutes: 35
+    # Standard mode is a secondary mode with a known refusal (REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT,
+    # msg 41199, docs/design/14-real-sql-findings.md): its job reports but does not fail the workflow.
+    continue-on-error: ${{ matrix.edition == 'StandardDeveloper' }}
     strategy:
       fail-fast: false
       matrix:
@@ -110,6 +113,8 @@ jobs:
           echo "runner memory ${mem_mb} MB, $(nproc) CPUs: starting $n instances ($want wanted)"
           echo "MEM_MB=$mem_mb" >> "$GITHUB_ENV"
           echo "N_INSTANCES=$n" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/report"
+          echo "SQLOP_ITEST_REPORT_DIR=$RUNNER_TEMP/report" >> "$GITHUB_ENV"
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -151,6 +156,25 @@ jobs:
       - name: Start the SQL Server containers
         run: |
           docker network create "$SQLOP_ITEST_PEER_NETWORK" >/dev/null
+          # Wait for one container; on an early exit print its log (without the image's find noise)
+          # and start it once more.
+          wait_ready() {
+            for attempt in 1 2; do
+              for i in $(seq 1 90); do
+                if docker logs "$1" 2>&1 | grep -q 'SQL Server is now ready for client connections'; then
+                  echo "$1 ready after ~$((i * 2)) s (attempt $attempt)"; return 0
+                fi
+                if [ "$(docker inspect -f '{{.State.Running}}' "$1")" != true ]; then
+                  echo "::warning::$1 exited during start (attempt $attempt): $(docker inspect -f 'exit {{.State.ExitCode}} oom {{.State.OOMKilled}} {{.State.Error}}' "$1")"
+                  docker logs "$1" 2>&1 | grep -v 'Permission denied' | tail -40
+                  docker start "$1" >/dev/null || true
+                  break
+                fi
+                sleep 2
+              done
+            done
+            echo "::error::$1 did not become ready"; return 1
+          }
           spec=""
           for m in $(echo a b c | cut -d' ' -f1-"$N_INSTANCES"); do
             # Container name = host name = @@SERVERNAME = the pod name the operator derives
@@ -164,25 +188,13 @@ jobs:
               -e MSSQL_MEMORY_LIMIT_MB=2048 -e MSSQL_AGENT_ENABLED=false \
               "$IMAGE" >/dev/null
             docker network connect "$SQLOP_ITEST_CONTROL_NETWORK" "$name"
+            wait_ready "$name"
+            docker logs "$name" 2>&1 | grep -E 'new edition is|Microsoft SQL Server 20' | head -2 || true
             spec="${spec:+$spec,}$m=$name"
           done
           echo "SQLOP_ITEST_INSTANCES=$spec" >> "$GITHUB_ENV"
           echo "instances: $spec"
-          for c in $(echo "$spec" | tr ',' '\n' | cut -d= -f2); do
-            for i in $(seq 1 90); do
-              if docker logs "$c" 2>&1 | grep -q 'SQL Server is now ready for client connections'; then
-                echo "$c ready after ~$((i * 2)) s"; break
-              fi
-              if [ "$(docker inspect -f '{{.State.Running}}' "$c")" != true ]; then
-                echo "::error::$c exited"; docker logs "$c" 2>&1 | tail -40; exit 1
-              fi
-              sleep 2
-            done
-            docker logs "$c" 2>&1 | grep -E 'Microsoft SQL Server 20|edition|Edition' | head -3 || true
-          done
           docker stats --no-stream
-          mkdir -p "$RUNNER_TEMP/report"
-          echo "SQLOP_ITEST_REPORT_DIR=$RUNNER_TEMP/report" >> "$GITHUB_ENV"
 
       - name: Instance-set SQL between real instances
         working-directory: internal/instanceset

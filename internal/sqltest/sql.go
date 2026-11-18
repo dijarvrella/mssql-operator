@@ -37,7 +37,9 @@ func Open(c Conn, database string) (*sql.DB, error) {
 	q.Set("database", database)
 	q.Set("encrypt", "true")
 	q.Set("TrustServerCertificate", "true")
-	q.Set("connection timeout", "3")
+	// No "connection timeout": go-mssqldb applies it to every read of the connection, so it would
+	// cut statements that run longer (JOIN, OFFLINE, CREATE DATABASE). Callers bound each call
+	// with a context instead.
 	q.Set("dial timeout", "2")
 	q.Set("app name", "sqlop-itest")
 	u.RawQuery = q.Encode()
