@@ -13,6 +13,11 @@ name: sql-integration
 
 on:
   workflow_dispatch:
+    inputs:
+      old_tier:
+        description: Also start a fourth Enterprise instance acting as the old tier (database-move tests)
+        type: boolean
+        default: false
   schedule:
     - cron: '17 2 * * *'
   pull_request:
@@ -64,7 +69,7 @@ jobs:
   sql:
     needs: gate
     if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.gate.outputs.run == 'true') }}
-    name: sql (${{ matrix.edition }})
+    name: sql (${{ matrix.edition }}, ${{ matrix.part }})
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     # Standard mode is a secondary mode with a known refusal (REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT,
@@ -73,11 +78,28 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # The Enterprise cases are split over two runners so a full run stays near 20 minutes:
+        # "core" (instance set, single replica, operator-driven T01, tenant logins, traps, Resource
+        # Governor) and "t03" (promotion after loss of the primary, three and two replicas).
         include:
           - edition: EnterpriseDeveloper
             instances: 3
+            part: core
+            tests: 'TestSQLServer(SingleReplica|OperatorBootstrap|TenantLogin|Traps)'
+            instanceset: true
+            rg: true
+          - edition: EnterpriseDeveloper
+            instances: 3
+            part: t03
+            tests: 'TestSQLServerT03'
+            instanceset: false
+            rg: false
           - edition: StandardDeveloper
             instances: 2
+            part: all
+            tests: 'TestSQLServer'
+            instanceset: true
+            rg: false
     env:
       IMAGE: mcr.microsoft.com/mssql/server:2025-latest
       SQLOP_ITEST_EDITION: ${{ matrix.edition }}
@@ -135,9 +157,10 @@ jobs:
 
       - name: Vet and build the test binaries (before SQL Server takes the memory)
         run: |
-          go vet -tags sqlserver ./internal/sqltest/ ./internal/instanceset/ ./internal/group/
+          go vet -tags sqlserver ./internal/sqltest/ ./internal/instanceset/ ./internal/group/ ./internal/rg/
           go test -c -tags sqlserver -o "$RUNNER_TEMP/itest-instanceset" ./internal/instanceset
           go test -c -tags sqlserver -o "$RUNNER_TEMP/itest-group" ./internal/group
+          go test -c -tags sqlserver -o "$RUNNER_TEMP/itest-rg" ./internal/rg
 
       - name: Pull the SQL Server image
         run: |
@@ -206,9 +229,22 @@ jobs:
           echo "SQLOP_TEST_SQL_PORT=14333" >> "$GITHUB_ENV"
           echo "SQLOP_TEST_SQL_PASSWORD_FILE=$RUNNER_TEMP/sa.pw" >> "$GITHUB_ENV"
           echo "instances: $spec"
+          if [ "${{ inputs.old_tier || false }}" = true ]; then
+            # The old tier for database-move tests: one more Enterprise instance on the peer network,
+            # published on 127.0.0.1:14334, not part of SQLOP_ITEST_INSTANCES.
+            old="sqlop-old-0"
+            docker run -d --name "$old" --hostname "$old" -p 127.0.0.1:14334:1433 \
+              --network "$SQLOP_ITEST_PEER_NETWORK" --memory "${CONTAINER_MEMORY_MB}m" --env-file "$RUNNER_TEMP/sa.env" \
+              -e ACCEPT_EULA=Y -e MSSQL_PID=EnterpriseDeveloper -e MSSQL_ENABLE_HADR=1 -e MSSQL_MEMORY_LIMIT_MB=2048 \
+              "$IMAGE" >/dev/null
+            docker network connect "$SQLOP_ITEST_CONTROL_NETWORK" "$old"
+            echo "SQLOP_ITEST_OLD_TIER_CONTAINER=$old" >> "$GITHUB_ENV"
+            echo "SQLOP_TEST_SQL_PORT_OLD=14334" >> "$GITHUB_ENV"
+          fi
           docker stats --no-stream
 
       - name: Instance-set SQL between real instances
+        if: ${{ success() && matrix.instanceset }}
         working-directory: internal/instanceset
         run: |
           set -o pipefail
@@ -219,7 +255,14 @@ jobs:
         working-directory: internal/group
         run: |
           set -o pipefail
-          "$RUNNER_TEMP/itest-group" -test.v -test.timeout 28m -test.run 'TestSQLServer' 2>&1 | tee "$RUNNER_TEMP/report/group.log"
+          "$RUNNER_TEMP/itest-group" -test.v -test.timeout 28m -test.run '${{ matrix.tests }}' 2>&1 | tee "$RUNNER_TEMP/report/group.log"
+
+      - name: Resource Governor on a real instance
+        if: ${{ !cancelled() && matrix.rg }}
+        working-directory: internal/rg
+        run: |
+          set -o pipefail
+          "$RUNNER_TEMP/itest-rg" -test.v -test.timeout 10m -test.run 'TestSQLServer' 2>&1 | tee "$RUNNER_TEMP/report/rg.log"
 
       - name: Long host name (OBSERVATION, Standard job only)
         if: ${{ !cancelled() && matrix.edition == 'StandardDeveloper' }}
@@ -249,7 +292,7 @@ jobs:
         run: |
           r="$RUNNER_TEMP/report"
           {
-            echo "## SQL Server integration: ${SQLOP_ITEST_EDITION:-?}, ${N_INSTANCES:-?} instances"
+            echo "## SQL Server integration: ${SQLOP_ITEST_EDITION:-?} (${{ matrix.part }}), ${N_INSTANCES:-?} instances"
             echo
             echo "Runner: $(nproc) CPUs, ${MEM_MB:-?} MB. Image: \`${IMAGE_DIGEST:-$IMAGE}\`. Commit: \`$GITHUB_SHA\`."
             echo
@@ -279,7 +322,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() }}
         with:
-          name: sql-integration-${{ matrix.edition }}
+          name: sql-integration-${{ matrix.edition }}-${{ matrix.part }}
           path: ${{ runner.temp }}/report
           retention-days: 14
           if-no-files-found: ignore
