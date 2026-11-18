@@ -408,7 +408,7 @@ func splitHostPort(hp string, def int) (string, int) {
 func (r *Reconciler) sourceTarget(ctx context.Context, st *state) (bool, error) {
 	ep, ok := r.Sources[st.mv.Spec.Source.Endpoint]
 	if !ok {
-		st.mv.Status.Phase = phaseUnlessActive(st.mv, PhaseBlocked)
+		st.mv.Status.Phase = blockedUnlessActive(st.mv)
 		why := "the operator's source allowlist (--move-sources-file) is empty: the move controller has no source access"
 		if len(r.Sources) > 0 {
 			why = fmt.Sprintf("source endpoint %q is not in the operator's source allowlist (--move-sources-file)", st.mv.Spec.Source.Endpoint)
@@ -420,7 +420,7 @@ func (r *Reconciler) sourceTarget(ctx context.Context, st *state) (bool, error) 
 	s := &corev1.Secret{}
 	if err := r.reader().Get(ctx, types.NamespacedName{Name: ref.Name, Namespace: ref.Namespace}, s); err != nil {
 		if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
-			st.mv.Status.Phase = phaseUnlessActive(st.mv, PhaseBlocked)
+			st.mv.Status.Phase = blockedUnlessActive(st.mv)
 			setCond(st.mv, CondBlocked, metav1.ConditionTrue, "SourceCredentials", fmt.Sprintf(
 				"the source credential Secret %s/%s of endpoint %s cannot be read (%s); create it and the Role of config/sql-namespace-rbac that names it",
 				ref.Namespace, ref.Name, ep.Name, apierrors.ReasonForError(err)))
@@ -430,7 +430,7 @@ func (r *Reconciler) sourceTarget(ctx context.Context, st *state) (bool, error) 
 	}
 	user, pw := string(s.Data[ref.UsernameKey]), string(s.Data[ref.PasswordKey])
 	if user == "" || pw == "" {
-		st.mv.Status.Phase = phaseUnlessActive(st.mv, PhaseBlocked)
+		st.mv.Status.Phase = blockedUnlessActive(st.mv)
 		setCond(st.mv, CondBlocked, metav1.ConditionTrue, "SourceCredentials", fmt.Sprintf("the source credential Secret %s/%s has no %s or %s key", ref.Namespace, ref.Name, ref.UsernameKey, ref.PasswordKey))
 		return false, nil
 	}
@@ -444,8 +444,9 @@ func (r *Reconciler) sourceTarget(ctx context.Context, st *state) (bool, error) 
 	return true, nil
 }
 
-// phaseUnlessActive keeps CuttingOver / RollingBack / CutOver while a problem is reported.
-func phaseUnlessActive(mv *sqlv1alpha1.SQLDatabaseMove, p string) string {
+// blockedUnlessActive keeps CuttingOver / RollingBack / CutOver while a problem is reported.
+func blockedUnlessActive(mv *sqlv1alpha1.SQLDatabaseMove) string {
+	p := PhaseBlocked
 	switch mv.Status.Phase {
 	case PhaseCuttingOver, PhaseRollingBack, PhaseCutOver, PhaseRolledBack:
 		return mv.Status.Phase

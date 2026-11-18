@@ -97,8 +97,9 @@ func main() {
 			"log restore, ADD REPLICA, JOIN, attach) for groups that also opt in (spec.resync.automaticRejoin). "+
 			"Off by default: it only reports.")
 	flag.StringVar(&moveSourcesFile, "move-sources-file", "",
-		"Allowlist of old-tier source endpoints for SQLDatabaseMove (address, credential Secret, certificate pin). "+
-			"Empty (the default) disables every source access of the move controller. Mount it from a ConfigMap only cluster admins write.")
+		"Allowlist of old-tier source endpoints for SQLDatabaseMove (address, credential Secret, "+
+			"certificate pin). Empty (the default) disables every source access of the move controller. "+
+			"Mount it from a ConfigMap only cluster admins write.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
 	// Zap logger defaults to production (structured JSON). Pass --zap-devel=true on

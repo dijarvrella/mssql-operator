@@ -216,7 +216,7 @@ func TestG3SourceIdentityChangeStopsEverySourceStatement(t *testing.T) {
 	if len(sourceWrites(h.fake)) != 0 {
 		t.Fatalf("statements reached a source with another identity: %v", sourceWrites(h.fake))
 	}
-	if r := blockedReason(mv); r != "SourceIdentityChanged" {
+	if r := blockedReason(mv); r != ReasonSourceIdentity {
 		t.Fatalf("want SourceIdentityChanged, got %q", r)
 	}
 }
@@ -265,7 +265,7 @@ func TestG3NotInGroupWithoutRemoveIsNotRemoved(t *testing.T) {
 	if len(sourceWrites(h.fake)) != 0 {
 		t.Fatalf("source statements: %v", sourceWrites(h.fake))
 	}
-	if r := blockedReason(mv); r != "SourceNotInGroup" && r != "SourceIdentityChanged" {
+	if r := blockedReason(mv); r != "SourceNotInGroup" && r != ReasonSourceIdentity {
 		t.Fatalf("want SourceNotInGroup, got %q", r)
 	}
 }
@@ -283,7 +283,7 @@ func TestG3FamilyCheckStaysOnDuringCutover(t *testing.T) {
 	for range 5 {
 		h.step()
 	}
-	if r := blockedReason(h.get()); r != "SourceIdentityChanged" || len(sourceWrites(h.fake)) != 0 {
+	if r := blockedReason(h.get()); r != ReasonSourceIdentity || len(sourceWrites(h.fake)) != 0 {
 		t.Fatalf("reason %q, source statements %v", r, sourceWrites(h.fake))
 	}
 }

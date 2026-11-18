@@ -366,7 +366,7 @@ func (h *harness) groupHealthy() {
 	}
 }
 
-func (h *harness) cutOver() *sqlv1alpha1.SQLDatabaseMove {
+func (h *harness) cutOver() {
 	h.t.Helper()
 	h.until("ready", 40, ready)
 	h.requestCutover(true)
@@ -376,7 +376,7 @@ func (h *harness) cutOver() *sqlv1alpha1.SQLDatabaseMove {
 	})
 	h.step()
 	h.groupHealthy()
-	return h.until("cut over", 30, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseCutOver })
+	h.until("cut over", 30, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseCutOver })
 }
 
 func TestPreSeedRestoresChainAndFollows(t *testing.T) {

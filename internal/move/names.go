@@ -70,6 +70,9 @@ const (
 	MemberReset = "Reset"
 )
 
+// ReasonSourceIdentity: the source no longer is the pinned instance or database.
+const ReasonSourceIdentity = "SourceIdentityChanged"
+
 // Conditions.
 const (
 	CondValid           = "Valid"

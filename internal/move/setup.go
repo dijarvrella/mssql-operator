@@ -18,6 +18,7 @@ package move
 
 import (
 	"context"
+	"maps"
 	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -39,9 +40,7 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.SQL == nil {
 		pins := map[string]string{}
 		for _, s := range r.Sources {
-			for addr, pin := range s.Pins() {
-				pins[addr] = pin
-			}
+			maps.Copy(pins, s.Pins())
 		}
 		r.SQL = TDS{Pins: pins}
 	}

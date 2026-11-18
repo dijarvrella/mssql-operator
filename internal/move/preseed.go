@@ -156,7 +156,7 @@ func (r *Reconciler) recordHistory(st *state) {
 
 // blockedSoft reports a problem that resolves by itself once the cause is gone (no sticky state).
 func (r *Reconciler) blockedSoft(st *state, reason, msg string) {
-	st.mv.Status.Phase = phaseUnlessActive(st.mv, PhaseBlocked)
+	st.mv.Status.Phase = blockedUnlessActive(st.mv)
 	setCond(st.mv, CondBlocked, metav1.ConditionTrue, reason, msg)
 	setCond(st.mv, CondReadyForCutover, metav1.ConditionFalse, reason, msg)
 	st.want(time.Minute)
@@ -540,7 +540,7 @@ func (r *Reconciler) atLSN(st *state, lsn string) (bool, []string) {
 func sourceReason(err error) string {
 	var ie *IdentityError
 	if errors.As(err, &ie) {
-		return "SourceIdentityChanged"
+		return ReasonSourceIdentity
 	}
 	return "SourceUnreachable"
 }

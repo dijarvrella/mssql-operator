@@ -37,15 +37,6 @@ import (
 var cutoverSteps = []string{StepWaitTenantStopped, StepCatchUp, StepCapture, StepRemoveFromSourceGroup, StepTailLogBackup,
 	StepApplyTail, StepRecover, StepGroup, StepFullText, StepLogin, StepVerify, StepPublish, StepDone}
 
-func stepIndex(s string) int {
-	for i, x := range cutoverSteps {
-		if x == s {
-			return i
-		}
-	}
-	return -1
-}
-
 // sourceTouched: a statement that changes the source may have run (REMOVE DATABASE or the tail).
 func sourceTouched(c *sqlv1alpha1.MoveCutoverStatus) bool {
 	return c != nil && (c.RemoveSentAt != nil || c.RemovedFromSourceGroupAt != nil || c.TailURL != "")

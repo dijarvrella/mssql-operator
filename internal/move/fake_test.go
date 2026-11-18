@@ -381,6 +381,24 @@ func (f *fakeSQL) guard(host, db, g string) error {
 	return nil
 }
 
+// checkGuard evaluates a statement's guard (none: nil) and marks a refused call.
+func (f *fakeSQL) checkGuard(host, guard, stmt string) error {
+	if guard == "" {
+		return nil
+	}
+	db := tdb
+	for _, re := range []*regexp.Regexp{reRemove, reAdd} {
+		if m := re.FindStringSubmatch(stmt); m != nil {
+			db = m[2]
+		}
+	}
+	if err := f.guard(host, db, guard); err != nil {
+		f.calls[len(f.calls)-1].Stmt = "REFUSED BY GUARD: " + stmt
+		return err
+	}
+	return nil
+}
+
 func (f *fakeSQL) Exec(_ context.Context, t Target, dbName, stmt string, _ time.Duration) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -394,17 +412,8 @@ func (f *fakeSQL) Exec(_ context.Context, t Target, dbName, stmt string, _ time.
 			return err
 		}
 	}
-	if guard != "" {
-		db := tdb
-		for _, re := range []*regexp.Regexp{reRemove, reAdd} {
-			if m := re.FindStringSubmatch(stmt); m != nil {
-				db = m[2]
-			}
-		}
-		if err := f.guard(t.Host, db, guard); err != nil {
-			f.calls[len(f.calls)-1].Stmt = "REFUSED BY GUARD: " + stmt
-			return err
-		}
+	if err := f.checkGuard(t.Host, guard, stmt); err != nil {
+		return err
 	}
 	defer func() {
 		if f.after != nil {
