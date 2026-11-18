@@ -1,5 +1,8 @@
-# Every flag the tests depend on is spelled out, so the rendered manifest shows what is on.
-# --allow-planned-moves stays false here; the planned-moves overlay turns it on for T01/T03.
+# Every flag the tests depend on is spelled out, so the rendered manifest shows what is on. All three
+# remedy flags are OFF here (the operator then only reports what it would do: AutomaticRemedyOff,
+# ReplicaSuspendedNotResumed, TwoPrimaries). Named variants switch on exactly one more flag each:
+# planned-moves (args/4) and planned-moves-resync (args/4 and args/5). No variant switches on
+# --allow-automatic-rejoin (args/6).
 - op: replace
   path: /spec/template/spec/containers/0/args
   value:
@@ -8,6 +11,8 @@
   - --health-probe-bind-address=:8081
   - --enable-legacy-controllers=false
   - --allow-planned-moves=false
+  - --allow-automatic-resync=false
+  - --allow-automatic-rejoin=false
 - op: replace
   path: /spec/template/spec/containers/0/imagePullPolicy
   value: IfNotPresent

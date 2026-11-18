@@ -18,7 +18,7 @@ cat <<EOG | k apply --server-side --field-manager=sqlop-devkit -f - >/dev/null
 apiVersion: $API_VERSION
 kind: SQLDatabaseGroup
 metadata: {name: kit-hotel, namespace: $NS_SQL, labels: {$KIT_LABEL_KEY: $KIT_LABEL_VAL}}
-spec: {instanceSet: $SET, databaseName: KIT_Hotel, placement: {preferredPrimary: b}}
+spec: {instanceSet: $SET, databaseName: KIT_Hotel, placement: {preferredPrimary: b}, resync: {automaticRejoin: false}}
 EOG
 target=""
 for _ in $(seq 1 120); do

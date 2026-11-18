@@ -18,7 +18,7 @@ cat <<EOG | k apply --server-side --field-manager=sqlop-devkit -f - >/dev/null
 apiVersion: $API_VERSION
 kind: SQLDatabaseGroup
 metadata: {name: $g, namespace: $NS_SQL, labels: {$KIT_LABEL_KEY: $KIT_LABEL_VAL}}
-spec: {instanceSet: $SET, databaseName: $db, placement: {preferredPrimary: a}}
+spec: {instanceSet: $SET, databaseName: $db, placement: {preferredPrimary: a}, resync: {automaticRejoin: false}}
 EOG
 sleep 45
 st=$(k -n "$NS_SQL" get sqldatabasegroup "$g" -o json | jq -c '{phase: .status.phase, conditions: [(.status.conditions // [])[] | select(.status == "True" or .type == "Valid") | {type, status, reason, message}]}')

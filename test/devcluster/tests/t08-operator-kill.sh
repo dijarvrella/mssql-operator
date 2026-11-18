@@ -22,7 +22,7 @@ cat <<EOG | k apply --server-side --field-manager=sqlop-devkit -f - >/dev/null
 apiVersion: $API_VERSION
 kind: SQLDatabaseGroup
 metadata: {name: kit-golf, namespace: $NS_SQL, labels: {$KIT_LABEL_KEY: $KIT_LABEL_VAL}}
-spec: {instanceSet: $SET, databaseName: KIT_Golf, placement: {preferredPrimary: a}}
+spec: {instanceSet: $SET, databaseName: KIT_Golf, placement: {preferredPrimary: a}, resync: {automaticRejoin: false}}
 EOG
 for _ in $(seq 1 30); do
   [ -n "$(k -n "$NS_SQL" get sqldatabasegroup kit-golf -o jsonpath='{.status.transition.kind}' 2>/dev/null)" ] && break

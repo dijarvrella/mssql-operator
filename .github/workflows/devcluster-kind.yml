@@ -243,16 +243,16 @@ jobs:
           test/devcluster/run-tests.sh --kubeconfig "$KIT_KUBECONFIG" --context "$CTX" --allow-privileged --allow-exec-fill --node-access kind \
             --only "${ONLY:-T00 NP01 N01 T02 T03b T13 T08 T11b T11 T12 T16 T03 T06 T20 T21 RG01}"
 
-      - name: Switch planned moves on (deploy/dev/kind-planned-moves)
+      - name: Switch planned moves and automatic resync on (deploy/dev/kind-planned-moves-resync)
         if: ${{ !cancelled() && runner.environment != 'self-hosted' }}
         run: |
           placeholder='ghcr.io/dijarvrella/mssql-operator@sha256:0000000000000000000000000000000000000000000000000000000000000000'
-          sed -e "s#$placeholder#$OPERATOR_IMAGE#" -e "s#$SQL_IMAGE#$LOCAL_SQL_IMAGE#" deploy/dev/rendered/kind-planned-moves.yaml |
+          sed -e "s#$placeholder#$OPERATOR_IMAGE#" -e "s#$SQL_IMAGE#$LOCAL_SQL_IMAGE#" deploy/dev/rendered/kind-planned-moves-resync.yaml |
             yq 'select(.kind == "Deployment" or .kind == "SQLInstanceSet")' |
             kubectl --context "$CTX" apply --server-side --field-manager=sqlop-devkit -f -
           kubectl --context "$CTX" -n sqlop-dev-system rollout status deploy/mssql-operator-controller-manager --timeout=300s
 
-      - name: Failure tests (planned moves on)
+      - name: Failure tests (planned moves and automatic resync on)
         if: ${{ !cancelled() && runner.environment != 'self-hosted' }}
         env:
           ONLY: ${{ github.event.inputs.only }}

@@ -131,14 +131,12 @@ for m in "${MEMBERS[@]}"; do
 done
 
 log "7/8 the SQLDatabaseGroups"
-# Automatic resync / rejoin stays OFF on the kit's groups, explicitly, where the installed CRD has the
-# field (a later build); no dev variant switches such a feature on except one named for it.
-if k get crd "$CRD_GROUPS" -o json | jq -e '.spec.versions[] | select(.name == "v1alpha1") | .schema.openAPIV3Schema.properties.spec.properties.resync.properties | has("automaticRejoin")' >/dev/null 2>&1; then
-  yq -i '(select(.kind == "SQLDatabaseGroup") | .spec.resync.automaticRejoin) = false' "$OUT/groups.yaml"
-  log "spec.resync.automaticRejoin=false set on every kit group"
-else
-  log "the installed CRD has no spec.resync.automaticRejoin: nothing to switch off"
+# Automatic rejoin stays off: every kit group sets spec.resync.automaticRejoin=false (deploy/dev), and
+# no variant passes --allow-automatic-rejoin=true. Refuse a manifest that does.
+if [ "$(yq ea '[select(.kind == "SQLDatabaseGroup") | .spec.resync.automaticRejoin == false] | all' "$OUT/groups.yaml")" != true ]; then
+  die "a kit group does not set spec.resync.automaticRejoin=false"
 fi
+if grep -q -- '--allow-automatic-rejoin=true' "$OUT/manifest.yaml"; then die "the manifest switches on --allow-automatic-rejoin; no kit variant may"; fi
 k apply --server-side --field-manager=sqlop-devkit -f "$OUT/groups.yaml"
 if secs=$(wait_converged "${CONVERGE_TIMEOUT:-1800}"); then
   log "all groups Healthy after ${secs}s"

@@ -1,0 +1,13 @@
+# OPTIONAL, for the tests that need the operator to repair a replica by itself after a fault
+# (SET ROLE = SECONDARY / RESUME, demote a returned stale primary): planned moves AND
+# --allow-automatic-resync. Automatic rejoin stays off. Apply instead of base or planned-moves.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../planned-moves
+patches:
+- target: {kind: Deployment, name: mssql-operator-controller-manager}
+  patch: |-
+    - op: replace
+      path: /spec/template/spec/containers/0/args/5
+      value: --allow-automatic-resync=true

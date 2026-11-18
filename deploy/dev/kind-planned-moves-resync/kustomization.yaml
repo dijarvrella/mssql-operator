@@ -1,0 +1,11 @@
+# kind + planned moves + automatic resync (the second phase of the kind workflow).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../kind-planned-moves
+patches:
+- target: {kind: Deployment, name: mssql-operator-controller-manager}
+  patch: |-
+    - op: replace
+      path: /spec/template/spec/containers/0/args/5
+      value: --allow-automatic-resync=true

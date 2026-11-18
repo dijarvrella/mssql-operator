@@ -10,6 +10,8 @@ spec:
   instanceSet: dev
   databaseName: KIT_Alpha
   placement: {preferredPrimary: a}
+  # Automatic rejoin stays off explicitly (also needs --allow-automatic-rejoin, off in every variant).
+  resync: {automaticRejoin: false}
   login:
     secret: {namespace: sqlop-dev-tenant-a}
 ---
@@ -23,6 +25,8 @@ spec:
   instanceSet: dev
   databaseName: KIT_Bravo-Shop
   placement: {preferredPrimary: a}
+  # Automatic rejoin stays off explicitly (also needs --allow-automatic-rejoin, off in every variant).
+  resync: {automaticRejoin: false}
 ---
 apiVersion: sqlop.digitaldisruptors.tech/v1alpha1
 kind: SQLDatabaseGroup
@@ -33,6 +37,8 @@ spec:
   instanceSet: dev
   databaseName: KIT_Charlie
   placement: {preferredPrimary: b}
+  # Automatic rejoin stays off explicitly (also needs --allow-automatic-rejoin, off in every variant).
+  resync: {automaticRejoin: false}
   login:
     secret: {namespace: sqlop-dev-tenant-b}
 ---
@@ -49,6 +55,8 @@ spec:
   instanceSet: dev
   databaseName: KIT_Delta_Long_Name_0123456789_0123456789_0123456789_01234567
   placement: {preferredPrimary: b}
+  # Automatic rejoin stays off explicitly (also needs --allow-automatic-rejoin, off in every variant).
+  resync: {automaticRejoin: false}
 ---
 apiVersion: sqlop.digitaldisruptors.tech/v1alpha1
 kind: SQLDatabaseGroup
@@ -59,6 +67,8 @@ spec:
   instanceSet: dev
   databaseName: KIT_Echo
   placement: {preferredPrimary: c}
+  # Automatic rejoin stays off explicitly (also needs --allow-automatic-rejoin, off in every variant).
+  resync: {automaticRejoin: false}
 ---
 apiVersion: sqlop.digitaldisruptors.tech/v1alpha1
 kind: SQLDatabaseGroup
@@ -69,3 +79,5 @@ spec:
   instanceSet: dev
   databaseName: KIT_Foxtrot
   placement: {preferredPrimary: c}
+  # Automatic rejoin stays off explicitly (also needs --allow-automatic-rejoin, off in every variant).
+  resync: {automaticRejoin: false}

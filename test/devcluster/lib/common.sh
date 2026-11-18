@@ -223,6 +223,10 @@ feature_planned_moves() {
   flag=$(k -n "$NS_SQL" get sqlinstanceset "$SET" -o jsonpath='{.spec.failover.plannedMoves}' 2>/dev/null || true)
   [[ "$args" == *"--allow-planned-moves=true"* ]] && [ "$flag" = true ]
 }
+feature_automatic_resync() {
+  k -n "$NS_OP" get deploy mssql-operator-controller-manager -o jsonpath='{.spec.template.spec.containers[0].args}' 2>/dev/null |
+    grep -q -- '--allow-automatic-resync=true'
+}
 # Unplanned failover and fencing (SQLOP-6) are not built: detected by the fence agent's condition
 # on the set or forced with --assume-unplanned once SQLOP-6 documents another signal.
 feature_unplanned_failover() {

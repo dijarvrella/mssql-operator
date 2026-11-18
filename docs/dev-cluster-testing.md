@@ -173,8 +173,9 @@ the decisions above.
    node); seeds the six databases on their preferred primaries; applies the groups; waits until
    every group is Healthy; starts the watcher and the load generators. 15-30 minutes.
 4. `test/devcluster/run-tests.sh --kubeconfig <file> --context <ctx> [--allow-privileged] [--allow-exec-fill]`.
-5. For T01/LG01 and the rollout: apply `deploy/dev/rendered/planned-moves.yaml` (image filled in by
-   `make dev-manifest DEV_VARIANT=planned-moves DEV_OPERATOR_IMAGE=...`, only after the base run
+5. For T01/LG01 and the rollout: apply `deploy/dev/rendered/planned-moves.yaml` (or
+   `planned-moves-resync.yaml` for the repair checks; image filled in by
+   `make dev-manifest DEV_VARIANT=<variant> DEV_OPERATOR_IMAGE=...`, only after the base run
    passed, design 13.3), then `run-tests.sh --kubeconfig <file> --context <ctx> --only "T01 LG01 T03b T21"`.
 
 Every script refuses as described in "Safety rules" at the top.
@@ -200,6 +201,20 @@ Every script refuses as described in "Safety rules" at the top.
 | 15 | T01 (+T03P) | planned move of one database under load: outage <= 15 s, others untouched; time from promotion to the first client-acknowledged write | planned moves | 3 min |
 | 16 | LG01 | the tenant login keeps working across a primary change, no login failure | planned moves | 3 min |
 | 17 | RG01 | Resource Governor CPU cap (20 %) holds under a CPU burn by a tenant login | SQLOP-14 in the build | 3 min |
+
+**Operator flags per test (main bf0f346: `--allow-planned-moves`, `--allow-automatic-resync`,
+`--allow-automatic-rejoin`, all off in `base`).** With a flag off the operator reports what it would
+do (conditions `AutomaticRemedyOff`, `ReplicaSuspendedNotResumed`, `TwoPrimaries`) instead of
+repairing. The convergence criterion then asserts that report ("remedy reported while automatic
+resync is off") and marks the repair SKIP; with `--allow-automatic-resync` on it requires the repair.
+
+| Test | Variant | With the flag off |
+|---|---|---|
+| T00, NP01, N01, T02, T12, RG01 | base | nothing to repair |
+| T13, T11b, T11, T16, T08 (bootstrap part) | base, and again in planned-moves-resync | asserts the report for any replica left suspended or disconnected |
+| T03, T06, T20 | base | no automatic promotion (SQLOP-6 unplanned failover is a separate design step); the kit's own manual recovery (`restore_no_primary`, FORCE_FAILOVER on the member the operator's message names) brings the tier back; afterwards the report is asserted for replicas the operator would resume |
+| T03b, T21, T01, T03P, LG01, T08 (move part) | planned-moves (T01, LG01, T03P), planned-moves-resync (T03b, T21) | SKIP without planned moves |
+| none | (no variant enables automatic rejoin) | every group sets `spec.resync.automaticRejoin: false`; install refuses a manifest that switches it on |
 
 Not scripted (need what the kit cannot give): T04/T05 (signals to sqlservr need exec of kill into the
 SQL container; easy to add), T07 (node reboot: provider API), T09, T10, T14, T15 (asymmetric: same

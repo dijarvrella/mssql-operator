@@ -211,11 +211,28 @@ crit_outage() {
   else crit "other databases not interrupted" PASS "" "$othermax" "$sig2"; fi
 }
 
-# crit_converges TIMEOUT: criterion 4.
+# crit_converges TIMEOUT: criterion 4. With --allow-automatic-resync OFF (base variant) the operator
+# does not repair a replica by itself; it REPORTS what it would do. A tier that has not converged then
+# passes "remedy reported" when every group that is not healthy carries AutomaticRemedyOff,
+# ReplicaSuspendedNotResumed or TwoPrimaries (True), and "converges" is SKIP (needs the
+# planned-moves-resync variant). A group that is neither healthy nor reported is a FAIL.
 crit_converges() {
-  local secs
-  if secs=$(wait_converged "$1"); then crit "converges (all groups Healthy, set Ready)" PASS "${secs}s"
-  else crit "converges (all groups Healthy, set Ready)" FAIL "not converged after ${secs}s: $(groups_json | jq -c '[.[] | select(.phase != "Healthy" or .blocked != null) | {name, phase, blocked}]')"; fi
+  local secs bad unreported
+  if secs=$(wait_converged "$1"); then crit "converges (all groups Healthy, set Ready)" PASS "${secs}s"; return 0; fi
+  bad=$(groups_json | jq -c '[.[] | select((.phase == "Healthy" or (.blocked == null and (.endpoint // "") != "" and .synced)) | not) | {name, phase, blocked}]')
+  if feature_automatic_resync; then
+    crit "converges (all groups Healthy, set Ready)" FAIL "not converged after ${secs}s: $bad"
+    return 0
+  fi
+  unreported=$(k -n "$NS_SQL" get sqldatabasegroups -o json | jq -r --argjson bad "$bad" '[$bad[].name] as $b | [.items[] | select(.metadata.name as $n | $b | index($n)) |
+    select([(.status.conditions // [])[] | select(.status == "True" and (.type == "AutomaticRemedyOff" or .type == "ReplicaSuspendedNotResumed" or .type == "TwoPrimaries" or .reason == "TwoPrimaries"))] | length == 0) | .metadata.name] | join(" ")')
+  k -n "$NS_SQL" get sqldatabasegroups -o json | jq -c '[.items[] | {name: .metadata.name, reports: [(.status.conditions // [])[] | select(.status == "True" and (.type == "AutomaticRemedyOff" or .type == "ReplicaSuspendedNotResumed" or .reason == "TwoPrimaries")) | {type, reason, message: (.message | .[0:300])}]} | select(.reports | length > 0)]' > "$RES_DIR/remedy-reports.json" 2>/dev/null || true
+  if [ -z "$unreported" ]; then
+    crit "remedy reported while automatic resync is off" PASS "$(jq -c '[.[] | {name, types: [.reports[].type]}]' "$RES_DIR/remedy-reports.json")"
+    crit "converges (all groups Healthy, set Ready)" SKIP "the operator's automatic resync is off (base variant): it reported instead of repairing; run in planned-moves-resync to check the repair"
+  else
+    crit "converges (all groups Healthy, set Ready)" FAIL "not converged after ${secs}s and nothing reported for: $unreported ($bad)"
+  fi
 }
 
 # crit_all_synchronized GROUP: every replica SYNCHRONIZED and connected from the primary's view

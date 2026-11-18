@@ -157,7 +157,7 @@ build-installer: manifests generate kustomize ## Generate a consolidated YAML wi
 
 # Variants of deploy/dev rendered into deploy/dev/rendered/<variant>.yaml (checked in; CI checks they
 # are current). The operator image there is a zero-digest placeholder; dev-manifest fills it.
-DEV_VARIANTS ?= base existing-nodes planned-moves small-members resource-governor kind kind-planned-moves
+DEV_VARIANTS ?= base existing-nodes planned-moves planned-moves-resync small-members resource-governor kind kind-planned-moves kind-planned-moves-resync
 DEV_VARIANT ?= base
 DEV_PLACEHOLDER_IMAGE := ghcr.io/dijarvrella/mssql-operator@sha256:0000000000000000000000000000000000000000000000000000000000000000
 DEV_OUT ?= _out/devcluster
