@@ -75,13 +75,13 @@ preflight() {
   if [ "$tenants" -gt "$PREFLIGHT_TENANT_NS_MAX" ]; then
     preflight_refuse "$tenants namespaces named tenant-* (more than $PREFLIGHT_TENANT_NS_MAX): this looks like production"
   fi
-  # A CRD of the production operator's group (v0.46, sql.mssql.microsoft.com) or of this operator's
+  # A CRD of the production operator's group (v0.46, PROD_OPERATOR_GROUP in common.sh) or of this operator's
   # pre-rename group refuses the cluster even when no object of it exists: the CRD names are checked,
   # not the objects.
   local crds old
   crds=$("${kk[@]}" get crd -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}') ||
     preflight_refuse "cannot list CRDs of '$ctx'"
-  for old in sql.mssql.microsoft.com "${OLD_API_GROUP:-sqlop.squiderp.net}"; do
+  for old in "$PROD_OPERATOR_GROUP" "$OLD_API_GROUP"; do
     if printf '%s\n' "$crds" | grep -q "\.$(printf '%s' "$old" | sed 's/\./\\./g')\$"; then
       preflight_refuse "the cluster has CRDs of the API group $old (the production operator's or the pre-rename group)"
     fi

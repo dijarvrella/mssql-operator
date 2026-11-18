@@ -27,6 +27,9 @@ CRD_MOVES="sqldatabasemoves.$API_GROUP"
 # The group before the 2026-11-18 rename: must not exist on a cluster the kit installs into either.
 # Spelled in two parts so a repository-wide search for the old name finds only real leftovers.
 OLD_API_GROUP="sqlop.squiderp"".net"
+# The production operator's API group (v0.46): a cluster with any of its CRDs is refused. Spelled in
+# two parts for the same reason (CI greps the code for the old group names).
+PROD_OPERATOR_GROUP="sql.mssql.microsoft"".com"
 
 # Names fixed by deploy/dev (keep in sync).
 NS_OP=sqlop-dev-system
