@@ -2296,7 +2296,7 @@ metadata:
   name: kit-delta-long-name-0123456789-0123456789-0123456789-012345
   namespace: sqlop-dev
 spec:
-  databaseName: KIT_Delta_Long_Name_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_012345678901234
+  databaseName: KIT_Delta_Long_Name_0123456789_0123456789_0123456789_01234567
   instanceSet: dev
   placement:
     preferredPrimary: b

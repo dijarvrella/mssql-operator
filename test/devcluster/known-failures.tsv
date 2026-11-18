@@ -2,3 +2,10 @@
 # A FAIL of <test id> <criterion name> listed here is reported FAILING-KNOWN with the defect text, so
 # the kind workflow stays green while the report stays honest. Remove a line when the defect is fixed.
 # test-id<TAB>criterion name (or *)<TAB>defect id<TAB>short text
+T00	group kit-alpha phase Healthy	D2	phase stays Blocked after the Blocked condition cleared (internal/group/controller.go drive/status)
+T00	group kit-bravo-shop phase Healthy	D2	phase stays Blocked after the Blocked condition cleared
+T00	group kit-charlie phase Healthy	D2	phase stays Blocked after the Blocked condition cleared
+T00	group kit-delta-long-name-0123456789-0123456789-0123456789-012345 phase Healthy	D2	phase stays Blocked after the Blocked condition cleared
+T00	group kit-echo phase Healthy	D2	phase stays Blocked after the Blocked condition cleared
+T00	group kit-foxtrot phase Healthy	D2	phase stays Blocked after the Blocked condition cleared
+N01	database name longer than 61 refused by validation	D1	CRD accepts 101-character database names; SQL Server refuses AG names over 64 for EXTERNAL (msg 19544); group Blocked CreateFailed forever

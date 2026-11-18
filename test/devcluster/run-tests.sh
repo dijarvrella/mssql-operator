@@ -18,7 +18,7 @@ while [ $# -gt 0 ]; do
 done
 export RUN_ID="${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)}"
 ORDER=(
-  "T00 t00-smoke.sh" "NP01 np01-network-policy.sh"
+  "T00 t00-smoke.sh" "NP01 np01-network-policy.sh" "N01 n01-long-names.sh"
   "T02 t02-drain-node.sh" "T03b t03b-kill-member-without-primaries.sh" "T13 t13-operator-cut-from-member.sh"
   "T08 t08-operator-kill.sh" "T11b t11b-split-two-members.sh" "T11 t11-split-member-from-peers.sh"
   "T12 t12-member-cut-from-api.sh" "T16 t16-disk-full.sh" "T03 t03-kill-primary-pod.sh"

@@ -47,7 +47,7 @@ declare -A GROUP_DB=(
   [kit-alpha]=KIT_Alpha
   [kit-bravo-shop]=KIT_Bravo-Shop
   [kit-charlie]=KIT_Charlie
-  [kit-delta-long-name-0123456789-0123456789-0123456789-012345]=KIT_Delta_Long_Name_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_012345678901234
+  [kit-delta-long-name-0123456789-0123456789-0123456789-012345]=KIT_Delta_Long_Name_0123456789_0123456789_0123456789_01234567
   [kit-echo]=KIT_Echo
   [kit-foxtrot]=KIT_Foxtrot
 )
@@ -149,7 +149,8 @@ groups_json() {
     primary: .status.primary, endpoint: .status.endpointTarget, generation: .status.generation,
     blocked: ((.status.conditions // []) | map(select(.type == "Blocked" and .status == "True")) | .[0].reason // null),
     move: ((.status.conditions // []) | map(select(.type == "PlannedMove")) | .[0] | if . then {status, reason} else null end),
-    logins: ((.status.conditions // []) | map(select(.type == "LoginsReady")) | .[0].status // null)}]'
+    logins: ((.status.conditions // []) | map(select(.type == "LoginsReady")) | .[0].status // null),
+    synced: (((.status.replicas // []) | length) >= 2 and ((.status.replicas // []) | all(.joined == true and (.role == "PRIMARY" or .synchronizationState == "SYNCHRONIZED"))))}]'
 }
 
 # groups_with_primary_on MEMBER: names of the groups whose recorded primary is MEMBER.
@@ -175,7 +176,10 @@ wait_converged() {
   while :; do
     local setp bad
     setp=$(k -n "$NS_SQL" get sqlinstanceset "$SET" -o jsonpath='{.status.phase}' 2>/dev/null || true)
-    bad=$(groups_json 2>/dev/null | jq -r '[.[] | select(.phase != "Healthy" or .blocked != null)] | length' 2>/dev/null || echo 99)
+    # "Healthy" by phase, or effectively healthy: not Blocked, an address, every replica joined and
+    # SYNCHRONIZED. The second form exists because the phase can stay "Blocked" after the Blocked
+    # condition cleared (defect D2 in docs/dev-cluster-testing.md); T00 reports the phase itself.
+    bad=$(groups_json 2>/dev/null | jq -r '[.[] | select((.phase == "Healthy" or (.blocked == null and (.endpoint // "") != "" and .synced)) | not)] | length' 2>/dev/null || echo 99)
     if [ "$setp" = Ready ] && [ "$bad" = 0 ]; then
       echo $(( $(epoch) - start )); return 0
     fi

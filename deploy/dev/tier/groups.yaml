@@ -37,8 +37,9 @@ spec:
     secret: {namespace: sqlop-dev-tenant-b}
 ---
 # Long names: the object name is 59 characters, the longest whose client Service "sql-<name>" still
-# fits the 63-character Service name limit; the database name is 101 characters, the longest the CRD
-# accepts, so the defaulted availability group name (AG_ + 101) is 104 characters.
+# fits the 63-character Service name limit; the database name is 61 characters, the longest whose
+# defaulted availability group name (AG_ + name, 64) SQL Server accepts for CLUSTER_TYPE EXTERNAL
+# (msg 19544 above 64). The CRD accepts database names up to 101 characters: test N01 shows that.
 apiVersion: sqlop.digitaldisruptors.tech/v1alpha1
 kind: SQLDatabaseGroup
 metadata:
@@ -46,7 +47,7 @@ metadata:
   namespace: sqlop-dev
 spec:
   instanceSet: dev
-  databaseName: KIT_Delta_Long_Name_0123456789_0123456789_0123456789_0123456789_0123456789_0123456789_012345678901234
+  databaseName: KIT_Delta_Long_Name_0123456789_0123456789_0123456789_01234567
   placement: {preferredPrimary: b}
 ---
 apiVersion: sqlop.digitaldisruptors.tech/v1alpha1

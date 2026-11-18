@@ -218,7 +218,7 @@ jobs:
           STEADY_SECONDS: '15'
         run: |
           test/devcluster/run-tests.sh --context "$CTX" --allow-privileged --allow-exec-fill --node-access kind \
-            --only "${ONLY:-T00 NP01 T02 T03b T13 T08 T11b T11 T12 T16 T03 T06 T20 T21 RG01}"
+            --only "${ONLY:-T00 NP01 N01 T02 T03b T13 T08 T11b T11 T12 T16 T03 T06 T20 T21 RG01}"
 
       - name: Switch planned moves on (deploy/dev/kind-planned-moves)
         if: ${{ !cancelled() }}

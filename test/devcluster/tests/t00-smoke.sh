@@ -16,11 +16,13 @@ gj=$(groups_json)
 for g in "${KIT_GROUPS[@]}"; do
   row=$(jq -c --arg g "$g" '.[] | select(.name == $g)' <<<"$gj")
   ph=$(jq -r '.phase' <<<"$row"); pr=$(jq -r '.primary' <<<"$row"); ep=$(jq -r '.endpoint // ""' <<<"$row")
-  if [ "$ph" = Healthy ] && [ "$pr" = "${GROUP_PREFERRED[$g]}" ] && [ -n "$ep" ]; then
-    crit "group $g Healthy at preferred primary with an address" PASS "primary $pr endpoint $ep"
+  sy=$(jq -r '.synced' <<<"$row"); bl=$(jq -r '.blocked // ""' <<<"$row")
+  if [ "$pr" = "${GROUP_PREFERRED[$g]}" ] && [ -n "$ep" ] && [ "$sy" = true ] && [ -z "$bl" ]; then
+    crit "group $g serves from its preferred primary, all replicas SYNCHRONIZED" PASS "primary $pr endpoint $ep"
   else
-    crit "group $g Healthy at preferred primary with an address" FAIL "$row"
+    crit "group $g serves from its preferred primary, all replicas SYNCHRONIZED" FAIL "$row"
   fi
+  [ "$ph" = Healthy ] && crit "group $g phase Healthy" PASS "" || crit "group $g phase Healthy" FAIL "phase $ph (Blocked condition: ${bl:-none})"
   svc=$(k -n "$NS_SQL" get service "sql-$g" -o name 2>/dev/null || true)
   [ -n "$svc" ] && crit "client Service sql-$g exists" PASS "" || crit "client Service sql-$g exists" FAIL "missing"
 done
