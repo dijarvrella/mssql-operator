@@ -195,6 +195,15 @@ func newHarness(t *testing.T, mutate func(*sqlv1alpha1.SQLDatabaseMove)) *harnes
 		mutate(mv)
 	}
 	must(k8sClient.Create(ctx, mv))
+	// One move per source database exists cluster-wide (G2): every test's move goes away with it.
+	t.Cleanup(func() {
+		cur := &sqlv1alpha1.SQLDatabaseMove{}
+		if k8sClient.Get(context.Background(), types.NamespacedName{Name: mv.Name, Namespace: h.ns}, cur) == nil {
+			cur.Finalizers = nil
+			_ = k8sClient.Update(context.Background(), cur)
+			_ = k8sClient.Delete(context.Background(), cur)
+		}
+	})
 	return h
 }
 
