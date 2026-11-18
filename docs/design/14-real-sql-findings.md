@@ -87,11 +87,15 @@ partial-partition and COPY_ONLY rejoin cases are in the follow-up PR #28 and its
 7. **The old primary's `end_of_log_lsn` is not its log end** (C14); keep it evidence only (3.5.1).
 8. **The non-forced FAILOVER is unsafe** (C15, C16): rejected (coordinator decision 2026-11-18).
 
-**main's planned-move code fails T01** (matrix part `planned-move-under-load-issue-20`, red until
-SQLOP-6's fix lands; it is NOT a required check; the job fails on both outcomes and the summary names
-which one: "KNOWN DEFECT #20 (signature ...)" or "WRITE OUTAGE (signature ..., seconds refused)";
-anything else fails as "UNEXPECTED (...)"; `--allow-planned-moves` is off by default and no manifest
-sets it).
+**T01 against the planned-move code** (matrix part `planned-move-under-load-issue-20`; NOT a
+required check). The planned-move code of eb3f8eb failed T01 in every run, as one of the two named
+outcomes: "KNOWN DEFECT #20 (signature ...)" or "WRITE OUTAGE (signature ..., seconds refused)".
+The corrected move of SQLOP-6 (PR #27, main bf0f346: gated RESUME, the move's own resync) has **not
+yet been run** against real SQL Server. Expected on bf0f346: a clean pass; both named outcomes, and
+anything else ("UNEXPECTED (...)"), still fail the job. The test runs the controller as the
+operator runs with `--allow-planned-moves` only (off by default; no manifest sets it);
+`--allow-automatic-resync` and `--allow-automatic-rejoin` stay off, since the resync after a move
+the operator made is part of the move.
 
 Timeline (C24, one run) of the failing move a -> b in run R2 44246701128 (150 MB database, writer running), from the
 old primary a's error log:

@@ -23,10 +23,10 @@
 #   the commit of the last COMPLETED nightly and run only when the SQL packages changed.
 #
 # The part "planned-move-under-load-issue-20" runs the operator's own controller through planned
-# moves (T01). main's planned-move code fails it, either with the known defect of issue #20 (one
-# replica left suspended, the next move refused) or with a write outage after Done; both fail the
-# job and the summary names which one. It is not a required check (it stays red until SQLOP-6's fix
-# lands), and it is never skipped.
+# moves (T01), with --allow-planned-moves only. The move code of eb3f8eb failed it, either with the
+# known defect of issue #20 (one replica left suspended, the next move refused) or with a write
+# outage after Done; both fail the job and the summary names which one. The corrected move (PR #27,
+# bf0f346) is expected to pass; not yet run. It is not a required check, and it is never skipped.
 #
 # Runners. Every job reads its runner from a repository variable and falls back to the GitHub-hosted
 # ubuntu-24.04: CI_DOCKER_RUNNER for build and sql (build needs the memory to link the test

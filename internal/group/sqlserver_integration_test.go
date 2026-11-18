@@ -459,8 +459,14 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 		byHost[in.Conn().Host] = in.Member
 	}
 	rec := &recordingExec{inner: pool, k: k, byHost: byHost, ins: ins}
+	// The flags as the operator runs with --allow-planned-moves only. The re-synchronization of the
+	// replicas after a forced promotion the operator made is part of that move (ladder.go), so it
+	// needs no other flag; --allow-automatic-resync and --allow-automatic-rejoin stay off, so
+	// anything outside the move (steady-state SET ROLE / RESUME, rejoin) is only reported. Query is
+	// the real Pool, as SetupWithManager sets it.
 	r := &Reconciler{Client: k8sClient, Snapshots: &SnapshotCache{Observer: pool, TTL: 100 * time.Millisecond},
-		Exec: rec, Recorder: caseRecorder{k}, AllowPlannedMoves: true}
+		Exec: rec, Query: pool, Recorder: caseRecorder{k},
+		AllowPlannedMoves: true, AllowAutomaticResync: false, AllowAutomaticRejoin: false}
 	key := types.NamespacedName{Name: "t01", Namespace: ns}
 	get := func() *sqlv1alpha1.SQLDatabaseGroup {
 		cur := &sqlv1alpha1.SQLDatabaseGroup{}
