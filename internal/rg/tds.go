@@ -139,7 +139,7 @@ func sanitize(err error) error {
 	}
 	var me mssql.Error
 	if errors.As(err, &me) {
-		return fmt.Errorf("sql error %d: %s", me.Number, me.Message)
+		return fmt.Errorf("sql error %d: %s (class %d)", me.Number, me.Message, me.Class)
 	}
 	var oe observeError
 	var ue *url.Error
