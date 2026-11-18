@@ -387,7 +387,6 @@ var (
 	reRecover    = regexp.MustCompile(`^RESTORE DATABASE \[([^\]]+)\] WITH RECOVERY;$`)
 	reTail       = regexp.MustCompile(`^BACKUP LOG \[([^\]]+)\] TO (?:URL|DISK) = N'([^']+)' WITH NORECOVERY`)
 	reRemove     = regexp.MustCompile(`^ALTER AVAILABILITY GROUP \[([^\]]+)\] REMOVE DATABASE \[([^\]]+)\];$`)
-	reAdd        = regexp.MustCompile(`^ALTER AVAILABILITY GROUP \[([^\]]+)\] ADD DATABASE \[([^\]]+)\];$`)
 )
 
 var (
@@ -453,7 +452,7 @@ func (f *fakeSQL) checkGuard(host, guard, stmt string) error {
 		return nil
 	}
 	db := tdb
-	for _, re := range []*regexp.Regexp{reRemove, reAdd} {
+	for _, re := range []*regexp.Regexp{reRemove} {
 		if m := re.FindStringSubmatch(stmt); m != nil {
 			db = m[2]
 		}
@@ -560,28 +559,25 @@ func (f *fakeSQL) Exec(_ context.Context, t Target, dbName, stmt string, _ time.
 		d.state = stateRESTORING
 		d.applied = append(d.applied, fakeBackup{BackupSet: b, rows: d.rows})
 	case reRemove.MatchString(stmt):
-		m := reRemove.FindStringSubmatch(stmt)
-		if d := x.dbs[m[2]]; d != nil && d.group == m[1] {
-			if d.role == rolePRIMARY {
-				// Removing the database on a group's primary leaves every secondary copy RESTORING
-				// outside the group.
-				for h, other := range f.hosts {
-					if o := other.dbs[m[2]]; h != t.Host && o != nil && o.group == m[1] {
-						o.group, o.role, o.state = "", "", stateRESTORING
-					}
-				}
-			}
-			d.group, d.role = "", ""
-		} else {
-			return &SQLError{Number: 15151, Message: "not in group"}
-		}
-	case reAdd.MatchString(stmt):
-		m := reAdd.FindStringSubmatch(stmt)
-		d := x.dbs[m[2]]
-		if d == nil || d.state != stateONLINE {
-			return &SQLError{Number: 1408, Message: "not online"}
-		}
-		d.group, d.role = m[1], rolePRIMARY
+		return f.remove(t.Host, reRemove.FindStringSubmatch(stmt))
 	}
+	return nil
+}
+
+// remove applies ALTER AVAILABILITY GROUP ... REMOVE DATABASE on host (locked by the caller).
+// Removing the database on a group's primary leaves every secondary copy RESTORING outside the group.
+func (f *fakeSQL) remove(host string, m []string) error {
+	d := f.host(host).dbs[m[2]]
+	if d == nil || d.group != m[1] {
+		return &SQLError{Number: 15151, Message: "not in group"}
+	}
+	if d.role == rolePRIMARY {
+		for h, other := range f.hosts {
+			if o := other.dbs[m[2]]; h != host && o != nil && o.group == m[1] {
+				o.group, o.role, o.state = "", "", stateRESTORING
+			}
+		}
+	}
+	d.group, d.role = "", ""
 	return nil
 }

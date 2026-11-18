@@ -300,7 +300,7 @@ func TestR3DeadPromotedMemberOutcomes(t *testing.T) {
 			}
 		}
 		declare(h, id)
-		mv = h.until("rolled back on a statement quoting the state", 20, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })
+		h.until("rolled back on a statement quoting the state", 20, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })
 		if !strings.Contains(h.rec.all(), "never started as a primary again") {
 			t.Fatal("the statement's wording for a readable copy was not used")
 		}
