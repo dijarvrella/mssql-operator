@@ -67,6 +67,8 @@ const (
 	CondPrimaryUnobserved = "PrimaryUnobserved"
 	// CondWritesBlocked: REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT cannot be met, commits wait.
 	CondWritesBlocked = "WritesBlocked"
+	// CondJoinWaiting: a member is not joined yet because a precondition on it is not met.
+	CondJoinWaiting = "JoinWaiting"
 )
 
 // reasonNotObserved: the recorded primary does not answer and still has the published IP.
@@ -667,6 +669,10 @@ func (r *Reconciler) bootstrap(ctx context.Context, st *state) (time.Duration, e
 		return 15 * time.Second, nil
 	}
 	for _, m := range st.members {
+		if msg := resourceGovernorReady(st.set, m); msg != "" {
+			setCond(g, CondReady, metav1.ConditionFalse, "WaitingForMember", msg)
+			return 15 * time.Second, nil
+		}
 		if _, ok := st.snaps[m]; !ok || !st.configured[m] {
 			setCond(g, CondReady, metav1.ConditionFalse, "WaitingForMember", "member "+m+" is not reachable and configured yet")
 			return 15 * time.Second, nil
@@ -748,6 +754,7 @@ func (r *Reconciler) staleCopies(st *state, primary string) string {
 // joinNext joins at most one missing secondary per reconcile, or moves a RESOLVING one to SECONDARY.
 func (r *Reconciler) joinNext(ctx context.Context, st *state) (time.Duration, bool, error) {
 	g := st.g
+	setCond(g, CondJoinWaiting, metav1.ConditionFalse, "None", "")
 	roles := st.localRoles()
 	for _, m := range st.members {
 		if m == g.Status.Primary {
@@ -772,6 +779,10 @@ func (r *Reconciler) joinNext(ctx context.Context, st *state) (time.Duration, bo
 			}
 			if !st.loginOnMember(m) {
 				continue // a rebuilt member gets the tenant login before it joins
+			}
+			if msg := resourceGovernorReady(st.set, m); msg != "" {
+				setCond(g, CondJoinWaiting, metav1.ConditionTrue, "ResourceGovernorPending", msg)
+				continue
 			}
 			if msg := r.staleCopies(st, g.Status.Primary); msg != "" {
 				d, e := r.block(st, "StaleCopy", msg)
@@ -1201,4 +1212,23 @@ func (st *state) writesBlocked() {
 		return
 	}
 	setCond(g, CondWritesBlocked, metav1.ConditionFalse, "RequiredMet", "")
+}
+
+// resourceGovernorReady is "" when the member may host a replica as far as Resource Governor is
+// concerned: no configuration in the spec, or the member reports it applied (or a person disabled it
+// by hand there). A rebuilt member gets the configuration before any group is joined or created on
+// it. SQLOP-6 must apply the same check before it promotes onto a member.
+func resourceGovernorReady(set *sqlv1alpha1.SQLInstanceSet, member string) string {
+	rgs := set.Spec.ResourceGovernor
+	if rgs == nil || !rgs.Enabled {
+		return ""
+	}
+	if st := set.Status.ResourceGovernor; st != nil {
+		for _, m := range st.Members {
+			if m.Name == member && (m.State == "Applied" || m.State == "DisabledByHand") {
+				return ""
+			}
+		}
+	}
+	return "member " + member + " has not received the Resource Governor configuration yet (SQLInstanceSet status.resourceGovernor); it is not joined until it has"
 }

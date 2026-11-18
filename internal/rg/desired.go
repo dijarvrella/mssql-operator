@@ -34,6 +34,17 @@ type Tenant struct {
 // maxPools is SQL Server's documented maximum of user + internal + default pools.
 const maxPools = 64
 
+// ProbeGroup is the operator's own workload group (in the default pool, never limited) that the
+// probe logins ProbeLogin and ProbeLogin + "__b" are classified into: they prove the classifier's
+// tenant path on every member, including a secondary whose tenant databases cannot be opened.
+const (
+	ProbeGroup    = "oms_sqlop_rgprobe"
+	ProbeLogin    = ProbeGroup
+	ProbeDatabase = "sqlop_rgprobe"
+	// DefaultPool is SQL Server's built-in default pool (never limited by the operator).
+	DefaultPool = "default"
+)
+
 // Desired builds the configuration every member must have. serverMaxDOP is the set's max degree of
 // parallelism (0 = unknown / not set). Problems are spec errors; the returned configuration then
 // must not be applied.
@@ -87,6 +98,10 @@ func Desired(spec *sqlv1alpha1.ResourceGovernorSpec, tenants []Tenant, serverMax
 			continue
 		}
 		key := strings.ToLower(t.Login)
+		if key == ProbeGroup {
+			problems = append(problems, fmt.Sprintf("SQLDatabaseGroup %s: login %s is reserved for the operator's probe", t.Group, t.Login))
+			continue
+		}
 		if other, dup := seen[key]; dup {
 			problems = append(problems, fmt.Sprintf("SQLDatabaseGroups %s and %s share login %s", other, t.Group, t.Login))
 			continue
@@ -111,6 +126,9 @@ func Desired(spec *sqlv1alpha1.ResourceGovernorSpec, tenants []Tenant, serverMax
 		}
 		cfg.Groups = append(cfg.Groups, g)
 	}
+	probe := defaultGroup
+	probe.Name, probe.Pool = ProbeGroup, DefaultPool
+	cfg.Groups = append(cfg.Groups, probe)
 	if len(pools)+2 > maxPools {
 		problems = append(problems, fmt.Sprintf("%d pools plus internal and default exceed SQL Server's %d", len(pools), maxPools))
 	}

@@ -131,7 +131,7 @@ func newHarness(t *testing.T) *harness {
 	set.Status.Members = []sqlv1alpha1.MemberStatus{{Name: "a", PodIP: ipA}, {Name: "b", PodIP: ipB}, {Name: "c", PodIP: ipC}}
 	must(t, k8sClient.Status().Update(ctx, set))
 	h := &harness{t: t, ns: ns, fake: newFakeSQL(ipA, ipB, ipC), now: time.Date(2026, 11, 18, 4, 0, 0, 0, time.UTC)}
-	h.r = &Reconciler{Client: k8sClient, SQL: h.fake, Metrics: NewCollector(), Now: func() time.Time { return h.now }}
+	h.r = &Reconciler{Client: k8sClient, SQL: h.fake, Metrics: NewCollector(), Now: func() time.Time { return h.now }, Sleep: func(time.Duration) {}}
 	// Two tenants with logins, primaries on b and c; a holds none.
 	h.tenant("skoolkraft", "OMS_SkoolKraft", "b", "large")
 	h.tenant("blutub", "OMS_Blutub", "c", "")
@@ -273,11 +273,10 @@ func TestEnvSlowClassifierNeverReachesSecondMember(t *testing.T) {
 	if touched(h.fake, ipB) || touched(h.fake, ipC) {
 		t.Fatalf("no second member: b=%v c=%v", h.fake.stmts(ipB), h.fake.stmts(ipC))
 	}
-	if c := h.cond(CondRolledBack); c.Status != metav1.ConditionTrue {
-		t.Fatalf("RolledBack condition: %+v", c)
-	}
-	if c := h.cond(CondHeld); c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, "not tried again") {
-		t.Fatalf("held until the spec changes: %+v", c)
+	// Nothing was ever applied on all members: the tier is made consistent by keeping Resource
+	// Governor off everywhere (b and c were never enabled), and the condition says so per member.
+	if c := h.cond(CondRolledBack); c.Status != metav1.ConditionTrue || c.Reason != "DisabledEverywhere" || !strings.Contains(c.Message, "a=") || !strings.Contains(c.Message, "c=") {
+		t.Fatalf("RolledBack/DisabledEverywhere naming every member: %+v", c)
 	}
 	// The cause is fixed and the spec changes: a gets the new configuration (it was our rollback,
 	// not a manual DISABLE), then the others.
@@ -325,7 +324,7 @@ func TestEnvClassificationCheck(t *testing.T) {
 	h := newHarness(t)
 	h.fake.set(ipB, func(i *fakeInstance) { i.misclassify = true })
 	h.reconcileN(3)
-	if m := h.member("b"); m.State != StateRolledBack || !strings.Contains(m.Message, `landed in workload group "default", expected "oms_skoolkraft"`) {
+	if m := h.member("b"); m.State != StateRolledBack || !strings.Contains(m.Message, `landed in workload group "default"`) {
 		t.Fatalf("classification failure on b: %+v", m)
 	}
 	if touched(h.fake, ipC) {
@@ -378,8 +377,9 @@ func TestEnvCapChangeAndNewTenant(t *testing.T) {
 	h.tenant("crusters", "OMS_Crusters", "b", "medium")
 	h.reconcileN(4)
 	for _, l := range h.fake.all()[n:] {
-		if !strings.Contains(l, "CREATE WORKLOAD GROUP [oms_crusters]") && !strings.HasSuffix(l, ReconfigureSQL) {
-			t.Fatalf("a new tenant creates only its group: %s", l)
+		probe := strings.Contains(l, ProbeDatabase) || strings.Contains(l, "ALTER LOGIN [oms_sqlop_rgprobe")
+		if !strings.Contains(l, "CREATE WORKLOAD GROUP [oms_crusters]") && !strings.HasSuffix(l, ReconfigureSQL) && !probe {
+			t.Fatalf("a new tenant creates only its group (plus the tenant-path probe): %s", l)
 		}
 	}
 }

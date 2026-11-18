@@ -19,6 +19,8 @@ package rg
 import (
 	"fmt"
 	"strings"
+
+	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 )
 
 // Member is what one member reports (normalized), plus what the plan needs beyond the fingerprint.
@@ -37,8 +39,18 @@ const (
 	ReconfigureSQL = "ALTER RESOURCE GOVERNOR RECONFIGURE;"
 )
 
+// Options of a plan.
+type Options struct {
+	// Enforce re-enables a member disabled by hand (spec, or the operator's own rollback).
+	Enforce bool
+	// DropLeftoverPools drops rgp_* pools that are not wanted and have no workload group.
+	DropLeftoverPools bool
+}
+
 // Result is a plan for one member.
 type Result struct {
+	// Leftover are rgp_* pools not wanted and without a workload group (no session can be in them).
+	Leftover []string
 	// Statements are separate batches, in order, all in master.
 	Statements []string
 	// ClassifierChange: the plan replaces or installs the classifier (cap or limit changes never do).
@@ -69,8 +81,9 @@ func groupWith(g Group) string {
 // to another pool (a group with sessions cannot move; a person drops it when it has none), never
 // replaces a classifier it did not create, and never re-enables a member someone disabled by hand
 // unless enforce.
-func Plan(d Config, o Member, enforce bool) Result {
+func Plan(d Config, o Member, opts Options) Result {
 	var r Result
+	enforce := opts.Enforce
 	if !d.Enabled {
 		if o.Enabled {
 			r.Statements = []string{DisableSQL}
@@ -115,6 +128,37 @@ func Plan(d Config, o Member, enforce bool) Result {
 			r.Statements = append(r.Statements, fmt.Sprintf("ALTER WORKLOAD GROUP %s %s;", q(g.Name), groupWith(g)))
 		}
 	}
+	// Leftover pools, and SQL Server's limit counted over what will exist on the member.
+	wantPool := map[string]bool{"default": true, "internal": true}
+	for _, p := range d.Pools {
+		wantPool[strings.ToLower(p.Name)] = true
+	}
+	used := map[string]bool{}
+	for _, g := range o.Groups {
+		used[strings.ToLower(g.Pool)] = true
+	}
+	total := len(d.Pools) + 2
+	var drops []string
+	for _, p := range o.Pools {
+		if wantPool[strings.ToLower(p.Name)] {
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(p.Name), "rgp_") && !used[strings.ToLower(p.Name)] {
+			r.Leftover = append(r.Leftover, p.Name)
+			if opts.DropLeftoverPools {
+				drops = append(drops, fmt.Sprintf("DROP RESOURCE POOL %s;", q(p.Name)))
+				continue
+			}
+		}
+		total++
+	}
+	if total > maxPools {
+		r.Problems = append(r.Problems, fmt.Sprintf("%d pools would exist (with %d not wanted any more: %v), SQL Server allows %d; nothing is created. "+
+			"Drop leftover pools (spec.resourceGovernor.dropLeftoverPools) or reduce own-pool classes", total, len(r.Leftover), r.Leftover, maxPools))
+		r.Statements = nil
+		return r
+	}
+	r.Statements = append(r.Statements, drops...)
 	if o.Classifier != d.Classifier || o.FunctionVersion != d.Classifier {
 		r.ClassifierChange = true
 		if o.Classifier != "" {
@@ -170,4 +214,36 @@ func Expected(d Config, o Member) Config {
 		}
 	}
 	return e
+}
+
+// Record renders a configuration for status (last good).
+func Record(c Config) sqlv1alpha1.ResourceGovernorConfigRecord {
+	rec := sqlv1alpha1.ResourceGovernorConfigRecord{Fingerprint: c.Fingerprint(), Enabled: c.Enabled, Classifier: c.Classifier}
+	for _, p := range c.Pools {
+		rec.Pools = append(rec.Pools, sqlv1alpha1.ResourceGovernorPoolRecord{Name: p.Name, MinCPU: p.MinCPU, MaxCPU: p.MaxCPU, CapCPU: p.CapCPU, MinMemory: p.MinMemory, MaxMemory: p.MaxMemory})
+	}
+	for _, g := range c.Groups {
+		rec.Groups = append(rec.Groups, sqlv1alpha1.ResourceGovernorGroupRecord{Name: g.Name, Pool: g.Pool, MaxDOP: g.MaxDOP, RequestMaxMemory: g.RequestMaxMemory, MaxRequests: g.MaxRequests})
+	}
+	return rec
+}
+
+// FromRecord turns a recorded configuration back into a Config.
+func FromRecord(rec *sqlv1alpha1.ResourceGovernorConfigRecord) Config {
+	c := Config{Enabled: rec.Enabled, Classifier: rec.Classifier}
+	for _, p := range rec.Pools {
+		c.Pools = append(c.Pools, Pool{Name: p.Name, MinCPU: p.MinCPU, MaxCPU: p.MaxCPU, CapCPU: p.CapCPU, MinMemory: p.MinMemory, MaxMemory: p.MaxMemory})
+	}
+	for _, g := range rec.Groups {
+		c.Groups = append(c.Groups, Group{Name: g.Name, Pool: g.Pool, MaxDOP: g.MaxDOP, RequestMaxMemory: g.RequestMaxMemory, MaxRequests: g.MaxRequests})
+	}
+	return c
+}
+
+// RevertPlan returns the statements that put the values of pools and groups back to what the member
+// had before (prev), for a plan that did not touch the classifier: groups and pools it created are
+// left (empty, harmless), the changed values are restored, then RECONFIGURE.
+func RevertPlan(prev Member, now Member) []string {
+	r := Plan(prev.Config, now, Options{Enforce: true})
+	return r.Statements
 }

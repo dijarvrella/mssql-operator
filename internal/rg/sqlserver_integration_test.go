@@ -120,6 +120,11 @@ func cleanup(t *testing.T, tg instanceset.Target, base string) {
 	}
 	exec2(fmt.Sprintf("IF DB_ID(N'%[1]s') IS NOT NULL BEGIN ALTER DATABASE [%[1]s] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [%[1]s]; END", itDB))
 	exec2(fmt.Sprintf("IF EXISTS (SELECT 1 FROM sys.resource_governor_workload_groups WHERE name = N'%[1]s') DROP WORKLOAD GROUP [%[1]s];", base))
+	exec2(fmt.Sprintf("IF EXISTS (SELECT 1 FROM sys.resource_governor_workload_groups WHERE name = N'%[1]s') DROP WORKLOAD GROUP [%[1]s];", ProbeGroup))
+	for _, n := range []string{ProbeLogin, ProbeLogin + itSlotB} {
+		exec2(fmt.Sprintf("IF SUSER_ID(N'%[1]s') IS NOT NULL DROP LOGIN [%[1]s];", n))
+	}
+	exec2(fmt.Sprintf("IF DB_ID(N'%[1]s') IS NOT NULL DROP DATABASE [%[1]s];", ProbeDatabase))
 	exec2(fmt.Sprintf("IF EXISTS (SELECT 1 FROM sys.resource_governor_resource_pools WHERE name = N'%[1]s') DROP RESOURCE POOL [%[1]s];", itPool))
 	exec2(ReconfigureSQL)
 	exec2(DisableSQL)
@@ -136,7 +141,7 @@ func install(t *testing.T, tg instanceset.Target, spec *sqlv1alpha1.ResourceGove
 	if err != nil {
 		t.Fatal(err)
 	}
-	r := Plan(d, *m, true)
+	r := Plan(d, *m, Options{Enforce: true})
 	s, err := TDS{}.Hold(ctx, tg)
 	if err != nil {
 		t.Fatal(err)
@@ -148,7 +153,7 @@ func install(t *testing.T, tg instanceset.Target, spec *sqlv1alpha1.ResourceGove
 		}
 	}
 	m, _, _ = TDS{}.Observe(ctx, tg)
-	if again := Plan(d, *m, false); len(again.Statements) != 0 || m.Fingerprint() != Expected(d, *m).Fingerprint() {
+	if again := Plan(d, *m, Options{}); len(again.Statements) != 0 || m.Fingerprint() != Expected(d, *m).Fingerprint() {
 		t.Fatalf("second plan must be empty: %v", again.Statements)
 	}
 	return d
@@ -217,6 +222,17 @@ func TestSQLServerClassificationAndCap(t *testing.T) {
 		}
 	}
 	t.Logf("classification: both slots -> %s; sa and master -> default", base)
+
+	// The operator's tenant-path probe (both probe logins in the local probe database).
+	held, err := TDS{}.Hold(ctx, tg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if msg := (&Reconciler{SQL: TDS{}}).probeTenantPath(ctx, held, &memberView{name: "a", target: tg}); msg != "" {
+		t.Fatalf("tenant-path probe: %s", msg)
+	}
+	_ = held.Close()
+	t.Logf("tenant-path probe: both probe logins landed in %s", ProbeGroup)
 
 	// Caps: switch the cap stage on (no classifier change), burn CPU as the tenant, read the pool.
 	d := install(t, tg, itSpec(true), base)
@@ -292,7 +308,7 @@ BEGIN DECLARE @t datetime2 = SYSDATETIME(); WHILE DATEDIFF(ms, @t, SYSDATETIME()
 	_ = held.Exec(ctx, "ALTER RESOURCE GOVERNOR WITH (CLASSIFIER_FUNCTION = dbo."+ClassifierName+"); ALTER RESOURCE GOVERNOR RECONFIGURE;")
 	_ = held.Exec(ctx, DisableSQL)
 	m, _, _ := TDS{}.Observe(ctx, tg)
-	if r := Plan(d, *m, false); !r.DisabledByHand || len(r.Statements) != 0 {
+	if r := Plan(d, *m, Options{}); !r.DisabledByHand || len(r.Statements) != 0 {
 		t.Fatalf("manual DISABLE: no plan expected: %+v", r)
 	}
 }

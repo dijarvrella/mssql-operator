@@ -996,6 +996,11 @@ spec:
                     description: DefaultClass for groups that name none.
                     maxLength: 31
                     type: string
+                  dropLeftoverPools:
+                    description: |-
+                      DropLeftoverPools drops a pool rgp_* that the spec no longer wants once it has no workload
+                      group (and so no session). Off by default: leftovers are only reported.
+                    type: boolean
                   enabled:
                     description: Enabled false runs ALTER RESOURCE GOVERNOR DISABLE
                       on every member (objects are kept).
@@ -1492,6 +1497,83 @@ spec:
                       FailedFingerprint: the desired configuration that was rolled back on a member; it is not
                       tried again (on any member) until the spec changes.
                     type: string
+                  failureMessage:
+                    description: FailureMessage says why FailedFingerprint failed
+                      and on which member.
+                    type: string
+                  lastGood:
+                    description: |-
+                      LastGood is the last configuration that was applied on ALL members; after a failure the
+                      members return to it so the tier is consistent again.
+                    properties:
+                      classifier:
+                        type: string
+                      enabled:
+                        type: boolean
+                      fingerprint:
+                        type: string
+                      groups:
+                        items:
+                          description: ResourceGovernorGroupRecord is a workload group
+                            of a recorded configuration.
+                          properties:
+                            maxDOP:
+                              format: int32
+                              type: integer
+                            maxRequests:
+                              format: int32
+                              type: integer
+                            name:
+                              type: string
+                            pool:
+                              type: string
+                            requestMaxMemory:
+                              format: int32
+                              type: integer
+                          required:
+                          - maxDOP
+                          - maxRequests
+                          - name
+                          - pool
+                          - requestMaxMemory
+                          type: object
+                        type: array
+                      pools:
+                        items:
+                          description: ResourceGovernorPoolRecord is a pool of a recorded
+                            configuration.
+                          properties:
+                            capCPU:
+                              format: int32
+                              type: integer
+                            maxCPU:
+                              format: int32
+                              type: integer
+                            maxMemory:
+                              format: int32
+                              type: integer
+                            minCPU:
+                              format: int32
+                              type: integer
+                            minMemory:
+                              format: int32
+                              type: integer
+                            name:
+                              type: string
+                          required:
+                          - capCPU
+                          - maxCPU
+                          - maxMemory
+                          - minCPU
+                          - minMemory
+                          - name
+                          type: object
+                        type: array
+                    required:
+                    - classifier
+                    - enabled
+                    - fingerprint
+                    type: object
                   members:
                     items:
                       description: ResourceGovernorMemberStatus is one member's Resource
@@ -1508,6 +1590,12 @@ spec:
                           description: Fingerprint of the observed configuration (pools,
                             groups, enabled, classifier version).
                           type: string
+                        leftoverPools:
+                          description: LeftoverPools are pools rgp_* the spec no longer
+                            wants that have no workload group.
+                          items:
+                            type: string
+                          type: array
                         loginMillis:
                           description: 'LoginMillis: mean login time measured after
                             the last change on this member.'
@@ -1525,6 +1613,16 @@ spec:
                       - name
                       - state
                       type: object
+                    type: array
+                  restoreFailed:
+                    description: 'RestoreFailed: returning to LastGood failed too;
+                      every member is then disabled (consistent off).'
+                    type: boolean
+                  rolledBackMembers:
+                    description: RolledBackMembers were disabled by the operator's
+                      own rollback (not by hand).
+                    items:
+                      type: string
                     type: array
                 type: object
               rollout:

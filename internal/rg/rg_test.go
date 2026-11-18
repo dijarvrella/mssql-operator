@@ -69,7 +69,7 @@ func TestDesiredStages(t *testing.T) {
 		t.Fatalf("problems: %v", probs)
 	}
 	// Labels only: every pool at defaults, every group at defaults, one group per tenant, own pool for large.
-	if len(cfg.Pools) != 3 || len(cfg.Groups) != 3 {
+	if len(cfg.Pools) != 3 || len(cfg.Groups) != 4 { // three tenants + the operator's probe group
 		t.Fatalf("pools %v groups %v", cfg.Pools, cfg.Groups)
 	}
 	for _, p := range cfg.Pools {
@@ -81,7 +81,7 @@ func TestDesiredStages(t *testing.T) {
 		if g.MaxDOP != 0 || g.RequestMaxMemory != 25 || g.MaxRequests != 0 {
 			t.Fatalf("no limits without the stages: %+v", g)
 		}
-		if g.Name == "oms_skoolkraft" && g.Pool != "rgp_oms_skoolkraft" || g.Name == "oms_blutub" && g.Pool != "rgp_small" {
+		if g.Name == "oms_skoolkraft" && g.Pool != "rgp_oms_skoolkraft" || g.Name == "oms_blutub" && g.Pool != "rgp_small" || g.Name == ProbeGroup && g.Pool != DefaultPool {
 			t.Fatalf("pool placement: %+v", g)
 		}
 	}
@@ -127,7 +127,7 @@ func member(c Config) Member {
 
 func TestPlanFreshInstallThenNothing(t *testing.T) {
 	d, _ := Desired(spec(), tenants, 2)
-	r := Plan(d, Member{}, false)
+	r := Plan(d, Member{}, Options{})
 	text := strings.Join(r.Statements, "\n")
 	if !r.ClassifierChange || !strings.Contains(text, "CREATE RESOURCE POOL [rgp_medium]") || !strings.Contains(text, "CREATE WORKLOAD GROUP [oms_skoolkraft]") ||
 		!strings.Contains(text, "CREATE FUNCTION dbo.sqlop_rg_classifier") || r.Statements[len(r.Statements)-1] != ReconfigureSQL {
@@ -137,7 +137,7 @@ func TestPlanFreshInstallThenNothing(t *testing.T) {
 		t.Fatalf("nothing to drop on a fresh member: %s", text)
 	}
 	// Same configuration observed: nothing at all, no RECONFIGURE.
-	if r := Plan(d, member(d), false); len(r.Statements) != 0 {
+	if r := Plan(d, member(d), Options{Enforce: false}); len(r.Statements) != 0 {
 		t.Fatalf("compare before altering: %v", r.Statements)
 	}
 	if Expected(d, member(d)).Fingerprint() != d.Fingerprint() {
@@ -150,7 +150,7 @@ func TestPlanCapChangeNeverTouchesClassifier(t *testing.T) {
 	d, _ := Desired(s, tenants, 2)
 	s.Stages.CapCPU = true
 	d2, _ := Desired(s, tenants, 2)
-	r := Plan(d2, member(d), false)
+	r := Plan(d2, member(d), Options{Enforce: false})
 	text := strings.Join(r.Statements, "\n")
 	if r.ClassifierChange || strings.Contains(text, "FUNCTION") || strings.Contains(text, "CLASSIFIER") {
 		t.Fatalf("a cap change must not touch the classifier: %s", text)
@@ -163,7 +163,7 @@ func TestPlanCapChangeNeverTouchesClassifier(t *testing.T) {
 func TestPlanNewTenantOnlyCreatesItsGroup(t *testing.T) {
 	d, _ := Desired(spec(), tenants, 2)
 	d2, _ := Desired(spec(), append(tenants, Tenant{Group: "new", Login: "oms_new"}), 2)
-	r := Plan(d2, member(d), false)
+	r := Plan(d2, member(d), Options{Enforce: false})
 	if r.ClassifierChange || len(r.Statements) != 2 || !strings.HasPrefix(r.Statements[0], "CREATE WORKLOAD GROUP [oms_new]") {
 		t.Fatalf("a new tenant needs only its group: %v", r.Statements)
 	}
@@ -173,17 +173,17 @@ func TestPlanDisabledByHandIsRespected(t *testing.T) {
 	d, _ := Desired(spec(), tenants, 2)
 	o := member(d)
 	o.Enabled = false
-	if r := Plan(d, o, false); !r.DisabledByHand || len(r.Statements) != 0 {
+	if r := Plan(d, o, Options{Enforce: false}); !r.DisabledByHand || len(r.Statements) != 0 {
 		t.Fatalf("a manual DISABLE is reported, not reverted: %+v", r)
 	}
-	if r := Plan(d, o, true); len(r.Statements) != 1 || r.Statements[0] != ReconfigureSQL {
+	if r := Plan(d, o, Options{Enforce: true}); len(r.Statements) != 1 || r.Statements[0] != ReconfigureSQL {
 		t.Fatalf("enforce re-enables with RECONFIGURE only: %v", r.Statements)
 	}
 	// Even a cap change is held on a member disabled by hand (RECONFIGURE would re-enable it).
 	s := spec()
 	s.Stages.CapCPU = true
 	d2, _ := Desired(s, tenants, 2)
-	if r := Plan(d2, o, false); len(r.Statements) != 0 {
+	if r := Plan(d2, o, Options{Enforce: false}); len(r.Statements) != 0 {
 		t.Fatalf("no change on a member disabled by hand: %v", r.Statements)
 	}
 }
@@ -193,12 +193,12 @@ func TestPlanSpecDisabled(t *testing.T) {
 	s := spec()
 	s.Enabled = false
 	off, _ := Desired(s, tenants, 2)
-	if r := Plan(off, member(d), false); len(r.Statements) != 1 || r.Statements[0] != DisableSQL {
+	if r := Plan(off, member(d), Options{Enforce: false}); len(r.Statements) != 1 || r.Statements[0] != DisableSQL {
 		t.Fatalf("enabled false: DISABLE only: %v", r.Statements)
 	}
 	o := member(d)
 	o.Enabled = false
-	if r := Plan(off, o, false); len(r.Statements) != 0 {
+	if r := Plan(off, o, Options{Enforce: false}); len(r.Statements) != 0 {
 		t.Fatalf("already disabled: nothing: %v", r.Statements)
 	}
 }
@@ -207,7 +207,7 @@ func TestPlanRefusals(t *testing.T) {
 	d, _ := Desired(spec(), tenants, 2)
 	o := member(d)
 	o.Classifier = "foreign:dbo.rg_classifier"
-	if r := Plan(d, o, false); len(r.Statements) != 0 || len(r.Problems) != 1 {
+	if r := Plan(d, o, Options{Enforce: false}); len(r.Statements) != 0 || len(r.Problems) != 1 {
 		t.Fatalf("foreign classifier: %+v", r)
 	}
 	o = member(d)
@@ -216,7 +216,7 @@ func TestPlanRefusals(t *testing.T) {
 			o.Groups[i].Pool = "rgp_medium"
 		}
 	}
-	r := Plan(d, o, false)
+	r := Plan(d, o, Options{Enforce: false})
 	if len(r.Problems) != 1 || !strings.Contains(r.Problems[0], "never moved") || strings.Contains(strings.Join(r.Statements, " "), "oms_blutub") {
 		t.Fatalf("pool move refused: %+v", r)
 	}
@@ -226,7 +226,7 @@ func TestPlanClassifierUpgrade(t *testing.T) {
 	d, _ := Desired(spec(), tenants, 2)
 	o := member(d)
 	o.Classifier, o.FunctionVersion = "000000000000", "000000000000"
-	r := Plan(d, o, false)
+	r := Plan(d, o, Options{Enforce: false})
 	text := strings.Join(r.Statements, "\n")
 	iNull, iDrop, iCreate := strings.Index(text, "CLASSIFIER_FUNCTION = NULL"), strings.Index(text, "DROP FUNCTION"), strings.Index(text, "CREATE FUNCTION")
 	if !r.ClassifierChange || iNull < 0 || iDrop < iNull || iCreate < iDrop {

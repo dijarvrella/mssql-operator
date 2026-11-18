@@ -617,3 +617,49 @@ func TestCompareLSN(t *testing.T) {
 		}
 	}
 }
+
+// SQLOP-14: with Resource Governor in the spec, a member that has not received the configuration
+// is not joined (and no group is created while a member lacks it).
+func TestReviewJoinWaitsForResourceGovernor(t *testing.T) {
+	h := newHarness(t, "")
+	set := &sqlv1alpha1.SQLInstanceSet{}
+	_ = k8sClient.Get(context.Background(), types.NamespacedName{Name: "tier1", Namespace: h.ns}, set)
+	set.Spec.ResourceGovernor = &sqlv1alpha1.ResourceGovernorSpec{Enabled: true, DefaultClass: "small",
+		Classes: []sqlv1alpha1.ResourceClassSpec{{Name: "small", Pool: "rgp_small"}}, Pools: []sqlv1alpha1.ResourcePoolSpec{{Name: "rgp_small"}}}
+	if err := k8sClient.Update(context.Background(), set); err != nil {
+		t.Fatal(err)
+	}
+	setRG := func(states map[string]string) {
+		s := &sqlv1alpha1.SQLInstanceSet{}
+		_ = k8sClient.Get(context.Background(), types.NamespacedName{Name: "tier1", Namespace: h.ns}, s)
+		s.Status.ResourceGovernor = &sqlv1alpha1.ResourceGovernorStatus{}
+		for _, m := range []string{"a", "b", "c"} {
+			s.Status.ResourceGovernor.Members = append(s.Status.ResourceGovernor.Members, sqlv1alpha1.ResourceGovernorMemberStatus{Name: m, State: states[m]})
+		}
+		if err := k8sClient.Status().Update(context.Background(), s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	h.fake.addDB(ipB, stateONLINE)
+	setRG(map[string]string{"a": "Pending", "b": "Applied", "c": "Applied"})
+	h.newGroup("g", "b", nil)
+	h.reconcileN("g", 3)
+	if len(h.fake.all()) != 0 {
+		t.Fatalf("no CREATE while a member lacks the configuration: %v", h.fake.all())
+	}
+	setRG(map[string]string{"a": "Applied", "b": "Applied", "c": "Applied"})
+	h.reconcileN("g", 3)
+	setRG(map[string]string{"a": "RolledBack", "b": "Applied", "c": "Applied"})
+	ag := AGName(h.group("g"))
+	h.fake.mu.Lock()
+	delete(h.fake.byHost[ipA].ags, ag) // a rebuilt member
+	h.fake.mu.Unlock()
+	n := h.count(ipA, kJoin)
+	h.reconcileN("g", 3)
+	if h.count(ipA, kJoin) != n {
+		t.Fatalf("no JOIN on a member without the configuration")
+	}
+	if c := cond(h.group("g"), CondJoinWaiting); c == nil || c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, "Resource Governor") {
+		t.Fatalf("JoinWaiting expected: %+v", c)
+	}
+}

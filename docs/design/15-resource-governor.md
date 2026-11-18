@@ -97,18 +97,42 @@ not "by hand" and gets the next configuration.
   `ResourceGovernorValid`).
 - At most one member per reconcile, the member holding the fewest primaries (by the groups' recorded
   state) first, so a secondary always gets a new configuration first.
-- On that member: a session is opened BEFORE the change and held; the mean of 3 fresh logins is
-  measured (baseline); the statements run on the held session; 3 fresh logins are measured again; if a
-  group's primary is this member, a tenant login of that group logs in to its database and its session
-  must land in the workload group named like the login.
-- Failure (a statement after `RECONFIGURE`, a failed login, logins slower than `maxLoginMillis` or
-  three times the baseline + 200 ms, a wrong workload group): `ALTER RESOURCE GOVERNOR DISABLE` on that
-  member through the held session (its classification happened before the change; it is not
-  classified again as long as it is not returned to a pool), or through the DAC (15.4) if that fails.
-  The member shows `RolledBack`, the configuration's fingerprint is recorded as failed and is not
-  tried again on ANY member until the spec changes (`ResourceGovernorRolledBack`). A statement that
-  fails before `RECONFIGURE` changed nothing effective: `Failed`, same hold.
+- On that member: a session is opened BEFORE the change and held; the median of 5 fresh logins is
+  measured (baseline); the statements run on the held session; logins are measured again (median of
+  5, re-probed up to 3 times 2 s apart before a slow or failed result counts, so normal jitter under
+  load does not trigger a rollback).
+- **Tenant-path proof on every member.** A secondary cannot open a tenant database, so a real
+  tenant login cannot be classified there. Instead the operator keeps a tiny local database
+  `sqlop_rgprobe` on each member and two probe logins `oms_sqlop_rgprobe` and `oms_sqlop_rgprobe__b`
+  (a user in that database; a fresh random password set for each probe; enabled only during the probe)
+  whose workload group `oms_sqlop_rgprobe` is in the `default` pool (never limited). After the change,
+  both probe logins log in naming `sqlop_rgprobe`, and the held sa session reads each probe session's
+  workload group: it must be `oms_sqlop_rgprobe`. This exercises exactly the classifier's tenant branch
+  (login prefix, slot B suffix, a user database) on every member regardless of role. If a group's
+  primary is the member, a real tenant login of that group must also land in its own group. No member
+  is marked Applied without the probe result; a probe that cannot run counts as a failure.
+- Failure: a plan that did not touch the classifier (caps, limits, new groups) is **reverted value by
+  value** on that member (logins cannot have been made slow by it; Resource Governor stays enabled);
+  otherwise, or if the revert fails, `ALTER RESOURCE GOVERNOR DISABLE` on that member through the held
+  session (not re-classified as long as it is not returned to a pool), or through the DAC (15.4).
+- **Back to a consistent tier.** The last configuration that was applied on ALL members is recorded in
+  `status.resourceGovernor.lastGood` (rendered pools and groups, fingerprint). After a failure the
+  target of every member becomes that configuration: members already changed are returned to it one at
+  a time with the same verification, the failed member too (`ResourceGovernorRolledBack`, reason
+  `ReturningToLastGood`). If there is none (the very first configuration failed) or returning fails as
+  well, the target is Resource Governor off on every member (reason `DisabledEverywhere`); the
+  condition always lists each member's state and enabled flag, so "disabled on one, enabled on others"
+  is never silent. The new configuration is tried again when the spec changes.
 - `enabled: false` disables every readable member at once (it is the off switch; no verification).
+  It disables ANY Resource Governor configuration on the member, also one made by hand.
+- **Pools.** Pools are never dropped by default. The 64-pool limit is counted over what will exist on
+  the member (pools wanted plus pools still there); a change that would exceed it is refused with the
+  list of leftovers. Leftover pools (`rgp_*`, not wanted, no workload group, hence no session) are listed
+  per member in status; `spec.resourceGovernor.dropLeftoverPools` (default off) drops exactly those.
+- **New and rebuilt members.** A member that has not received the configuration (its state is not
+  Applied, or DisabledByHand by a person) is not joined to any group and no group is created while a
+  member lacks it (group condition `JoinWaiting`, reason `ResourceGovernorPending`). SQLOP-6 must apply
+  the same precondition before it promotes onto a member.
 
 ## 15.4 The dedicated admin connection
 
@@ -163,10 +187,12 @@ tier and stay in `default` (the maintenance pool has no equivalent yet); there i
 ## 15.7 Divergences from the brief, stubs, unverified
 
 - Workload group = login name, not database name; no `maint` class (ECP and jobs uncapped).
-- Rollback is DISABLE on the member (level 1); levels 2 and 3 (classifier removal, drop all) stay
-  manual. Groups and pools no longer wanted are reported, never dropped.
-- The tenant classification check runs only on a member that is primary for a group with a tenant
-  login (a secondary cannot open the tenant database); elsewhere only login times are checked.
+- Automatic rollback is a value revert (classifier untouched) or DISABLE on the member (level 1), then
+  the whole tier returns to the last good configuration; levels 2 and 3 (classifier removal, drop all)
+  stay manual. Groups no longer wanted are never dropped; leftover pools only with the switch.
+- The tenant path is proven on every member with the operator's probe logins and a local probe
+  database (objects the brief did not name); a real tenant login is checked in addition where the
+  member is primary.
 - Remote DAC is opt-in; the default rescue is the held session.
 - No status for per-pool usage (metrics only).
 - Unverified until the sqlserver-tagged tests run (SQLOP-8 CI harness; variables `SQLOP_TEST_SQL_PORT`

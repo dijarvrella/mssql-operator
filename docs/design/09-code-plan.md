@@ -294,6 +294,10 @@ which already reads every member; logins never influence a role decision, only J
 access, metrics collector) and a second controller for SQLInstanceSet (`resourcegovernor`) that
 installs one member at a time with login verification and an automatic rollback; the instance set
 adds `remote admin connections` and the 1434 rule only with `resourceGovernor.remoteDAC`.
+After review: tenant-path probe on every member, last-good restore of the whole tier, median and
+re-probes, value revert for classifier-free plans, leftover pools. **For SQLOP-6:** promotion onto a
+member requires its Resource Governor state Applied (the group controller already refuses JOIN and
+CREATE on such a member: `resourceGovernorReady`).
 
 ## 9.8 SQLOP-8: failure-test suite
 

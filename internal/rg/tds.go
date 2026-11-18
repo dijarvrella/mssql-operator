@@ -24,6 +24,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -202,9 +203,9 @@ func (TDS) DAC(ctx context.Context, t instanceset.Target) (Session, error) {
 	return hold(ctx, t, "admin:"+t.Host)
 }
 
-// LoginProbe measures fresh logins.
+// LoginProbe measures n fresh logins and returns the median.
 func (TDS) LoginProbe(ctx context.Context, t instanceset.Target, n int) (time.Duration, error) {
-	var total time.Duration
+	samples := make([]time.Duration, 0, n)
 	for range n {
 		db, err := open(t, net.JoinHostPort(t.Host, strconv.Itoa(t.Port)), "master", "mssql-operator-rg-probe", 5)
 		if err != nil {
@@ -212,13 +213,23 @@ func (TDS) LoginProbe(ctx context.Context, t instanceset.Target, n int) (time.Du
 		}
 		start := time.Now()
 		err = db.PingContext(ctx)
-		total += time.Since(start)
+		samples = append(samples, time.Since(start))
 		_ = db.Close()
 		if err != nil {
 			return 0, sanitize(err)
 		}
 	}
-	return total / time.Duration(n), nil
+	return Median(samples), nil
+}
+
+// Median of the samples (0 when none).
+func Median(d []time.Duration) time.Duration {
+	if len(d) == 0 {
+		return 0
+	}
+	s := slices.Clone(d)
+	slices.Sort(s)
+	return s[len(s)/2]
 }
 
 // TenantProbe logs in as a tenant and keeps the session open.

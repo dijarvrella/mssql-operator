@@ -409,6 +409,40 @@ type ResourceGovernorSpec struct {
 	// the rollback uses a session the operator opened before the change.
 	// +optional
 	RemoteDAC bool `json:"remoteDAC,omitempty"`
+	// DropLeftoverPools drops a pool rgp_* that the spec no longer wants once it has no workload
+	// group (and so no session). Off by default: leftovers are only reported.
+	// +optional
+	DropLeftoverPools bool `json:"dropLeftoverPools,omitempty"`
+}
+
+// ResourceGovernorPoolRecord is a pool of a recorded configuration.
+type ResourceGovernorPoolRecord struct {
+	Name      string `json:"name"`
+	MinCPU    int32  `json:"minCPU"`
+	MaxCPU    int32  `json:"maxCPU"`
+	CapCPU    int32  `json:"capCPU"`
+	MinMemory int32  `json:"minMemory"`
+	MaxMemory int32  `json:"maxMemory"`
+}
+
+// ResourceGovernorGroupRecord is a workload group of a recorded configuration.
+type ResourceGovernorGroupRecord struct {
+	Name             string `json:"name"`
+	Pool             string `json:"pool"`
+	MaxDOP           int32  `json:"maxDOP"`
+	RequestMaxMemory int32  `json:"requestMaxMemory"`
+	MaxRequests      int32  `json:"maxRequests"`
+}
+
+// ResourceGovernorConfigRecord is a whole configuration as rendered for every member.
+type ResourceGovernorConfigRecord struct {
+	Fingerprint string `json:"fingerprint"`
+	Enabled     bool   `json:"enabled"`
+	Classifier  string `json:"classifier"`
+	// +optional
+	Pools []ResourceGovernorPoolRecord `json:"pools,omitempty"`
+	// +optional
+	Groups []ResourceGovernorGroupRecord `json:"groups,omitempty"`
 }
 
 // ResourceGovernorMemberStatus is one member's Resource Governor state.
@@ -430,6 +464,9 @@ type ResourceGovernorMemberStatus struct {
 	Message string `json:"message,omitempty"`
 	// +optional
 	ChangedAt *metav1.Time `json:"changedAt,omitempty"`
+	// LeftoverPools are pools rgp_* the spec no longer wants that have no workload group.
+	// +optional
+	LeftoverPools []string `json:"leftoverPools,omitempty"`
 }
 
 // ResourceGovernorStatus is the Resource Governor state of the set.
@@ -443,6 +480,19 @@ type ResourceGovernorStatus struct {
 	// tried again (on any member) until the spec changes.
 	// +optional
 	FailedFingerprint string `json:"failedFingerprint,omitempty"`
+	// FailureMessage says why FailedFingerprint failed and on which member.
+	// +optional
+	FailureMessage string `json:"failureMessage,omitempty"`
+	// LastGood is the last configuration that was applied on ALL members; after a failure the
+	// members return to it so the tier is consistent again.
+	// +optional
+	LastGood *ResourceGovernorConfigRecord `json:"lastGood,omitempty"`
+	// RestoreFailed: returning to LastGood failed too; every member is then disabled (consistent off).
+	// +optional
+	RestoreFailed bool `json:"restoreFailed,omitempty"`
+	// RolledBackMembers were disabled by the operator's own rollback (not by hand).
+	// +optional
+	RolledBackMembers []string `json:"rolledBackMembers,omitempty"`
 	// +optional
 	Members []ResourceGovernorMemberStatus `json:"members,omitempty"`
 }

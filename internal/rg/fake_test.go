@@ -21,6 +21,7 @@ import (
 	"errors"
 	"io"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,7 +38,9 @@ type fakeInstance struct {
 	loginErr     bool // logins fail once the classifier is installed
 	disableFails bool // DISABLE fails on a normal (held) session
 	misclassify  bool // tenant sessions land in default
+	slowProbes   int  // the next n login probes after an installed classifier are slow (jitter)
 	lastProbe    string
+	probeSetups  int
 }
 
 type fakeSQL struct {
@@ -84,6 +87,13 @@ func (f *fakeSQL) exec(host, stmt string, dac bool) error {
 		m.Enabled = false
 	case stmt == ReconfigureSQL:
 		m.Enabled = true
+	case strings.Contains(stmt, "DB_ID(N'"+ProbeDatabase+"')") || strings.HasPrefix(stmt, "ALTER LOGIN"):
+		if strings.Contains(stmt, "CREATE DATABASE") {
+			in.probeSetups++
+		}
+	case strings.HasPrefix(stmt, "DROP RESOURCE POOL"):
+		name := strings.TrimSuffix(strings.TrimPrefix(stmt, "DROP RESOURCE POOL ["), "];")
+		m.Pools = slices.DeleteFunc(m.Pools, func(p Pool) bool { return strings.EqualFold(p.Name, name) })
 	case rePoolCreate.MatchString(stmt):
 		mm := rePoolCreate.FindStringSubmatch(stmt)
 		p := Pool{Name: mm[2], MinCPU: atoi(mm[3]), MaxCPU: atoi(mm[4]), CapCPU: atoi(mm[5]), MinMemory: atoi(mm[6]), MaxMemory: atoi(mm[7])}
@@ -194,6 +204,9 @@ func (f *fakeSQL) LoginProbe(_ context.Context, t instanceset.Target, _ int) (ti
 	case in.loginErr && f.installed(in):
 		return 0, errors.New("timeout")
 	case in.slow && f.installed(in):
+		return 6 * time.Second, nil
+	case in.slowProbes > 0 && f.installed(in):
+		in.slowProbes--
 		return 6 * time.Second, nil
 	}
 	return 40 * time.Millisecond, nil
