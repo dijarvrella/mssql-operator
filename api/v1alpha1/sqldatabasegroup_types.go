@@ -320,6 +320,10 @@ type ReplicaRemedy struct {
 	// RestoreBytes is the size of each file of RestoreFiles (from msdb), for each RESTORE's bound.
 	// +optional
 	RestoreBytes []int64 `json:"restoreBytes,omitempty"`
+	// History records each SET ROLE / wait / RESUME attempt with what the PRIMARY reported for the
+	// replica afterwards (bounded).
+	// +optional
+	History []string `json:"history,omitempty"`
 	// Restored counts the files of RestoreFiles already restored.
 	// +optional
 	Restored int32 `json:"restored,omitempty"`

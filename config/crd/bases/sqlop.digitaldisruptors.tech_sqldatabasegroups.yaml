@@ -456,6 +456,13 @@ spec:
                         FromLSN is the replica's own last_hardened_lsn read before it was detached: where its copy
                         stands, and where the restore chain must start.
                       type: string
+                    history:
+                      description: |-
+                        History records each SET ROLE / wait / RESUME attempt with what the PRIMARY reported for the
+                        replica afterwards (bounded).
+                      items:
+                        type: string
+                      type: array
                     member:
                       type: string
                     restoreBytes:

@@ -139,10 +139,9 @@ type Reconciler struct {
 	Now      func() time.Time
 	// AllowPlannedMoves is the operator flag --allow-planned-moves; without it no planned move runs.
 	AllowPlannedMoves bool
-	// ResumeWait is the first wait between SET (ROLE = SECONDARY) and RESUME of the ladder's rounds
-	// (doubled each round); 0 = DefaultResumeWait. Provisional (one sample per run on real SQL
-	// Server), hence a setting, and success is only ever judged from the primary's rows.
-	ResumeWait time.Duration
+	// ResumeWaits are the waits between SET (ROLE = SECONDARY) and RESUME of the ladder's attempts;
+	// nil = DefaultResumeWaits. Success is only ever judged from the primary's rows.
+	ResumeWaits []time.Duration
 	// ResyncSettle is how long the move's exit condition must hold before Done; 0 =
 	// DefaultResyncSettle.
 	ResyncSettle time.Duration
@@ -719,7 +718,7 @@ func manualRecovery(st *state, preferred string) string {
 	}
 	fmt.Fprintf(&b, "Manual recovery: on %s run %sALTER AVAILABILITY GROUP %s FORCE_FAILOVER_ALLOW_DATA_LOSS; "+
 		"then on EVERY other member, also one that already reports SECONDARY, run %sALTER AVAILABILITY GROUP %s SET (ROLE = SECONDARY); "+
-		"wait about 5 s; then ALTER DATABASE %s SET HADR RESUME on that member (RESUME alone does nothing on a replica the new primary shows SUSPEND_FROM_PARTNER, "+
+		"wait a few seconds (RESUME sent 0 s after SET ROLE never worked, 1-10 s always did on real SQL Server); then ALTER DATABASE %s SET HADR RESUME on that member (RESUME alone does nothing on a replica the new primary shows SUSPEND_FROM_PARTNER, "+
 		"and neither does RESUME sent right after SET ROLE; repeat with a longer wait if it stays suspended; if it never resumes, rejoin it keeping its copy: "+
 		"REMOVE REPLICA on the primary, DROP AVAILABILITY GROUP on it, RESTORE LOG WITH NORECOVERY of the regular log backups since its position and a COPY_ONLY tail, "+
 		"ADD REPLICA with SEEDING_MODE = MANUAL, JOIN, SET HADR AVAILABILITY GROUP; "+

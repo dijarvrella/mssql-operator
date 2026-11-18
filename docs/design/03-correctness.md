@@ -244,27 +244,36 @@ runs 44219312407, 44223843697, 44225792820, 44231864816, 44233465469, 4423507716
   (T01). `ResumeSQL` is unguarded, and every decision about suspension or synchronization is taken
   from the **primary's** rows (health, Protected, the coordinator's restart answers, the LSN
   candidates, status `synchronizationState` = SUSPENDED).
-- **What resumes a replica (provisional).** On a replica that stayed SECONDARY: back to back did
-  nothing in 46 s (two runs), nor did waiting, RESUME alone, RESUME on the new primary or an endpoint
-  restart; `SET (ROLE = SECONDARY)`, a wait of about 5 s, then RESUME synchronized it (5.6 s, 5.4 s).
-  These are one sample per run, on 5-150 MB databases on 2-CPU runners: the wait is a setting
-  (`Reconciler.ResumeWait`, default 5 s, doubled each round), the rounds escalate, and success is
-  judged ONLY from the primary's rows, never from a statement's return code.
+- **What resumes a replica (measured, a floor).** Run 44244193150 (30 fresh three-replica groups,
+  REQUIRED 1, the operator's own statement order; n = 5 per wait, 5 MB databases, one runner type):
+  the old order (SET ROLE on the old primary, guarded RESUME back to back) left the old primary
+  unsynchronized in 29 of 30 moves and the third replica in 30 of 30. `SET (ROLE = SECONDARY)`, a
+  wait W, then an unguarded RESUME, verified from the new primary's rows: W = 0: 0 of 5; W = 1, 2, 3,
+  5, 10 s: 5 of 5 each, SYNCHRONIZED at W + ~0.5 s. The wait is what matters, and it is not assumed
+  sufficient: the attempts wait 2, 5, 15, 30 s (`DefaultResumeWaits`, `Reconciler.ResumeWaits`),
+  each verified from the new primary's rows and recorded in `status.resync[].history` with what the
+  primary reported, and only then the next rung. Success is judged ONLY from the primary's rows
+  (synchronization state, is_suspended, suspend_reason as the PRIMARY reports them); the replica's own
+  row is not evidence (the stuck replica reports is_suspended = 0 while the primary shows
+  SUSPEND_FROM_PARTNER). SET (ROLE = SECONDARY) on a secondary whose primary is alive is accepted and
+  changes nothing (run 44243390929): it is not a fence, and no step counts it as having stopped
+  anything.
 - **The old primary is a secondary like any other** (run 44239666531). After FORCE its SET ROLE
   returned in 1 ms; it was then SECONDARY with its database RECOVERING and NOT suspended on either
   view, so a RESUME then was a no-op; about 22 s later, with no statement from anyone, it finished
   recovery and the new primary SUSPENDED it (SUSPEND_FROM_PARTNER on both rows), and the third
   replica's RESUME had been a no-op too (guarded on its own row): both secondaries suspended, the new
   primary refusing every commit (msg 988), the address published, and the old controller reported
-  Done 0.8 s after its statements. Now: an early RESUME after its SET ROLE is still sent as a cheap
-  first try, but nothing depends on it; a replica whose copy is RECOVERING (its own row's
-  database_state, or its database) is neither done nor resumable: the ladder waits for it to settle
-  and runs the rung (SET ROLE, wait, RESUME) only once the primary shows it suspended; "not suspended
+  Done 0.8 s after its statements. Now the old primary goes through exactly the same attempts as any
+  other replica (no immediate RESUME: replaced, run 44244193150); a replica whose copy is RECOVERING (its own row's
+  database_state, or its database) is neither done nor resumable: the ladder waits for it to settle,
+  the wait after SET ROLE counts from when it is out of recovery, and the rung (SET ROLE, wait,
+  RESUME) runs only once the primary shows it suspended; "not suspended
   on the primary" is never success, only CONNECTED + SYNCHRONIZED + not suspended is.
 - **The ladder** (`internal/group/ladder.go`, state in `status.resync`), per replica, judged from the
   primary's rows:
-  1. rounds: SET ROLE; a wait (`ResumeWait` 5 s) saved as a rung with its own start time and a
-     requeue, never a sleep; RESUME; verify 5 s; rounds with waits 5, 10, 20 s;
+  1. attempts: SET ROLE; a wait saved as a rung with its own start time and a requeue, never a
+     sleep; unguarded RESUME; verify 5 s from the new primary's rows; waits 2, 5, 15, 30 s;
   2. **rejoin keeping the copy**, preferred for every database size (run 44235077160: SYNCHRONIZED in
      20 s, no re-seed): REMOVE REPLICA on the primary; `DROP AVAILABILITY GROUP` on the replica (its
      database stays RESTORING); the restore set (below); `RESTORE LOG ... WITH NORECOVERY` of each
@@ -325,8 +334,7 @@ runs 44219312407, 44223843697, 44225792820, 44231864816, 44233465469, 4423507716
   since when) and nothing is sent to it, no generation, no transition. The rounds are bounded (three),
   then the rejoin if allowed, otherwise `ResyncNeedsRejoin`.
 - **Order after FORCE.** Every remaining replica gets its SET ROLE in the same reconcile as the
-  promotion, the old primary first (it also gets an immediate RESUME: back to back works on it and its
-  resync ends the write outage); the waits then run in parallel. Run 44238752070: when the third
+  promotion, the old primary first, the same way (no immediate RESUME); the waits run in parallel. Run 44238752070: when the third
   replica was left able to reconnect to an isolated old primary, that old primary acknowledged a
   write 7-8 s after the promotion that was most probably lost; with the third replica moved to the new
   primary at once, no such write. In a planned move the old primary is OFFLINE, so this is not exposed
@@ -370,13 +378,13 @@ runs 44219312407, 44223843697, 44225792820, 44231864816, 44233465469, 4423507716
 The restore set's size is not assumed (one 5 MB run is no evidence for a 67 GB database): it is
 built from msdb every time, and each RESTORE is bounded by its own size.
 
-**Expected write outage of a planned move**: about 1.5-6.5 s from the address withdrawal to the first
+**Expected write outage of a planned move**: about 3.5-5 s from the address withdrawal to the first
 write through the published address: the statements (about 0.1 s), plus the time until the old primary
-is SYNCHRONIZED again after its SET ROLE + RESUME (OFFLINE to first write 1.3-5.5 s on real SQL Server
-with this order), plus one requeue of at most 1-2 s to observe it and publish, plus EndpointSlice
+is SYNCHRONIZED again: SET ROLE, the first wait (2 s), RESUME, SYNCHRONIZED about 0.5 s later
+(run 44244193150), plus a requeue of about 1 s to observe it and publish, plus EndpointSlice
 propagation and the clients' reconnect (not measured; a cluster test). It is bounded by how fast ONE
-secondary resynchronizes; if the old primary does not, the third replica's rounds (running in parallel)
-can satisfy REQUIRED after their 5 s wait, or the move ends degraded after 2 min. [unverified on real SQL
+secondary resynchronizes (both run in parallel, so the first of the two); if neither does, the longer
+waits follow (5, 15, 30 s) and, after 2 min, WritesRefused. [unverified on real SQL
 Server for the operator's controller with this change; T01 in the harness measures it.]
 
 ## 3.6 Unplanned failover sequence (primary member dead or unreachable)

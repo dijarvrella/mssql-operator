@@ -19,6 +19,7 @@ package group
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -139,6 +140,10 @@ func TestSteadyRemedyIsBounded(t *testing.T) {
 	}
 	if g.Status.Generation != gen || g.Status.Transition != nil {
 		t.Fatalf("no generation and no transition for SET ROLE / RESUME: %d -> %d %+v", gen, g.Status.Generation, g.Status.Transition)
+	}
+	if i := slices.IndexFunc(g.Status.Resync, func(x sqlv1alpha1.ReplicaRemedy) bool { return x.Member == "a" }); i < 0 ||
+		len(g.Status.Resync[i].History) < len(h.r.resumeWaits()) || !strings.Contains(g.Status.Resync[i].History[0], "b reports") {
+		t.Fatalf("each attempt recorded with what the primary reported: %+v", g.Status.Resync)
 	}
 	c := cond(g, CondResyncNeedsRejoin)
 	if c == nil || c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, "REMOVE REPLICA") || !strings.Contains(c.Message, "RESTORE LOG") {
@@ -399,5 +404,47 @@ func TestUnexpectedEpochChangeIsReported(t *testing.T) {
 	h.reconcile("g")
 	if c := cond(h.group("g"), CondEpochChanged); c == nil || c.Status != metav1.ConditionTrue {
 		t.Fatalf("EpochChanged expected: %+v", c)
+	}
+}
+
+// Run 44244193150: the old back-to-back order (SET ROLE on the old primary, then RESUME on it and on
+// the third replica at once) leaves both unsynchronized against a fake that behaves as measured;
+// so it cannot come back. The replica's own row says not suspended; only the primary's row is the
+// truth. SET ROLE, a wait, RESUME brings each back.
+func TestBackToBackOrderFailsAgainstTheFake(t *testing.T) {
+	h := newHarness(t, "")
+	ag := h.healthyThree()
+	ctx := context.Background()
+	f := h.fake
+	for _, s := range []struct {
+		ip, batch string
+	}{
+		{ipB, OfflineSQL(ag)}, {ipC, ForceFailoverSQL(ag)},
+		{ipB, SetRoleSecondarySQL(ag)}, {ipB, ResumeSQL(db)}, {ipA, ResumeSQL(db)},
+	} {
+		if err := f.Exec(ctx, instanceset.Target{Host: s.ip}, s.batch); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, m := range []string{"a", "b"} {
+		if ri := h.primaryView(ipC, m); synchronized(ri) || !ri.Suspended {
+			t.Fatalf("back to back must not resynchronize %s: %+v", m, ri)
+		}
+	}
+	own, _ := f.Snapshot(ctx, instanceset.Target{Host: ipA})
+	if own.Groups[ag].Local().Suspended {
+		t.Fatalf("the replica's own row must say not suspended (it lies)")
+	}
+	for _, ip := range []string{ipA, ipB} {
+		_ = f.Exec(ctx, instanceset.Target{Host: ip}, SetRoleSecondarySQL(ag))
+	}
+	h.now = h.now.Add(DefaultResumeWaits[0])
+	for _, ip := range []string{ipA, ipB} {
+		_ = f.Exec(ctx, instanceset.Target{Host: ip}, ResumeSQL(db))
+	}
+	for _, m := range []string{"a", "b"} {
+		if ri := h.primaryView(ipC, m); !synchronized(ri) {
+			t.Fatalf("SET ROLE, wait, RESUME must resynchronize %s: %+v", m, ri)
+		}
 	}
 }

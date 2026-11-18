@@ -589,6 +589,11 @@ func (in *ReplicaRemedy) DeepCopyInto(out *ReplicaRemedy) {
 		*out = make([]int64, len(*in))
 		copy(*out, *in)
 	}
+	if in.History != nil {
+		in, out := &in.History, &out.History
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
 	if in.RungStartedAt != nil {
 		in, out := &in.RungStartedAt, &out.RungStartedAt
 		*out = (*in).DeepCopy()

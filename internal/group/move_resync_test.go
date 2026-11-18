@@ -133,9 +133,9 @@ func TestMoveResynchronizesEveryReplica(t *testing.T) {
 	if g.Status.Primary != "c" || g.Status.Transition != nil {
 		t.Fatalf("move not Done after %d reconciles: %s %+v", reconciles, g.Status.Primary, g.Status.Transition)
 	}
-	// start, then OFFLINE + FORCE + SET ROLE/RESUME of the old primary in one reconcile: the new
-	// primary's address is out after the second reconcile; the third replica's ladder follows.
-	if published == 0 || published > 2 {
+	// start, then OFFLINE + FORCE + SET ROLE on both replicas in one reconcile; RESUME after the
+	// wait (2 s, a requeue): the new primary's address is out by the third reconcile.
+	if published == 0 || published > 3 {
 		t.Fatalf("consecutive cheap steps must run in one reconcile; address published after %d reconciles", published)
 	}
 	seq := h.fake.all()[n:]
@@ -785,29 +785,31 @@ func TestLadderOrderAndWait(t *testing.T) {
 		return time.Time{}, -1
 	}
 	bSet, bSetI := first(ipB, kSetRole)
-	_, bResI := first(ipB, "RESUME")
 	aSet, aSetI := first(ipA, kSetRole)
-	if bResI != bSetI+1 {
-		t.Fatalf("the old primary gets RESUME right after SET ROLE: %v", evs)
-	}
 	cForce, _ := first(ipC, kForce)
 	if aSetI < bSetI || !aSet.Equal(cForce) || !bSet.Equal(cForce) {
 		t.Fatalf("both replicas get SET ROLE in the reconcile of the promotion (old primary first): %v", evs)
 	}
-	var aRes time.Time
-	for _, e := range evs {
-		if e.host == ipA && e.kind == kResume && !e.at.Before(aSet) {
-			aRes = e.at
-			break
+	// every replica, the old primary included, gets its RESUME only after the wait
+	for _, m := range []struct {
+		ip  string
+		set time.Time
+	}{{ipA, aSet}, {ipB, bSet}} {
+		var res time.Time
+		for _, e := range evs {
+			if e.host == m.ip && e.kind == kResume && !e.at.Before(m.set) {
+				res = e.at
+				break
+			}
 		}
-	}
-	if aRes.IsZero() || aRes.Sub(aSet) < ResumeWait {
-		t.Fatalf("RESUME on a only %s after SET ROLE (want >= %s): %v", aRes.Sub(aSet), ResumeWait, evs)
+		if res.IsZero() || res.Sub(m.set) < ResumeWait {
+			t.Fatalf("RESUME on %s only %s after SET ROLE (want >= %s): %v", m.ip, res.Sub(m.set), ResumeWait, evs)
+		}
 	}
 	if maxReconcile > 3*time.Second {
 		t.Fatalf("a reconcile took %s: the wait must be a requeue, not a sleep", maxReconcile)
 	}
-	if !slices.ContainsFunc(requeues, func(d time.Duration) bool { return d > 2*time.Second && d <= ResumeWait }) {
+	if !slices.ContainsFunc(requeues, func(d time.Duration) bool { return d >= time.Second && d <= ResumeWait }) {
 		t.Fatalf("a requeue of up to the wait expected: %v", requeues)
 	}
 }

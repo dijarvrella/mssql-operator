@@ -19,6 +19,7 @@ package group
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -201,23 +202,38 @@ func (r *Reconciler) continueDemoteStale(ctx context.Context, st *state) (time.D
 			setCond(g, CondJoinWaiting, metav1.ConditionTrue, "StaleSetRoleRetry", fmt.Sprintf("SET ROLE = SECONDARY on %s refused for now (%s); retried with backoff for %s", stale, err, staleSetRoleTimeout))
 			return staleBackoff(age), nil
 		}
+		// SET ROLE accepted: the ladder's attempt 1 has started (RESUME after the wait, never back
+		// to back: run 44244193150), saved with the step.
+		now := metav1.NewTime(r.now())
+		if i := st.remedyIndex(stale); i >= 0 {
+			g.Status.Resync = slices.Delete(g.Status.Resync, i, i+1)
+		}
+		g.Status.Resync = append(g.Status.Resync, sqlv1alpha1.ReplicaRemedy{Member: stale, Rung: RungSetRole, RungStartedAt: &now})
 		if err := next(StepStaleResync); err != nil {
 			return 0, err
 		}
-		_ = r.exec(ctx, st, stale, ResumeSQL(g.Spec.DatabaseName))
-		return 2 * time.Second, nil
+		return r.resumeWaits()[0], nil
 	case StepStaleResync:
 		ri, ok := st.followerState(prim, stale)
 		if ok && synchronized(ri) {
 			return done(fmt.Sprintf("%s demoted and SYNCHRONIZED again as seen from %s", stale, prim))
 		}
-		if age < r.resyncSettle() {
-			return 2 * time.Second, nil // judged from the primary's view only, over a settle interval
+		// the ladder's attempts (wait, unguarded RESUME, verify from the legitimate primary, longer
+		// waits); once they are used up, normal operation's ladder takes over (rejoin, reporting)
+		lr := &ladderResult{}
+		if i := st.remedyIndex(stale); i >= 0 && inAttempts(g.Status.Resync[i].Rung) && st.snaps[stale] != nil {
+			if err := r.rounds(ctx, st, prim, stale, lr); err != nil {
+				return 0, err
+			}
+			if i := st.remedyIndex(stale); i >= 0 && inAttempts(g.Status.Resync[i].Rung) {
+				if lr.next > 0 {
+					return lr.next, nil
+				}
+				return 2 * time.Second, nil
+			}
 		}
-		// Not SYNCHRONIZED after SET ROLE + RESUME: it is SECONDARY now and no longer a second
-		// PRIMARY; the bounded re-synchronization ladder of normal operation takes over.
-		return done(fmt.Sprintf("%s demoted (SECONDARY); not SYNCHRONIZED yet on %s (%s/%s suspended=%v): handed to the re-synchronization ladder",
-			stale, prim, ri.Connected, ri.SyncState, ri.Suspended))
+		return done(fmt.Sprintf("%s demoted (SECONDARY); not SYNCHRONIZED yet on %s (%s): handed to the re-synchronization ladder",
+			stale, prim, ri.view()))
 	}
 	return r.block(st, "StaleDemotionStalled", "unknown step "+t.Step+"; "+manualRecovery(st, prim))
 }
@@ -237,7 +253,7 @@ func stalePrimaryText(st *state, prims []string) string {
 	return fmt.Sprintf("Members %s all report PRIMARY (%s) and the recorded generation does not prove which one is legitimate "+
 		"(a non-forced FAILOVER run by hand can leave two PRIMARY replicas: SQLOP-8 run 44233465469). "+
 		"A person decides which one keeps the writes (normally the higher epoch); on the other: %sALTER AVAILABILITY GROUP %s OFFLINE; wait about 16 s "+
-		"(SET ROLE is refused with 41104 for some seconds after OFFLINE: retry), then SET (ROLE = SECONDARY), wait about 5 s, then "+
+		"(SET ROLE is refused with 41104 for some seconds after OFFLINE: retry), then SET (ROLE = SECONDARY), wait a few seconds (2-5 s), then "+
 		"ALTER DATABASE %s SET HADR RESUME (back to back, RESUME does nothing); verify on the remaining primary that it is CONNECTED, SYNCHRONIZED and not suspended",
 		strings.Join(prims, ", "), strings.Join(epochs, ", "), strings.ReplaceAll(externalCluster, "\n", " "), quoteName(st.ag), quoteName(st.g.Spec.DatabaseName))
 }

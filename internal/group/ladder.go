@@ -72,12 +72,15 @@ const (
 	RungRejoinSeed   = "RejoinSeeding"
 )
 
-// DefaultResumeWait is the first wait between SET (ROLE = SECONDARY) and RESUME (one sample per
-// run on real SQL Server: provisional; Reconciler.ResumeWait overrides it).
-const DefaultResumeWait = 5 * time.Second
+// DefaultResumeWaits are the waits between SET (ROLE = SECONDARY) and the unguarded RESUME of the
+// ladder's attempts. Measured on real SQL Server (run 44244193150, n = 5 per value, 5 MB databases:
+// a floor, not a guarantee): W = 0 resynchronized 0 of 5; W = 1, 2, 3, 5, 10 s each 5 of 5,
+// SYNCHRONIZED at W + ~0.5 s. The wait is what matters; it is not assumed sufficient: each attempt
+// is verified from the new primary's rows and the next one waits longer.
+var DefaultResumeWaits = []time.Duration{2 * time.Second, 5 * time.Second, 15 * time.Second, 30 * time.Second}
 
-// ResumeWait is the default first wait (kept for callers and docs).
-const ResumeWait = DefaultResumeWait
+// ResumeWait is the first default wait.
+var ResumeWait = DefaultResumeWaits[0]
 
 // DefaultResyncSettle is how long the exit condition must hold before a move is Done: in run
 // 44239666531 the old primary was RECOVERING, not suspended on either view, and was suspended by
@@ -86,11 +89,24 @@ const DefaultResyncSettle = 30 * time.Second
 
 // resumeWaits are the waits of the SET ROLE / wait / RESUME rounds before the rejoin rung.
 func (r *Reconciler) resumeWaits() []time.Duration {
-	w := r.ResumeWait
-	if w <= 0 {
-		w = DefaultResumeWait
+	if len(r.ResumeWaits) > 0 {
+		return r.ResumeWaits
 	}
-	return []time.Duration{w, 2 * w, 4 * w}
+	return DefaultResumeWaits
+}
+
+const maxHistory = 8
+
+// record appends what the primary reports for m after an attempt to the remedy's history.
+func (st *state) record(rem *sqlv1alpha1.ReplicaRemedy, primary string, now time.Time, what string) {
+	pv := "no row"
+	if ri, ok := st.followerState(primary, rem.Member); ok {
+		pv = ri.view()
+	}
+	rem.History = append(rem.History, fmt.Sprintf("%s %s; %s reports %s", now.UTC().Format(time.RFC3339), what, primary, pv))
+	if n := len(rem.History); n > maxHistory {
+		rem.History = rem.History[n-maxHistory:]
+	}
 }
 
 func (r *Reconciler) resyncSettle() time.Duration {
@@ -120,6 +136,9 @@ func expectedSeedTime(sizeMB int64) time.Duration {
 }
 
 func isRejoin(rung string) bool { return strings.HasPrefix(rung, "Rejoin") }
+
+// inAttempts: the remedy is in its SET ROLE / wait / RESUME attempts.
+func inAttempts(rung string) bool { return rung == RungSetRole || rung == RungResume }
 
 type ladderResult struct {
 	notes        []string
@@ -270,6 +289,7 @@ func (r *Reconciler) ladder(ctx context.Context, st *state, primary, oldPrimary 
 		switch rc {
 		case rcSynced:
 			if idx >= 0 {
+				st.record(&st.g.Status.Resync[idx], primary, r.now(), "SYNCHRONIZED")
 				lr.notes = append(lr.notes, m+": SYNCHRONIZED after "+st.g.Status.Resync[idx].Rung)
 				st.g.Status.Resync = slices.Delete(st.g.Status.Resync, idx, idx+1)
 				changed = true
@@ -282,6 +302,12 @@ func (r *Reconciler) ladder(ctx context.Context, st *state, primary, oldPrimary 
 			lr.notes = append(lr.notes, m+": seeding; nothing is sent to it")
 			continue
 		case rcRecovering:
+			if idx >= 0 && st.g.Status.Resync[idx].Rung == RungSetRole && st.g.Status.Resync[idx].RungStartedAt != nil {
+				// the wait counts from when it is out of recovery (observable here)
+				now := metav1.NewTime(r.now())
+				st.g.Status.Resync[idx].RungStartedAt = &now
+				changed = true
+			}
 			// run 44239666531: a former primary RECOVERING after SET ROLE is neither suspended nor
 			// synchronizing; RESUME then is a no-op and the suspension comes when recovery ends.
 			lr.notes = append(lr.notes, m+": RECOVERING; waits until it settles")
@@ -294,7 +320,7 @@ func (r *Reconciler) ladder(ctx context.Context, st *state, primary, oldPrimary 
 		// remaining secondary must be detached from the old primary and pointed at the new one at
 		// once (run 44238752070: a third replica left able to reconnect to an isolated old primary
 		// let it acknowledge a write 7-8 s after the promotion). The waits run in parallel.
-		if err := r.rounds(ctx, st, primary, m, m == oldPrimary, lr); err != nil {
+		if err := r.rounds(ctx, st, primary, m, lr); err != nil {
 			return nil, err
 		}
 	}
@@ -314,7 +340,7 @@ func nz(s, d string) string {
 }
 
 // rounds runs the SET ROLE / wait / RESUME rounds of one eligible replica, then the rejoin gate.
-func (r *Reconciler) rounds(ctx context.Context, st *state, primary, m string, oldPrimary bool, lr *ladderResult) error {
+func (r *Reconciler) rounds(ctx context.Context, st *state, primary, m string, lr *ladderResult) error {
 	now := metav1.NewTime(r.now())
 	db := st.g.Spec.DatabaseName
 	idx := st.remedyIndex(m)
@@ -331,11 +357,11 @@ func (r *Reconciler) rounds(ctx context.Context, st *state, primary, m string, o
 		}
 		rem = &st.g.Status.Resync[st.remedyIndex(m)]
 		err := lr.exec(ctx, r, st, m, SetRoleSecondarySQL(st.ag))
-		note := fmt.Sprintf("%s: SET ROLE (round %d/%d)%s; RESUME after %s", m, rem.Attempts+1, len(r.resumeWaits()), errNote(err), r.resumeWaits()[rem.Attempts])
-		if err == nil && oldPrimary {
-			// the old primary: back to back works there and ends the write outage sooner
-			note += "; immediate RESUME" + errNote(lr.exec(ctx, r, st, m, ResumeSQL(db)))
-		}
+		// the same for every replica, the old primary included: SET ROLE, wait, RESUME (run
+		// 44244193150: back to back left the old primary unsynchronized in 29 of 30 moves). SET ROLE
+		// on a secondary whose primary is alive is accepted and changes nothing (run 44243390929):
+		// it is never counted as a fence or as having stopped anything.
+		note := fmt.Sprintf("%s: SET ROLE (attempt %d/%d)%s; RESUME after %s", m, rem.Attempts+1, len(r.resumeWaits()), errNote(err), r.resumeWaits()[rem.Attempts])
 		if err != nil {
 			// refused (41104 for some seconds after OFFLINE): SET ROLE again next pass, same round
 			rem.RungStartedAt = nil
@@ -366,6 +392,7 @@ func (r *Reconciler) rounds(ctx context.Context, st *state, primary, m string, o
 			lr.after(time.Second)
 			return nil
 		}
+		st.record(rem, primary, r.now(), fmt.Sprintf("attempt %d (wait %s): not SYNCHRONIZED %s after RESUME", rem.Attempts+1, r.resumeWaits()[rem.Attempts], verifyWindow))
 		if rem.Attempts+1 < int32(len(r.resumeWaits())) {
 			rem.Attempts++
 			return setRole()

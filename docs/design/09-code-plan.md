@@ -280,7 +280,8 @@ Carried forward to SQLOP-6 from the SQLOP-5 review (round 3):
   OldToSecondary, Resynchronize`, in `internal/group/move.go`, `offlineforce.go` and `ladder.go`.
   "Resume / WaitWritable / SetEndpoint / Finish" became one step `Resynchronize` running the ladder
   (`status.resync`, shared with normal operation): SET ROLE on every replica in the reconcile of the
-  promotion, a saved wait (`ResumeWait` 5 s), RESUME, verify; rounds 5/10/20 s; then the
+  promotion (the old primary the same way), a saved wait, unguarded RESUME, verify from the new
+  primary; waits 2/5/15/30 s (run 44244193150), each attempt recorded; then the
   copy-preserving rejoin (COPY_ONLY tail + the regular log chain from msdb, `chain.go`; DISK path
   `spec.rejoinBackupDisk` on the instance set for CI) or, only as the opt-in
   `spec.resync.reseedWithoutBackup`, drop-and-seed. Done when the new primary shows every replica
@@ -288,8 +289,8 @@ Carried forward to SQLOP-6 from the SQLOP-5 review (round 3):
   address is published when the new primary accepts writes. Cheap steps run in one reconcile, each
   saved first. The seed Lease is held from the move's start until the ladder ends.
 - Run 44239666531 (a write outage after a reported Done): Done only after the exit condition held
-  for `DefaultResyncSettle` (30 s); a RECOVERING replica is waited for, not resumed; the old primary
-  goes through the same ladder; "primary up, writes refused" ends the move `WritesRefused` and Blocked
+  for `DefaultResyncSettle` (30 s); a RECOVERING replica is waited for, not resumed (the wait counts
+  from the end of recovery); the old primary goes through the same attempts (no immediate RESUME); "primary up, writes refused" ends the move `WritesRefused` and Blocked
   (never Done; REQUIRED never lowered by the operator); both views of every replica and every
   member's sequence number are recorded; `EpochChanged` reports a role change no operator step made.
 - Every decision about suspension and synchronization uses the primary's rows (`followerState`,

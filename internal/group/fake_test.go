@@ -60,7 +60,9 @@ type fakeAG struct {
 	awaitingDB bool
 }
 
-const fakeResumeWait = 5 * time.Second
+// fakeResumeWait: a RESUME sooner than this after SET ROLE has no effect (run 44244193150: W = 0
+// never worked, W = 1 s and more always did).
+const fakeResumeWait = time.Second
 
 // testRejoinDisk is the rejoin backup directory of the tests' instance sets.
 const testRejoinDisk = "/var/opt/mssql/rejoin"
@@ -391,8 +393,9 @@ func (c *fakeCluster) execRoles(m *fakeMember, k, batch string) error {
 		a.suspended, a.needsRole = false, false
 		for _, other := range c.byHost {
 			if o := other.ags[ag]; other != m && o != nil {
-				o.suspended, o.needsRole = true, true
-				o.needsWait = o.role == roleSECONDARY
+				// every other replica, the old primary (RESOLVING) included (run 44244193150: back to
+				// back left the old primary unsynchronized in 29 of 30 moves)
+				o.suspended, o.needsRole, o.needsWait = true, true, true
 			}
 		}
 		if d, ok := m.dbs[a.db]; ok {
