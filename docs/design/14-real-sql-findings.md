@@ -226,3 +226,37 @@ touch the SQL code paths. Variables for other tests: `SQLOP_TEST_SQL_PORT=14333`
 `SQLOP_TEST_SQL_PASSWORD_FILE` (member a on 127.0.0.1), `SQLOP_ITEST_SHARED_PATH=/var/opt/mssql/shared`
 (a volume in every SQL container), and with the `old_tier` input a fourth instance `sqlop-old-0` on
 127.0.0.1:14334 (`SQLOP_ITEST_OLD_TIER_CONTAINER`, `SQLOP_TEST_SQL_PORT_OLD`).
+
+## 14.8 Follow-up results (PR #28): fencing, partial partition, COPY_ONLY rejoin
+
+Runs of the follow-up branch before it was re-based onto this document's landing commit; re-run on
+the new base before #28 lands.
+
+**Isolated old primary, REQUIRED 1, three replicas (FN1-FN9, run 44238752070: one run, 9 cases).**
+Writer committing one row per transaction on the old primary; the old primary cut off by an
+endpoint stop, a network disconnect or a pause; FORCE_FAILOVER on a secondary 0, 2 or 15 s after
+the cut; `session_timeout` 10 s; the remaining secondary pointed at the new primary at once.
+RECORDED: after the cut took effect the old primary acknowledged no write in any of the 9 cases;
+the only acknowledgement after the start of a cut was a commit in flight during the ~2 s `ALTER
+ENDPOINT ... STOPPED`, present on the new primary; promotion at 0, 2 or 15 s made no difference.
+
+**Partial partition (a <-> b cut, a <-> c up; PP, run 44243390929: one run per case, cut verified
+in effect).** Writer on a, three replicas, REQUIRED 1.
+
+| Case | What was measured |
+|---|---|
+| PP1/PP3: promote b while c still serves a (no fence) | a acknowledged 29 writes in the 12 s after the cut and **227 after b was promoted**; lost count on b **not measured** (the lookup was refused with 988; fixed, rerun pending) |
+| PP2: SUSPEND on c, then promote the more advanced copy | a's last acknowledgement 0.08 s after the SUSPEND (one in flight), none after; c was more advanced and promoted; lost count not measured (same lookup problem) |
+| PP4a: SET (ROLE = SECONDARY) on c | accepted, no effect: a acknowledged 348 more writes |
+| PP4b: OFFLINE on the secondary c, then promote the more advanced copy | a's last acknowledgement 0.11 s after the OFFLINE; c promoted; 0 acknowledged writes missing on c |
+
+Repetitions (PR1-PR10: SUSPEND and OFFLINE on c, five each, delays 0.5-20 s), fence durability
+across a restart of c (FD1/FD2) and the remedy rate on a 1 GB database with writes in flight (RL)
+are in progress.
+
+**COPY_ONLY rejoin (RS, run 44241585296: one run per variant).** A log backup, copy-only or
+regular, starts where the last REGULAR log backup ended. With no regular log backup since before
+the move, the copy-only tail alone restored and the replica was SYNCHRONIZED after 16 s; with a
+regular backup after the replica's position the copy-only one alone was refused (4305) and the
+regular backup(s) containing the replica's LSN, then the copy-only tail, restored (16 s and 23 s).
+msdb shows the copy-only backups flagged and the regular chain unbroken.
