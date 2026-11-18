@@ -235,10 +235,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 }
 
 // persist writes the status now (before a statement whose start must be on record).
+// The patch is sent from a copy: decoding the answer into st.mv would replace the status structs
+// that the running step still holds pointers to.
 func (r *Reconciler) persist(ctx context.Context, st *state) error {
-	if err := r.Status().Patch(ctx, st.mv, client.MergeFromWithOptions(st.orig, client.MergeFromWithOptimisticLock{})); err != nil {
+	obj := st.mv.DeepCopy()
+	if err := r.Status().Patch(ctx, obj, client.MergeFromWithOptions(st.orig, client.MergeFromWithOptimisticLock{})); err != nil {
 		return err
 	}
+	st.mv.ResourceVersion = obj.ResourceVersion
 	st.orig = st.mv.DeepCopy()
 	return nil
 }
