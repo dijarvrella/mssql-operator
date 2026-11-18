@@ -362,6 +362,14 @@ func (r *Reconciler) collectJob(ctx context.Context, st *state, m string, ms *sq
 		st.want(15 * time.Second)
 		return true, nil
 	}
+	if _, ok := r.Runner.Get(key); !ok && ms.Running != "" {
+		// Recorded by an earlier operator process: that statement ended with the process (its
+		// connection closed). What it achieved is read from the member below.
+		ms.Running, ms.RunningSince = "", nil
+		if err := r.releaseSlots(ctx, mv, m); err != nil {
+			return false, err
+		}
+	}
 	if job, ok := r.Runner.Take(key); ok {
 		ms.Running, ms.RunningSince = "", nil
 		if err := r.releaseSlots(ctx, mv, m); err != nil {
