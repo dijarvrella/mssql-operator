@@ -23,7 +23,8 @@ days from N on, and the key tables are copied into this document.
 | Id | Run | Commit | Jobs |
 |---|---|---|---|
 | H | https://github.com/dijarvrella/mssql-operator/actions/runs/44239666531 | eb7ac9b | core, t03-three, t03-two, resync, failover-boundary, Standard (all green at the time; the core job's T01 XFAIL hid a write outage, 14.2 item 2) |
-| N | RUN_N_PLACEHOLDER | RUN_N_COMMIT | the matrix after the review (adds remedy-rate, stale-primary, LR) |
+| N | https://github.com/dijarvrella/mssql-operator/actions/runs/44244193150 | eeb0dc1 | the matrix after the review: remedy-rate, stale-primary added (its core job FAILED on a harness bug in T01, fixed in 52bee47; its 1 GB LR case filled the disk, see C18) |
+| N2 | RUN_N2_PLACEHOLDER | RUN_N2_COMMIT | the landing run of this PR |
 
 Earlier exploratory runs (44219312407 ... 44235077160) were made from commits that were rebased
 away; they are not cited. Results only those runs had were re-run in H or N. The fencing,
@@ -49,10 +50,10 @@ partial-partition and COPY_ONLY rejoin cases are in the follow-up PR #28 and its
 | C14 | After OFFLINE the old primary's `end_of_log_lsn` is lower than its own `last_hardened_lsn` (58000000591200003 < 58000000592000001 in H) | RECORDED | T01 events and tables | H (1 move) |
 | C15 | A plain, non-forced FAILOVER on a SYNCHRONIZED target can leave two primaries, the target one epoch ahead (the 2026-10-01 state) | RECORDED | TR4, FB matrix | H: two primaries in TR4 and in 6 of 14 FB cases, including a fresh healthy three-replica group (FBa) |
 | C16 | No DMV-checkable precondition separates the FAILOVER cases that demote from those that do not | RECORDED, weak | FB before-state tables | one run per case; the same case gave different results in an earlier run |
-| C17 | The post-promotion step "SET (ROLE = SECONDARY), wait W, RESUME" resynchronizes a suspended replica; back to back (W = 0) it does not | RECORDED, rate measured | `TestSQLServerRemedyRate` (5 fresh groups per W) | N: RR_PLACEHOLDER |
-| C18 | Rejoin keeping the left-behind copy (REMOVE REPLICA, RESTORE LOG WITH NORECOVERY, ADD REPLICA with manual seeding, JOIN, SET HADR AVAILABILITY GROUP) resynchronizes without a re-seed | RECORDED | RS7 (5 MB), LR (1 GB) | H: 16.0 s on 5 MB; N: LR_PLACEHOLDER |
+| C17 | The post-promotion step "SET (ROLE = SECONDARY), wait W, RESUME" resynchronizes a suspended replica; back to back (W = 0) it does not | RECORDED, rate measured | `TestSQLServerRemedyRate` (5 fresh groups per W) | N: W = 0 s: 0 of 5; W = 1, 2, 3, 5, 10 s: 5 of 5 each (30 fresh groups, 5 MB) |
+| C18 | Rejoin keeping the left-behind copy (REMOVE REPLICA, RESTORE LOG WITH NORECOVERY, ADD REPLICA with manual seeding, JOIN, SET HADR AVAILABILITY GROUP) resynchronizes without a re-seed | RECORDED | RS7 (5 MB), LR (1 GB) | H: 16.0 s on 5 MB; 1 GB filled the runner disk in N; 500 MB: LR_PLACEHOLDER |
 | C19 | Its time follows the log since the replica's position, not the database size, so a 67 GB database needs no full re-seed | EXTRAPOLATED from 5 MB and 1 GB | RS7, LR | nothing above 1 GB was run (runner disk) |
-| C20 | A returned isolated old primary (still PRIMARY) refuses SET ROLE (41104); after OFFLINE it accepts SET ROLE once enough time has passed | RECORDED, threshold measured | `TestSQLServerStalePrimaryWait` | N: SW_PLACEHOLDER |
+| C20 | A returned isolated old primary (still PRIMARY) refuses SET ROLE (41104); after OFFLINE it accepts SET ROLE once enough time has passed | RECORDED, threshold measured | `TestSQLServerStalePrimaryWait` | N: SET ROLE after OFFLINE + 2 s and + 4 s: 41104 (new primary still showed it DISCONNECTED); + 8, 12, 16 s: accepted; waiting until the new primary showed it CONNECTED: 4.2 s, accepted, SYNCHRONIZED. One sample per wait |
 | C21 | On Enterprise, REQUIRED and OFFLINE are accepted without the `external_cluster` context; FAILOVER is not (msg 47104) | RECORDED | TR2, FBj | H |
 | C22 | `SET (ROLE = SECONDARY)` on a healthy primary, and on a RESOLVING replica while nobody is PRIMARY, is refused (41104); FORCE_FAILOVER on the replica that went OFFLINE brings it back | RECORDED | TR1, TR3 | H |
 | C23 | Host names longer than 15 characters are kept whole in `@@SERVERNAME` | RECORDED | L1 (Standard job) | H, N |
@@ -79,7 +80,8 @@ partial-partition and COPY_ONLY rejoin cases are in the follow-up PR #28 and its
    only the instance fence (P4b) and the operator's refusal to promote while the old primary may be
    alive protect against a split brain on Standard.
 6. **3.7 recovery of a returned isolated old primary needs a wait** (C20): SET ROLE straight after
-   OFFLINE was refused (41104) in H's TR4 and T03-2c, accepted after 16 s in H's T03c.
+   OFFLINE was refused (41104) in H's TR4 and T03-2c; in N it was refused after 2 and 4 s while the
+   new primary still showed the old one DISCONNECTED, and accepted once it showed it CONNECTED.
 7. **The old primary's `end_of_log_lsn` is not its log end** (C14); keep it evidence only (3.5.1).
 8. **The non-forced FAILOVER is unsafe** (C15, C16): rejected (coordinator decision 2026-11-18).
 
@@ -98,7 +100,7 @@ every state.
 | 1 | on a: `OFFLINE` | a RESOLVING (27 ms in H) | proven, H |
 | 2 | none | b's own `last_hardened_lsn` >= c's (equal in H) | proven, H; C9 asserted from N |
 | 3 | on b: `FORCE_FAILOVER_ALLOW_DATA_LOSS` | b PRIMARY (106 ms in H) | proven, H |
-| 4 | on a and on c: `SET (ROLE = SECONDARY)`; wait W; `ALTER DATABASE [db] SET HADR RESUME` without a local guard | exit condition from b's rows; repeat with longer W | rate per W in C17 (N) |
+| 4 | on a and on c: `SET (ROLE = SECONDARY)`; wait W (>= 1 s); `ALTER DATABASE [db] SET HADR RESUME` without a local guard | exit condition from b's rows; repeat with longer W | C17: W = 0 failed 5 of 5, W >= 1 s succeeded 25 of 25 (N) |
 | 5 | if step 4 keeps failing: rejoin keeping the copy (14.4) | exit condition | proven on 5 MB (H) and 1 GB (N) |
 | 6 | publish b's address | — | operator |
 
@@ -111,7 +113,7 @@ every state.
 | 3 | on the target: `FORCE_FAILOVER_ALLOW_DATA_LOSS` | target PRIMARY; its database inaccessible ~2-3 s (983) | recorded, H |
 | 4 | on the remaining secondary, at once: step 4 of the planned move | exit condition; commits refused (988) until then | C8, C17; PR #28: this step also keeps an isolated old primary from re-acquiring a partner |
 | 5a | returned old primary that was restarted: it came back RESOLVING and became SECONDARY by itself; then step 4 | exit condition | recorded, T03b (H) |
-| 5b | returned old primary that was only isolated (still PRIMARY): `OFFLINE`; wait (C20); `SET (ROLE = SECONDARY)`; step 4 | exit condition | C20 (threshold in N) |
+| 5b | returned old primary that was only isolated (still PRIMARY): `OFFLINE`; wait until the new primary shows it CONNECTED (4.2 s in N); `SET (ROLE = SECONDARY)`; step 4 | exit condition | C20 (N: fixed waits of 2 and 4 s gave 41104, 8 s and more worked, one sample each) |
 | 6 | if 4 or 5 fail: instance restart, then rejoin | exit condition | rejoin recorded (C18) |
 
 Measured components of the time from losing the primary to the first acknowledged write (H, three
@@ -144,7 +146,21 @@ These are one sample each, and every remedy after a failed one ran on a group re
 The repetition test RR (a fresh group per repetition, 5 per wait, after a move with the operator's
 own statements) gives the rate in N:
 
-RR_TABLE_PLACEHOLDER
+| Wait W between SET ROLE and RESUME | Remedy succeeded (exit condition within 20 s) | Time from SET ROLE to SYNCHRONIZED |
+|---|---|---|
+| 0 s (back to back) | 0 of 5 | — |
+| 1 s | 5 of 5 | 1.4-1.5 s |
+| 2 s | 5 of 5 | 2.4 s |
+| 3 s | 5 of 5 | 3.5-3.6 s |
+| 5 s | 5 of 5 | 5.5-5.6 s |
+| 10 s | 5 of 5 | 10.5 s |
+
+In the same 30 moves the operator's own statements (OFFLINE, FORCE_FAILOVER, SET ROLE on the old
+primary, guarded RESUME on the old primary and the third replica, sent back to back at harness
+speed) left the old primary unsynchronized in 29 of 30 moves and the third replica in 30 of 30. The
+remedy was applied to every replica the new primary showed not synchronized (both, in almost every
+move). Level: RECORDED, n = 5 per W, 5 MB databases, one runner type; whether W depends on how much
+the old primary has to recover (larger databases, work in flight at OFFLINE) is open (PR #28).
 
 **Why the replica gets stuck** (error log of the third replica right after the promotion, recorded
 in an exploratory run): when the new primary contacts it, the replica logs "Cannot join database

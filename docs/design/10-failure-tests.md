@@ -75,7 +75,7 @@ on single-host containers, not the cluster runs of 10.1:
 
 | ID | Covered in CI by | Status |
 |---|---|---|
-| T01 | `TestSQLServerOperatorBootstrapJoinMove` (the real controller against envtest, three replicas, writer through the EndpointSlice) | statements work, nothing lost (outage 5.4-6.4 s, all of it the address withdrawal); **fails the exit condition**: the third replica is left suspended and the next move is refused. Expected failure tracked in SQLOP-6 #20 |
+| T01 | `TestSQLServerOperatorBootstrapJoinMove` (the real controller against envtest, three replicas, writer through the EndpointSlice) | promotes and loses no acknowledged write; **one move ended in a 27 s total write outage** (old primary and third replica both left suspended, msg 988; run 44239666531), otherwise the third replica is left suspended and the next move is refused. A write outage FAILS the test; the exact single-suspended-replica signature is XFAIL (SQLOP-6 #20). 14-real-sql-findings.md C5-C7 |
 | T03 | `TestSQLServerT03ThreeReplicas`, `TestSQLServerT03TwoReplicas` (kill, network cut, prompt demotion) | observed: E needs the post-promotion resync step (msg 988 until a secondary resumes); S/two replicas need REMOVE REPLICA (msg 983 until then). Measured times in 14.3 |
 | T04 | T03 variant b (SIGKILL, container restarts in place) | observed: returns RESOLVING, never PRIMARY |
 | T05 | `TestSQLServerTraps/paused-primary` (docker pause 20 s, no promotion) | observed: writes 4.4 s after thaw; promotion while frozen is in the boundary matrix |
