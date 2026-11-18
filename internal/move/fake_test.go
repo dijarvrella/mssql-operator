@@ -103,10 +103,10 @@ func lsnInt(s string) int64 {
 }
 
 // takeBackup records a backup of db taken on host h (the source, or a member after the cutover).
-func (f *fakeSQL) takeBackup(h, typ, device string, finished time.Time) BackupSet {
+func (f *fakeSQL) takeBackup(h, typ, device string, finished time.Time) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.takeBackupLocked(h, tdb, typ, device, finished)
+	f.takeBackupLocked(h, tdb, typ, device, finished)
 }
 
 func (f *fakeSQL) takeBackupLocked(h, db, typ, device string, finished time.Time) BackupSet {
