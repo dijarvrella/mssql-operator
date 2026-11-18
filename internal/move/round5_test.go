@@ -195,7 +195,7 @@ func TestR5RestoringOutsideIsNotProvenByPosition(t *testing.T) {
 		t.Fatal(err)
 	}
 	q = e2.quiet()
-	if !strings.Contains(q, "it hardened 250 in the group, beyond position 200") || !strings.Contains(q, "is not a SECONDARY's reading") {
+	if !strings.Contains(q, "it hardened 250 in the group, beyond 200") || !strings.Contains(q, "is not a SECONDARY's reading") {
 		t.Fatalf("bad readings proved copies: %q", q)
 	}
 	if !strings.Contains(proofHelp(), "readable and declarable, not proven") || strings.Contains(proofHelp(), "so they are RESTORING") {

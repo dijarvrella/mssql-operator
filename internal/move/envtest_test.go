@@ -772,6 +772,19 @@ func TestRollbackAfterTailNeedsItsSwitch(t *testing.T) {
 	h.fake.setFail("WITH RECOVERY", nil)
 	n := len(sourceWrites(h.fake))
 	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) { mv.Spec.Rollback.Requested = true })
+	// Round 5: RESTORING copies outside any group without the move's own hardened reading are not
+	// proven by their positions; a person declares them, quoting each observation.
+	h.until("way back blocked on unproven copies", 5, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+		c := cond(mv, CondBlocked)
+		return c != nil && c.Reason == "RollbackUndecided" && strings.Contains(c.Message, "not proven by the position its instance reports")
+	})
+	ids := stateIDs(h.get())
+	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) {
+		for _, m := range []string{"a", "b", "c"} {
+			mv.Spec.Rollback.LostMembers = append(mv.Spec.Rollback.LostMembers, sqlv1alpha1.MoveLostMember{Member: m, By: "wave owner",
+				Reason: "restored copy checked by hand, never in a group", StateID: ids[m]})
+		}
+	})
 	mv := h.until("waiting for the source switch", 5, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
 		c := cond(mv, CondBlocked)
 		return c != nil && c.Reason == "SourceRecoveryNotAllowed"
