@@ -352,6 +352,12 @@ type ReplicaRemedy struct {
 	// LeaseSince: the seed Lease is held for this rejoin's log restore since then (bounded).
 	// +optional
 	LeaseSince *metav1.Time `json:"leaseSince,omitempty"`
+	// Stopped / StoppedMessage: the rejoin stopped for a person (e.g. CopyAheadOrDiverged,
+	// RestoreChainGap at a RESTORE); nothing more is sent until the replica is SYNCHRONIZED again.
+	// +optional
+	Stopped string `json:"stopped,omitempty"`
+	// +optional
+	StoppedMessage string `json:"stoppedMessage,omitempty"`
 	// History records each SET ROLE / wait / RESUME attempt with what the PRIMARY reported for the
 	// replica afterwards (bounded).
 	// +optional

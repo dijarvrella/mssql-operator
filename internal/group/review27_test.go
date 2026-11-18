@@ -386,7 +386,8 @@ func TestCopyAheadOfTheChainBlocksTheRejoin(t *testing.T) {
 	h.reconcileN("g", 100)
 	c := cond(h.group("g"), CondBlocked)
 	if c == nil || c.Reason != "CopyAheadOrDiverged" || !strings.Contains(c.Message, "4326") {
-		t.Fatalf("Blocked CopyAheadOrDiverged: %+v", c)
+		g := h.group("g")
+		t.Fatalf("Blocked CopyAheadOrDiverged: %+v\nmove %+v\nresync %+v\nlog %v", c, cond(g, CondMove), g.Status.Resync, h.fake.all())
 	}
 	if slices.Contains(h.fake.kinds(ipC), kAdd) {
 		t.Fatalf("not re-added after an unconfirmed 4326: %v", h.fake.kinds(ipC))
@@ -405,6 +406,7 @@ func TestResendIsPrecededByALockedWrite(t *testing.T) {
 	h.setPlannedMoves()
 	h.fake.setRoleIneffective[instanceset.PodName(h.set, "a")] = -1
 	h.fake.ignoreNext[kRemove] = 1 // the first REMOVE REPLICA has no effect
+	h.annotate(AnnotationMovePrimaryTo, "c")
 	var gens []int64
 	h.fake.onExec = func(host, kind string) {
 		if kind != kRemove {
@@ -417,12 +419,12 @@ func TestResendIsPrecededByALockedWrite(t *testing.T) {
 	h.reconcileN("g", 100)
 	h.fake.onExec = nil
 	if len(gens) < 1 || countOf(h.fake.kinds(ipC), kRemove) < 2 {
-		t.Fatalf("REMOVE REPLICA resent: %v", h.fake.kinds(ipC))
+		g := h.group("g")
+		t.Fatalf("REMOVE REPLICA resent: %v\nmove %+v\nconds %+v\nresync %+v\nlog %v", h.fake.kinds(ipC), cond(g, CondMove), g.Status.Conditions, g.Status.Resync, h.fake.all())
 	}
-	// the ignored first one is not seen by onExec (it returns before); the resend is, under a
-	// generation newer than the one the first send was saved with
-	if g := h.group("g"); gens[0] < 2 || g.Status.Generation < gens[0] {
-		t.Fatalf("generations at the resend: %v", gens)
+	// the resend runs under a newer generation than the first send (a locked write before it)
+	if len(gens) < 2 || gens[1] <= gens[0] {
+		t.Fatalf("generations at the first send and the resend: %v", gens)
 	}
 }
 
@@ -448,8 +450,14 @@ func TestStalePrimaryBeyondTheForkWaitsForAPerson(t *testing.T) {
 		t.Fatalf("Blocked StaleHoldsBeyondFork with the positions: %+v", c)
 	}
 	kb := h.fake.kinds(ipB)
-	if !slices.Contains(kb, kOffline) || slices.Contains(kb[len(kb)-1:], kSetRole) || countOf(kb, kSetRole) != countOf(kb[:slices.Index(kb, kOffline)], kSetRole) {
-		t.Fatalf("OFFLINE sent, no SET ROLE after it: %v", kb)
+	last := -1 // the stale primary's OFFLINE is the last OFFLINE sent to b
+	for i, k := range kb {
+		if k == kOffline {
+			last = i
+		}
+	}
+	if last < 0 || slices.Contains(kb[last:], kSetRole) {
+		t.Fatalf("OFFLINE sent to the stale primary, no SET ROLE after it: %v", kb)
 	}
 	h.annotate(AnnotationDiscardStaleWrites, "b")
 	h.reconcileN("g", 14)
@@ -476,7 +484,7 @@ func TestRemedyWaitingForAPersonHoldsNoLease(t *testing.T) {
 	h.fake.history[instanceset.PodName(h.set, "c")] = nil
 	h.fake.mu.Unlock()
 	h.reconcileN("g", 100)
-	if c := cond(h.group("g"), CondBlocked); c == nil || c.Reason != "RestoreChainGap" {
+	if c := cond(h.group("g"), CondBlocked); c == nil || c.Reason != reasonRestoreChainGap {
 		t.Fatalf("setup: RestoreChainGap expected: %+v", c)
 	}
 	l := &coordinationv1.Lease{}

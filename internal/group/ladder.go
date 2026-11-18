@@ -140,6 +140,9 @@ func expectedSeedTime(sizeMB int64) time.Duration {
 
 func isRejoin(rung string) bool { return strings.HasPrefix(rung, "Rejoin") }
 
+// reasonRestoreChainGap: the restore set has a gap; nothing is skipped (the group is Blocked).
+const reasonRestoreChainGap = "RestoreChainGap"
+
 // maxLeaseHold bounds how long one rejoin holds the seed Lease.
 const maxLeaseHold = 30 * time.Minute
 
@@ -416,6 +419,23 @@ func (r *Reconciler) ladder(ctx context.Context, st *state, primary, oldPrimary 
 		}
 	}
 	return lr, nil
+}
+
+// restorePosition is where the copy stands before file k of its restore set: the last LSN of file
+// k-1, or the copy's own last_hardened_lsn read before it was detached.
+func restorePosition(rem *sqlv1alpha1.ReplicaRemedy, k int) string {
+	if k > 0 && k-1 < len(rem.RestoreRanges) {
+		return rangeLast(rem.RestoreRanges[k-1])
+	}
+	return rem.FromLSN
+}
+
+// rangeLast is the last LSN of a "first-last" range ("" when unknown).
+func rangeLast(rng string) string {
+	if i := strings.LastIndex(rng, "-"); i >= 0 {
+		return rng[i+1:]
+	}
+	return ""
 }
 
 // pauseClock stops the clock of remedy idx while its member cannot be read and moves the rung's
@@ -739,9 +759,25 @@ func (st *state) detachable(m string) bool {
 	return gi == nil || gi.LocalRole == roleSECONDARY || gi.LocalRole == roleRESOLVING
 }
 
+// rejoinStopped: a rejoin stopped for a person sends nothing; it is cleared once the replica is
+// SYNCHRONIZED again.
+func (r *Reconciler) rejoinStopped(ctx context.Context, st *state, primary string, idx int, lr *ladderResult) error {
+	stopped := &st.g.Status.Resync[idx]
+	if ri, ok := st.followerState(primary, stopped.Member); ok && synchronized(ri) {
+		st.g.Status.Resync = slices.Delete(st.g.Status.Resync, idx, idx+1)
+		return r.saveRung(ctx, st, false)
+	}
+	lr.needM(stopped.Member, stopped.Stopped, stopped.StoppedMessage)
+	lr.blocking = true
+	return nil
+}
+
 // rejoinStep advances a running rejoin by one sub-step, each judged from what the members report
 // and saved (locked) before its statement.
 func (r *Reconciler) rejoinStep(ctx context.Context, st *state, primary string, idx int, lr *ladderResult) error {
+	if st.g.Status.Resync[idx].Stopped != "" {
+		return r.rejoinStopped(ctx, st, primary, idx, lr)
+	}
 	g := st.g
 	rem := &g.Status.Resync[idx]
 	m := rem.Member
@@ -1003,21 +1039,31 @@ func (r *Reconciler) rejoinRestore(ctx context.Context, st *state, primary strin
 		case err == nil:
 			return applied("")
 		case strings.Contains(err.Error(), "4326"):
-			// "too early to apply" is not "already applied" on its face (review item 6): confirmed
-			// only from the member's own restore history; otherwise its copy is ahead of or diverged
-			// from the primary's chain, and the rejoin stops.
+			// "too early to apply" is not "already applied" on its face (review item 6). It is
+			// accepted only when the member's own restore history shows the file restored, or when
+			// the copy's known position (where the restore set reached: the previous file's last LSN,
+			// or the copy's own last_hardened_lsn before it was detached) is at or past the file's
+			// last LSN, so the file holds nothing the copy lacks. Otherwise the copy is ahead of or
+			// diverged from the primary's chain, and the rejoin stops.
 			if ok, read := r.restoredOn(ctx, st, m, file); read && ok {
 				return applied(" (msg 4326; confirmed from the member's restore history)")
 			}
-			lr.needM(m, "CopyAheadOrDiverged", fmt.Sprintf("rejoin of %s: RESTORE LOG of %s (LSN %s) says the copy is already past it (msg 4326) but the member's restore history does not show it restored: "+
+			if pos, last := restorePosition(rem, int(k)), rangeLast(rng); pos != "" && last != "" && CompareLSN(last, pos) <= 0 {
+				return applied(fmt.Sprintf(" (msg 4326; nothing to apply: it ends at LSN %s, the copy is at LSN %s)", last, pos))
+			}
+			rem.Stopped = "CopyAheadOrDiverged"
+			rem.StoppedMessage = fmt.Sprintf("rejoin of %s: RESTORE LOG of %s (LSN %s) says the copy is already past it (msg 4326) but the member's restore history does not show it restored: "+
 				"the copy (at LSN %s when it was detached) may be ahead of or diverged from %s's log chain; nothing more is restored; a person compares the copy with the chain%s; %s",
-				m, file, rng, rem.FromLSN, primary, errNote(err), rejoinManualText(st, primary, m)))
+				m, file, rng, rem.FromLSN, primary, errNote(err), rejoinManualText(st, primary, m))
+			lr.needM(m, rem.Stopped, rem.StoppedMessage)
 			lr.blocking = true
 			return r.saveRung(ctx, st, false)
 		case strings.Contains(err.Error(), "4305"):
-			lr.needM(m, "RestoreChainGap", fmt.Sprintf("rejoin of %s: RESTORE LOG of file %d/%d (%s, LSN %s) is refused as too recent (msg 4305): the copy (at LSN %s when detached, %d file(s) restored since) "+
+			rem.Stopped = reasonRestoreChainGap
+			rem.StoppedMessage = fmt.Sprintf("rejoin of %s: RESTORE LOG of file %d/%d (%s, LSN %s) is refused as too recent (msg 4305): the copy (at LSN %s when detached, %d file(s) restored since) "+
 				"is behind the start of that backup: the set has a gap; nothing is skipped%s; %s",
-				m, k+1, len(rem.RestoreFiles), file, rng, rem.FromLSN, k, errNote(err), rejoinManualText(st, primary, m)))
+				m, k+1, len(rem.RestoreFiles), file, rng, rem.FromLSN, k, errNote(err), rejoinManualText(st, primary, m))
+			lr.needM(m, rem.Stopped, rem.StoppedMessage)
 			lr.blocking = true
 			return r.saveRung(ctx, st, false)
 		case rungAge > rejoinStepTimeout:
@@ -1180,7 +1226,7 @@ func (r *Reconciler) rejoinChain(ctx context.Context, st *state, primary string,
 	}
 	set, gap := restoreSet(rem.FromLSN, backups, rem.BackupFile)
 	if gap != "" {
-		lr.needM(m, "RestoreChainGap", fmt.Sprintf("rejoin of %s (its copy at LSN %s): %s; nothing is restored or skipped; a person restores the missing log backups on %s WITH NORECOVERY, then the rest of the chain; %s",
+		lr.needM(m, reasonRestoreChainGap, fmt.Sprintf("rejoin of %s (its copy at LSN %s): %s; nothing is restored or skipped; a person restores the missing log backups on %s WITH NORECOVERY, then the rest of the chain; %s",
 			m, rem.FromLSN, gap, m, rejoinManualText(st, primary, m)))
 		lr.blocking = true
 		return nil

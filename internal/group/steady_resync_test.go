@@ -284,7 +284,7 @@ func TestRejoinStopsAtAChainGap(t *testing.T) {
 	h.reconcileN("g", 80)
 	g := h.group("g")
 	c := cond(g, CondBlocked)
-	if c == nil || c.Status != metav1.ConditionTrue || c.Reason != "RestoreChainGap" || !strings.Contains(c.Message, "gap") {
+	if c == nil || c.Status != metav1.ConditionTrue || c.Reason != reasonRestoreChainGap || !strings.Contains(c.Message, "gap") {
 		t.Fatalf("Blocked RestoreChainGap expected: %+v\nresync %+v\nconds %+v\nlog %v", c, g.Status.Resync, g.Status.Conditions, h.fake.all())
 	}
 	if countOf(h.fake.kinds(ipA), kRestore) != 0 {

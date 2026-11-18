@@ -526,6 +526,13 @@ spec:
                     rungStartedAt:
                       format: date-time
                       type: string
+                    stopped:
+                      description: |-
+                        Stopped / StoppedMessage: the rejoin stopped for a person (e.g. CopyAheadOrDiverged,
+                        RestoreChainGap at a RESTORE); nothing more is sent until the replica is SYNCHRONIZED again.
+                      type: string
+                    stoppedMessage:
+                      type: string
                   required:
                   - member
                   - rung

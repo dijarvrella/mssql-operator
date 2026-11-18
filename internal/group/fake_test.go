@@ -257,6 +257,9 @@ func (c *fakeCluster) Exec(_ context.Context, t instanceset.Target, batch string
 	c.log = append(c.log, t.Host+": "+k)
 	if c.ignoreNext[k] > 0 {
 		c.ignoreNext[k]--
+		if c.onExec != nil {
+			c.onExec(t.Host, k)
+		}
 		return nil
 	}
 	if c.failOn != "" && strings.Contains(batch, c.failOn) {
