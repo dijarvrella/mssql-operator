@@ -46,18 +46,57 @@ jobs:
         with:
           persist-credentials: false
 
+      # setup-go's own cache is off: its restore cannot be bounded on its own (run 44306313926: the
+      # 647 MB download stalled at 38% and the job hit its limit). The Go cache is restored by the
+      # next step instead.
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-          cache: true
+          cache: false
+
+      # Every cache restore is bounded (2 minutes, and the download itself gives up after 2) and is
+      # the only step with continue-on-error: a stalled or failed restore is a cache miss, whatever
+      # it may have half-extracted is removed, and the job builds without the cache.
+      - name: Restore the Go module and build cache
+        id: gocache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 2
+        continue-on-error: true
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: '2'
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          restore-keys: go-${{ runner.os }}-
+
+      - name: Go cache restore failed - build without it
+        if: ${{ steps.gocache.outcome == 'failure' }}
+        run: |
+          echo "::warning::the Go cache restore failed or timed out; building without it"
+          chmod -R u+w ~/go/pkg/mod 2>/dev/null || true
+          rm -rf ~/go/pkg/mod ~/.cache/go-build
 
       # bin/ holds controller-gen, kustomize, setup-envtest, the custom golangci-lint
       # and the envtest Kubernetes binaries; all versions are pinned in the Makefile.
       - name: Cache tool binaries
+        id: toolcache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 2
+        continue-on-error: true
+        env:
+          SEGMENT_DOWNLOAD_TIMEOUT_MINS: '2'
         with:
           path: bin
           key: tools-${{ runner.os }}-${{ hashFiles('Makefile', '.custom-gcl.yml', 'go.mod') }}
+
+      - name: Tool cache restore failed - build the tools without it
+        if: ${{ steps.toolcache.outcome == 'failure' }}
+        run: |
+          echo "::warning::the tool cache restore failed or timed out; building the tools without it"
+          chmod -R u+w bin 2>/dev/null || true
+          rm -rf bin
 
       - name: No reference to the old API group or module path
         run: |

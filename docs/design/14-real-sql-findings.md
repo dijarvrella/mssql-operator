@@ -306,3 +306,13 @@ REFUSED AFTER MOVE (operator reported it; statements sent after FORCE: n; second
 "UNEXPECTED (...)"; every one but the clean pass fails. The writer's summary (acknowledged writes,
 longest gap, seconds without acknowledged writes around the move) is in the result however the
 case ends.
+
+**Standard T01 writer failures: not examined.** In the standard-pass run on main (44306178226,
+one run) T01 on Standard passed, and its writer recorded 42 acknowledged writes and **52 failed
+attempts**. The failures were not examined. To explain them, the next run would need to capture:
+- each failed attempt's time, error number and message (the writer keeps them;
+  `w.Failures()` is not yet written to the evidence);
+- the address the writer resolved for each attempt: none yet, or which member;
+- when the operator first published an address in the EndpointSlice;
+- the group's phase at the time of each failure.
+The likely reading is attempts before the first address was published. That is not shown.
