@@ -45,8 +45,7 @@ type fakeAG struct {
 	// suspended; RESUME alone has no effect until SET (ROLE = SECONDARY) was run on it (needsRole).
 	suspended bool
 	needsRole bool
-	// needsWait: a replica that stayed SECONDARY during FORCE_FAILOVER resumes only with a RESUME
-	// at least fakeResumeWait after SET ROLE (runs 44233465469: back to back did nothing in 46 s,
+	// needsWait: kept for older tests; the model is now recoverFor (run 44246701128) (runs 44233465469: back to back did nothing in 46 s,
 	// SET ROLE, wait 5 s, RESUME synchronized in 5.6 s). The old primary (RESOLVING) does not.
 	needsWait bool
 	setRoleAt time.Time
@@ -59,10 +58,6 @@ type fakeAG struct {
 	// GROUP (only after its log was restored: restored).
 	awaitingDB bool
 }
-
-// fakeResumeWait: a RESUME sooner than this after SET ROLE has no effect (run 44244193150: W = 0
-// never worked, W = 1 s and more always did).
-const fakeResumeWait = time.Second
 
 // testRejoinDisk is the rejoin backup directory of the tests' instance sets.
 const testRejoinDisk = "/var/opt/mssql/rejoin"
@@ -122,7 +117,10 @@ type fakeCluster struct {
 	// failoverNoDemote: a non-forced FAILOVER promotes the target but leaves the old primary
 	// PRIMARY (the 2026-10-01 incident); otherwise it demotes it (run 44231864816).
 	failoverNoDemote bool
-	// recoverFor: how long a former primary stays RECOVERING after SET ROLE (0 = not modelled).
+	// lostResumes: the next n RESUMEs on these servers are lost (the suspension arrives after them).
+	lostResumes map[string]int
+	// recoverFor: how long a stuck member recovers its database after SET ROLE before the primary
+	// suspends it (default 2 s; tests set it).
 	recoverFor time.Duration
 	// now is the fake's clock (the harness's); nil = time.Now.
 	now func() time.Time
@@ -141,7 +139,7 @@ type fakeCluster struct {
 func newFakeCluster() *fakeCluster {
 	return &fakeCluster{byHost: map[string]*fakeMember{}, byServer: map[string]*fakeMember{}, seedDone: true, disconnect: map[string]bool{},
 		users: map[string]map[string]*fakeUser{}, setRoleRefusedUntil: map[string]time.Time{}, setRoleIneffective: map[string]int{},
-		backups: map[string]fakeLogBackup{}, history: map[string][]fakeLogBackup{}, archive: map[string]int64{}, restored: map[string]map[string]int64{}, manualSeed: map[string]bool{}, logGap: map[string]bool{}, keptLSN: map[string]int64{}}
+		backups: map[string]fakeLogBackup{}, history: map[string][]fakeLogBackup{}, archive: map[string]int64{}, restored: map[string]map[string]int64{}, manualSeed: map[string]bool{}, logGap: map[string]bool{}, keptLSN: map[string]int64{}, recoverFor: 2 * time.Second, lostResumes: map[string]int{}}
 }
 
 func (c *fakeCluster) add(host, server string) {
@@ -306,28 +304,28 @@ func (c *fakeCluster) execAG(m *fakeMember, t instanceset.Target, k, batch strin
 			if c.clock().Before(c.setRoleRefusedUntil[t.Host]) {
 				return errors.New("sql error 41104: the local availability replica is not in a state to change its role")
 			}
-			wasResolving := a.role == roleRESOLVING
 			a.role = roleSECONDARY
 			srv := m.server
-			if wasResolving && c.recoverFor > 0 {
-				a.recoveringUntil, a.recoverPending = c.clock().Add(c.recoverFor), true
-				a.suspended, a.needsRole, a.needsWait = false, false, false
-				a.setRoleAt = c.clock()
-				if p := c.primaryOf(ag); p != nil {
-					a.seq = p.ags[ag].seq
-				}
-				return nil
+			a.setRoleAt = c.clock()
+			if p := c.primaryOf(ag); p != nil {
+				a.seq = p.ags[ag].seq
+			}
+			if !a.needsRole {
+				return nil // a secondary whose primary is alive: accepted, changes nothing (run 44243390929)
 			}
 			if n := c.setRoleIneffective[srv]; n != 0 {
 				if n > 0 {
 					c.setRoleIneffective[srv]--
 				}
-			} else {
-				a.needsRole = false
+				return nil
 			}
-			a.setRoleAt = c.clock()
-			if p := c.primaryOf(ag); p != nil {
-				a.seq = p.ags[ag].seq
+			// run 44246701128: the member recovers its database (not suspended on either view, a
+			// RESUME now is lost) and is suspended by the primary at the END of that recovery; only
+			// a RESUME after that resumes it.
+			a.needsRole = false
+			if c.recoverFor > 0 {
+				a.recoveringUntil, a.recoverPending = c.clock().Add(c.recoverFor), true
+				a.suspended = false
 			}
 		}
 	case "REQUIRED":
@@ -351,7 +349,11 @@ func (c *fakeCluster) execAG(m *fakeMember, t instanceset.Target, k, batch strin
 	case kResume:
 		db := reResumeDB.FindStringSubmatch(batch)[1]
 		for _, a := range m.ags {
-			if a.db == db && !a.recovering(c.clock()) && !a.needsRole && (!a.needsWait || c.clock().Sub(a.setRoleAt) >= fakeResumeWait) {
+			if a.db == db && c.lostResumes[m.server] > 0 {
+				c.lostResumes[m.server]--
+				continue
+			}
+			if a.db == db && !a.recovering(c.clock()) && !a.recoverPending && !a.needsRole {
 				a.suspended, a.needsWait = false, false
 			}
 		}
@@ -586,7 +588,7 @@ func (c *fakeCluster) settle() {
 		for _, a := range m.ags {
 			if a.recoverPending && !now.Before(a.recoveringUntil) {
 				a.recoverPending = false
-				a.suspended, a.needsRole, a.needsWait = true, true, true
+				a.suspended = true // SUSPEND_FROM_PARTNER at the end of recovery
 			}
 		}
 	}

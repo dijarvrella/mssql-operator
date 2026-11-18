@@ -202,17 +202,17 @@ func (r *Reconciler) continueDemoteStale(ctx context.Context, st *state) (time.D
 			setCond(g, CondJoinWaiting, metav1.ConditionTrue, "StaleSetRoleRetry", fmt.Sprintf("SET ROLE = SECONDARY on %s refused for now (%s); retried with backoff for %s", stale, err, staleSetRoleTimeout))
 			return staleBackoff(age), nil
 		}
-		// SET ROLE accepted: the ladder's attempt 1 has started (RESUME after the wait, never back
-		// to back: run 44244193150), saved with the step.
+		// SET ROLE accepted: the ladder's attempt 1 awaits the end of recovery and the primary's
+		// suspension before its RESUME (run 44246701128), saved with the step.
 		now := metav1.NewTime(r.now())
 		if i := st.remedyIndex(stale); i >= 0 {
 			g.Status.Resync = slices.Delete(g.Status.Resync, i, i+1)
 		}
-		g.Status.Resync = append(g.Status.Resync, sqlv1alpha1.ReplicaRemedy{Member: stale, Rung: RungSetRole, RungStartedAt: &now})
+		g.Status.Resync = append(g.Status.Resync, sqlv1alpha1.ReplicaRemedy{Member: stale, Rung: RungAwait, RungStartedAt: &now})
 		if err := next(StepStaleResync); err != nil {
 			return 0, err
 		}
-		return r.resumeWaits()[0], nil
+		return time.Second, nil
 	case StepStaleResync:
 		ri, ok := st.followerState(prim, stale)
 		if ok && synchronized(ri) {
@@ -253,7 +253,7 @@ func stalePrimaryText(st *state, prims []string) string {
 	return fmt.Sprintf("Members %s all report PRIMARY (%s) and the recorded generation does not prove which one is legitimate "+
 		"(a non-forced FAILOVER run by hand can leave two PRIMARY replicas: SQLOP-8 run 44233465469). "+
 		"A person decides which one keeps the writes (normally the higher epoch); on the other: %sALTER AVAILABILITY GROUP %s OFFLINE; wait about 16 s "+
-		"(SET ROLE is refused with 41104 for some seconds after OFFLINE: retry), then SET (ROLE = SECONDARY), wait a few seconds (2-5 s), then "+
+		"(SET ROLE is refused with 41104 for some seconds after OFFLINE: retry), then SET (ROLE = SECONDARY), wait until its recovery completed and the remaining primary shows it suspended, then "+
 		"ALTER DATABASE %s SET HADR RESUME (back to back, RESUME does nothing); verify on the remaining primary that it is CONNECTED, SYNCHRONIZED and not suspended",
 		strings.Join(prims, ", "), strings.Join(epochs, ", "), strings.ReplaceAll(externalCluster, "\n", " "), quoteName(st.ag), quoteName(st.g.Spec.DatabaseName))
 }

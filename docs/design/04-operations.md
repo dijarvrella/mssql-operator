@@ -36,9 +36,10 @@ human-initiated move is allowed (the human chose the time); automatic moves are 
 As built (SQLOP-6): the move is OFFLINE + FORCE_FAILOVER (the non-forced FAILOVER was tested and
 rejected, 3.5), then step `Resynchronize` brings every other replica back with the ladder of 3.5.2
 (SET ROLE on every replica in the reconcile of the promotion, old primary first and the same way;
-wait, unguarded RESUME, verify from the new primary; waits 2/5/15/30 s; then the copy-preserving rejoin) and the move is Done only when the new
+RESUME only once the member's recovery ended and the new primary shows it suspended, checked from the
+new primary after 2/5/15/30 s; then the copy-preserving rejoin) and the move is Done only when the new
 primary shows every replica CONNECTED, SYNCHRONIZED and not suspended, or Done-degraded after 2 min.
-The address is published once the new primary accepts writes; expected write outage about 3.5-5 s
+The address is published once the new primary accepts writes; expected write outage about 2-7 s, growing with the old primary's recovery work
 (3.5.2). The seed Lease is held for the whole move and while the ladder works: the log backup job
 must honour it. Refused on Standard edition (section 7). What a person sees and does:
 
@@ -56,8 +57,9 @@ must honour it. Refused on Standard edition (section 7). What a person sees and 
 
 Manual recovery, corrected: after a forced failover, at once on EVERY other member (also one that
 reports SECONDARY; a remaining secondary must not stay attached to the old primary):
-`SET (ROLE = SECONDARY)`, wait a few seconds (0 s never worked, 1-10 s always did), then
-`ALTER DATABASE [db] SET HADR RESUME` on that member; judge it only from the new primary's rows;
+`SET (ROLE = SECONDARY)`, wait until that member's error log shows its recovery completed and the
+new primary shows it suspended (SUSPEND_FROM_PARTNER), then `ALTER DATABASE [db] SET HADR RESUME` on
+that member; judge it only from the new primary's rows, and RESUME again if it is suspended later;
 RESUME alone, or right after SET ROLE, does nothing; if it never resumes, rejoin it keeping its copy
 (REMOVE REPLICA, DROP AVAILABILITY GROUP on it, RESTORE LOG of the regular log backups since its
 position and a COPY_ONLY tail WITH NORECOVERY, ADD REPLICA with manual seeding, JOIN, SET HADR

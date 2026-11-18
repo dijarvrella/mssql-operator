@@ -56,7 +56,8 @@ import (
 // take a new generation in that same locked write; BACKUP LOG, RESTORE LOG and MODIFY REPLICA
 // (seeding mode) are rung-saved only (review F4).
 const (
-	RungSetRole      = "SetRoleWait"
+	RungSetRole      = "SetRole"
+	RungAwait        = "AwaitSuspension"
 	RungResume       = "ResumeVerify"
 	RungRoundsDone   = "RoundsDone"
 	RungRejoinRemove = "RejoinRemoveReplica"
@@ -72,11 +73,10 @@ const (
 	RungRejoinSeed   = "RejoinSeeding"
 )
 
-// DefaultResumeWaits are the waits between SET (ROLE = SECONDARY) and the unguarded RESUME of the
-// ladder's attempts. Measured on real SQL Server (run 44244193150, n = 5 per value, 5 MB databases:
-// a floor, not a guarantee): W = 0 resynchronized 0 of 5; W = 1, 2, 3, 5, 10 s each 5 of 5,
-// SYNCHRONIZED at W + ~0.5 s. The wait is what matters; it is not assumed sufficient: each attempt
-// is verified from the new primary's rows and the next one waits longer.
+// DefaultResumeWaits are the times after each RESUME at which the new primary's row is checked
+// (backoff between checks); the RESUME itself is gated on the end of recovery and the primary's
+// suspension, never on a fixed wait (run 44246701128: the suspension came 4.5 s after SET ROLE on a
+// 150 MB database under load; the 1 s seen on idle 5 MB databases, run 44244193150, does not hold).
 var DefaultResumeWaits = []time.Duration{2 * time.Second, 5 * time.Second, 15 * time.Second, 30 * time.Second}
 
 // ResumeWait is the first default wait.
@@ -117,8 +117,6 @@ func (r *Reconciler) resyncSettle() time.Duration {
 }
 
 const (
-	// verifyWindow is how long the primary's view is checked after a RESUME before the next round.
-	verifyWindow = 5 * time.Second
 	// rejoinStepTimeout bounds each rejoin statement step; resendEvery spaces the resends.
 	rejoinStepTimeout = 2 * time.Minute
 	resendEvery       = 10 * time.Second
@@ -138,7 +136,9 @@ func expectedSeedTime(sizeMB int64) time.Duration {
 func isRejoin(rung string) bool { return strings.HasPrefix(rung, "Rejoin") }
 
 // inAttempts: the remedy is in its SET ROLE / wait / RESUME attempts.
-func inAttempts(rung string) bool { return rung == RungSetRole || rung == RungResume }
+func inAttempts(rung string) bool {
+	return rung == RungSetRole || rung == RungAwait || rung == RungResume
+}
 
 type ladderResult struct {
 	notes        []string
@@ -301,20 +301,15 @@ func (r *Reconciler) ladder(ctx context.Context, st *state, primary, oldPrimary 
 		case rcSeeding:
 			lr.notes = append(lr.notes, m+": seeding; nothing is sent to it")
 			continue
-		case rcRecovering:
-			if idx >= 0 && st.g.Status.Resync[idx].Rung == RungSetRole && st.g.Status.Resync[idx].RungStartedAt != nil {
-				// the wait counts from when it is out of recovery (observable here)
-				now := metav1.NewTime(r.now())
-				st.g.Status.Resync[idx].RungStartedAt = &now
-				changed = true
+		case rcRecovering, rcOther:
+			if idx < 0 || !inAttempts(st.g.Status.Resync[idx].Rung) {
+				if rc == rcRecovering {
+					lr.notes = append(lr.notes, m+": RECOVERING; waits until it settles")
+					lr.after(2 * time.Second)
+				}
+				continue // nothing started for it: catching up, recovering, or not joined
 			}
-			// run 44239666531: a former primary RECOVERING after SET ROLE is neither suspended nor
-			// synchronizing; RESUME then is a no-op and the suspension comes when recovery ends.
-			lr.notes = append(lr.notes, m+": RECOVERING; waits until it settles")
-			lr.after(2 * time.Second)
-			continue
-		case rcOther:
-			continue
+			// an attempt is running: its gate decides (rounds)
 		}
 		// Every eligible replica starts in the same pass as the promotion (old primary first): a
 		// remaining secondary must be detached from the old primary and pointed at the new one at
@@ -339,7 +334,17 @@ func nz(s, d string) string {
 	return s
 }
 
-// rounds runs the SET ROLE / wait / RESUME rounds of one eligible replica, then the rejoin gate.
+// rounds runs the attempts of one replica, then the rejoin gate. Run 44246701128 (150 MB under
+// write load at controller speed): the old primary is suspended at the END of its database recovery
+// after SET ROLE (4.5 s after it there), and a RESUME sent before that moment is lost; the time
+// grows with the recovery work. So a RESUME is gated, never timed: after SET ROLE it is sent only
+// when the member's own database is no longer RECOVERING (its own row is trusted for that one fact)
+// AND the new primary's row shows it suspended, or NOT SYNCHRONIZING while connected; if the
+// primary shows it SYNCHRONIZED nothing is sent. A RESUME is never "done": after it the primary's
+// row is checked after resumeWaits[attempt] (2, 5, 15, 30 s), and if it is not SYNCHRONIZED the
+// gate is awaited again (a suspension can arrive after a RESUME that came too early). Each RESUME is
+// recorded with the member's state and the primary's row at that moment. SET ROLE on a secondary
+// whose primary is alive changes nothing (run 44243390929): it is never counted as a fence.
 func (r *Reconciler) rounds(ctx context.Context, st *state, primary, m string, lr *ladderResult) error {
 	now := metav1.NewTime(r.now())
 	db := st.g.Spec.DatabaseName
@@ -350,63 +355,77 @@ func (r *Reconciler) rounds(ctx context.Context, st *state, primary, m string, l
 	}
 	rem := &st.g.Status.Resync[idx]
 	lr.progress = true
-	setRole := func() error {
-		rem.Rung, rem.RungStartedAt = RungSetRole, &now
-		if err := r.saveRung(ctx, st, false); err != nil {
-			return err
-		}
-		rem = &st.g.Status.Resync[st.remedyIndex(m)]
-		err := lr.exec(ctx, r, st, m, SetRoleSecondarySQL(st.ag))
-		// the same for every replica, the old primary included: SET ROLE, wait, RESUME (run
-		// 44244193150: back to back left the old primary unsynchronized in 29 of 30 moves). SET ROLE
-		// on a secondary whose primary is alive is accepted and changes nothing (run 44243390929):
-		// it is never counted as a fence or as having stopped anything.
-		note := fmt.Sprintf("%s: SET ROLE (attempt %d/%d)%s; RESUME after %s", m, rem.Attempts+1, len(r.resumeWaits()), errNote(err), r.resumeWaits()[rem.Attempts])
-		if err != nil {
-			// refused (41104 for some seconds after OFFLINE): SET ROLE again next pass, same round
-			rem.RungStartedAt = nil
-		}
-		lr.notes = append(lr.notes, note)
-		lr.after(r.resumeWaits()[rem.Attempts])
-		return nil
-	}
-	if rem.RungStartedAt == nil && rem.Rung != RungRoundsDone {
-		return setRole()
-	}
-	switch rem.Rung {
-	case RungSetRole:
-		rungAge := r.now().Sub(rem.RungStartedAt.Time)
-		if wait := r.resumeWaits()[rem.Attempts]; rungAge < wait {
-			lr.after(wait - rungAge)
-			lr.notes = append(lr.notes, fmt.Sprintf("%s: waiting %s after SET ROLE before RESUME", m, (wait-rungAge).Round(time.Second)))
-			return nil
-		}
-		rem.Rung, rem.RungStartedAt = RungResume, &now
-		if err := r.saveRung(ctx, st, false); err != nil {
-			return err
-		}
-		lr.notes = append(lr.notes, m+": RESUME after the wait"+errNote(lr.exec(ctx, r, st, m, ResumeSQL(db))))
-		lr.after(time.Second)
-	case RungResume:
-		if r.now().Sub(rem.RungStartedAt.Time) < verifyWindow {
-			lr.after(time.Second)
-			return nil
-		}
-		st.record(rem, primary, r.now(), fmt.Sprintf("attempt %d (wait %s): not SYNCHRONIZED %s after RESUME", rem.Attempts+1, r.resumeWaits()[rem.Attempts], verifyWindow))
-		if rem.Attempts+1 < int32(len(r.resumeWaits())) {
+	waits := r.resumeWaits()
+	failAttempt := func(why string) error {
+		st.record(rem, primary, r.now(), fmt.Sprintf("attempt %d: %s", rem.Attempts+1, why))
+		if rem.Attempts+1 < int32(len(waits)) {
 			rem.Attempts++
-			return setRole()
+			rem.Rung, rem.RungStartedAt = RungAwait, &now
+			return r.saveRung(ctx, st, false)
 		}
 		rem.Rung, rem.RungStartedAt = RungRoundsDone, &now
 		if err := r.saveRung(ctx, st, false); err != nil {
 			return err
 		}
 		return r.startRejoin(ctx, st, primary, st.remedyIndex(m), lr)
+	}
+	switch rem.Rung {
+	case RungSetRole:
+		rem.RungStartedAt = &now
+		rem.Rung = RungAwait
+		if err := r.saveRung(ctx, st, false); err != nil {
+			return err
+		}
+		rem = &st.g.Status.Resync[st.remedyIndex(m)]
+		err := lr.exec(ctx, r, st, m, SetRoleSecondarySQL(st.ag))
+		if err != nil {
+			// refused (41104 for some seconds after OFFLINE): SET ROLE again next pass
+			rem.Rung, rem.RungStartedAt = RungSetRole, nil
+		}
+		lr.notes = append(lr.notes, m+": SET ROLE"+errNote(err)+"; RESUME once its recovery ended and the primary shows it suspended")
+		lr.after(time.Second)
+	case RungAwait:
+		ri, _ := st.followerState(primary, m)
+		own := ReplicaInfo{}
+		if s := st.snaps[m]; s != nil && s.Groups[st.ag] != nil {
+			own = s.Groups[st.ag].Local()
+		}
+		ownDB := ""
+		if s := st.snaps[m]; s != nil {
+			ownDB = s.Databases[db].State
+		}
+		recovering := own.DBState == stateRECOVERING || ownDB == stateRECOVERING
+		gate := !recovering && (ri.Suspended || (ri.SyncState == syncNOT && ri.Connected == connCONNECTED))
+		if !gate {
+			if r.now().Sub(rem.RungStartedAt.Time) > awaitBound {
+				return failAttempt(fmt.Sprintf("no end of recovery and no suspension on %s within %s (own %s, db %s)", primary, awaitBound, own.view(), nz(ownDB, "-")))
+			}
+			lr.notes = append(lr.notes, fmt.Sprintf("%s: waits for the end of its recovery and the primary's suspension (own db %s; on %s %s)", m, nz(ownDB, own.DBState), primary, ri.view()))
+			lr.after(time.Second)
+			return nil
+		}
+		rem.Rung, rem.RungStartedAt = RungResume, &now
+		st.record(rem, primary, r.now(), fmt.Sprintf("attempt %d: RESUME sent (own %s, db %s)", rem.Attempts+1, own.view(), nz(ownDB, "-")))
+		if err := r.saveRung(ctx, st, false); err != nil {
+			return err
+		}
+		lr.notes = append(lr.notes, m+": RESUME (recovery ended, suspended on the primary)"+errNote(lr.exec(ctx, r, st, m, ResumeSQL(db))))
+		lr.after(waits[rem.Attempts])
+	case RungResume:
+		if age := r.now().Sub(rem.RungStartedAt.Time); age < waits[rem.Attempts] {
+			lr.after(waits[rem.Attempts] - age)
+			return nil
+		}
+		// not SYNCHRONIZED (that is handled before this): await the gate again, longer next time
+		return failAttempt(fmt.Sprintf("not SYNCHRONIZED %s after RESUME", waits[rem.Attempts]))
 	case RungRoundsDone:
 		return r.startRejoin(ctx, st, primary, idx, lr)
 	}
 	return nil
 }
+
+// awaitBound bounds one wait for the end of recovery and the primary's suspension.
+const awaitBound = 2 * time.Minute
 
 // backupLocation is where the operator's COPY_ONLY log backups go: the instance set's backup URL
 // (production, with the credential every member already holds) or its rejoinBackupDisk (CI).

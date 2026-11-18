@@ -249,10 +249,20 @@ runs 44219312407, 44223843697, 44225792820, 44231864816, 44233465469, 4423507716
   the old order (SET ROLE on the old primary, guarded RESUME back to back) left the old primary
   unsynchronized in 29 of 30 moves and the third replica in 30 of 30. `SET (ROLE = SECONDARY)`, a
   wait W, then an unguarded RESUME, verified from the new primary's rows: W = 0: 0 of 5; W = 1, 2, 3,
-  5, 10 s: 5 of 5 each, SYNCHRONIZED at W + ~0.5 s. The wait is what matters, and it is not assumed
-  sufficient: the attempts wait 2, 5, 15, 30 s (`DefaultResumeWaits`, `Reconciler.ResumeWaits`),
-  each verified from the new primary's rows and recorded in `status.resync[].history` with what the
-  primary reported, and only then the next rung. Success is judged ONLY from the primary's rows
+  5, 10 s: 5 of 5 each, SYNCHRONIZED at W + ~0.5 s, on idle 5 MB databases. Run 44246701128 (T01,
+  150 MB under write load at controller speed, the old primary's own error log) shows why: SET ROLE at
+  :16.97, "Starting up database" at :17.25 (the RESUME then was a no-op), "Cannot join database ...
+  already joined" at :18.00, data movement SUSPENDED ("failover from partner") at :21.50, "Recovery
+  completed in 5 second(s)" at :21.51: the replica is suspended at the END of its database recovery
+  after SET ROLE, and a RESUME before that moment is lost; the time grows with the recovery work. So
+  no fixed wait is used (this replaces "first attempt 2 s"): after SET ROLE, RESUME is sent only when
+  the member's own database is no longer RECOVERING (its own row is trusted for that one fact) AND the
+  new primary's row shows it suspended, or NOT SYNCHRONIZING while connected; if the primary shows it
+  SYNCHRONIZED, nothing is sent. A RESUME is never "done": the primary's row is checked 2, 5, 15, 30 s
+  after it (`DefaultResumeWaits`, `Reconciler.ResumeWaits`), and if it is not SYNCHRONIZED the gate is
+  awaited again (a suspension can arrive after a RESUME that came too early). Each RESUME is recorded
+  in `status.resync[].history` with the member's state and the primary's row at that moment; after the
+  bounded attempts, the next rung. Success is judged ONLY from the primary's rows
   (synchronization state, is_suspended, suspend_reason as the PRIMARY reports them); the replica's own
   row is not evidence (the stuck replica reports is_suspended = 0 while the primary shows
   SUSPEND_FROM_PARTNER). SET (ROLE = SECONDARY) on a secondary whose primary is alive is accepted and
@@ -272,8 +282,9 @@ runs 44219312407, 44223843697, 44225792820, 44231864816, 44233465469, 4423507716
   on the primary" is never success, only CONNECTED + SYNCHRONIZED + not suspended is.
 - **The ladder** (`internal/group/ladder.go`, state in `status.resync`), per replica, judged from the
   primary's rows:
-  1. attempts: SET ROLE; a wait saved as a rung with its own start time and a requeue, never a
-     sleep; unguarded RESUME; verify 5 s from the new primary's rows; waits 2, 5, 15, 30 s;
+  1. attempts: SET ROLE once; await the end of the member's recovery and the primary's suspension
+     (a saved rung with its own start time and a requeue, never a sleep; bound 2 min); unguarded
+     RESUME; check the primary's row after 2, 5, 15, 30 s; back to the gate if not SYNCHRONIZED;
   2. **rejoin keeping the copy**, preferred for every database size (run 44235077160: SYNCHRONIZED in
      20 s, no re-seed): REMOVE REPLICA on the primary; `DROP AVAILABILITY GROUP` on the replica (its
      database stays RESTORING); the restore set (below); `RESTORE LOG ... WITH NORECOVERY` of each
@@ -378,10 +389,12 @@ runs 44219312407, 44223843697, 44225792820, 44231864816, 44233465469, 4423507716
 The restore set's size is not assumed (one 5 MB run is no evidence for a 67 GB database): it is
 built from msdb every time, and each RESTORE is bounded by its own size.
 
-**Expected write outage of a planned move**: about 3.5-5 s from the address withdrawal to the first
+**Expected write outage of a planned move**: about 2-7 s on the databases measured (it grows with the
+old primary's recovery work, which the operator cannot shorten) from the address withdrawal to the first
 write through the published address: the statements (about 0.1 s), plus the time until the old primary
-is SYNCHRONIZED again: SET ROLE, the first wait (2 s), RESUME, SYNCHRONIZED about 0.5 s later
-(run 44244193150), plus a requeue of about 1 s to observe it and publish, plus EndpointSlice
+is SYNCHRONIZED again: SET ROLE, the replica's recovery (about 0.5 s on an idle 5 MB database, 4.5 s
+on 150 MB under load in run 44246701128; it grows with the recovery work), the gated RESUME,
+SYNCHRONIZED about 0.5 s later, plus a requeue of about 1 s to observe it and publish, plus EndpointSlice
 propagation and the clients' reconnect (not measured; a cluster test). It is bounded by how fast ONE
 secondary resynchronizes (both run in parallel, so the first of the two); if neither does, the longer
 waits follow (5, 15, 30 s) and, after 2 min, WritesRefused. [unverified on real SQL

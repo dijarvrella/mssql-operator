@@ -135,8 +135,8 @@ func TestSteadyRemedyIsBounded(t *testing.T) {
 	h.fake.setRoleIneffective[instanceset.PodName(h.set, "a")] = -1
 	h.reconcileN("g", 60)
 	g := h.group("g")
-	if n := countOf(h.fake.kinds(ipA), kSetRole); n != len(h.r.resumeWaits()) {
-		t.Fatalf("exactly %d SET ROLE rounds, got %d: %v", len(h.r.resumeWaits()), n, h.fake.kinds(ipA))
+	if ka := h.fake.kinds(ipA); countOf(ka, kSetRole) != 1 || countOf(ka, kResume) != len(h.r.resumeWaits()) {
+		t.Fatalf("one SET ROLE and exactly %d gated RESUME attempts: %v", len(h.r.resumeWaits()), ka)
 	}
 	if g.Status.Generation != gen || g.Status.Transition != nil {
 		t.Fatalf("no generation and no transition for SET ROLE / RESUME: %d -> %d %+v", gen, g.Status.Generation, g.Status.Transition)
@@ -324,8 +324,8 @@ func TestRun44239666531RecoveringOldPrimaryIsNotDone(t *testing.T) {
 	if !sawSuspendedB {
 		t.Fatalf("the fake must have suspended b when its recovery ended")
 	}
-	if countOf(h.fake.kinds(ipB), kSetRole) < 2 {
-		t.Fatalf("b remedied after its recovery (SET ROLE again): %v", h.fake.kinds(ipB))
+	if countOf(h.fake.kinds(ipB), kResume) < 1 {
+		t.Fatalf("b resumed after its recovery: %v", h.fake.kinds(ipB))
 	}
 	if err := h.fake.tryWrite(ag); err != nil {
 		t.Fatalf("writes accepted after Done: %v", err)
@@ -407,7 +407,7 @@ func TestUnexpectedEpochChangeIsReported(t *testing.T) {
 	}
 }
 
-// Run 44244193150: the old back-to-back order (SET ROLE on the old primary, then RESUME on it and on
+// Runs 44244193150 and 44246701128: the old back-to-back order (SET ROLE on the old primary, then RESUME on it and on
 // the third replica at once) leaves both unsynchronized against a fake that behaves as measured;
 // so it cannot come back. The replica's own row says not suspended; only the primary's row is the
 // truth. SET ROLE, a wait, RESUME brings each back.
@@ -427,7 +427,7 @@ func TestBackToBackOrderFailsAgainstTheFake(t *testing.T) {
 		}
 	}
 	for _, m := range []string{"a", "b"} {
-		if ri := h.primaryView(ipC, m); synchronized(ri) || !ri.Suspended {
+		if ri := h.primaryView(ipC, m); synchronized(ri) {
 			t.Fatalf("back to back must not resynchronize %s: %+v", m, ri)
 		}
 	}
@@ -438,13 +438,65 @@ func TestBackToBackOrderFailsAgainstTheFake(t *testing.T) {
 	for _, ip := range []string{ipA, ipB} {
 		_ = f.Exec(ctx, instanceset.Target{Host: ip}, SetRoleSecondarySQL(ag))
 	}
-	h.now = h.now.Add(DefaultResumeWaits[0])
+	// a fixed short wait (shorter than the recovery) fails too: the RESUME is lost
+	h.now = h.now.Add(f.recoverFor / 2)
+	for _, ip := range []string{ipA, ipB} {
+		_ = f.Exec(ctx, instanceset.Target{Host: ip}, ResumeSQL(db))
+	}
+	for _, m := range []string{"a", "b"} {
+		if ri := h.primaryView(ipC, m); synchronized(ri) {
+			t.Fatalf("a RESUME during recovery must be lost for %s: %+v", m, ri)
+		}
+	}
+	// after the recovery ended and the primary suspended them, a RESUME works
+	h.now = h.now.Add(f.recoverFor)
 	for _, ip := range []string{ipA, ipB} {
 		_ = f.Exec(ctx, instanceset.Target{Host: ip}, ResumeSQL(db))
 	}
 	for _, m := range []string{"a", "b"} {
 		if ri := h.primaryView(ipC, m); !synchronized(ri) {
-			t.Fatalf("SET ROLE, wait, RESUME must resynchronize %s: %+v", m, ri)
+			t.Fatalf("SET ROLE, end of recovery, RESUME must resynchronize %s: %+v", m, ri)
 		}
+	}
+}
+
+// Run 44246701128: on a database whose recovery after SET ROLE takes longer (4.5 s there), the gated
+// ladder still resynchronizes every replica: RESUME only after the end of recovery and the
+// primary's suspension, each verified from the primary; and every RESUME is recorded.
+func TestGatedResumeWithALongRecovery(t *testing.T) {
+	h := newHarness(t, "")
+	h.tick = time.Second
+	ag := h.healthyThree()
+	h.setPlannedMoves()
+	h.fake.recoverFor = 4500 * time.Millisecond
+	type ev struct {
+		host, kind string
+		at         time.Time
+	}
+	var evs []ev
+	h.fake.onExec = func(host, kind string) { evs = append(evs, ev{host, kind, h.now}) }
+	h.annotate(AnnotationMovePrimaryTo, "c")
+	h.reconcileN("g", 40)
+	h.fake.onExec = nil
+	g := h.group("g")
+	if g.Status.Transition != nil || g.Status.Primary != "c" {
+		t.Fatalf("Done expected: %+v %+v", g.Status.Transition, cond(g, CondMove))
+	}
+	for _, ip := range []string{ipA, ipB} {
+		var set, res time.Time
+		for _, e := range evs {
+			if e.host == ip && e.kind == kSetRole && set.IsZero() {
+				set = e.at
+			}
+			if e.host == ip && e.kind == kResume && res.IsZero() && !set.IsZero() {
+				res = e.at
+			}
+		}
+		if res.Sub(set) < h.fake.recoverFor {
+			t.Fatalf("%s: RESUME %s after SET ROLE, before the end of its recovery (%s): %v", ip, res.Sub(set), h.fake.recoverFor, evs)
+		}
+	}
+	if err := h.fake.tryWrite(ag); err != nil {
+		t.Fatalf("writes accepted: %v", err)
 	}
 }

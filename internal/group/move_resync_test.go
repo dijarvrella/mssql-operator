@@ -98,13 +98,20 @@ func TestFakeModelsPostForceSuspension(t *testing.T) {
 	}
 	_ = f.Exec(ctx, instanceset.Target{Host: ipA}, SetRoleSecondarySQL(ag))
 	_ = f.Exec(ctx, instanceset.Target{Host: ipA}, ResumeSQL(db))
-	if ri := h.primaryView(ipC, "a"); !ri.Suspended {
+	if ri := h.primaryView(ipC, "a"); synchronized(ri) {
 		t.Fatalf("SET ROLE and RESUME back to back must not resume a: %+v", ri)
 	}
-	h.now = h.now.Add(fakeResumeWait)
+	// RECOVERING after SET ROLE: not suspended on the primary's row, a RESUME now is lost
+	if ri := h.primaryView(ipC, "a"); ri.Suspended || synchronized(ri) {
+		t.Fatalf("while a recovers the primary shows it neither suspended nor synchronized: %+v", ri)
+	}
+	h.now = h.now.Add(f.recoverFor)
+	if ri := h.primaryView(ipC, "a"); !ri.Suspended || ri.SuspendReason != "SUSPEND_FROM_PARTNER" {
+		t.Fatalf("at the end of its recovery the primary suspends a: %+v", ri)
+	}
 	_ = f.Exec(ctx, instanceset.Target{Host: ipA}, ResumeSQL(db))
 	if ri := h.primaryView(ipC, "a"); !synchronized(ri) {
-		t.Fatalf("SET ROLE, wait, RESUME must resume a: %+v", ri)
+		t.Fatalf("a RESUME after that resumes a: %+v", ri)
 	}
 	if err := f.tryWrite(ag); err != nil {
 		t.Fatalf("one synchronized secondary: writes accepted, got %v", err)
@@ -509,24 +516,25 @@ func TestManualFailoverLeavingTwoPrimariesIsDetected(t *testing.T) {
 	}
 }
 
-// SET ROLE + RESUME that works only on a later attempt: the ladder repeats it, no re-seed.
-func TestLadderRepeatsSetRole(t *testing.T) {
+// A RESUME that came too early (the suspension arrived after it) is not "done": the primary's row
+// is checked, and the gate is awaited again for a second RESUME; no rejoin.
+func TestLadderResumesAgainAfterALostResume(t *testing.T) {
 	h := newHarness(t, "")
 	h.tick = 3 * time.Second
 	h.healthyThree()
 	h.setPlannedMoves()
-	h.fake.setRoleIneffective[instanceset.PodName(h.set, "a")] = 2
+	h.fake.lostResumes[instanceset.PodName(h.set, "a")] = 1
 	h.annotate(AnnotationMovePrimaryTo, "c")
 	h.reconcileN("g", 30)
 	g := h.group("g")
 	if g.Status.Transition != nil {
 		t.Fatalf("Done expected: %+v %+v", g.Status.Transition, cond(g, CondMove))
 	}
-	if n := countOf(h.fake.kinds(ipA), kSetRole); n < 3 {
-		t.Fatalf("SET ROLE repeated on a: %d", n)
+	if n := countOf(h.fake.kinds(ipA), kResume); n < 2 {
+		t.Fatalf("RESUME sent again on a after the lost one: %d", n)
 	}
 	if slices.Contains(h.fake.kinds(ipC), kRemove) {
-		t.Fatalf("no re-seed when SET ROLE + RESUME works: %v", h.fake.all())
+		t.Fatalf("no rejoin when a second RESUME works: %v", h.fake.all())
 	}
 }
 

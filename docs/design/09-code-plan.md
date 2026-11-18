@@ -280,8 +280,9 @@ Carried forward to SQLOP-6 from the SQLOP-5 review (round 3):
   OldToSecondary, Resynchronize`, in `internal/group/move.go`, `offlineforce.go` and `ladder.go`.
   "Resume / WaitWritable / SetEndpoint / Finish" became one step `Resynchronize` running the ladder
   (`status.resync`, shared with normal operation): SET ROLE on every replica in the reconcile of the
-  promotion (the old primary the same way), a saved wait, unguarded RESUME, verify from the new
-  primary; waits 2/5/15/30 s (run 44244193150), each attempt recorded; then the
+  promotion (the old primary the same way), then RESUME gated on the end of the member's recovery and
+  the new primary's suspension (run 44246701128), checked from the new primary after 2/5/15/30 s and
+  awaited again if not SYNCHRONIZED, each RESUME recorded; then the
   copy-preserving rejoin (COPY_ONLY tail + the regular log chain from msdb, `chain.go`; DISK path
   `spec.rejoinBackupDisk` on the instance set for CI) or, only as the opt-in
   `spec.resync.reseedWithoutBackup`, drop-and-seed. Done when the new primary shows every replica

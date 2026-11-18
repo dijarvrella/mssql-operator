@@ -718,7 +718,7 @@ func manualRecovery(st *state, preferred string) string {
 	}
 	fmt.Fprintf(&b, "Manual recovery: on %s run %sALTER AVAILABILITY GROUP %s FORCE_FAILOVER_ALLOW_DATA_LOSS; "+
 		"then on EVERY other member, also one that already reports SECONDARY, run %sALTER AVAILABILITY GROUP %s SET (ROLE = SECONDARY); "+
-		"wait a few seconds (RESUME sent 0 s after SET ROLE never worked, 1-10 s always did on real SQL Server); then ALTER DATABASE %s SET HADR RESUME on that member (RESUME alone does nothing on a replica the new primary shows SUSPEND_FROM_PARTNER, "+
+		"wait until that member's recovery completed and the new primary shows it suspended (SUSPEND_FROM_PARTNER; a RESUME before that is lost); then ALTER DATABASE %s SET HADR RESUME on that member (RESUME alone does nothing on a replica the new primary shows SUSPEND_FROM_PARTNER, "+
 		"and neither does RESUME sent right after SET ROLE; repeat with a longer wait if it stays suspended; if it never resumes, rejoin it keeping its copy: "+
 		"REMOVE REPLICA on the primary, DROP AVAILABILITY GROUP on it, RESTORE LOG WITH NORECOVERY of the regular log backups since its position and a COPY_ONLY tail, "+
 		"ADD REPLICA with SEEDING_MODE = MANUAL, JOIN, SET HADR AVAILABILITY GROUP; "+
