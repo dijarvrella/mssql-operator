@@ -9,11 +9,6 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      upload-rendered:
-        description: 'TEMPORARY (SQLOP-15): render deploy/dev and upload it as an artifact'
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -97,18 +92,6 @@ jobs:
             chmod +x "$RUNNER_TEMP/kit-tools/yq"
           fi
           echo "$RUNNER_TEMP/kit-tools" >> "$GITHUB_PATH"
-
-      # TEMPORARY (SQLOP-15): regenerate the rendered dev manifests where kustomize can run and upload
-      # them; removed again once the files are committed.
-      - name: Render deploy/dev (temporary upload)
-        if: ${{ inputs.upload-rendered }}
-        run: make dev-render
-      - name: Upload rendered deploy/dev (temporary)
-        if: ${{ inputs.upload-rendered }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: dev-rendered
-          path: deploy/dev/rendered
 
       - name: Dev cluster kit (rendered manifests current and valid, scripts lint)
         run: |
