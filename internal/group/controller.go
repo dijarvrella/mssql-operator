@@ -69,6 +69,9 @@ const (
 	CondWritesBlocked = "WritesBlocked"
 )
 
+// reasonNotObserved: the recorded primary does not answer and still has the published IP.
+const reasonNotObserved = "NotObserved"
+
 // stickyReasons are Blocked reasons for states in which nobody may be primary. They are not
 // cleared by a later reconcile until exactly one member is observed PRIMARY.
 var stickyReasons = map[string]bool{
@@ -131,6 +134,8 @@ type state struct {
 	// configured: the instance set reports the member Reachable and Configured (endpoint and peer
 	// certificates in place). Needed for JOIN and bootstrap, not for observing.
 	configured map[string]bool
+	// podIP is each member's current pod IP from the instance set ("" = no pod or no IP).
+	podIP map[string]string
 	// serviceOurs: the client Service carries our label and the UID we recorded.
 	serviceOurs bool
 	adoption    []string
@@ -324,6 +329,7 @@ func (r *Reconciler) observe(ctx context.Context, st *state) error {
 	st.targets = map[string]instanceset.Target{}
 	st.snaps = map[string]*MemberSnapshot{}
 	st.configured = map[string]bool{}
+	st.podIP = map[string]string{}
 	byName := map[string]sqlv1alpha1.MemberStatus{}
 	for _, ms := range st.set.Status.Members {
 		byName[ms.Name] = ms
@@ -335,6 +341,7 @@ func (r *Reconciler) observe(ctx context.Context, st *state) error {
 		// instance set's last probe failed or its endpoint configuration is pending. Configured
 		// gates only JOIN and bootstrap.
 		st.configured[m] = ms.Reachable && ms.Configured
+		st.podIP[m] = ms.PodIP
 		if ms.PodIP == "" {
 			all = false
 			continue
@@ -381,7 +388,6 @@ func (st *state) primaries() []string {
 
 // bump writes generation+1 and the transition with an optimistic lock BEFORE any role- or
 // membership-changing statement (design 3.1). A conflict means someone else wrote: act on nothing.
-// A Bootstrap transition also records the availability group name, which is fixed from then on.
 func (r *Reconciler) bump(ctx context.Context, st *state, t sqlv1alpha1.GroupTransition) error {
 	base := st.orig.DeepCopy()
 	next := st.orig.DeepCopy()
@@ -391,16 +397,12 @@ func (r *Reconciler) bump(ctx context.Context, st *state, t sqlv1alpha1.GroupTra
 	t.StepStartedAt = &now
 	next.Status.Generation = t.Generation
 	next.Status.Transition = t.DeepCopy()
-	if t.Kind == KindBootstrap {
-		next.Status.AvailabilityGroupName = st.ag
-	}
 	if err := r.Status().Patch(ctx, next, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 		return err
 	}
 	for _, o := range []*sqlv1alpha1.SQLDatabaseGroup{st.orig, st.g} {
 		o.Status.Generation = t.Generation
 		o.Status.Transition = t.DeepCopy()
-		o.Status.AvailabilityGroupName = next.Status.AvailabilityGroupName
 		o.ResourceVersion = next.ResourceVersion
 	}
 	return nil
@@ -525,6 +527,11 @@ func (r *Reconciler) drive(ctx context.Context, st *state) (time.Duration, error
 			exists = true
 		}
 	}
+	// The name is recorded (and the group counts as bootstrapped) only once a member is observed
+	// as PRIMARY of it: a CREATE that failed leaves nothing recorded and is retried.
+	if g.Status.AvailabilityGroupName == "" && len(prims) == 1 {
+		g.Status.AvailabilityGroupName = st.ag
+	}
 	bootstrapped := g.Status.AvailabilityGroupName != ""
 	unobserved := len(st.snaps) < len(st.members)
 	switch {
@@ -538,7 +545,7 @@ func (r *Reconciler) drive(ctx context.Context, st *state) (time.Duration, error
 		if _, recObserved := st.snaps[g.Status.Primary]; !recObserved && g.Status.Primary != "" {
 			return r.primaryUnobserved(st)
 		}
-		return r.block(st, "NoPrimary", "no member reports PRIMARY for "+st.ag+". "+manualRecovery(st, ""))
+		return r.block(st, "NoPrimary", "no member that answered reports PRIMARY for "+st.ag+". "+manualRecovery(st, ""))
 	}
 	if msg := st.membershipDrift(); msg != "" {
 		return r.block(st, "MembershipChangeNotSupported", msg)
@@ -562,17 +569,75 @@ func (r *Reconciler) primaryUnobserved(st *state) (time.Duration, error) {
 	return 15 * time.Second, nil
 }
 
-// manualRecovery names the statements a person runs when nobody is primary. target "" means the
-// person picks the member with the highest last hardened LSN.
-func manualRecovery(st *state, target string) string {
-	pick := target
-	if pick == "" {
-		pick = "the member whose database has the highest last_hardened_lsn (sys.dm_hadr_database_replica_states, is_local = 1, on each member)"
+// manualRecovery tells a person what to do when the operator sees no usable primary. Its wording
+// follows the observed state: "nobody is primary" only when every member answered in this
+// reconcile and none reports PRIMARY. A member that cannot be read may still be PRIMARY and accept
+// writes from connections it already has: the first step is then to confirm its role or make sure
+// it is stopped, BEFORE any FORCE_FAILOVER. The promotion target named is never behind a copy the
+// operator could read (preferred is used only when it is not behind).
+func manualRecovery(st *state, preferred string) string {
+	var unobserved, primaries, readings []string
+	lsns := map[string]string{}
+	for _, m := range st.members {
+		snap := st.snaps[m]
+		if snap == nil {
+			unobserved = append(unobserved, m)
+			continue
+		}
+		gi := snap.Groups[st.ag]
+		if gi == nil {
+			readings = append(readings, m+"=not joined")
+			continue
+		}
+		if gi.LocalRole == rolePRIMARY {
+			primaries = append(primaries, m)
+		}
+		l := gi.LocalHardenedLSN()
+		lsns[m] = l
+		if l == "" {
+			l = "NULL"
+		}
+		readings = append(readings, fmt.Sprintf("%s=%s (%s)", m, l, gi.LocalRole))
 	}
-	return fmt.Sprintf("Manual recovery: on %s run %sALTER AVAILABILITY GROUP %s FORCE_FAILOVER_ALLOW_DATA_LOSS; "+
-		"then on every other member run %sALTER AVAILABILITY GROUP %s SET (ROLE = SECONDARY); ALTER DATABASE %s SET HADR RESUME; "+
-		"the operator resumes once exactly one member reports PRIMARY",
-		pick, strings.ReplaceAll(externalCluster, "\n", " "), quoteName(st.ag), strings.ReplaceAll(externalCluster, "\n", " "), quoteName(st.ag), quoteName(st.g.Spec.DatabaseName))
+	best := ""
+	for _, m := range st.members {
+		if l := lsns[m]; l != "" && (best == "" || CompareLSN(l, lsns[best]) > 0) {
+			best = m
+		}
+	}
+	target := best
+	if preferred != "" && lsns[preferred] != "" && best != "" && CompareLSN(lsns[preferred], lsns[best]) >= 0 {
+		target = preferred
+	}
+	ctxSQL := strings.ReplaceAll(externalCluster, "\n", " ")
+	var b strings.Builder
+	switch {
+	case len(primaries) > 0:
+		fmt.Fprintf(&b, "Member(s) %s report PRIMARY: do not promote another copy. ", strings.Join(primaries, ", "))
+	case len(unobserved) == 0:
+		b.WriteString("Nobody is primary: every member answered and none reports PRIMARY. ")
+	default:
+		u := strings.Join(unobserved, ", ")
+		fmt.Fprintf(&b, "Member(s) %s cannot be read by the operator and may still be PRIMARY, accepting writes from connections they already have. "+
+			"FIRST confirm the role on %s (SELECT role_desc FROM sys.dm_hadr_availability_replica_states WHERE is_local = 1) "+
+			"or make sure %s is stopped (delete its pod and keep it from restarting, or stop and fence its node) BEFORE any FORCE_FAILOVER_ALLOW_DATA_LOSS. Only then: ", u, u, u)
+	}
+	if len(primaries) > 0 {
+		return b.String() + "Local last_hardened_lsn read now: " + strings.Join(readings, ", ") + "."
+	}
+	pick := "the member whose database has the highest last_hardened_lsn (sys.dm_hadr_database_replica_states, is_local = 1, read on each member)"
+	if target != "" {
+		pick = fmt.Sprintf("%s (the highest last_hardened_lsn the operator could read; verify on each member first)", target)
+	}
+	fmt.Fprintf(&b, "Manual recovery: on %s run %sALTER AVAILABILITY GROUP %s FORCE_FAILOVER_ALLOW_DATA_LOSS; "+
+		"then on every other member run %sALTER AVAILABILITY GROUP %s SET (ROLE = SECONDARY); ALTER DATABASE %s SET HADR RESUME. "+
+		"Local last_hardened_lsn read now: %s",
+		pick, ctxSQL, quoteName(st.ag), ctxSQL, quoteName(st.ag), quoteName(st.g.Spec.DatabaseName), strings.Join(readings, ", "))
+	if len(unobserved) > 0 {
+		fmt.Fprintf(&b, "; not read: %s (compare it too before promoting)", strings.Join(unobserved, ", "))
+	}
+	b.WriteString(". The operator resumes once exactly one member reports PRIMARY")
+	return b.String()
 }
 
 // bootstrap creates the group around the existing database on the preferred primary.
@@ -616,7 +681,9 @@ func (r *Reconciler) bootstrap(ctx context.Context, st *state) (time.Duration, e
 	}
 	stmt := CreateGroupSQL(st.ag, g.Spec.DatabaseName, instanceset.Edition(st.set).IsStandard(), string(seedingMode(g)), g.Spec.ReadableSecondary, defs)
 	if err := r.exec(ctx, st, pp, stmt); err != nil {
-		return r.block(st, "CreateFailed", "CREATE AVAILABILITY GROUP failed: "+err.Error())
+		// Nothing is recorded as bootstrapped; the next pass observes the members again and either
+		// finds the group (the statement did run) or retries CREATE after the requeue (1 min).
+		return r.block(st, "CreateFailed", "CREATE AVAILABILITY GROUP on "+pp+" failed: "+err.Error()+"; retried in 1 min after the members are read again")
 	}
 	r.event(g, corev1.EventTypeNormal, "GroupCreated", fmt.Sprintf("%s created on %s around %s", st.ag, pp, g.Spec.DatabaseName))
 	g.Status.Primary, g.Status.PrimaryPod = pp, instanceset.PodName(st.set, pp)
@@ -891,56 +958,74 @@ func (r *Reconciler) conflict(ctx context.Context, g *sqlv1alpha1.SQLDatabaseGro
 	return strings.Join(msgs, "; ") + "; this group does nothing until that is resolved (set spec.availabilityGroupName to a distinct name, or delete one of them)", nil
 }
 
-// desiredEndpoint decides the client address. The address is withdrawn ("" , keep=false) only on
+// desiredEndpoint decides the client address. The address is withdrawn ("", keep=false) only on
 // positive evidence: this group's planned move is in progress (its first step withdraws it), two
-// members report PRIMARY, a member other than the recorded primary reports PRIMARY, or the recorded
+// members report PRIMARY, a member other than the recorded primary reports PRIMARY, the recorded
+// primary's pod no longer has the published IP (rescheduled, no pod, no IP), or the recorded
 // primary itself answers and is not PRIMARY or its database is not ONLINE and READ_WRITE. Failing
-// to observe the recorded primary is not evidence: keep=true leaves the published address as it is
-// (until SQLOP-6 a dead primary keeps its address; clients fail fast against it and a person acts).
-func (st *state) desiredEndpoint() (ip string, keep bool) {
+// to observe the recorded primary while it still has the published IP is not evidence: keep=true
+// leaves the address as it is (until SQLOP-6 a dead primary keeps its address; clients fail fast
+// against it and a person acts). unobserved explains a recorded primary that did not answer.
+func (st *state) desiredEndpoint() (ip string, keep bool, reason, unobserved string) {
 	g := st.g
 	if t := g.Status.Transition; t != nil && t.Kind == KindPlannedMove {
-		return "", false
+		return "", false, "", ""
 	}
 	prims := st.primaries()
 	rec := g.Status.Primary
 	if len(prims) > 1 || rec == "" {
-		return "", false
+		return "", false, "", ""
 	}
 	if len(prims) == 1 && prims[0] != rec {
-		return "", false
+		return "", false, "", ""
 	}
 	snap, observed := st.snaps[rec]
 	if !observed {
-		return "", true
+		cur, pub := st.podIP[rec], g.Status.EndpointTarget
+		switch {
+		case cur == "":
+			return "", false, "NoPodIP", fmt.Sprintf("recorded primary %s has no pod IP (no pod); no address is published", rec)
+		case pub != "" && cur != pub:
+			return "", false, "PodIPChanged", fmt.Sprintf("recorded primary %s now has pod IP %s, not the published %s, and does not answer yet; the address is withdrawn until %s answers as PRIMARY", rec, cur, pub, rec)
+		case pub == "":
+			reason := reasonNotObserved
+			if c := findCond(g, CondPrimaryUnobserved); c != nil && c.Status == metav1.ConditionTrue && c.Reason != reasonNotObserved {
+				reason = c.Reason // keep why the address was withdrawn
+			}
+			return "", false, reason, fmt.Sprintf("recorded primary %s (pod IP %s) does not answer; no address is published until it answers as PRIMARY", rec, cur)
+		}
+		return "", true, reasonNotObserved, fmt.Sprintf("recorded primary %s does not answer; it still has the published IP %s, which is kept (no evidence that it changed)", rec, pub)
 	}
 	gi := snap.Groups[st.ag]
 	if gi == nil || gi.LocalRole != rolePRIMARY {
-		return "", false
+		return "", false, "", ""
 	}
 	db, ok := snap.Databases[g.Spec.DatabaseName]
 	if !ok || db.State != stateONLINE || db.Updateability != "READ_WRITE" {
-		return "", false
+		return "", false, "", ""
 	}
-	return st.targets[rec].Host, false
+	return st.targets[rec].Host, false, "", ""
 }
 
-// syncEndpoint writes the EndpointSlice: one address or none, never two; kept unchanged while the
-// recorded primary cannot be observed.
+// syncEndpoint writes the EndpointSlice: one address or none, never two; kept unchanged only while
+// the recorded primary cannot be observed and still has the published IP.
 func (r *Reconciler) syncEndpoint(ctx context.Context, st *state) error {
 	g := st.g
-	ip, keep := st.desiredEndpoint()
-	if keep {
+	ip, keep, reason, why := st.desiredEndpoint()
+	if why != "" {
 		since := r.now()
 		if c := findCond(g, CondPrimaryUnobserved); c != nil && c.Status == metav1.ConditionTrue {
 			since = c.LastTransitionTime.Time
 		}
-		setCond(g, CondPrimaryUnobserved, metav1.ConditionTrue, "NotObserved", fmt.Sprintf(
-			"recorded primary %s has not answered since %s; the published address %q is kept (no evidence that it changed). "+
-				"Automatic failover is SQLOP-6: if %s is down, a person decides", g.Status.Primary, since.UTC().Format(time.RFC3339), g.Status.EndpointTarget, g.Status.Primary))
+		setCond(g, CondPrimaryUnobserved, metav1.ConditionTrue, reason, fmt.Sprintf(
+			"since %s: %s. Automatic failover is SQLOP-6: if %s is down, a person decides",
+			since.UTC().Format(time.RFC3339), why, g.Status.Primary))
+	} else {
+		setCond(g, CondPrimaryUnobserved, metav1.ConditionFalse, "Observed", "")
+	}
+	if keep {
 		return nil
 	}
-	setCond(g, CondPrimaryUnobserved, metav1.ConditionFalse, "Observed", "")
 	return r.setEndpoint(ctx, st, ip)
 }
 

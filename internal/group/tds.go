@@ -51,7 +51,8 @@ LEFT JOIN sys.dm_hadr_availability_replica_states rs ON rs.group_id = ag.group_i
 SELECT ag.name, ar.replica_server_name, CAST(ISNULL(ars.is_local, 0) AS bit),
        ISNULL(ars.role_desc, N''), ISNULL(ars.connected_state_desc, N''),
        ISNULL(drs.synchronization_state_desc, N''), CAST(ISNULL(drs.is_suspended, 0) AS bit),
-       ISNULL(CAST(drs.last_hardened_lsn AS nvarchar(40)), N'')
+       ISNULL(CAST(drs.last_hardened_lsn AS nvarchar(40)), N''),
+       ISNULL(CAST(drs.end_of_log_lsn AS nvarchar(40)), N'')
 FROM sys.availability_groups ag
 JOIN sys.availability_replicas ar ON ar.group_id = ag.group_id
 LEFT JOIN sys.dm_hadr_availability_replica_states ars ON ars.replica_id = ar.replica_id
@@ -60,11 +61,15 @@ SELECT ag.name, ar.replica_server_name
 FROM sys.dm_hadr_automatic_seeding s
 JOIN sys.availability_groups ag ON ag.group_id = s.ag_id
 JOIN sys.availability_replicas ar ON ar.replica_id = s.ag_remote_replica_id
-WHERE s.is_source = 1 AND s.completion_time IS NULL AND s.start_time > DATEADD(hour, -24, SYSDATETIME());`
+WHERE s.is_source = 1 AND s.completion_time IS NULL AND s.start_time > DATEADD(minute, -120, SYSDATETIME());`
 
 // MaxSeedHold is the upper bound for treating an automatic seeding operation without a completion
-// time as running (the 24 h in the fourth result set of SnapshotSQL).
-const MaxSeedHold = 24 * time.Hour
+// time as running (the 120 minutes in the fourth result set of SnapshotSQL). The DMV has no
+// last-activity column; the cap is sized from the data instead: the largest group database today
+// is 66.5 GB (placement plan, 2026-11-17), which seeds in about 56 min at 20 MB/s and in under
+// 2 h down to ~10 MB/s. A row older than that no longer holds a seeding slot or the seed Lease, so
+// log backups of that database are skipped for at most 2 h, not a day.
+const MaxSeedHold = 2 * time.Hour
 
 // Pool keeps one small connection pool per member (at most 2 open connections each), shared by
 // the snapshot reads and the statements of every group.
@@ -176,7 +181,7 @@ func (p *Pool) Snapshot(ctx context.Context, t instanceset.Target) (*MemberSnaps
 	for rows.Next() {
 		var ag string
 		var r ReplicaInfo
-		if err := rows.Scan(&ag, &r.Server, &r.IsLocal, &r.Role, &r.Connected, &r.SyncState, &r.Suspended, &r.LastHardened); err != nil {
+		if err := rows.Scan(&ag, &r.Server, &r.IsLocal, &r.Role, &r.Connected, &r.SyncState, &r.Suspended, &r.LastHardened, &r.EndOfLog); err != nil {
 			return nil, sanitize(err)
 		}
 		if g, ok := snap.Groups[ag]; ok {

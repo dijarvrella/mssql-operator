@@ -178,8 +178,8 @@ type SQLDatabaseGroupStatus struct {
 	// role-changing or membership-changing statement.
 	// +optional
 	Generation int64 `json:"generation,omitempty"`
-	// AvailabilityGroupName is recorded when the group is bootstrapped and used from then on; the
-	// spec field can no longer change once it is set.
+	// AvailabilityGroupName is recorded once the group is first observed with a PRIMARY (not when
+	// CREATE is sent) and used from then on; the spec field can no longer change once it is set.
 	// +optional
 	AvailabilityGroupName string `json:"availabilityGroupName,omitempty"`
 	// ServiceUID is the UID of the client Service this operator created; an EndpointSlice is written

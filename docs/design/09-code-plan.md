@@ -221,8 +221,12 @@ After the review of PR #13 (same item):
   older object wins; the newer shows `Conflict` and does nothing). **Not enforced at admission:** CEL
   cannot see other objects and webhooks are not installed; a ValidatingAdmissionPolicy cannot list
   objects either. Follow-up if needed: a webhook.
-- `status.availabilityGroupName` recorded at bootstrap and used from then on; the spec field cannot
-  change afterwards (CEL on the object root).
+- `status.availabilityGroupName` recorded once the group is observed with a PRIMARY (not when CREATE
+  is sent: a failed CREATE is retried, `CreateFailed` carries the SQL error) and used from then on;
+  the spec field cannot change afterwards (CEL on the object root).
+- Round 2: the address is also withdrawn when the recorded primary's pod has a new IP or none; the
+  manual-recovery text follows the observed state (13.4 wording rule); the promotion decision no
+  longer uses the old primary's LSN (3.5.1); seeding rows count for at most 2 h.
 - Seeding bound by per-member slot Leases taken before JOIN; seed Lease only while a seed actually runs.
 - Coordinator honours `maxParallelRoleChanges`; instance set events requeue groups only on spec or pod
   IP changes.

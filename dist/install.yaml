@@ -159,8 +159,8 @@ spec:
             properties:
               availabilityGroupName:
                 description: |-
-                  AvailabilityGroupName is recorded when the group is bootstrapped and used from then on; the
-                  spec field can no longer change once it is set.
+                  AvailabilityGroupName is recorded once the group is first observed with a PRIMARY (not when
+                  CREATE is sent) and used from then on; the spec field can no longer change once it is set.
                 type: string
               conditions:
                 items:

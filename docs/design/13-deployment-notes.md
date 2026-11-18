@@ -48,6 +48,14 @@ refuses to restart a member that holds primaries. The planned move has never run
 Servers: **add the flag only after T01 (planned move under load) and T03 (primary pod killed) pass in
 the test environment**, and record the run in the work item.
 
+Removing the flag (or setting `plannedMoves: false`) while a move is in progress stops it only while
+that is still safe: before OFFLINE was sent, or while the old primary is still observed PRIMARY, the
+move is aborted and the address returns to the old primary. A move already past OFFLINE (the old
+primary observed RESOLVING) runs to the end, including resending FORCE_FAILOVER while its step is
+young, because aborting there would leave nobody primary and the database without writes; finishing is
+the direction that restores service. The move still blocks (and sends nothing) when any of its checks
+fails.
+
 ## 13.4 Until SQLOP-6: what a person sees and does
 
 The group controller does no unplanned failover. The client address is withdrawn only on positive
@@ -58,14 +66,25 @@ context):
 
 | State | Group shows | Address | Cleared when |
 |---|---|---|---|
-| Recorded primary answers but is not PRIMARY (RESOLVING after a restart, someone ran OFFLINE) and no other member is PRIMARY | Blocked `NoPrimary` with the manual recovery statements (pick the member with the highest last hardened LSN, FORCE_FAILOVER there, SET ROLE = SECONDARY and RESUME elsewhere) | withdrawn | exactly one member is PRIMARY |
+| Recorded primary answers but is not PRIMARY (RESOLVING after a restart, someone ran OFFLINE) and no member that answered is PRIMARY | Blocked `NoPrimary` with the manual steps per the wording rule below | withdrawn | exactly one member is PRIMARY |
+| CREATE AVAILABILITY GROUP failed and nothing is observed on any member | Blocked `CreateFailed` with the SQL error; nothing recorded as bootstrapped; CREATE retried after 1 min | none yet | the group is observed (name recorded) |
 | Planned move: OFFLINE sent, old primary can no longer be read (60 s from the step start) | Blocked `OldPrimaryUnobserved`; nothing promoted (its LSN is unknown) | withdrawn | the old primary answers (the move resumes from the observed roles) or a person promotes a member |
-| Planned move: after OFFLINE the target is behind the old primary or another candidate copy (local last hardened LSNs), or one of them cannot be compared, for 60 s | Blocked `TargetBehind` with the LSNs read and the manual statements | withdrawn | exactly one member is PRIMARY |
+| Planned move: after OFFLINE the target's own last hardened LSN cannot be read, or another candidate copy is ahead or cannot be compared, for 60 s (the old primary's values are evidence only, section 3.5.1) | Blocked `TargetBehind` with the LSNs read and the manual statements | withdrawn | exactly one member is PRIMARY |
 | Planned move: FORCE_FAILOVER sent, target not PRIMARY after 60 s | Blocked `PlannedMoveStalled` naming the target's manual statements; nothing is resent | withdrawn | the target (move completes) or another member (move ends) is PRIMARY |
-| Group bootstrapped but no member reports it while all answer | Blocked `GroupMissing`; never re-created | withdrawn | a person restores the group |
+| Group observed once (name recorded) but no member reports it while all answer | Blocked `GroupMissing`; never re-created | withdrawn | a person restores the group |
 | Recorded primary cannot be read and another member reports PRIMARY | Blocked `PrimaryClaimedElsewhere` (possible split) | withdrawn | the recorded primary answers as not PRIMARY, or a person decides |
-| Recorded primary cannot be read, nobody else PRIMARY | Pending, `PrimaryUnobserved` (since when); no statement runs | **kept** (clients fail fast against a dead primary) | the primary answers |
+| Recorded primary cannot be read, nobody else PRIMARY, its pod still has the published IP | Pending, `PrimaryUnobserved` reason `NotObserved` (since when); no statement runs | **kept** (clients fail fast against a dead primary) | the primary answers |
+| Recorded primary cannot be read and its pod has a new IP, or no pod | Pending, `PrimaryUnobserved` reason `PodIPChanged` / `NoPodIP` | withdrawn; the new IP is published once the member answers as PRIMARY | the member answers as PRIMARY |
 | Two members report PRIMARY | Blocked `TwoPrimaries` | withdrawn | one remains |
+
+**Wording rule for the manual steps.** The text says "Nobody is primary" only when every member of
+the group answered in this reconcile and none reports PRIMARY. When any member cannot be read, the
+text names it, says it may still be PRIMARY and accepting writes from connections it already has, and
+puts first: confirm its role or make sure it is stopped (pod deleted and kept from restarting, or node
+stopped and fenced) BEFORE any FORCE_FAILOVER_ALLOW_DATA_LOSS; only then the promotion statements, with
+the unread member listed so its LSN is compared too. The member named for promotion is the one with
+the highest local `last_hardened_lsn` the operator could read; a preferred target is named only when
+it is not behind any readable copy. Following the text must never create two primaries.
 
 The Blocked reasons `NoPrimary`, `OldPrimaryUnobserved`, `TargetBehind` and `PlannedMoveStalled` stay
 set until exactly one member is observed PRIMARY; a later reconcile does not clear them. Separately,

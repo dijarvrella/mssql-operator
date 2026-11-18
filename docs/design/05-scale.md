@@ -156,7 +156,7 @@ result sets (`sys.databases` with recovery model, updateability and last log bac
 `sys.availability_groups` with sequence number, REQUIRED and the local role; one row per replica and
 database from `sys.dm_hadr_availability_replica_states` and `sys.dm_hadr_database_replica_states`,
 including each member's own last hardened LSN; running automatic seeding operations from
-`sys.dm_hadr_automatic_seeding` without a completion time, started within 24 h). The
+`sys.dm_hadr_automatic_seeding` without a completion time, started within 2 h: the DMV has no last-activity column, and the largest group database today, 66.5 GB, seeds in about 56 min at 20 MB/s, so a row older than 2 h no longer holds a seeding slot or the seed Lease and log backups of that database are skipped for at most 2 h). The
 snapshot is cached per member for 5 s and shared by every group, at most 3 snapshot batches run at once,
 and each member has one connection pool of at most 2 connections shared by snapshots and statements
 (`internal/group/observe.go`, `tds.go`).

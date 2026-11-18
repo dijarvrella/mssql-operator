@@ -179,6 +179,39 @@ Notes:
   target without demoting the old primary (incident 2026-10-01). v0.46 sends it from the preStop hook
   (`internal/controller/ag_helpers.go:94-96`) and from automatic failover (`sqlserveravailabilitygroup_controller.go:2639-2640`).
 
+### 3.5.1 As built (SQLOP-5): the promotion rule after OFFLINE, and its limits
+
+The decision to promote the target after OFFLINE rests on two things only:
+
+1. **The fresh check immediately before every OFFLINE** (also when a restarted operator resends it):
+   the old primary is observed PRIMARY; the target is a placement member with its endpoint
+   configured, seen by the primary as connected, SYNCHRONIZED and not suspended; REQUIRED >= 1 is in
+   effect on the primary; both report the same sequence number. The other SYNCHRONIZED secondaries
+   at that moment are recorded as candidates.
+2. **A secondary-to-secondary comparison after OFFLINE**: the target's own `last_hardened_lsn`
+   (`sys.dm_hadr_database_replica_states`, `is_local = 1`) must be readable and not lower than that of
+   any candidate. A candidate that cannot be read or is ahead keeps the move waiting; after 60 s from
+   the step start it blocks (`TargetBehind`) with nothing promoted.
+
+The old primary's own values are **evidence only**: its `end_of_log_lsn` and `last_hardened_lsn` are
+recorded in `status.transition.evidence` and an Event, NULL recorded as NULL, and never decide. Reason:
+on a synchronous-commit primary `last_hardened_lsn` is documented as the minimum across the
+secondaries rather than the primary's own end of log, and its value on a replica that has just gone
+RESOLVING is undocumented. The old primary must, however, be **observed** out of PRIMARY (RESOLVING or
+SECONDARY) before anything is promoted; if it cannot be read after OFFLINE, nothing is promoted
+(`OldPrimaryUnobserved`), because OFFLINE may not have taken effect.
+
+Limits, stated plainly: (a) the protection against losing commits is synchronous commit with REQUIRED
+>= 1 plus a target that was SYNCHRONIZED immediately before OFFLINE; nothing compares the target with
+the old primary's own log end. (b) Between the check and OFFLINE (one statement, sub-second) the
+target could drop out of SYNCHRONIZED; with three replicas and REQUIRED = 1 the primary could then
+commit with only the third replica, and that third replica is a candidate, so the comparison catches
+it if the third replica is readable; with two replicas a drop makes the primary stop committing
+(REQUIRED = 1 cannot be met). (c) Whether `last_hardened_lsn` on two secondaries is comparable
+byte-for-byte right after OFFLINE, and what the old primary reports when RESOLVING, is settled only by
+the first real run: the T01 test records every member's role, `last_hardened_lsn` and `end_of_log_lsn`
+(and the primary's view of each replica) at every step.
+
 ## 3.6 Unplanned failover sequence (primary member dead or unreachable)
 
 Detection, per member, by the operator's instance poller (one TDS connection per member, every 2 s):

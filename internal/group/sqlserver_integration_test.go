@@ -326,6 +326,40 @@ func TestSQLServerTwoReplicaJoinAndPlannedMove(t *testing.T) {
 	t.Logf("moved back to a; 3 rows, writes accepted")
 }
 
+// logLSNs records, for T01, every member's own row (role, last_hardened_lsn, end_of_log_lsn,
+// NULL shown as NULL) and the primary's view of every replica, so the first real run settles what
+// these values are on a synchronous-commit primary and on a replica that has just gone RESOLVING.
+func logLSNs(t *testing.T, p *Pool, ag, step string, ms ...itestMember) {
+	t.Helper()
+	null := func(v string) string {
+		if v == "" {
+			return "NULL"
+		}
+		return v
+	}
+	for _, m := range ms {
+		s, err := p.Snapshot(context.Background(), m.target)
+		if err != nil {
+			t.Logf("LSN %-24s %s: snapshot error %v", step, m.name, err)
+			continue
+		}
+		gi := s.Groups[ag]
+		if gi == nil {
+			t.Logf("LSN %-24s %s: no group", step, m.name)
+			continue
+		}
+		l := gi.Local()
+		t.Logf("LSN %-24s %s: role %s local last_hardened_lsn=%s end_of_log_lsn=%s seq %s", step, m.name, gi.LocalRole, null(l.LastHardened), null(l.EndOfLog), gi.Sequence)
+		if gi.LocalRole == rolePRIMARY {
+			for server, r := range gi.Replicas {
+				if !r.IsLocal {
+					t.Logf("LSN %-24s %s: primary's view of %s: %s %s last_hardened_lsn=%s end_of_log_lsn=%s", step, m.name, server, r.Connected, r.SyncState, null(r.LastHardened), null(r.EndOfLog))
+				}
+			}
+		}
+	}
+}
+
 // plannedMove runs the design 3.5 sequence exactly as the controller does: OFFLINE on the old
 // primary, wait for RESOLVING, FORCE_FAILOVER on the synchronized target, SET ROLE = SECONDARY on
 // the old primary, RESUME, then wait for SYNCHRONIZED again.
@@ -343,15 +377,20 @@ func plannedMove(t *testing.T, p *Pool, ag, database string, from, to itestMembe
 		}
 		return "absent"
 	}
+	logLSNs(t, p, ag, "before OFFLINE", from, to)
 	mustExec(t, p, from, "OFFLINE", OfflineSQL(ag))
+	logLSNs(t, p, ag, "right after OFFLINE", from, to)
 	waitFor(t, from.name+" left PRIMARY", time.Minute, func() (bool, string) {
 		r := role(from)
 		return r == roleRESOLVING || r == roleSECONDARY, r
 	})
+	logLSNs(t, p, ag, "old primary left PRIMARY", from, to)
 	mustExec(t, p, to, "FORCE_FAILOVER_ALLOW_DATA_LOSS", ForceFailoverSQL(ag))
 	waitFor(t, to.name+" PRIMARY", time.Minute, func() (bool, string) { r := role(to); return r == rolePRIMARY, r })
+	logLSNs(t, p, ag, "after FORCE", from, to)
 	mustExec(t, p, from, "SET (ROLE = SECONDARY)", SetRoleSecondarySQL(ag))
 	waitFor(t, from.name+" SECONDARY", time.Minute, func() (bool, string) { r := role(from); return r == roleSECONDARY, r })
+	logLSNs(t, p, ag, "after SET ROLE", from, to)
 	mustExec(t, p, from, "RESUME", ResumeSQL(database))
 	waitFor(t, from.name+" SYNCHRONIZED again", 3*time.Minute, func() (bool, string) {
 		s, err := p.Snapshot(context.Background(), to.target)
@@ -365,6 +404,7 @@ func plannedMove(t *testing.T, p *Pool, ag, database string, from, to itestMembe
 		r := gi.Replicas[from.server]
 		return r.Connected == connCONNECTED && r.SyncState == stateSYNCED, fmt.Sprintf("%+v", r)
 	})
+	logLSNs(t, p, ag, "SYNCHRONIZED again", from, to)
 	st, sf := snap(t, p, to), snap(t, p, from)
 	t.Logf("after move: %s role %s seq %s required %d database %s/%s; %s role %s seq %s database %s",
 		to.name, st.Groups[ag].LocalRole, st.Groups[ag].Sequence, st.Groups[ag].Required, st.Databases[database].State, st.Databases[database].Updateability,

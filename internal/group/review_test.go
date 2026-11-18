@@ -165,7 +165,7 @@ func TestReviewStalledPromoteStaysVisible(t *testing.T) {
 	n := len(h.fake.kinds(ipC))
 	h.reconcileN("g", 4)
 	g := h.group("g")
-	if !blocked(g, "PlannedMoveStalled") || !strings.Contains(cond(g, CondBlocked).Message, "on c run") {
+	if !blocked(g, "PlannedMoveStalled") || !strings.Contains(cond(g, CondBlocked).Message, "on c (the highest") {
 		t.Fatalf("sticky PlannedMoveStalled naming the manual statements expected: phase %s %+v", g.Status.Phase, cond(g, CondBlocked))
 	}
 	if len(h.fake.kinds(ipC)) != n {

@@ -352,8 +352,8 @@ func (r *Reconciler) continueMove(ctx context.Context, st *state) (time.Duration
 		default:
 			if age > offlineTimeout {
 				return r.block(st, "OldPrimaryUnobserved", fmt.Sprintf(
-					"OFFLINE was sent to %s for %s and %s can no longer be read; its last hardened LSN is unknown, so nothing is promoted and nobody may be primary. %s",
-					from, st.ag, from, manualRecovery(st, "")))
+					"OFFLINE was sent to %s for %s %s ago and %s can no longer be read, so it is not known whether OFFLINE took effect; nothing is promoted. %s",
+					from, st.ag, age.Round(time.Second), from, manualRecovery(st, "")))
 			}
 			return 5 * time.Second, nil
 		}
@@ -367,7 +367,7 @@ func (r *Reconciler) continueMove(ctx context.Context, st *state) (time.Duration
 		}
 		if age > offlineTimeout {
 			return r.block(st, "PlannedMoveStalled", fmt.Sprintf(
-				"FORCE_FAILOVER_ALLOW_DATA_LOSS was sent to %s %s ago and %s is not PRIMARY (observed %q); %s is OFFLINE; nobody is primary. %s",
+				"FORCE_FAILOVER_ALLOW_DATA_LOSS was sent to %s %s ago and %s is not PRIMARY (observed %q); OFFLINE was sent to %s; nothing more is sent. %s",
 				to, age.Round(time.Second), to, roles[to], from, manualRecovery(st, to)))
 		}
 		// Not PRIMARY yet: check the LSNs again and resend (FORCE on a non-primary replica).
@@ -382,49 +382,61 @@ func (r *Reconciler) continueMove(ctx context.Context, st *state) (time.Duration
 	return r.block(st, "PlannedMoveStalled", "unknown planned move step "+t.Step+"; "+manualRecovery(st, ""))
 }
 
-// promote checks, after OFFLINE, that the target is not behind the old primary or any other
-// candidate copy (local last hardened LSNs read now), then records Promote and sends
-// FORCE_FAILOVER_ALLOW_DATA_LOSS. next is nil when the step is already Promote (resend).
+// promote decides, after the old primary has been observed out of PRIMARY, whether the target may
+// be promoted, then records Promote and sends FORCE_FAILOVER_ALLOW_DATA_LOSS. next is nil when the
+// step is already Promote (resend).
+//
+// The rule (design 3.5, as built): the protection is (1) the fresh check immediately before every
+// OFFLINE that the target is a connected, SYNCHRONIZED, not suspended secondary with REQUIRED >= 1
+// and the same sequence number, and (2) a secondary-to-secondary comparison now: the target's own
+// last_hardened_lsn must not be lower than that of any other copy that was SYNCHRONIZED at the
+// check (t.Candidates). The old primary's values are NOT part of the decision: on a
+// synchronous-commit primary last_hardened_lsn is documented as the minimum across the
+// secondaries, not its own end of log, and its value on a replica that has just gone RESOLVING is
+// undocumented. Its end_of_log_lsn and last_hardened_lsn are recorded as evidence only; NULL is
+// recorded as NULL and never blocks the move by itself.
 func (r *Reconciler) promote(ctx context.Context, st *state, t *sqlv1alpha1.GroupTransition, age time.Duration, next func(string) error) (time.Duration, error) {
 	from, to := t.From, t.To
-	lsn := func(m string) string {
+	local := func(m string) (ReplicaInfo, bool) {
 		if s := st.snaps[m]; s != nil && s.Groups[st.ag] != nil {
-			return s.Groups[st.ag].LocalHardenedLSN()
+			return s.Groups[st.ag].Local(), true
 		}
-		return ""
+		return ReplicaInfo{}, false
 	}
-	fromLSN, toLSN := lsn(from), lsn(to)
-	if fromLSN == "" {
-		if age > offlineTimeout {
-			return r.block(st, "OldPrimaryUnobserved", fmt.Sprintf(
-				"%s left PRIMARY after OFFLINE but its last hardened LSN cannot be read; nothing is promoted and nobody may be primary. %s", from, manualRecovery(st, "")))
+	null := func(v string) string {
+		if v == "" {
+			return "NULL"
 		}
-		return 2 * time.Second, nil
+		return v
 	}
-	after := fmt.Sprintf("after OFFLINE (local last_hardened_lsn): %s=%s %s=%s", from, fromLSN, to, toLSN)
-	behind := []string{}
-	if toLSN == "" || CompareLSN(toLSN, fromLSN) < 0 {
-		behind = append(behind, fmt.Sprintf("%s=%s", from, fromLSN))
+	fromRow, _ := local(from)
+	toRow, toOK := local(to)
+	after := fmt.Sprintf("after OFFLINE: old primary %s end_of_log_lsn=%s last_hardened_lsn=%s (evidence only); target %s last_hardened_lsn=%s",
+		from, null(fromRow.EndOfLog), null(fromRow.LastHardened), to, null(toRow.LastHardened))
+	var problems []string
+	if !toOK || toRow.LastHardened == "" {
+		problems = append(problems, "the target's own last_hardened_lsn cannot be read")
 	}
 	for _, c := range t.Candidates {
 		if c == to || c == from {
 			continue
 		}
-		cl := lsn(c)
-		after += fmt.Sprintf(" %s=%s", c, cl)
-		if cl == "" {
-			behind = append(behind, c+" unknown")
-		} else if toLSN != "" && CompareLSN(cl, toLSN) > 0 {
-			behind = append(behind, fmt.Sprintf("%s=%s", c, cl))
+		row, ok := local(c)
+		after += fmt.Sprintf("; candidate %s last_hardened_lsn=%s", c, null(row.LastHardened))
+		switch {
+		case !ok || row.LastHardened == "":
+			problems = append(problems, fmt.Sprintf("candidate %s (SYNCHRONIZED at the check) cannot be compared", c))
+		case toRow.LastHardened != "" && CompareLSN(row.LastHardened, toRow.LastHardened) > 0:
+			problems = append(problems, fmt.Sprintf("candidate %s is ahead (%s > %s)", c, row.LastHardened, toRow.LastHardened))
 		}
 	}
-	if len(behind) > 0 {
+	if len(problems) > 0 {
 		if age <= offlineTimeout {
 			return 2 * time.Second, nil // the target may still receive the last log blocks
 		}
 		return r.block(st, "TargetBehind", fmt.Sprintf(
-			"target %s (last_hardened_lsn %s) is behind or cannot be compared with %v after OFFLINE; promoting it could lose committed transactions, so nothing is promoted and nobody is primary. %s. %s",
-			to, toLSN, behind, after, manualRecovery(st, "")))
+			"target %s is not promoted: %s. Promoting it could lose committed transactions. %s. %s",
+			to, strings.Join(problems, "; "), after, manualRecovery(st, "")))
 	}
 	if next != nil {
 		t.Evidence += "; " + after

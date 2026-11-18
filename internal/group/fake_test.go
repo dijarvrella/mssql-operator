@@ -59,6 +59,8 @@ type fakeCluster struct {
 	failOn     string   // statement substring that fails
 	snapshots  int
 	disconnect map[string]bool // server -> its replica is DISCONNECTED as seen by the primary
+	// nullLocalLSN: these servers report NULL for their own LSN columns.
+	nullLocalLSN map[string]bool
 }
 
 func newFakeCluster() *fakeCluster {
@@ -212,7 +214,11 @@ func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*Member
 	maps.Copy(snap.Databases, m.dbs)
 	for name, a := range m.ags {
 		gi := &GroupInfo{Name: name, Sequence: fmt.Sprint(a.seq), Required: a.required, LocalRole: a.role, Replicas: map[string]ReplicaInfo{}}
-		gi.Replicas[m.server] = ReplicaInfo{Server: m.server, IsLocal: true, Role: a.role, Connected: connCONNECTED, LastHardened: fmt.Sprint(a.lsn)}
+		local := ReplicaInfo{Server: m.server, IsLocal: true, Role: a.role, Connected: connCONNECTED, LastHardened: fmt.Sprint(a.lsn), EndOfLog: fmt.Sprint(a.lsn)}
+		if c.nullLocalLSN[m.server] {
+			local.LastHardened, local.EndOfLog = "", ""
+		}
+		gi.Replicas[m.server] = local
 		if a.role == rolePRIMARY {
 			for _, s := range a.servers {
 				if s == m.server {

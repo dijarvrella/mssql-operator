@@ -66,9 +66,12 @@ Rules:
 - **As built (SQLOP-5, after review):** the address is withdrawn only on positive evidence: this
   group's planned move is in progress, two members report PRIMARY, a member other than the recorded
   primary reports PRIMARY, or the recorded primary itself answers and is not PRIMARY or its database is
-  not ONLINE / READ_WRITE. Failing to read the recorded primary (a failed probe, a peer-certificate
-  reconfigure, endpoint drift, a dead pod) is not evidence: the published address is kept and the group
-  shows `PrimaryUnobserved` with the time since when. **Consequence until SQLOP-6:** a primary that is
+  not ONLINE / READ_WRITE, or the recorded primary's member no longer has the published IP (pod
+  rescheduled to a new IP, no pod, no IP: `PrimaryUnobserved` reason `PodIPChanged` / `NoPodIP`; the new
+  IP is published only once that member answers as PRIMARY). Failing to read the recorded primary (a
+  failed probe, a peer-certificate reconfigure, endpoint drift, a hung instance) while its pod still has
+  the published IP is not evidence: the address is kept and the group shows `PrimaryUnobserved`
+  (reason `NotObserved`) with the time since when. **Consequence until SQLOP-6:** a primary that is
   really dead keeps its address published; clients fail fast against it (connection refused or
   timeout) and a person acts. The operator never moves clients on its own outside a planned move.
 - Only a Service carrying the group's label and the UID recorded at creation receives an

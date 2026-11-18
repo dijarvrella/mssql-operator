@@ -44,7 +44,8 @@ type ReplicaInfo struct {
 	Connected    string
 	SyncState    string
 	Suspended    bool
-	LastHardened string
+	LastHardened string // last_hardened_lsn ("" when NULL)
+	EndOfLog     string // end_of_log_lsn ("" when NULL); recorded as evidence only
 }
 
 // GroupInfo is one availability group as seen by a member.
@@ -59,15 +60,20 @@ type GroupInfo struct {
 	SeedingTo map[string]bool
 }
 
-// LocalHardenedLSN is the member's own last hardened LSN of the group's database ("" unknown).
-func (g *GroupInfo) LocalHardenedLSN() string {
+// Local returns the member's own replica row.
+func (g *GroupInfo) Local() ReplicaInfo {
 	for _, r := range g.Replicas {
 		if r.IsLocal {
-			return r.LastHardened
+			return r
 		}
 	}
-	return ""
+	return ReplicaInfo{}
 }
+
+// LocalHardenedLSN is the member's own last_hardened_lsn of the group's database ("" unknown).
+// Compared only between secondaries: on a synchronous-commit primary the documented meaning
+// differs (design 3.5, as built).
+func (g *GroupInfo) LocalHardenedLSN() string { return g.Local().LastHardened }
 
 // CompareLSN compares two decimal LSN strings: -1, 0, 1. Both must be non-empty.
 func CompareLSN(a, b string) int {
