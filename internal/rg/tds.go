@@ -355,8 +355,18 @@ func scanObserve(rows *sql.Rows) (*Member, *Stats, error) {
 			m.Classifier = "foreign:" + classifier
 		}
 	}
+	// Drain the configuration set (one row). go-mssqldb reports a next result set only once Next
+	// has read to the end of the current one (HasNextResultSet is true only after that); reading
+	// one row with Next and then calling NextResultSet found no next set on every real instance
+	// ("the pools result set is missing", harness run 44284994153). The fake SQL client never ran
+	// this code.
+	for rows.Next() {
+	}
 	next := func() bool { return rows.NextResultSet() }
 	if !next() {
+		if err := rows.Err(); err != nil {
+			return nil, nil, err
+		}
 		return nil, nil, observeError{"the pools result set is missing"}
 	}
 	for rows.Next() {
@@ -367,6 +377,9 @@ func scanObserve(rows *sql.Rows) (*Member, *Stats, error) {
 		m.Pools = append(m.Pools, p)
 	}
 	if !next() {
+		if err := rows.Err(); err != nil {
+			return nil, nil, err
+		}
 		return nil, nil, observeError{"the workload groups result set is missing"}
 	}
 	for rows.Next() {
