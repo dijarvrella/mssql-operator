@@ -697,3 +697,66 @@ func TestReviewJoinNeedsTheGroupsWorkloadGroup(t *testing.T) {
 		t.Fatalf("JoinWaiting naming the workload group expected: %+v", c)
 	}
 }
+
+// R3-2: when the operator itself switched the tier off and every member reports it disabled,
+// joins and bootstraps proceed; members that differ still block; a pending reconfiguration blocks.
+func TestReviewJoinWhileTierOffByOperator(t *testing.T) {
+	h := newHarness(t, "")
+	set := &sqlv1alpha1.SQLInstanceSet{}
+	_ = k8sClient.Get(context.Background(), types.NamespacedName{Name: "tier1", Namespace: h.ns}, set)
+	set.Spec.ResourceGovernor = &sqlv1alpha1.ResourceGovernorSpec{Enabled: true, DefaultClass: "small",
+		Classes: []sqlv1alpha1.ResourceClassSpec{{Name: "small", Pool: "rgp_small"}}, Pools: []sqlv1alpha1.ResourcePoolSpec{{Name: "rgp_small"}}}
+	if err := k8sClient.Update(context.Background(), set); err != nil {
+		t.Fatal(err)
+	}
+	off := ResourceGovernorInfo{Groups: map[string]string{}}
+	on := ResourceGovernorInfo{Enabled: true, Classifier: "dbo." + rg.ClassifierName, ClassifierVersion: rg.ClassifierVersion(), Groups: map[string]string{}}
+	h.fake.mu.Lock()
+	h.fake.byHost[ipA].rg, h.fake.byHost[ipB].rg, h.fake.byHost[ipC].rg = off, off, on
+	h.fake.mu.Unlock()
+	setOff := func(v bool) {
+		s := &sqlv1alpha1.SQLInstanceSet{}
+		_ = k8sClient.Get(context.Background(), types.NamespacedName{Name: "tier1", Namespace: h.ns}, s)
+		s.Status.ResourceGovernor = &sqlv1alpha1.ResourceGovernorStatus{OffByOperator: v}
+		if err := k8sClient.Status().Update(context.Background(), s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setOff(false)
+	h.fake.addDB(ipB, stateONLINE)
+	h.newGroup("g", "b", nil)
+	h.reconcileN("g", 3)
+	if len(h.fake.all()) != 0 {
+		t.Fatalf("members off without the operator's recorded decision: no CREATE")
+	}
+	// Recorded decision, but c still enabled: members differ -> still refused.
+	setOff(true)
+	h.reconcileN("g", 3)
+	if len(h.fake.all()) != 0 {
+		t.Fatalf("members differ: still no CREATE: %v", h.fake.all())
+	}
+	h.fake.mu.Lock()
+	h.fake.byHost[ipC].rg = off
+	h.fake.mu.Unlock()
+	h.reconcileN("g", 8)
+	if !slices.Contains(h.fake.kinds(ipB), "CREATE") || !slices.Contains(h.fake.kinds(ipA), kJoin) {
+		t.Fatalf("tier consistently off by the operator: created and joined: %v", h.fake.all())
+	}
+	// A pending reconfiguration on an enabled member blocks a join there.
+	setOff(false)
+	pending := on
+	pending.Pending = true
+	h.fake.mu.Lock()
+	h.fake.byHost[ipA].rg, h.fake.byHost[ipB].rg, h.fake.byHost[ipC].rg = pending, on, on
+	delete(h.fake.byHost[ipA].ags, AGName(h.group("g")))
+	delete(h.fake.byHost[ipA].dbs, db)
+	h.fake.mu.Unlock()
+	n := h.count(ipA, kJoin)
+	h.reconcileN("g", 3)
+	if h.count(ipA, kJoin) != n {
+		t.Fatalf("no JOIN while a reconfiguration is pending on the member")
+	}
+	if c := cond(h.group("g"), CondJoinWaiting); c == nil || !strings.Contains(c.Message, "pending") {
+		t.Fatalf("JoinWaiting names the pending reconfiguration: %+v", c)
+	}
+}

@@ -132,8 +132,10 @@ not "by hand" and gets the next configuration.
   a plan that wants to replace it again is refused (`Refused`, "loop guard") until either changes. A
   member rebuilt from an empty volume (no classifier function) is installed regardless.
 - **Holds are narrow.** During a group's role or membership change only additions go through (a new
-  workload group or pool, nothing existing touched, classifier unchanged): a new tenant is never
-  blocked by another tenant's transition. A refused object (a group that would have to move pools) is
+  workload group or pool, nothing existing touched, classifier unchanged, and no reconfiguration
+  pending on the member, since the closing RECONFIGURE would activate it): a new tenant is never
+  blocked by another tenant's transition. A member with a pending reconfiguration waits, and the hold
+  condition names it. A refused object (a group that would have to move pools) is
   left out of the plan and named in the conditions; the rest of the plan is applied.
 - `enabled: false` disables every readable member at once (it is the off switch; no verification).
   It disables ANY Resource Governor configuration on the member, also one made by hand.
@@ -147,8 +149,17 @@ not "by hand" and gets the next configuration.
   group's workload group (named like its tenant login) in the class's pool, or when the spec has no
   Resource Governor or `enabled: false`. Other members' states and other groups' refusals do not
   matter. Otherwise the group shows `JoinWaiting` (reason `ResourceGovernorPending`) naming what is
-  missing. A member disabled by hand blocks joins onto it until enforced or the spec turns it off.
-  SQLOP-6 must apply the same precondition before it promotes onto a member.
+  missing. The check reads the state in effect (`sys.dm_resource_governor_configuration`: the
+  classifier in effect, no reconfiguration pending; the workload groups in effect), not the catalog,
+  so a classifier attached but not yet activated does not count. A member disabled by hand blocks joins
+  onto it until enforced or the spec turns it off.
+- **Tier off by the operator's own decision.** When the operator switched every member off after a
+  failure (`DisabledEverywhere`: no last good configuration, a failed restore, or a failed classifier)
+  and every member reports Resource Governor disabled, `status.resourceGovernor.offByOperator` is true
+  and joins and bootstraps proceed: every member is equally unlimited, so a join changes nothing about
+  limits. Trade-off, stated plainly: while the tier is off, every tenant runs without any limit, and the
+  `ResourceGovernorRolledBack` condition says so until the spec changes. Members that differ (one on,
+  one off) still block joins. SQLOP-6 must apply the same precondition before it promotes onto a member.
 
 ## 15.4 The dedicated admin connection
 

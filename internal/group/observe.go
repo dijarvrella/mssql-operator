@@ -109,10 +109,12 @@ type MemberSnapshot struct {
 	Taken time.Time
 }
 
-// ResourceGovernorInfo: enabled, the configured classifier (schema.name and the operator version
-// read from its definition), and workload group -> pool (lower-cased group names).
+// ResourceGovernorInfo: enabled, the classifier in effect (schema.name and the operator version
+// read from its definition), whether a reconfiguration is pending, and workload group -> pool in
+// effect (lower-cased group names).
 type ResourceGovernorInfo struct {
 	Enabled           bool
+	Pending           bool
 	Classifier        string
 	ClassifierVersion string
 	Groups            map[string]string

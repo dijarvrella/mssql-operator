@@ -361,3 +361,64 @@ func TestReviewRebuiltMemberGetsClassifierAgain(t *testing.T) {
 		t.Fatalf("a rebuilt member is installed again: %+v", m)
 	}
 }
+
+// R3-1 (reviewer): a plan that only activates a pending reconfiguration is not an addition.
+func TestReviewerR3PendingReconfigureIsNotAnAddition(t *testing.T) {
+	cur := ClassifierVersion()
+	d := Config{Enabled: true, Classifier: cur, Pools: []Pool{{Name: "rgp_medium", MaxCPU: 100, CapCPU: 30, MaxMemory: 100}}}
+	m := Member{Config: d, FunctionVersion: cur, ReconfigurePending: true}
+	if r := Plan(d, m, Options{}); r.AdditionsOnly {
+		t.Fatalf("plan %v activates a pending change: not additions-only", r.Statements)
+	}
+	// Additions plus a pending change: not additions-only either.
+	d2 := d
+	d2.Groups = []Group{{Name: "oms_new", Pool: "rgp_medium", RequestMaxMemory: 25}}
+	if r := Plan(d2, m, Options{}); r.AdditionsOnly {
+		t.Fatalf("additions with a pending change are not additions-only")
+	}
+	m.ReconfigurePending = false
+	if r := Plan(d2, m, Options{}); !r.AdditionsOnly {
+		t.Fatalf("pure additions without a pending change are additions-only: %v", r.Statements)
+	}
+}
+
+// R3-1: during a transition, a member with a pending reconfiguration waits (even for an addition)
+// and the hold condition says why.
+func TestReviewPendingReconfigureWaitsDuringTransition(t *testing.T) {
+	h := newHarness(t)
+	h.reconcileN(4)
+	g := &sqlv1alpha1.SQLDatabaseGroup{}
+	must(t, k8sClient.Get(context.Background(), types.NamespacedName{Name: "blutub", Namespace: h.ns}, g))
+	g.Status.Transition = &sqlv1alpha1.GroupTransition{Kind: "PlannedMove", Generation: 1}
+	must(t, k8sClient.Status().Update(context.Background(), g))
+	h.fake.set(ipA, func(i *fakeInstance) { i.m.ReconfigurePending = true })
+	n := len(h.fake.stmts(ipA))
+	h.tenant("crusters", "OMS_Crusters", "b", "medium")
+	h.reconcileN(4)
+	if len(h.fake.stmts(ipA)) != n {
+		t.Fatalf("nothing on a while its reconfiguration is pending during a transition: %v", h.fake.stmts(ipA)[n:])
+	}
+	if c := h.cond(CondHeld); c == nil || !strings.Contains(c.Message, "a: a pending reconfiguration") {
+		t.Fatalf("the hold names the pending reconfiguration: %+v", c)
+	}
+	if !strings.Contains(strings.Join(h.fake.stmts(ipB), "\n"), "CREATE WORKLOAD GROUP [oms_crusters]") {
+		t.Fatalf("other members still get the addition")
+	}
+}
+
+// R3-2: the operator records that it switched the whole tier off.
+func TestReviewOffByOperatorRecorded(t *testing.T) {
+	h := newHarness(t)
+	h.fake.set(ipA, func(i *fakeInstance) { i.slow = true })
+	h.reconcileN(3)
+	st := h.set().Status.ResourceGovernor
+	if !st.OffByOperator {
+		t.Fatalf("off by the operator's own decision, every member disabled: %+v", st)
+	}
+	h.updateSpec(func(s *sqlv1alpha1.ResourceGovernorSpec) { s.Stages.CapCPU = true })
+	h.fake.set(ipA, func(i *fakeInstance) { i.slow = false })
+	h.reconcileN(1)
+	if h.set().Status.ResourceGovernor.OffByOperator {
+		t.Fatalf("no longer off by decision once the spec changed")
+	}
+}

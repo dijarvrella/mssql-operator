@@ -501,6 +501,11 @@ type ResourceGovernorStatus struct {
 	// operator's current classifier itself failed its proof; the restore target is then "off".
 	// +optional
 	FailedClassifierChange bool `json:"failedClassifierChange,omitempty"`
+	// OffByOperator: the operator itself switched the tier off after a failure (no last good
+	// configuration, a failed restore, or a failed classifier) and every member reports Resource
+	// Governor disabled. Joins and bootstraps proceed meanwhile; tenants run without limits.
+	// +optional
+	OffByOperator bool `json:"offByOperator,omitempty"`
 	// RolledBackMembers were disabled by the operator's own rollback (not by hand).
 	// +optional
 	RolledBackMembers []string `json:"rolledBackMembers,omitempty"`

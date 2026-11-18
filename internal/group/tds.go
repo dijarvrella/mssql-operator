@@ -72,11 +72,12 @@ SELECT l.name, CONVERT(nvarchar(200), l.sid, 1), ISNULL(CONVERT(nvarchar(400), l
 FROM sys.sql_logins l WHERE l.name NOT LIKE N'##%' AND l.name <> N'sa';
 SELECT login_name, COUNT(*) FROM sys.dm_exec_sessions WHERE is_user_process = 1 GROUP BY login_name;
 SELECT CONVERT(int, c.is_enabled),
-       ISNULL(OBJECT_SCHEMA_NAME(c.classifier_function_id) + N'.' + OBJECT_NAME(c.classifier_function_id), N''),
-       ISNULL(OBJECT_DEFINITION(c.classifier_function_id), N'')
-FROM sys.resource_governor_configuration AS c;
-SELECT g.name, p.name FROM sys.resource_governor_workload_groups AS g
-JOIN sys.resource_governor_resource_pools AS p ON p.pool_id = g.pool_id WHERE g.group_id > 2;`
+       ISNULL(OBJECT_SCHEMA_NAME(d.classifier_function_id) + N'.' + OBJECT_NAME(d.classifier_function_id), N''),
+       ISNULL(OBJECT_DEFINITION(d.classifier_function_id), N''),
+       CONVERT(int, d.is_reconfiguration_pending)
+FROM sys.resource_governor_configuration AS c CROSS JOIN sys.dm_resource_governor_configuration AS d;
+SELECT g.name, p.name FROM sys.dm_resource_governor_workload_groups AS g
+JOIN sys.dm_resource_governor_resource_pools AS p ON p.pool_id = g.pool_id WHERE g.group_id > 2;`
 
 // MaxSeedHold is the upper bound for treating an automatic seeding operation without a completion
 // time as running (the 120 minutes in the fourth result set of SnapshotSQL). The DMV has no
@@ -300,20 +301,22 @@ func (p *Pool) Query(ctx context.Context, t instanceset.Target, batch string, ar
 	return out, sanitize(rows.Err())
 }
 
-// readResourceGovernor reads the last two result sets: whether Resource Governor is enabled with
-// which classifier, and the workload groups with their pools (the join precondition, SQLOP-14).
+// readResourceGovernor reads the last two result sets: the EFFECTIVE state (classifier in effect
+// and whether a reconfiguration is pending, from sys.dm_resource_governor_configuration; is_enabled
+// from the catalog, which DISABLE and RECONFIGURE change at once) and the workload groups in effect
+// with their pools (the join precondition, SQLOP-14).
 func readResourceGovernor(rows *sql.Rows, snap *MemberSnapshot) error {
 	snap.RG = ResourceGovernorInfo{Groups: map[string]string{}}
 	if !rows.NextResultSet() {
 		return nil
 	}
 	for rows.Next() {
-		var enabled int
+		var enabled, pending int
 		var name, def string
-		if err := rows.Scan(&enabled, &name, &def); err != nil {
+		if err := rows.Scan(&enabled, &name, &def, &pending); err != nil {
 			return sanitize(err)
 		}
-		snap.RG.Enabled, snap.RG.Classifier = enabled == 1, name
+		snap.RG.Enabled, snap.RG.Classifier, snap.RG.Pending = enabled == 1, name, pending == 1
 		snap.RG.ClassifierVersion = rg.VersionOf(def)
 	}
 	if !rows.NextResultSet() {

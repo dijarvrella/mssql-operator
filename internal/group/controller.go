@@ -1230,10 +1230,27 @@ func resourceGovernorReady(st *state, member string) string {
 	if snap == nil {
 		return "member " + member + " cannot be read; its Resource Governor configuration is unknown"
 	}
+	if rst := st.set.Status.ResourceGovernor; rst != nil && rst.OffByOperator && !snap.RG.Enabled {
+		// The operator itself switched the whole tier off after a failure: if every member this group
+		// observes reports it disabled too, every member is equally unlimited and joining here changes
+		// nothing about limits. Members that differ still block.
+		allOff := len(st.snaps) == len(st.members)
+		for _, sn := range st.snaps {
+			if sn.RG.Enabled {
+				allOff = false
+			}
+		}
+		if allOff {
+			return ""
+		}
+		return "member " + member + " has Resource Governor off while other members have it on; it is not joined until they agree"
+	}
 	pre := "member " + member + " has not received the Resource Governor configuration yet: "
 	switch {
 	case !snap.RG.Enabled:
 		return pre + "Resource Governor is not enabled there; it is not joined until it is"
+	case snap.RG.Pending:
+		return pre + "a reconfiguration is pending there (not in effect until RECONFIGURE)"
 	case !strings.EqualFold(snap.RG.Classifier, "dbo."+rg.ClassifierName) || snap.RG.ClassifierVersion != rg.ClassifierVersion():
 		return pre + "the operator's current classifier is not configured there"
 	}

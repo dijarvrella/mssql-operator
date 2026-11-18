@@ -1628,6 +1628,12 @@ spec:
                       - state
                       type: object
                     type: array
+                  offByOperator:
+                    description: |-
+                      OffByOperator: the operator itself switched the tier off after a failure (no last good
+                      configuration, a failed restore, or a failed classifier) and every member reports Resource
+                      Governor disabled. Joins and bootstraps proceed meanwhile; tenants run without limits.
+                    type: boolean
                   restoreFailed:
                     description: 'RestoreFailed: returning to LastGood failed too;
                       every member is then disabled (consistent off).'

@@ -86,7 +86,7 @@ func (f *fakeSQL) exec(host, stmt string, dac bool) error {
 		}
 		m.Enabled = false
 	case stmt == ReconfigureSQL:
-		m.Enabled = true
+		m.Enabled, m.ReconfigurePending = true, false
 	case strings.Contains(stmt, "DB_ID(N'"+ProbeDatabase+"')") || strings.HasPrefix(stmt, "ALTER LOGIN"):
 		if strings.Contains(stmt, "CREATE DATABASE") {
 			in.probeSetups++

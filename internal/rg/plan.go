@@ -62,7 +62,8 @@ type Result struct {
 	// left out, the rest of the plan stands.
 	Problems []string
 	// AdditionsOnly: the plan only creates pools and workload groups (plus RECONFIGURE) on an
-	// enabled member and touches no existing object and not the classifier.
+	// enabled member with no reconfiguration pending, and touches no existing object and not the
+	// classifier.
 	AdditionsOnly bool
 }
 
@@ -157,7 +158,8 @@ func Plan(d Config, o Member, opts Options) Result {
 	if len(r.Statements) > 0 || o.ReconfigurePending || !o.Enabled {
 		r.Statements = append(r.Statements, ReconfigureSQL)
 	}
-	r.AdditionsOnly = o.Enabled && !r.ClassifierChange && additionsOnly(r.Statements)
+	// A pending reconfiguration would be activated by the RECONFIGURE at the end: not an addition.
+	r.AdditionsOnly = o.Enabled && !o.ReconfigurePending && !r.ClassifierChange && additionsOnly(r.Statements)
 	return r
 }
 

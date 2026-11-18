@@ -186,6 +186,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			setCond(set, CondHeld, metav1.ConditionFalse, "None", "")
 		}
 	}
+	st.OffByOperator = mode == modeOff && consistentlyOff(views)
 	if mode == modeDesired && desired.Enabled && allApplied(st, desired, views) {
 		rec := Record(desired)
 		st.LastGood = &rec
@@ -350,6 +351,16 @@ func (r *Reconciler) memberStatuses(views []*memberView, prevList []sqlv1alpha1.
 	return out
 }
 
+// consistentlyOff: every member readable and reporting Resource Governor disabled.
+func consistentlyOff(views []*memberView) bool {
+	for _, v := range views {
+		if !v.readable || v.observed.Enabled {
+			return false
+		}
+	}
+	return len(views) > 0
+}
+
 // allApplied: every member readable, Applied, and reporting the configuration expected from the
 // desired one (so it may become the last good configuration).
 func allApplied(st *sqlv1alpha1.ResourceGovernorStatus, desired Config, views []*memberView) bool {
@@ -399,12 +410,28 @@ func (r *Reconciler) step(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet, 
 			next, idx = v, i
 		}
 	}
+	waiting := ""
+	if held != "" {
+		var w []string
+		for i, v := range views {
+			if st.Members[i].State == StatePending && !v.plan.AdditionsOnly {
+				why := "changes beyond additions"
+				if v.observed.ReconfigurePending {
+					why = "a pending reconfiguration (activated only by RECONFIGURE)"
+				}
+				w = append(w, v.name+": "+why)
+			}
+		}
+		if len(w) > 0 {
+			waiting = "; waiting until it ends: " + strings.Join(w, ", ")
+		}
+	}
 	if next == nil {
-		return held
+		return held + waiting
 	}
 	r.apply(ctx, set, st, next, &st.Members[idx], target, mode)
 	if held != "" {
-		return held + "; only additions are applied meanwhile"
+		return held + "; only additions are applied meanwhile" + waiting
 	}
 	return ""
 }
