@@ -19,12 +19,20 @@ package rg
 // Regression tests for the review of PR #18 (S1-S4). The first is the reviewer's probe.
 
 import (
+	"context"
 	"strings"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
+)
+
+const (
+	reasonOff  = "DisabledEverywhere"
+	oldVersion = "0123456789ab"
+	blutub     = "oms_blutub"
 )
 
 // S1 (reviewer): the first member changed holds no primary; broken tenant classification there is
@@ -115,7 +123,7 @@ func TestReviewRestoreFailsDisablesEverywhere(t *testing.T) {
 	h.fake.set(ipA, func(i *fakeInstance) { i.misclassify = true })
 	h.reconcileN(6)
 	c := h.cond(CondRolledBack)
-	if c == nil || c.Reason != "DisabledEverywhere" {
+	if c == nil || c.Reason != reasonOff {
 		t.Fatalf("disabled everywhere expected: %+v", c)
 	}
 	for _, m := range h.set().Status.ResourceGovernor.Members {
@@ -200,5 +208,156 @@ func TestPlanPoolLimitCountsObservedPools(t *testing.T) {
 	r = Plan(d, o, Options{DropLeftoverPools: true})
 	if len(r.Problems) != 0 {
 		t.Fatalf("dropping leftovers makes room: %+v", r.Problems)
+	}
+}
+
+// N1 (reviewer RG2): a last-good record from an older operator carries an older classifier; the
+// restore target never asks for it.
+func TestReviewerLastGoodOldClassifierNeverConverges(t *testing.T) {
+	cur := ClassifierVersion()
+	rec := Record(Config{Enabled: true, Classifier: oldVersion})
+	target := FromRecord(&rec)
+	m := Member{Config: Config{Enabled: true, Classifier: cur}, FunctionVersion: cur}
+	if r := Plan(target, m, Options{}); r.ClassifierChange || len(r.Statements) > 0 {
+		t.Fatalf("restore target must not want the old classifier: %+v", r)
+	}
+}
+
+func classifierStatements(f *fakeSQL) int {
+	n := 0
+	for _, l := range f.all() {
+		if strings.Contains(l, "FUNCTION") || strings.Contains(l, "CLASSIFIER_FUNCTION") {
+			n++
+		}
+	}
+	return n
+}
+
+// N1: operator upgraded (last good recorded with an older classifier), a caps change fails on b:
+// every member returns to the last good pools and limits without any classifier statement, and it
+// converges (no endless detach / drop / create).
+func TestReviewUpgradeRestoreNeverTouchesClassifier(t *testing.T) {
+	h := newHarness(t)
+	h.reconcileN(4)
+	s := h.set()
+	s.Status.ResourceGovernor.LastGood.Classifier = oldVersion // recorded by an older operator
+	must(t, k8sClient.Status().Update(context.Background(), s))
+	n := classifierStatements(h.fake)
+	h.fake.set(ipB, func(i *fakeInstance) { i.misclassify = true })
+	h.updateSpec(func(s *sqlv1alpha1.ResourceGovernorSpec) { s.Stages.CapCPU = true })
+	h.reconcileN(2)
+	h.fake.set(ipB, func(i *fakeInstance) { i.misclassify = false })
+	h.reconcileN(10)
+	if classifierStatements(h.fake) != n {
+		t.Fatalf("a restore must never touch the classifier: %d new classifier statements", classifierStatements(h.fake)-n)
+	}
+	for _, m := range h.set().Status.ResourceGovernor.Members {
+		if m.State != StateApplied || !m.Enabled {
+			t.Fatalf("converged on the last good configuration: %+v", h.set().Status.ResourceGovernor.Members)
+		}
+	}
+	quiet := len(h.fake.all())
+	h.reconcileN(3)
+	if len(h.fake.all()) != quiet {
+		t.Fatalf("no endless cycle: %v", h.fake.all()[quiet:])
+	}
+}
+
+// N1: when the failed change was the classifier itself, the restore target is off everywhere.
+func TestReviewFailedClassifierMeansOff(t *testing.T) {
+	h := newHarness(t)
+	h.reconcileN(4)
+	s := h.set()
+	s.Status.ResourceGovernor.LastGood.Classifier = oldVersion
+	must(t, k8sClient.Status().Update(context.Background(), s))
+	// a's classifier is old: the next spec change replaces it there, and that fails.
+	h.fake.set(ipA, func(i *fakeInstance) {
+		i.m.Classifier, i.m.FunctionVersion, i.misclassify = oldVersion, oldVersion, true
+	})
+	h.updateSpec(func(s *sqlv1alpha1.ResourceGovernorSpec) { s.Stages.CapCPU = true })
+	h.reconcileN(4)
+	c := h.cond(CondRolledBack)
+	if c == nil || c.Reason != reasonOff || !strings.Contains(c.Message, "current classifier itself failed") {
+		t.Fatalf("off everywhere when the current classifier failed: %+v", c)
+	}
+}
+
+// N1 hard guard: the classifier is changed at most once per member for the same spec and operator
+// version; a plan that wants it again is refused with a condition.
+func TestReviewClassifierChangeLoopGuard(t *testing.T) {
+	h := newHarness(t)
+	h.reconcileN(4)
+	h.fake.set(ipA, func(i *fakeInstance) { i.m.Classifier, i.m.FunctionVersion = "000000000000", "000000000000" })
+	n := len(h.fake.stmts(ipA))
+	h.reconcileN(3)
+	if len(h.fake.stmts(ipA)) != n {
+		t.Fatalf("no second classifier change for the same spec: %v", h.fake.stmts(ipA)[n:])
+	}
+	if m := h.member("a"); m.State != StateRefused || !strings.Contains(m.Message, "loop guard") {
+		t.Fatalf("refused by the guard: %+v", m)
+	}
+	h.updateSpec(func(s *sqlv1alpha1.ResourceGovernorSpec) { s.Stages.RequestsAtOnce = true })
+	h.reconcileN(2)
+	if m := h.member("a"); m.State != StateApplied || m.ClassifierVersion != ClassifierVersion() {
+		t.Fatalf("a spec change allows one more change: %+v", m)
+	}
+}
+
+// N2 (a): during a group transition, additions (a new tenant's workload group) still go through;
+// a cap change waits.
+func TestReviewAdditionsPassTheTransitionHold(t *testing.T) {
+	h := newHarness(t)
+	h.reconcileN(4)
+	g := &sqlv1alpha1.SQLDatabaseGroup{}
+	must(t, k8sClient.Get(context.Background(), types.NamespacedName{Name: "blutub", Namespace: h.ns}, g))
+	g.Status.Transition = &sqlv1alpha1.GroupTransition{Kind: "PlannedMove", Generation: 1}
+	must(t, k8sClient.Status().Update(context.Background(), g))
+	h.tenant("crusters", "OMS_Crusters", "b", "medium")
+	h.reconcileN(4)
+	for _, ip := range []string{ipA, ipB, ipC} {
+		if !strings.Contains(strings.Join(h.fake.stmts(ip), "\n"), "CREATE WORKLOAD GROUP [oms_crusters]") {
+			t.Fatalf("the new tenant's group is created on %s during the transition", ip)
+		}
+	}
+	if c := h.cond(CondHeld); c == nil || !strings.Contains(c.Message, "blutub") {
+		t.Fatalf("the hold is still named: %+v", c)
+	}
+	n := len(h.fake.all())
+	h.updateSpec(func(s *sqlv1alpha1.ResourceGovernorSpec) { s.Stages.CapCPU = true })
+	h.reconcileN(3)
+	if len(h.fake.all()) != n {
+		t.Fatalf("a cap change waits for the transition: %v", h.fake.all()[n:])
+	}
+}
+
+// N2 (c): a refused object (a group in the wrong pool) does not block other groups' additions.
+func TestReviewRefusalIsPerObject(t *testing.T) {
+	h := newHarness(t)
+	h.reconcileN(4)
+	h.fake.set(ipA, func(i *fakeInstance) {
+		for j := range i.m.Groups {
+			if i.m.Groups[j].Name == blutub {
+				i.m.Groups[j].Pool = "rgp_medium"
+			}
+		}
+	})
+	h.tenant("crusters", "OMS_Crusters", "b", "medium")
+	h.reconcileN(3)
+	if !strings.Contains(strings.Join(h.fake.stmts(ipA), "\n"), "CREATE WORKLOAD GROUP [oms_crusters]") {
+		t.Fatalf("the other group's addition goes through on a")
+	}
+	if c := h.cond(CondReady); c == nil || c.Status != metav1.ConditionFalse || !strings.Contains(c.Message, "never moved") {
+		t.Fatalf("the refusal stays named: %+v", c)
+	}
+}
+
+// The loop guard does not stop a member rebuilt from an empty volume from getting the classifier.
+func TestReviewRebuiltMemberGetsClassifierAgain(t *testing.T) {
+	h := newHarness(t)
+	h.reconcileN(4)
+	h.fake.set(ipA, func(i *fakeInstance) { i.m = Member{ServerMaxDOP: 2} })
+	h.reconcileN(2)
+	if m := h.member("a"); m.State != StateApplied || m.ClassifierVersion != ClassifierVersion() || !m.Enabled {
+		t.Fatalf("a rebuilt member is installed again: %+v", m)
 	}
 }

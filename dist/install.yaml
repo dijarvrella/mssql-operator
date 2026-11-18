@@ -1492,6 +1492,11 @@ spec:
                   desiredFingerprint:
                     description: DesiredFingerprint is what every member must report.
                     type: string
+                  failedClassifierChange:
+                    description: |-
+                      FailedClassifierChange: the failed change installed or replaced the classifier, so the
+                      operator's current classifier itself failed its proof; the restore target is then "off".
+                    type: boolean
                   failedFingerprint:
                     description: |-
                       FailedFingerprint: the desired configuration that was rolled back on a member; it is not
@@ -1581,6 +1586,15 @@ spec:
                       properties:
                         changedAt:
                           format: date-time
+                          type: string
+                        classifierChanges:
+                          description: |-
+                            ClassifierChanges counts the classifier installs/replacements on this member for
+                            ClassifierChangesFor (spec fingerprint / operator classifier version); after one, the
+                            classifier is not changed again on this member until either changes.
+                          format: int32
+                          type: integer
+                        classifierChangesFor:
                           type: string
                         classifierVersion:
                           type: string

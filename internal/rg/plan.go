@@ -58,8 +58,12 @@ type Result struct {
 	// DisabledByHand: the operator's classifier is configured but Resource Governor is disabled and
 	// the spec wants it enabled: someone ran DISABLE. Nothing is planned unless enforce.
 	DisabledByHand bool
-	// Problems are refusals for a person (a pool move, a foreign classifier).
+	// Problems are refusals for a person (a pool move, a foreign classifier); refused objects are
+	// left out, the rest of the plan stands.
 	Problems []string
+	// AdditionsOnly: the plan only creates pools and workload groups (plus RECONFIGURE) on an
+	// enabled member and touches no existing object and not the classifier.
+	AdditionsOnly bool
 }
 
 func q(s string) string  { return "[" + strings.ReplaceAll(s, "]", "]]") + "]" }
@@ -128,30 +132,9 @@ func Plan(d Config, o Member, opts Options) Result {
 			r.Statements = append(r.Statements, fmt.Sprintf("ALTER WORKLOAD GROUP %s %s;", q(g.Name), groupWith(g)))
 		}
 	}
-	// Leftover pools, and SQL Server's limit counted over what will exist on the member.
-	wantPool := map[string]bool{"default": true, "internal": true}
-	for _, p := range d.Pools {
-		wantPool[strings.ToLower(p.Name)] = true
-	}
-	used := map[string]bool{}
-	for _, g := range o.Groups {
-		used[strings.ToLower(g.Pool)] = true
-	}
-	total := len(d.Pools) + 2
 	var drops []string
-	for _, p := range o.Pools {
-		if wantPool[strings.ToLower(p.Name)] {
-			continue
-		}
-		if strings.HasPrefix(strings.ToLower(p.Name), "rgp_") && !used[strings.ToLower(p.Name)] {
-			r.Leftover = append(r.Leftover, p.Name)
-			if opts.DropLeftoverPools {
-				drops = append(drops, fmt.Sprintf("DROP RESOURCE POOL %s;", q(p.Name)))
-				continue
-			}
-		}
-		total++
-	}
+	var total int
+	r.Leftover, drops, total = leftovers(d, o, opts)
 	if total > maxPools {
 		r.Problems = append(r.Problems, fmt.Sprintf("%d pools would exist (with %d not wanted any more: %v), SQL Server allows %d; nothing is created. "+
 			"Drop leftover pools (spec.resourceGovernor.dropLeftoverPools) or reduce own-pool classes", total, len(r.Leftover), r.Leftover, maxPools))
@@ -174,7 +157,63 @@ func Plan(d Config, o Member, opts Options) Result {
 	if len(r.Statements) > 0 || o.ReconfigurePending || !o.Enabled {
 		r.Statements = append(r.Statements, ReconfigureSQL)
 	}
+	r.AdditionsOnly = o.Enabled && !r.ClassifierChange && additionsOnly(r.Statements)
 	return r
+}
+
+func additionsOnly(stmts []string) bool {
+	for _, st := range stmts {
+		if st != ReconfigureSQL && !strings.HasPrefix(st, "CREATE RESOURCE POOL ") && !strings.HasPrefix(st, "CREATE WORKLOAD GROUP ") {
+			return false
+		}
+	}
+	return len(stmts) > 0
+}
+
+// leftovers returns the rgp_* pools not wanted and without a workload group, the DROP statements
+// for them when allowed, and the number of pools that will exist on the member (the 64-pool limit).
+func leftovers(d Config, o Member, opts Options) ([]string, []string, int) {
+	wantPool := map[string]bool{"default": true, "internal": true}
+	for _, p := range d.Pools {
+		wantPool[strings.ToLower(p.Name)] = true
+	}
+	used := map[string]bool{}
+	for _, g := range o.Groups {
+		used[strings.ToLower(g.Pool)] = true
+	}
+	total := len(d.Pools) + 2
+	var left, drops []string
+	for _, p := range o.Pools {
+		if wantPool[strings.ToLower(p.Name)] {
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(p.Name), "rgp_") && !used[strings.ToLower(p.Name)] {
+			left = append(left, p.Name)
+			if opts.DropLeftoverPools {
+				drops = append(drops, fmt.Sprintf("DROP RESOURCE POOL %s;", q(p.Name)))
+				continue
+			}
+		}
+		total++
+	}
+	return left, drops, total
+}
+
+// PoolFor returns the pool a tenant's workload group belongs to under spec ("" when the class is
+// unknown): the class's shared pool, or rgp_<login> for an own-pool class.
+func PoolFor(spec *sqlv1alpha1.ResourceGovernorSpec, class, login string) string {
+	if class == "" {
+		class = spec.DefaultClass
+	}
+	for _, c := range spec.Classes {
+		if c.Name == class {
+			if c.OwnPool != nil {
+				return "rgp_" + login
+			}
+			return c.Pool
+		}
+	}
+	return ""
 }
 
 // Expected returns the configuration a member has after a successful plan: the desired one, with
@@ -228,9 +267,11 @@ func Record(c Config) sqlv1alpha1.ResourceGovernorConfigRecord {
 	return rec
 }
 
-// FromRecord turns a recorded configuration back into a Config.
+// FromRecord turns a recorded configuration back into a Config. The classifier is not part of what
+// a restore brings back: the operator can only create its CURRENT classifier text, so the restore
+// target carries the current version (the controller keeps a member's own installed classifier).
 func FromRecord(rec *sqlv1alpha1.ResourceGovernorConfigRecord) Config {
-	c := Config{Enabled: rec.Enabled, Classifier: rec.Classifier}
+	c := Config{Enabled: rec.Enabled, Classifier: ClassifierVersion()}
 	for _, p := range rec.Pools {
 		c.Pools = append(c.Pools, Pool{Name: p.Name, MinCPU: p.MinCPU, MaxCPU: p.MaxCPU, CapCPU: p.CapCPU, MinMemory: p.MinMemory, MaxMemory: p.MaxMemory})
 	}

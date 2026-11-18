@@ -36,7 +36,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
-	"github.com/dijarvrella/mssql-operator/internal/group"
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 	"github.com/dijarvrella/mssql-operator/internal/logins"
 )
@@ -164,26 +163,20 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	countPrimaries(views, groups)
 	if st.FailedFingerprint != "" && st.FailedFingerprint != dfp {
 		// The spec changed after a failure: try the new configuration.
-		st.FailedFingerprint, st.FailureMessage, st.RestoreFailed = "", "", false
+		st.FailedFingerprint, st.FailureMessage, st.RestoreFailed, st.FailedClassifierChange = "", "", false, false
 	}
 	// The target: the desired configuration; after it failed on a member, the last configuration
 	// that was applied on ALL members (so the tier is consistent again); if that fails too, or none
 	// exists, Resource Governor off on every member.
 	target, mode := desired, modeDesired
 	if st.FailedFingerprint == dfp {
-		if st.LastGood != nil && !st.RestoreFailed && st.LastGood.Fingerprint != dfp {
+		if st.LastGood != nil && !st.RestoreFailed && !st.FailedClassifierChange && st.LastGood.Fingerprint != dfp {
 			target, mode = FromRecord(st.LastGood), modeLastGood
 		} else {
 			target, mode = Config{Enabled: false}, modeOff
 		}
 	}
-	for _, v := range views {
-		if v.readable {
-			// A member the operator itself rolled back (DISABLE) is not "disabled by hand".
-			enforce := spec.EnforceEnabled || slices.Contains(st.RolledBackMembers, v.name)
-			v.plan = Plan(target, *v.observed, Options{Enforce: enforce, DropLeftoverPools: spec.DropLeftoverPools})
-		}
-	}
+	planAll(views, st, spec, target, mode, dfp)
 	st.Members = r.memberStatuses(views, st.Members)
 
 	if len(problems) == 0 {
@@ -211,6 +204,38 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 	}
 	return ctrl.Result{RequeueAfter: time.Minute}, nil
+}
+
+// planAll computes each readable member's plan against the target. A restore keeps the member's own
+// classifier; the loop guard refuses a second replacement of the classifier for the same spec and
+// operator version.
+func planAll(views []*memberView, st *sqlv1alpha1.ResourceGovernorStatus, spec *sqlv1alpha1.ResourceGovernorSpec, target Config, mode, dfp string) {
+	guardKey := dfp + "/" + ClassifierVersion()
+	prevByName := map[string]sqlv1alpha1.ResourceGovernorMemberStatus{}
+	for _, m := range st.Members {
+		prevByName[m.Name] = m
+	}
+	for _, v := range views {
+		if !v.readable {
+			continue
+		}
+		t := target
+		if mode == modeLastGood && v.observed.Classifier != "" && !strings.HasPrefix(v.observed.Classifier, "foreign:") {
+			// A restore never touches the classifier a member already has (installed and proven).
+			t.Classifier = v.observed.Classifier
+		}
+		// A member the operator itself rolled back (DISABLE) is not "disabled by hand".
+		enforce := spec.EnforceEnabled || slices.Contains(st.RolledBackMembers, v.name)
+		v.plan = Plan(t, *v.observed, Options{Enforce: enforce, DropLeftoverPools: spec.DropLeftoverPools})
+		// (A member rebuilt from an empty volume has no classifier function: installing it there is
+		// not a repeat and is allowed.)
+		if pm := prevByName[v.name]; v.plan.ClassifierChange && v.observed.FunctionVersion != "" && pm.ClassifierChangesFor == guardKey && pm.ClassifierChanges >= 1 {
+			// Hard guard: the classifier was already changed once on this member for this spec and
+			// this operator version; it is never changed again until one of them changes.
+			v.plan = Result{Problems: []string{"the classifier was already installed or replaced once on this member for this spec and operator version; " +
+				"it is not changed again (a loop guard) until the spec or the operator version changes"}}
+		}
+	}
 }
 
 func setCond(set *sqlv1alpha1.SQLInstanceSet, typ string, s metav1.ConditionStatus, reason, msg string) {
@@ -305,8 +330,11 @@ func (r *Reconciler) memberStatuses(views []*memberView, prevList []sqlv1alpha1.
 			ms.Fingerprint, ms.Enabled, ms.ClassifierVersion = v.observed.Fingerprint(), v.observed.Enabled, v.observed.Classifier
 			ms.LeftoverPools = v.plan.Leftover
 			switch {
-			case len(v.plan.Problems) > 0:
+			case len(v.plan.Problems) > 0 && len(v.plan.Statements) == 0:
 				ms.State, ms.Message = StateRefused, strings.Join(v.plan.Problems, "; ")
+			case len(v.plan.Problems) > 0:
+				// Refused objects are left out; the rest of the plan stands.
+				ms.State, ms.Message = StatePending, fmt.Sprintf("%d statement(s) to apply; refused: %s", len(v.plan.Statements), strings.Join(v.plan.Problems, "; "))
 			case v.plan.DisabledByHand && len(v.plan.Statements) == 0:
 				ms.State, ms.Message = StateDisabledByHand, "Resource Governor was disabled on this member by hand; the operator reports it and changes nothing here (spec.resourceGovernor.enforceEnabled re-enables)"
 			case len(v.plan.Statements) == 0:
@@ -353,18 +381,18 @@ func (r *Reconciler) step(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet, 
 	if set.Status.Rollout != nil {
 		return "a member rollout is in progress (member " + set.Status.Rollout.Member + ")"
 	}
-	if msg := r.transitionInProgress(ctx, set); msg != "" {
-		return msg
-	}
 	for _, v := range views {
 		if !v.readable {
 			return "member " + v.name + " cannot be read"
 		}
 	}
+	// During a role or membership change only additions (new pools and workload groups, nothing
+	// existing touched, classifier unchanged) go through: they cannot affect the change.
+	held := r.transitionInProgress(ctx, set)
 	var next *memberView
 	idx := -1
 	for i, v := range views {
-		if st.Members[i].State != StatePending {
+		if st.Members[i].State != StatePending || (held != "" && !v.plan.AdditionsOnly) {
 			continue
 		}
 		if next == nil || v.primaries < next.primaries || (v.primaries == next.primaries && v.name < next.name) {
@@ -372,9 +400,12 @@ func (r *Reconciler) step(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet, 
 		}
 	}
 	if next == nil {
-		return ""
+		return held
 	}
 	r.apply(ctx, set, st, next, &st.Members[idx], target, mode)
+	if held != "" {
+		return held + "; only additions are applied meanwhile"
+	}
 	return ""
 }
 
@@ -420,6 +451,7 @@ func (r *Reconciler) apply(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet,
 		ms.State, ms.Message, ms.ChangedAt = state, msg, &now
 		if mode == modeDesired {
 			st.FailedFingerprint, st.FailureMessage = st.DesiredFingerprint, "member "+v.name+": "+msg
+			st.FailedClassifierChange = v.plan.ClassifierChange
 		} else {
 			st.RestoreFailed = true
 			st.FailureMessage += "; returning member " + v.name + " to the last good configuration failed: " + msg
@@ -442,6 +474,13 @@ func (r *Reconciler) apply(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet,
 	if err != nil {
 		ms.Message = "logins fail before any change (" + err.Error() + "); nothing is changed"
 		return
+	}
+	if v.plan.ClassifierChange {
+		key := st.DesiredFingerprint + "/" + ClassifierVersion()
+		if ms.ClassifierChangesFor != key {
+			ms.ClassifierChangesFor, ms.ClassifierChanges = key, 0
+		}
+		ms.ClassifierChanges++
 	}
 	reconfigured := false
 	for _, q := range v.plan.Statements {
@@ -631,7 +670,8 @@ func (r *Reconciler) classificationCheck(ctx context.Context, set *sqlv1alpha1.S
 
 func (r *Reconciler) tenantCredentials(ctx context.Context, g *sqlv1alpha1.SQLDatabaseGroup) (string, string, bool) {
 	s := &corev1.Secret{}
-	if err := r.reader().Get(ctx, types.NamespacedName{Name: group.CredentialSecretName(g), Namespace: g.Namespace}, s); err != nil {
+	// The group controller's credential Secret (SQLOP-7): sqlop-login-<group>.
+	if err := r.reader().Get(ctx, types.NamespacedName{Name: "sqlop-login-" + g.Name, Namespace: g.Namespace}, s); err != nil {
 		return "", "", false
 	}
 	slot := string(s.Data["ACTIVE"])
@@ -666,6 +706,9 @@ func summarize(set *sqlv1alpha1.SQLInstanceSet, st *sqlv1alpha1.ResourceGovernor
 		case StateRefused:
 			refused = append(refused, m.Name+": "+m.Message)
 		}
+		if m.State == StatePending && strings.Contains(m.Message, "; refused: ") {
+			refused = append(refused, m.Name+": "+m.Message[strings.Index(m.Message, "refused: "):])
+		}
 		fps[m.Fingerprint] = append(fps[m.Fingerprint], m.Name)
 	}
 	if len(fps) > 1 || len(unread) > 0 {
@@ -697,7 +740,10 @@ func summarize(set *sqlv1alpha1.SQLInstanceSet, st *sqlv1alpha1.ResourceGovernor
 			"; every member returns to the last configuration applied on all members ("+st.LastGood.Fingerprint+"); the new one is tried again when the spec changes. Members: "+strings.Join(states, ", "))
 	case st.FailedFingerprint == dfp:
 		why := "no configuration was ever applied on all members"
-		if st.RestoreFailed {
+		switch {
+		case st.FailedClassifierChange:
+			why = "the operator's current classifier itself failed its proof (a restore never brings back an older classifier)"
+		case st.RestoreFailed:
 			why = "returning to the last good configuration failed as well"
 		}
 		setCond(set, CondRolledBack, metav1.ConditionTrue, "DisabledEverywhere", st.FailureMessage+"; "+why+

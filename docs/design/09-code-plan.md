@@ -296,8 +296,9 @@ installs one member at a time with login verification and an automatic rollback;
 adds `remote admin connections` and the 1434 rule only with `resourceGovernor.remoteDAC`.
 After review: tenant-path probe on every member, last-good restore of the whole tier, median and
 re-probes, value revert for classifier-free plans, leftover pools. **For SQLOP-6:** promotion onto a
-member requires its Resource Governor state Applied (the group controller already refuses JOIN and
-CREATE on such a member: `resourceGovernorReady`).
+member requires the member's observed Resource Governor configuration to hold the group's workload
+group with the current classifier (the group controller already refuses JOIN and CREATE otherwise:
+`resourceGovernorReady`).
 
 ## 9.8 SQLOP-8: failure-test suite
 

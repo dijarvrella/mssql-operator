@@ -40,6 +40,7 @@ import (
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
+	"github.com/dijarvrella/mssql-operator/internal/rg"
 )
 
 func (h *harness) healthyMoveSetup() {
@@ -618,8 +619,9 @@ func TestCompareLSN(t *testing.T) {
 	}
 }
 
-// SQLOP-14: with Resource Governor in the spec, a member that has not received the configuration
-// is not joined (and no group is created while a member lacks it).
+// SQLOP-14: with Resource Governor in the spec, a member whose OBSERVED configuration lacks the
+// current classifier (or this group's workload group) is not joined, and no group is created while a
+// member lacks it; other members' states do not matter.
 func TestReviewJoinWaitsForResourceGovernor(t *testing.T) {
 	h := newHarness(t, "")
 	set := &sqlv1alpha1.SQLInstanceSet{}
@@ -629,37 +631,69 @@ func TestReviewJoinWaitsForResourceGovernor(t *testing.T) {
 	if err := k8sClient.Update(context.Background(), set); err != nil {
 		t.Fatal(err)
 	}
-	setRG := func(states map[string]string) {
-		s := &sqlv1alpha1.SQLInstanceSet{}
-		_ = k8sClient.Get(context.Background(), types.NamespacedName{Name: "tier1", Namespace: h.ns}, s)
-		s.Status.ResourceGovernor = &sqlv1alpha1.ResourceGovernorStatus{}
-		for _, m := range []string{"a", "b", "c"} {
-			s.Status.ResourceGovernor.Members = append(s.Status.ResourceGovernor.Members, sqlv1alpha1.ResourceGovernorMemberStatus{Name: m, State: states[m]})
-		}
-		if err := k8sClient.Status().Update(context.Background(), s); err != nil {
-			t.Fatal(err)
-		}
+	ready := ResourceGovernorInfo{Enabled: true, Classifier: "dbo." + rg.ClassifierName, ClassifierVersion: rg.ClassifierVersion(), Groups: map[string]string{}}
+	setRG := func(host string, info ResourceGovernorInfo) {
+		h.fake.mu.Lock()
+		h.fake.byHost[host].rg = info
+		h.fake.mu.Unlock()
 	}
+	setRG(ipB, ready)
+	setRG(ipC, ready)
 	h.fake.addDB(ipB, stateONLINE)
-	setRG(map[string]string{"a": "Pending", "b": "Applied", "c": "Applied"})
 	h.newGroup("g", "b", nil)
 	h.reconcileN("g", 3)
 	if len(h.fake.all()) != 0 {
 		t.Fatalf("no CREATE while a member lacks the configuration: %v", h.fake.all())
 	}
-	setRG(map[string]string{"a": "Applied", "b": "Applied", "c": "Applied"})
-	h.reconcileN("g", 3)
-	setRG(map[string]string{"a": "RolledBack", "b": "Applied", "c": "Applied"})
+	setRG(ipA, ready)
+	h.reconcileN("g", 8)
+	if !slices.Contains(h.fake.kinds(ipB), "CREATE") || !slices.Contains(h.fake.kinds(ipA), kJoin) {
+		t.Fatalf("created and joined once every member has the configuration: %v", h.fake.all())
+	}
+	// A rebuilt member a without the configuration: not joined, JoinWaiting says why.
 	ag := AGName(h.group("g"))
 	h.fake.mu.Lock()
-	delete(h.fake.byHost[ipA].ags, ag) // a rebuilt member
+	delete(h.fake.byHost[ipA].ags, ag)
+	delete(h.fake.byHost[ipA].dbs, db)
 	h.fake.mu.Unlock()
+	setRG(ipA, ResourceGovernorInfo{Groups: map[string]string{}})
 	n := h.count(ipA, kJoin)
 	h.reconcileN("g", 3)
 	if h.count(ipA, kJoin) != n {
 		t.Fatalf("no JOIN on a member without the configuration")
 	}
-	if c := cond(h.group("g"), CondJoinWaiting); c == nil || c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, "Resource Governor") {
+	if c := cond(h.group("g"), CondJoinWaiting); c == nil || c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, "not enabled") {
 		t.Fatalf("JoinWaiting expected: %+v", c)
+	}
+	setRG(ipA, ready)
+	h.reconcileN("g", 3)
+	if h.count(ipA, kJoin) == n {
+		t.Fatalf("joined once the member has the configuration")
+	}
+}
+
+// With a tenant login, the member must also hold the group's own workload group in its class pool.
+func TestReviewJoinNeedsTheGroupsWorkloadGroup(t *testing.T) {
+	h := newHarness(t, "")
+	set := &sqlv1alpha1.SQLInstanceSet{}
+	_ = k8sClient.Get(context.Background(), types.NamespacedName{Name: "tier1", Namespace: h.ns}, set)
+	set.Spec.ResourceGovernor = &sqlv1alpha1.ResourceGovernorSpec{Enabled: true, DefaultClass: "small",
+		Classes: []sqlv1alpha1.ResourceClassSpec{{Name: "small", Pool: "rgp_small"}}, Pools: []sqlv1alpha1.ResourcePoolSpec{{Name: "rgp_small"}}}
+	if err := k8sClient.Update(context.Background(), set); err != nil {
+		t.Fatal(err)
+	}
+	full := ResourceGovernorInfo{Enabled: true, Classifier: "dbo." + rg.ClassifierName, ClassifierVersion: rg.ClassifierVersion(), Groups: map[string]string{loginName: "rgp_small"}}
+	missing := full
+	missing.Groups = map[string]string{}
+	h.fake.mu.Lock()
+	h.fake.byHost[ipA].rg, h.fake.byHost[ipB].rg, h.fake.byHost[ipC].rg = missing, full, full
+	h.fake.mu.Unlock()
+	h.loginGroup(nil)
+	h.reconcileN("g", 12)
+	if slices.Contains(h.fake.kinds(ipA), kJoin) {
+		t.Fatalf("a lacks the group's workload group: not joined")
+	}
+	if c := cond(h.group("g"), CondJoinWaiting); c == nil || !strings.Contains(c.Message, "workload group "+loginName+" in pool rgp_small") {
+		t.Fatalf("JoinWaiting naming the workload group expected: %+v", c)
 	}
 }

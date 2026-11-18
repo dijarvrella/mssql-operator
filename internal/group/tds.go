@@ -33,6 +33,7 @@ import (
 
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 	"github.com/dijarvrella/mssql-operator/internal/logins"
+	"github.com/dijarvrella/mssql-operator/internal/rg"
 )
 
 // SnapshotSQL reads everything about databases, groups and SQL logins in one batch with six result
@@ -69,7 +70,13 @@ SELECT l.name, CONVERT(nvarchar(200), l.sid, 1), ISNULL(CONVERT(nvarchar(400), l
        CAST(CASE WHEN EXISTS (SELECT 1 FROM sys.server_permissions p WHERE p.grantee_principal_id = l.principal_id
             AND p.permission_name = N'VIEW ANY DATABASE' AND p.state = 'D') THEN 1 ELSE 0 END AS bit)
 FROM sys.sql_logins l WHERE l.name NOT LIKE N'##%' AND l.name <> N'sa';
-SELECT login_name, COUNT(*) FROM sys.dm_exec_sessions WHERE is_user_process = 1 GROUP BY login_name;`
+SELECT login_name, COUNT(*) FROM sys.dm_exec_sessions WHERE is_user_process = 1 GROUP BY login_name;
+SELECT CONVERT(int, c.is_enabled),
+       ISNULL(OBJECT_SCHEMA_NAME(c.classifier_function_id) + N'.' + OBJECT_NAME(c.classifier_function_id), N''),
+       ISNULL(OBJECT_DEFINITION(c.classifier_function_id), N'')
+FROM sys.resource_governor_configuration AS c;
+SELECT g.name, p.name FROM sys.resource_governor_workload_groups AS g
+JOIN sys.resource_governor_resource_pools AS p ON p.pool_id = g.pool_id WHERE g.group_id > 2;`
 
 // MaxSeedHold is the upper bound for treating an automatic seeding operation without a completion
 // time as running (the 120 minutes in the fourth result set of SnapshotSQL). The DMV has no
@@ -202,6 +209,9 @@ func (p *Pool) Snapshot(ctx context.Context, t instanceset.Target) (*MemberSnaps
 	if err := readLogins(rows, snap); err != nil {
 		return nil, err
 	}
+	if err := readResourceGovernor(rows, snap); err != nil {
+		return nil, err
+	}
 	return snap, sanitize(rows.Err())
 }
 
@@ -288,4 +298,33 @@ func (p *Pool) Query(ctx context.Context, t instanceset.Target, batch string, ar
 		out = append(out, row)
 	}
 	return out, sanitize(rows.Err())
+}
+
+// readResourceGovernor reads the last two result sets: whether Resource Governor is enabled with
+// which classifier, and the workload groups with their pools (the join precondition, SQLOP-14).
+func readResourceGovernor(rows *sql.Rows, snap *MemberSnapshot) error {
+	snap.RG = ResourceGovernorInfo{Groups: map[string]string{}}
+	if !rows.NextResultSet() {
+		return nil
+	}
+	for rows.Next() {
+		var enabled int
+		var name, def string
+		if err := rows.Scan(&enabled, &name, &def); err != nil {
+			return sanitize(err)
+		}
+		snap.RG.Enabled, snap.RG.Classifier = enabled == 1, name
+		snap.RG.ClassifierVersion = rg.VersionOf(def)
+	}
+	if !rows.NextResultSet() {
+		return nil
+	}
+	for rows.Next() {
+		var g, p string
+		if err := rows.Scan(&g, &p); err != nil {
+			return sanitize(err)
+		}
+		snap.RG.Groups[strings.ToLower(g)] = p
+	}
+	return nil
 }

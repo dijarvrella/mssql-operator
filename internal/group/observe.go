@@ -104,7 +104,18 @@ type MemberSnapshot struct {
 	// Logins are the SQL logins (lower-cased name), Sessions the user sessions per login name.
 	Logins   map[string]logins.Observed
 	Sessions map[string]int
-	Taken    time.Time
+	// RG is the member's Resource Governor state as far as joins depend on it.
+	RG    ResourceGovernorInfo
+	Taken time.Time
+}
+
+// ResourceGovernorInfo: enabled, the configured classifier (schema.name and the operator version
+// read from its definition), and workload group -> pool (lower-cased group names).
+type ResourceGovernorInfo struct {
+	Enabled           bool
+	Classifier        string
+	ClassifierVersion string
+	Groups            map[string]string
 }
 
 // Observer reads member snapshots.

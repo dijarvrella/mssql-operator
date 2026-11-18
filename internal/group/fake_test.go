@@ -49,6 +49,7 @@ type fakeMember struct {
 	// logins (lower-cased name) and user sessions per login name
 	logins   map[string]*logins.Observed
 	sessions map[string]int
+	rg       ResourceGovernorInfo
 }
 
 // fakeCluster simulates enough of SQL Server availability groups for the controller: CREATE,
@@ -238,6 +239,8 @@ func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*Member
 		snap.Logins[n] = *l
 	}
 	snap.Sessions = maps.Clone(m.sessions)
+	snap.RG = m.rg
+	snap.RG.Groups = maps.Clone(m.rg.Groups)
 	for name, a := range m.ags {
 		gi := &GroupInfo{Name: name, Sequence: fmt.Sprint(a.seq), Required: a.required, LocalRole: a.role, Replicas: map[string]ReplicaInfo{}}
 		local := ReplicaInfo{Server: m.server, IsLocal: true, Role: a.role, Connected: connCONNECTED, LastHardened: fmt.Sprint(a.lsn), EndOfLog: fmt.Sprint(a.lsn)}

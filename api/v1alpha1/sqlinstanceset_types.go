@@ -467,6 +467,13 @@ type ResourceGovernorMemberStatus struct {
 	// LeftoverPools are pools rgp_* the spec no longer wants that have no workload group.
 	// +optional
 	LeftoverPools []string `json:"leftoverPools,omitempty"`
+	// ClassifierChanges counts the classifier installs/replacements on this member for
+	// ClassifierChangesFor (spec fingerprint / operator classifier version); after one, the
+	// classifier is not changed again on this member until either changes.
+	// +optional
+	ClassifierChanges int32 `json:"classifierChanges,omitempty"`
+	// +optional
+	ClassifierChangesFor string `json:"classifierChangesFor,omitempty"`
 }
 
 // ResourceGovernorStatus is the Resource Governor state of the set.
@@ -490,6 +497,10 @@ type ResourceGovernorStatus struct {
 	// RestoreFailed: returning to LastGood failed too; every member is then disabled (consistent off).
 	// +optional
 	RestoreFailed bool `json:"restoreFailed,omitempty"`
+	// FailedClassifierChange: the failed change installed or replaced the classifier, so the
+	// operator's current classifier itself failed its proof; the restore target is then "off".
+	// +optional
+	FailedClassifierChange bool `json:"failedClassifierChange,omitempty"`
 	// RolledBackMembers were disabled by the operator's own rollback (not by hand).
 	// +optional
 	RolledBackMembers []string `json:"rolledBackMembers,omitempty"`

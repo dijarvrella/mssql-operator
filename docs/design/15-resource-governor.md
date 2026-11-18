@@ -123,16 +123,32 @@ not "by hand" and gets the next configuration.
   well, the target is Resource Governor off on every member (reason `DisabledEverywhere`); the
   condition always lists each member's state and enabled flag, so "disabled on one, enabled on others"
   is never silent. The new configuration is tried again when the spec changes.
+- **A restore never touches the classifier.** The operator can only create its current classifier
+  text, so a restore brings back pools, groups, limits and the enabled flag and keeps the classifier a
+  member already has (installed and proven there). If the failed change was the classifier itself
+  (installing or replacing it failed its proof), the restore target is off on every member, with the
+  condition saying so. Independent loop guard: the operator replaces an existing classifier on a member
+  at most once per spec fingerprint and operator classifier version (`classifierChanges` per member);
+  a plan that wants to replace it again is refused (`Refused`, "loop guard") until either changes. A
+  member rebuilt from an empty volume (no classifier function) is installed regardless.
+- **Holds are narrow.** During a group's role or membership change only additions go through (a new
+  workload group or pool, nothing existing touched, classifier unchanged): a new tenant is never
+  blocked by another tenant's transition. A refused object (a group that would have to move pools) is
+  left out of the plan and named in the conditions; the rest of the plan is applied.
 - `enabled: false` disables every readable member at once (it is the off switch; no verification).
   It disables ANY Resource Governor configuration on the member, also one made by hand.
 - **Pools.** Pools are never dropped by default. The 64-pool limit is counted over what will exist on
   the member (pools wanted plus pools still there); a change that would exceed it is refused with the
   list of leftovers. Leftover pools (`rgp_*`, not wanted, no workload group, hence no session) are listed
   per member in status; `spec.resourceGovernor.dropLeftoverPools` (default off) drops exactly those.
-- **New and rebuilt members.** A member that has not received the configuration (its state is not
-  Applied, or DisabledByHand by a person) is not joined to any group and no group is created while a
-  member lacks it (group condition `JoinWaiting`, reason `ResourceGovernorPending`). SQLOP-6 must apply
-  the same precondition before it promotes onto a member.
+- **New and rebuilt members.** The group controller reads each member's Resource Governor state in
+  its own snapshot. A member is joined to a group (and a group is created) only when that member is
+  observed with Resource Governor enabled, the operator's current classifier configured, and this
+  group's workload group (named like its tenant login) in the class's pool, or when the spec has no
+  Resource Governor or `enabled: false`. Other members' states and other groups' refusals do not
+  matter. Otherwise the group shows `JoinWaiting` (reason `ResourceGovernorPending`) naming what is
+  missing. A member disabled by hand blocks joins onto it until enforced or the spec turns it off.
+  SQLOP-6 must apply the same precondition before it promotes onto a member.
 
 ## 15.4 The dedicated admin connection
 

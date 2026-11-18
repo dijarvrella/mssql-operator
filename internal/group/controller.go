@@ -38,6 +38,7 @@ import (
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
+	"github.com/dijarvrella/mssql-operator/internal/rg"
 )
 
 // Phases of SQLDatabaseGroup.status.phase.
@@ -669,7 +670,7 @@ func (r *Reconciler) bootstrap(ctx context.Context, st *state) (time.Duration, e
 		return 15 * time.Second, nil
 	}
 	for _, m := range st.members {
-		if msg := resourceGovernorReady(st.set, m); msg != "" {
+		if msg := resourceGovernorReady(st, m); msg != "" {
 			setCond(g, CondReady, metav1.ConditionFalse, "WaitingForMember", msg)
 			return 15 * time.Second, nil
 		}
@@ -780,7 +781,7 @@ func (r *Reconciler) joinNext(ctx context.Context, st *state) (time.Duration, bo
 			if !st.loginOnMember(m) {
 				continue // a rebuilt member gets the tenant login before it joins
 			}
-			if msg := resourceGovernorReady(st.set, m); msg != "" {
+			if msg := resourceGovernorReady(st, m); msg != "" {
 				setCond(g, CondJoinWaiting, metav1.ConditionTrue, "ResourceGovernorPending", msg)
 				continue
 			}
@@ -1214,21 +1215,35 @@ func (st *state) writesBlocked() {
 	setCond(g, CondWritesBlocked, metav1.ConditionFalse, "RequiredMet", "")
 }
 
-// resourceGovernorReady is "" when the member may host a replica as far as Resource Governor is
-// concerned: no configuration in the spec, or the member reports it applied (or a person disabled it
-// by hand there). A rebuilt member gets the configuration before any group is joined or created on
-// it. SQLOP-6 must apply the same check before it promotes onto a member.
-func resourceGovernorReady(set *sqlv1alpha1.SQLInstanceSet, member string) string {
-	rgs := set.Spec.ResourceGovernor
+// resourceGovernorReady is "" when the member may host a replica of this group as far as Resource
+// Governor is concerned: no configuration in the spec (or enabled: false), or the member's OBSERVED
+// configuration is enabled with the operator's current classifier and already holds this group's
+// workload group (named like its tenant login) in the right pool. A rebuilt member gets that before
+// any group is joined or created on it; one stuck group or one refused change elsewhere does not
+// block it. SQLOP-6 must apply the same check before it promotes onto a member.
+func resourceGovernorReady(st *state, member string) string {
+	rgs := st.set.Spec.ResourceGovernor
 	if rgs == nil || !rgs.Enabled {
 		return ""
 	}
-	if st := set.Status.ResourceGovernor; st != nil {
-		for _, m := range st.Members {
-			if m.Name == member && (m.State == "Applied" || m.State == "DisabledByHand") {
-				return ""
-			}
-		}
+	snap := st.snaps[member]
+	if snap == nil {
+		return "member " + member + " cannot be read; its Resource Governor configuration is unknown"
 	}
-	return "member " + member + " has not received the Resource Governor configuration yet (SQLInstanceSet status.resourceGovernor); it is not joined until it has"
+	pre := "member " + member + " has not received the Resource Governor configuration yet: "
+	switch {
+	case !snap.RG.Enabled:
+		return pre + "Resource Governor is not enabled there; it is not joined until it is"
+	case !strings.EqualFold(snap.RG.Classifier, "dbo."+rg.ClassifierName) || snap.RG.ClassifierVersion != rg.ClassifierVersion():
+		return pre + "the operator's current classifier is not configured there"
+	}
+	g := st.g
+	if g.Status.Login == nil || g.Status.Login.Name == "" {
+		return ""
+	}
+	want := rg.PoolFor(rgs, g.Spec.ResourceClass, g.Status.Login.Name)
+	if got, ok := snap.RG.Groups[strings.ToLower(g.Status.Login.Name)]; !ok || !strings.EqualFold(got, want) {
+		return fmt.Sprintf("%sworkload group %s in pool %s is not there yet", pre, g.Status.Login.Name, want)
+	}
+	return ""
 }
