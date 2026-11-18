@@ -67,16 +67,25 @@ func UnguardedResumeSQL(database string) string {
 	return fmt.Sprintf("ALTER DATABASE %s SET HADR RESUME;", quoteName(database))
 }
 
-// resumeAll is the corrected follow-up the harness applies AFTER the operator's own statements: an
-// unguarded RESUME on every secondary, repeated every 3 s until the primary sees none of them
-// suspended (at most 30 s). It returns whether that state was reached.
+// resumeAll is the corrected follow-up the harness applies AFTER the operator's own statements,
+// repeated every 3 s until the primary sees none of the secondaries suspended (at most 30 s):
+// first an unguarded RESUME; for a replica still suspended after that, SET (ROLE = SECONDARY)
+// (even when it already reports SECONDARY) followed by RESUME. Run 44225792820 showed a third
+// replica that was SECONDARY throughout the promotion staying SUSPEND_FROM_PARTNER on the new
+// primary through ten unguarded RESUMEs, while the old primary, which had received SET ROLE,
+// synchronized. It returns whether no secondary is suspended at the end.
 func resumeAll(k *sqltest.Case, prim *sqltest.Instance, secs []*sqltest.Instance) bool {
 	deadline := time.Now().Add(30 * time.Second)
+	tried := map[string]int{}
 	for {
 		v := k.Env.Observe(prim, k.AG, k.Database)
 		for _, s := range secs {
 			if row := v.Row(s.Member); !row.Suspended && row.SyncState != "NOT SYNCHRONIZING" && row.SyncState != "NULL" {
 				continue
+			}
+			tried[s.Member]++
+			if tried[s.Member] > 1 {
+				_ = k.Run(s, "corrected: SET (ROLE = SECONDARY) on a still-suspended secondary", SetRoleSecondarySQL(k.AG))
 			}
 			_ = k.Run(s, "corrected: RESUME without guard", UnguardedResumeSQL(k.Database))
 		}
