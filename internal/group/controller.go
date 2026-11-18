@@ -980,7 +980,9 @@ func (r *Reconciler) joinNext(ctx context.Context, st *state) (time.Duration, bo
 		}
 	}
 	if waitFor > 0 {
-		return waitFor, true, nil
+		// drive stops here: release what a waiting member must not hold (its slot, the seed
+		// Lease) now, not after the backoff
+		return waitFor, true, r.syncSeeding(ctx, st)
 	}
 	return 0, false, nil
 }
@@ -1063,6 +1065,11 @@ func (r *Reconciler) joinFailed(ctx context.Context, st *state, m string, joinEr
 		return 0, false, nil
 	}
 	a := st.recordJoinFailure(m, joinErr, r.now())
+	// the slot taken for this attempt is released at once: no slot and no seed Lease through the
+	// backoff (seedingMembers gives a member with a failed JOIN no join grace)
+	if err := r.syncSeeding(ctx, st); err != nil {
+		return 0, true, err
+	}
 	primaryView := "no row on the primary"
 	if ri, ok := st.followerState(g.Status.Primary, m); ok {
 		primaryView = ri.view()
