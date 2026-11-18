@@ -28,6 +28,7 @@ package group
 
 import (
 	"fmt"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -103,6 +104,33 @@ func TestSQLServerResyncAfterMove(t *testing.T) {
 				time.Sleep(5 * time.Second)
 			}
 		}},
+		{"rejoin reusing the copy: REMOVE REPLICA, RESTORE LOG WITH NORECOVERY from the shared volume, ADD REPLICA (manual seeding), JOIN, SET HADR AVAILABILITY GROUP", func(k *sqltest.Case, prim, third *sqltest.Instance) {
+			shared := os.Getenv("SQLOP_ITEST_SHARED_PATH")
+			if shared == "" {
+				k.Note("no shared volume; skipped")
+				return
+			}
+			file := fmt.Sprintf("%s/%s_rs_%d.trn", shared, database, time.Now().UnixNano())
+			_ = k.Run(prim, "REMOVE REPLICA (third) on the primary", externalCluster+
+				fmt.Sprintf("ALTER AVAILABILITY GROUP %s REMOVE REPLICA ON %s;", quoteName(ag), quoteString(third.Container)))
+			_ = k.Run(third, "DROP AVAILABILITY GROUP on the third replica (keeps the database)", fmt.Sprintf(
+				"IF EXISTS (SELECT 1 FROM sys.availability_groups WHERE name = N'%[1]s') DROP AVAILABILITY GROUP [%[1]s];", ag))
+			v := e.Observe(third, ag, database)
+			k.Note("third replica's copy after leaving the group: %s", v.DBState)
+			_ = k.Run(prim, "BACKUP LOG to the shared volume", fmt.Sprintf("BACKUP LOG [%s] TO DISK = N'%s' WITH INIT, FORMAT;", database, file))
+			errR := k.Run(third, "RESTORE LOG WITH NORECOVERY on the third replica", fmt.Sprintf("RESTORE LOG [%s] FROM DISK = N'%s' WITH NORECOVERY;", database, file))
+			k.Number("RESTORE LOG onto the left-behind copy", "%s", sqltest.Describe(errR))
+			def := replicaDefs(e, []*sqltest.Instance{third})[0]
+			_ = k.Run(prim, "ADD REPLICA (third, manual seeding) on the primary", externalCluster+fmt.Sprintf(
+				"ALTER AVAILABILITY GROUP %s ADD REPLICA ON %s WITH (ENDPOINT_URL = %s, AVAILABILITY_MODE = SYNCHRONOUS_COMMIT, "+
+					"FAILOVER_MODE = EXTERNAL, SEEDING_MODE = MANUAL, SECONDARY_ROLE (ALLOW_CONNECTIONS = NO));",
+				quoteName(ag), quoteString(def.ServerName), quoteString(def.EndpointURL)))
+			_ = k.Run(third, "JOIN (third)", JoinSQL(ag))
+			if roleOf(e, third, ag) == roleRESOLVING {
+				_ = k.Run(third, "SET (ROLE = SECONDARY) after JOIN", SetRoleSecondarySQL(ag))
+			}
+			_ = k.Run(third, "ALTER DATABASE SET HADR AVAILABILITY GROUP (join the restored copy)", JoinRestoredDatabaseSQL(ag, database))
+		}},
 		{"rejoin: REMOVE REPLICA, drop the copy, ADD REPLICA, JOIN (automatic seeding)", rejoinThird},
 	}
 	thirdOK := func(prim, third *sqltest.Instance) func() (bool, string) {
@@ -151,6 +179,19 @@ func TestSQLServerResyncAfterMove(t *testing.T) {
 		k.Number("old primary SYNCHRONIZED after SET ROLE + RESUME", "%v (%s)", oldOK, oldLast)
 		stuck, _ := thirdOK(to, third)()
 		k.Step(fmt.Sprintf("after the move: third replica %s (stuck: %v)", third.Member, !stuck), ins...)
+		if i == 0 {
+			// Why it is stuck: the error logs of the third replica and the new primary since OFFLINE.
+			for _, in := range []*sqltest.Instance{third, to} {
+				lines, errText := e.ErrorLog(in, offAt, database, ag, "fork", "35", "976", "19406", "suspend", "Suspend")
+				if len(lines) > 40 {
+					lines = lines[:40]
+				}
+				k.Note("error log of %s since OFFLINE (%d lines, %s):", in.Member, len(lines), errText)
+				for _, l := range lines {
+					k.Note("    %s: %s", in.Member, l)
+				}
+			}
+		}
 
 		start := time.Now()
 		failsBefore := len(w.Failures())
