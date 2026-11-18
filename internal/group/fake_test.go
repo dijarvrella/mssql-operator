@@ -119,6 +119,13 @@ type fakeCluster struct {
 	// failoverNoDemote: a non-forced FAILOVER promotes the target but leaves the old primary
 	// PRIMARY (the 2026-10-01 incident); otherwise it demotes it (run 44231864816).
 	failoverNoDemote bool
+	// staleSeedingAfterForce: after FORCE_FAILOVER the new primary's sys.dm_hadr_automatic_seeding
+	// keeps an open row (no completion_time, state staleSeedingState) toward every other replica, as
+	// run 44284994153 suggests (b's error log: seeding operations toward a and c open until the
+	// group was dropped). staleSeeding holds those rows: primary server -> replica server.
+	staleSeedingAfterForce bool
+	staleSeedingState      string
+	staleSeeding           map[string]map[string]time.Time
 	// restoredFiles: per server, the log backup files restored there (its msdb restore history).
 	restoredFiles map[string][]string
 	// ignoreNext: the next n statements of a kind on any host are accepted and have no effect.
@@ -417,6 +424,17 @@ func (c *fakeCluster) execRoles(m *fakeMember, k, batch string) error {
 		a.role = rolePRIMARY
 		a.seq += 1 << 32
 		a.suspended, a.needsRole = false, false
+		if c.staleSeedingAfterForce {
+			if c.staleSeeding == nil {
+				c.staleSeeding = map[string]map[string]time.Time{}
+			}
+			c.staleSeeding[m.server] = map[string]time.Time{}
+			for _, s := range a.servers {
+				if s != m.server {
+					c.staleSeeding[m.server][s] = c.clock()
+				}
+			}
+		}
 		for _, other := range c.byHost {
 			if o := other.ags[ag]; other != m && o != nil {
 				// every other replica, the old primary (RESOLVING) included (run 44244193150: back to
@@ -622,6 +640,19 @@ func (c *fakeCluster) settle() {
 	}
 }
 
+// seedRow is one open sys.dm_hadr_automatic_seeding row (no completion_time) on the source, as
+// SnapshotSQL's fourth result set returns it.
+func (c *fakeCluster) seedRow(gi *GroupInfo, server, state string, start time.Time) {
+	if gi.SeedingTo == nil {
+		gi.SeedingTo = map[string]bool{}
+	}
+	gi.SeedingTo[server] = true
+	if gi.Seeding == nil {
+		gi.Seeding = map[string]SeedingInfo{}
+	}
+	gi.Seeding[server] = SeedingInfo{State: state, StartUTC: start.UTC()}
+}
+
 func (c *fakeCluster) clock() time.Time {
 	if c.now != nil {
 		return c.now()
@@ -685,10 +716,10 @@ func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*Member
 					} else if c.seedDone && o.ags[name].role == roleSECONDARY {
 						ri.SyncState = stateSYNCED
 					} else if !c.seedDone {
-						if gi.SeedingTo == nil {
-							gi.SeedingTo = map[string]bool{}
-						}
-						gi.SeedingTo[s] = true
+						c.seedRow(gi, s, "SEEDING", c.clock())
+					}
+					if at, ok := c.staleSeeding[m.server][s]; ok && a.role == rolePRIMARY {
+						c.seedRow(gi, s, nz(c.staleSeedingState, "SEEDING"), at)
 					}
 				} else {
 					ri.Connected = "DISCONNECTED"

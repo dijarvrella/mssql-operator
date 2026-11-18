@@ -71,6 +71,12 @@ func (ri ReplicaInfo) view() string {
 	}(), nz(ri.DBState, "-"))
 }
 
+// SeedingInfo is one open automatic seeding operation (sys.dm_hadr_automatic_seeding).
+type SeedingInfo struct {
+	State    string // current_state
+	StartUTC time.Time
+}
+
 // GroupInfo is one availability group as seen by a member.
 type GroupInfo struct {
 	Name      string
@@ -81,6 +87,10 @@ type GroupInfo struct {
 	// SeedingTo holds the replica servers this member is seeding to right now (automatic seeding
 	// with no completion time, started within MaxSeedHold; source side).
 	SeedingTo map[string]bool
+	// Seeding holds every open automatic seeding row on this member as the source, by replica server:
+	// its current_state and start time (UTC). An open row is not proof of a seeding in progress
+	// (run 44284994153): the controller decides with seedingNow.
+	Seeding map[string]SeedingInfo
 }
 
 // Local returns the member's own replica row.
