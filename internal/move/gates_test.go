@@ -227,7 +227,7 @@ func TestG3SourceIdentityChangeStopsEverySourceStatement(t *testing.T) {
 		t.Fatalf("pinned %+v", mv.Status.SourceIdentity)
 	}
 	// CEL: the source cannot be re-pointed once pinned.
-	mv.Spec.Source.Endpoint = "other"
+	mv.Spec.Source.Endpoint = "elsewhere"
 	if err := k8sClient.Update(context.Background(), mv); err == nil {
 		t.Fatal("re-pointing spec.source after pinning was accepted")
 	}

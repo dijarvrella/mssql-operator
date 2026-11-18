@@ -21,6 +21,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"maps"
 	"net"
 	"os"
 	"regexp"
@@ -161,7 +162,8 @@ func ParseSources(raw []byte) (map[string]SourceEndpoint, error) {
 
 // Addresses lists host:port of the entry and of its history hosts.
 func (s SourceEndpoint) Addresses() []string {
-	out := []string{s.Address()}
+	out := make([]string, 0, 1+len(s.HistoryHosts))
+	out = append(out, s.Address())
 	for _, hp := range s.HistoryHosts {
 		h, p := splitHostPort(hp, 1433)
 		out = append(out, net.JoinHostPort(h, strconv.Itoa(p)))
@@ -257,9 +259,7 @@ func (r *Reconciler) reloadSources(ctx context.Context) {
 func (r *Reconciler) setSources(m map[string]SourceEndpoint, errMsg, sum string) bool {
 	pins := map[string]string{}
 	for _, s := range m {
-		for addr, pin := range s.Pins() {
-			pins[addr] = pin
-		}
+		maps.Copy(pins, s.Pins())
 	}
 	r.srcMu.Lock()
 	changed := errMsg != r.sourcesErr || sum != r.sourcesSum || len(m) != len(r.current)

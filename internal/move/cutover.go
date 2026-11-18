@@ -528,6 +528,41 @@ func (t *tailResults) take(uid types.UID) ([]TableCheck, bool) {
 	return v, ok
 }
 
+// tailOnRecord checks whether the tail attempt on record completed (the source's msdb is the
+// truth). done=true: the step has decided for this pass (moved on or blocked).
+func (r *Reconciler) tailOnRecord(ctx context.Context, st *state, sdb *SourceDB, job Job, finished bool) bool {
+	mv := st.mv
+	c := mv.Status.Cutover
+	// Did the attempt on record complete? The source's history is the truth.
+	if err := r.readHistory(ctx, st, true); err != nil {
+		r.cutoverBlocked(st, sourceReason(err), err.Error())
+		return true
+	}
+	for i := range st.hist.Logs {
+		l := &st.hist.Logs[i]
+		if len(l.Devices) == 1 && l.Devices[0] == c.TailURL {
+			c.Tail = ref(l)
+			c.StoppedAt = mt(l.Finished)
+			c.HaltedAt = nil
+			if c.RemoveSentAt != nil {
+				c.OutsideGroupSeconds = int64(l.Finished.Sub(c.RemoveSentAt.Time).Seconds())
+			}
+			r.event(mv, corev1.EventTypeNormal, "TailLogBackupTaken", fmt.Sprintf("tail-log backup %s (LSN %s-%s); the source copy is RESTORING", c.TailURL, l.FirstLSN, l.LastLSN))
+			r.setStep(st, StepApplyTail)
+			return true
+		}
+	}
+	if sdb.State == stateRESTORING {
+		r.cutoverBlocked(st, "SourceRestoringWithoutTail", fmt.Sprintf("the source copy is RESTORING but the source's history has no backup %s; something else changed it. "+
+			"Check msdb.dbo.backupset on the source; nothing more is sent", c.TailURL))
+		return true
+	}
+	if finished && job.Err != nil {
+		r.failed(st, "BACKUP LOG ... WITH NORECOVERY on the source", job.Err)
+	}
+	return false
+}
+
 func (r *Reconciler) stepTail(ctx context.Context, st *state) error {
 	mv := st.mv
 	c := mv.Status.Cutover
@@ -562,32 +597,8 @@ func (r *Reconciler) stepTail(ctx context.Context, st *state) error {
 		return nil
 	}
 	if c.TailURL != "" {
-		// Did the attempt on record complete? The source's history is the truth.
-		if err := r.readHistory(ctx, st, true); err != nil {
-			r.cutoverBlocked(st, sourceReason(err), err.Error())
+		if done := r.tailOnRecord(ctx, st, sdb, job, finished); done {
 			return nil
-		}
-		for i := range st.hist.Logs {
-			l := &st.hist.Logs[i]
-			if len(l.Devices) == 1 && l.Devices[0] == c.TailURL {
-				c.Tail = ref(l)
-				c.StoppedAt = mt(l.Finished)
-				c.HaltedAt = nil
-				if c.RemoveSentAt != nil {
-					c.OutsideGroupSeconds = int64(l.Finished.Sub(c.RemoveSentAt.Time).Seconds())
-				}
-				r.event(mv, corev1.EventTypeNormal, "TailLogBackupTaken", fmt.Sprintf("tail-log backup %s (LSN %s-%s); the source copy is RESTORING", c.TailURL, l.FirstLSN, l.LastLSN))
-				r.setStep(st, StepApplyTail)
-				return nil
-			}
-		}
-		if sdb.State == stateRESTORING {
-			r.cutoverBlocked(st, "SourceRestoringWithoutTail", fmt.Sprintf("the source copy is RESTORING but the source's history has no backup %s; something else changed it. "+
-				"Check msdb.dbo.backupset on the source; nothing more is sent", c.TailURL))
-			return nil
-		}
-		if finished && job.Err != nil {
-			r.failed(st, "BACKUP LOG ... WITH NORECOVERY on the source", job.Err)
 		}
 	}
 	gate := sourceGate(st)
