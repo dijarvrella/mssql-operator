@@ -26,11 +26,15 @@ import (
 	"strings"
 	"time"
 
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 	"github.com/dijarvrella/mssql-operator/internal/group"
+	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 )
 
 // The way back (design 8.6). The path is chosen once, from the persisted record and what the
@@ -152,7 +156,7 @@ func (r *Reconciler) rollback(ctx context.Context, st *state) error {
 		case RStepWaitTenantStopped:
 			r.rWaitTenantStopped(ctx, st)
 		case RStepRemoveFromNewGroup:
-			r.rRemoveFromNewGroup(ctx, st)
+			err = r.rRemoveFromNewGroup(ctx, st)
 		case RStepNewTierTail:
 			err = r.rNewTierTail(ctx, st)
 		case RStepShipBack:
@@ -217,35 +221,46 @@ func lostAssertion(m string) string {
 // The way back's rule, once a RECOVER was recorded: the source may be recovered only when EVERY
 // member is positively proven to hold nothing beyond what was shipped back to the source, or a
 // person declared it lost. Proven means exactly one of:
-//   (a) its copy does not exist;
-//   (b) its copy is RESTORING, in no availability group, and the highest position its instance
-//       reports (restore history, backups taken there, redo start) is not beyond the shipped bound;
-//   (c) it is the member this rollback took the new-tier tail from WITH NORECOVERY, RESTORING at
-//       that tail.
-// Every other observation (ONLINE in any role, RESOLVING, SECONDARY, in a group, position unknown,
-// member unreadable) blocks, with a condition that lists what was seen per member. "Not writable"
-// is not a proof: a RESOLVING ex-primary or a SECONDARY of a group without primary can hold the
-// tenant's newest writes.
+//   (a) it reports no copy, by name and by backup family, and this move never saw a copy there;
+//   (b) it is the member this rollback took the new-tier tail from WITH NORECOVERY, RESTORING at
+//       that tail;
+//   (c) it is RESTORING in no group and this move ITSELF recorded, while the copy was still a
+//       SECONDARY in the new group, its hardened position (last_hardened_lsn) immediately before
+//       its own REMOVE on the primary, that REMOVE is recorded done, the reading and the position
+//       the instance reports now are not beyond the bound, and the bound includes the new-tier tail
+//       taken from that primary after the REMOVE. UNVERIFIED ON REAL SQL SERVER (T-MIG): what
+//       last_hardened_lsn, redo_start_lsn and the restore history report for a secondary before
+//       and after REMOVE / SET HADR OFF.
+// A RESTORING copy outside any group is NOT proven by the position its instance reports: for a
+// former secondary the log it hardened through the group is in neither the restore history nor its
+// backups, and redo_start_lsn may be NULL or behind. Every other observation (ONLINE in any role,
+// RESOLVING, SECONDARY, in a group, a renamed copy, a copy that vanished, member unreadable) blocks,
+// with a condition that lists what was seen per member.
 
 // memberStateID identifies one observation of a member (quoted by a lost-member statement).
 func memberStateID(m string, ms *MemberState) string {
-	sum := sha256.Sum256([]byte(strings.Join([]string{m, fmt.Sprint(ms.Exists), ms.State, ms.Group, ms.Role, ms.RestoredLSN, ms.BackedUpLSN, ms.RedoLSN}, "|")))
+	sum := sha256.Sum256([]byte(strings.Join([]string{m, fmt.Sprint(ms.Exists), ms.State, ms.Group, ms.Role, ms.RestoredLSN, ms.BackedUpLSN, ms.RedoLSN,
+		ms.HardenedLSN, strings.Join(ms.OtherCopies, ",")}, "|")))
 	return hex.EncodeToString(sum[:8])
 }
 
 func describe(ms *MemberState) string {
+	others := ""
+	if len(ms.OtherCopies) > 0 {
+		others = fmt.Sprintf("; other databases of the source's backup family on it (a renamed copy): %s", strings.Join(ms.OtherCopies, ", "))
+	}
 	if !ms.Exists {
-		return "no copy"
+		return "no copy by name" + others
 	}
 	g := "in no availability group"
 	if ms.Group != "" {
-		g = fmt.Sprintf("in availability group %s as %s", ms.Group, ms.Role)
+		g = fmt.Sprintf("in availability group %s as %s (hardened %q)", ms.Group, ms.Role, ms.HardenedLSN)
 	}
 	pos := ms.Position()
 	if pos == "" {
 		pos = "unknown"
 	}
-	return fmt.Sprintf("%s, %s, position %s (restored %q, backed up %q, redo %q)", ms.State, g, pos, ms.RestoredLSN, ms.BackedUpLSN, ms.RedoLSN)
+	return fmt.Sprintf("%s, %s, position %s (restored %q, backed up %q, redo %q)%s", ms.State, g, pos, ms.RestoredLSN, ms.BackedUpLSN, ms.RedoLSN, others)
 }
 
 // proofInput is what a proof is measured against.
@@ -258,9 +273,28 @@ type proofInput struct {
 	stateOnly bool
 }
 
+// wayBackMember returns the kept per-member record of the way back, created on first use.
+func wayBackMember(mv *sqlv1alpha1.SQLDatabaseMove, m string) *sqlv1alpha1.MoveWayBackMember {
+	for i := range mv.Status.WayBackMembers {
+		if mv.Status.WayBackMembers[i].Member == m {
+			return &mv.Status.WayBackMembers[i]
+		}
+	}
+	mv.Status.WayBackMembers = append(mv.Status.WayBackMembers, sqlv1alpha1.MoveWayBackMember{Member: m})
+	return &mv.Status.WayBackMembers[len(mv.Status.WayBackMembers)-1]
+}
+
+// sawCopy records that this move has seen a copy of the database on member m.
+func sawCopy(mv *sqlv1alpha1.SQLDatabaseMove, m string) {
+	if !slices.Contains(mv.Status.MembersSeenWithCopy, m) {
+		mv.Status.MembersSeenWithCopy = append(mv.Status.MembersSeenWithCopy, m)
+	}
+}
+
 // proveMembers reads every recorded member and returns the observations and the members that
-// block. Declarations are honoured: for an unreadable member as they stand, for a readable one only
-// when they quote the observation's state id; never for a writable copy.
+// block. Statements are honoured: for an unreadable member under the conditions of
+// unreadableLost, for a readable one only when they quote the observation's state id; never for a
+// writable copy.
 func (r *Reconciler) proveMembers(ctx context.Context, st *state, in proofInput) (obs []sqlv1alpha1.MoveMemberObservation, blocking []string) {
 	mv := st.mv
 	for _, m := range recordedMembers(st) {
@@ -271,13 +305,16 @@ func (r *Reconciler) proveMembers(ctx context.Context, st *state, in proofInput)
 		if ok {
 			ms, err = r.SQL.MemberState(ctx, t, mv.Spec.DatabaseName, mv.Status.SourceFamilyGUID)
 		}
+		tr := wayBackMember(mv, m)
 		if err != nil {
 			o.Detail = "cannot be read (" + err.Error() + ")"
-			if l, declared := lostDeclared(mv, m); declared {
-				o.Proof = "declared lost by " + l.By + " while unreadable"
-				r.honourLost(st, m, l, lostAssertion(m))
+			if tr.UnreadableSince == nil {
+				tr.UnreadableSince = mt(st.now)
+			}
+			if proof, why := r.unreadableLost(ctx, st, m, tr); proof != "" {
+				o.Proof = proof
 			} else {
-				blocking = append(blocking, fmt.Sprintf("%s cannot be read (%v): it may hold the newest data", m, err))
+				blocking = append(blocking, fmt.Sprintf("%s cannot be read (%v) since %s: it may hold the newest data. %s", m, err, tr.UnreadableSince.UTC().Format(time.RFC3339), why))
 			}
 			obs = append(obs, o)
 			continue
@@ -285,18 +322,12 @@ func (r *Reconciler) proveMembers(ctx context.Context, st *state, in proofInput)
 		o.Readable, o.State, o.Group, o.Role, o.Position = true, ms.State, ms.Group, ms.Role, ms.Position()
 		o.StateID = memberStateID(m, ms)
 		o.Detail = describe(ms)
-		restoringOutside := ms.Exists && ms.State == stateRESTORING && ms.Group == ""
-		pos := ms.Position()
-		switch {
-		case !ms.Exists:
-			o.Proof = "no copy"
-		case restoringOutside && in.tailMember == m && pos != "" && group.CompareLSN(pos, in.tailLSN) == 0:
-			o.Proof = "RESTORING at the new-tier tail " + in.tailLSN + " taken from it"
-		case restoringOutside && in.stateOnly:
-			o.Proof = "RESTORING in no group (its position is checked again before the recovery)"
-		case restoringOutside && pos != "" && in.bound != "" && group.CompareLSN(pos, in.bound) <= 0:
-			o.Proof = fmt.Sprintf("RESTORING in no group at %s, not beyond %s", pos, in.bound)
+		r.readableAgain(st, m, tr, &sqlv1alpha1.MoveReadableObservation{StateID: o.StateID, State: ms.State, Group: ms.Group, Role: ms.Role, Position: o.Position, Detail: o.Detail, At: metav1.NewTime(st.now)})
+		seen := slices.Contains(mv.Status.MembersSeenWithCopy, m)
+		if ms.Exists || len(ms.OtherCopies) > 0 {
+			sawCopy(mv, m)
 		}
+		why := r.proveReadable(ctx, st, m, ms, in, seen, &o)
 		if o.Proof == "" {
 			l, declared := lostDeclared(mv, m)
 			isWritable := ms.Exists && ms.State == stateONLINE && (ms.Group == "" || ms.Role == rolePRIMARY)
@@ -305,17 +336,205 @@ func (r *Reconciler) proveMembers(ctx context.Context, st *state, in proofInput)
 				r.honourLost(st, m, l, fmt.Sprintf("the copy on %s exists in state %s; declaring it lost gives up every write beyond %s and you must make sure it is never started as a primary again",
 					m, o.Detail, boundText(in)))
 			} else {
-				why := fmt.Sprintf("%s: %s, not proven to hold nothing beyond %s", m, o.Detail, boundText(in))
-				if declared && l.StateID != o.StateID && !isWritable {
-					why += fmt.Sprintf(" (the lost-member statement quotes state %q, observed now %q)", l.StateID, o.StateID)
+				msg := fmt.Sprintf("%s: %s, not proven to hold nothing beyond %s", m, o.Detail, boundText(in))
+				if why != "" {
+					msg += " (" + why + ")"
 				}
-				blocking = append(blocking, why)
+				if declared && l.StateID != o.StateID && !isWritable {
+					msg += fmt.Sprintf(" (the lost-member statement quotes state %q, observed now %q)", l.StateID, o.StateID)
+				}
+				blocking = append(blocking, msg)
 			}
 		}
 		obs = append(obs, o)
 	}
 	mv.Status.WayBackObservations = obs
 	return obs, blocking
+}
+
+// proveReadable sets o.Proof when the observation proves the member, and otherwise says why not.
+func (r *Reconciler) proveReadable(ctx context.Context, st *state, m string, ms *MemberState, in proofInput, seen bool, o *sqlv1alpha1.MoveMemberObservation) string {
+	restoringOutside := ms.Exists && ms.State == stateRESTORING && ms.Group == ""
+	pos := ms.Position()
+	switch {
+	case len(ms.OtherCopies) > 0:
+		return "a renamed copy: another database on it has the source's backup family"
+	case !ms.Exists && !seen:
+		o.Proof = "no copy by name or by backup family, and this move never saw a copy on it"
+	case !ms.Exists:
+		return "this move saw a copy on it before and it now reports none by name or by backup family. SQL Server does not see a detached copy (sp_detach_db, or files left on disk): " +
+			"a person confirms the copy is gone by declaring it lost quoting this observation's stateID"
+	case restoringOutside && in.tailMember == m && pos != "" && group.CompareLSN(pos, in.tailLSN) == 0:
+		o.Proof = "RESTORING at the new-tier tail " + in.tailLSN + " taken from it"
+	case restoringOutside:
+		proof, why := r.hardenedProof(ctx, st, m, pos, in)
+		o.Proof = proof
+		return why
+	}
+	return ""
+}
+
+// hardenedProof proves a RESTORING copy outside any group only by this move's own recorded reading
+// of its hardened position in the group, taken immediately before the move's own REMOVE.
+func (r *Reconciler) hardenedProof(ctx context.Context, st *state, m, pos string, in proofInput) (string, string) {
+	const none = "a RESTORING copy outside its group is not proven by the position its instance reports; this move recorded no reading of its hardened position while it was in the group"
+	rb := st.mv.Status.Rollback
+	if rb == nil || rb.NewGroupRemoval == nil {
+		return "", none
+	}
+	var rd *sqlv1alpha1.MoveHardenedReading
+	for i := range rb.HardenedReadings {
+		if rb.HardenedReadings[i].Member == m {
+			rd = &rb.HardenedReadings[i]
+		}
+	}
+	rm := rb.NewGroupRemoval
+	switch {
+	case rd == nil:
+		return "", none
+	case rd.Role != roleSECONDARY || rd.Group != rm.Group || rd.LSN == "" || rd.At.After(rm.SentAt.Time):
+		return "", fmt.Sprintf("the recorded reading (%s in %s, hardened %q at %s) is not a SECONDARY's reading taken before this move's REMOVE at %s",
+			rd.Role, rd.Group, rd.LSN, rd.At.UTC().Format(time.RFC3339), rm.SentAt.UTC().Format(time.RFC3339))
+	case rm.DoneAt == nil:
+		return "", "this move's REMOVE on " + rm.Primary + " is not recorded done"
+	}
+	rec, err := r.recordFor(ctx, st)
+	if err != nil {
+		return "", err.Error()
+	}
+	if rec.Removal == nil || rec.Removal.DoneAt == nil || !rec.Removal.SentAt.Equal(&rm.SentAt) || !slices.ContainsFunc(rec.Hardened, func(x sqlv1alpha1.MoveHardenedReading) bool { return sameReading(x, *rd) }) {
+		return "", "the reading is not in the operator's record"
+	}
+	if in.stateOnly {
+		return fmt.Sprintf("RESTORING in no group, hardened %s in %s at %s before this move's REMOVE (checked against the bound before the recovery)", rd.LSN, rd.Group, rd.At.UTC().Format(time.RFC3339)), ""
+	}
+	switch {
+	case in.bound == "":
+		return "", "what is shipped back is not known yet"
+	case group.CompareLSN(rd.LSN, in.bound) > 0:
+		return "", fmt.Sprintf("it hardened %s in the group, beyond %s", rd.LSN, in.bound)
+	case pos != "" && group.CompareLSN(pos, in.bound) > 0:
+		return "", fmt.Sprintf("it reports %s now, beyond %s", pos, in.bound)
+	case rb.NewTierTail == nil || rb.NewTierPrimary != rm.Primary || group.CompareLSN(rb.NewTierTail.LastLSN, in.bound) > 0:
+		return "", "the new-tier tail from " + rm.Primary + ", taken after the REMOVE, is not shipped back yet"
+	}
+	return fmt.Sprintf("RESTORING in no group; hardened %s as SECONDARY in %s at %s, before this move's REMOVE on %s; not beyond %s", rd.LSN, rd.Group, rd.At.UTC().Format(time.RFC3339), rm.Primary, in.bound), ""
+}
+
+// readableAgain keeps the member's last readable observation and lets a statement made while it
+// could not be read lapse: the readable rules apply again.
+func (r *Reconciler) readableAgain(st *state, m string, tr *sqlv1alpha1.MoveWayBackMember, o *sqlv1alpha1.MoveReadableObservation) {
+	tr.UnreadableSince, tr.LastReadable = nil, o
+	d := tr.Declaration
+	if d == nil || d.LapsedAt != nil {
+		return
+	}
+	if rb := st.mv.Status.Rollback; rb != nil && rb.SourceRecoveredAt != nil {
+		return
+	}
+	d.LapsedAt = mt(st.now)
+	st.lostHonoured = slices.DeleteFunc(st.lostHonoured, func(x string) bool { return x == m })
+	if rb := st.mv.Status.Rollback; rb != nil {
+		rb.LostMembers = slices.DeleteFunc(rb.LostMembers, func(x string) bool { return x == m })
+	}
+	st.recordPending = true
+	r.event(st.mv, corev1.EventTypeWarning, "LostStatementLapsed", fmt.Sprintf("%s answered again (%s); the statement by %s made while it could not be read no longer counts", m, o.Detail, d.By))
+}
+
+func lostFingerprint(l sqlv1alpha1.MoveLostMember) string {
+	sum := sha256.Sum256([]byte(strings.Join([]string{l.Member, l.By, l.Reason, l.StateID, fmt.Sprint(l.PodPreventedFromRestarting)}, "|")))
+	return hex.EncodeToString(sum[:8])
+}
+
+func minUnreadable(mv *sqlv1alpha1.SQLDatabaseMove) time.Duration {
+	if s := mv.Spec.Rollback.LostMemberMinUnreadableSeconds; s > 0 {
+		return time.Duration(s) * time.Second
+	}
+	return 5 * time.Minute
+}
+
+// unreadableLost decides a statement for a member that cannot be read. It is honoured only when
+// the member has been unreadable without a break for the minimum period, the operator sees that
+// its pod is not running (or the person states it is prevented from restarting), and it did not
+// lapse. It returns the proof text, or why the member still blocks.
+func (r *Reconciler) unreadableLost(ctx context.Context, st *state, m string, tr *sqlv1alpha1.MoveWayBackMember) (string, string) {
+	mv := st.mv
+	l, declared := lostDeclared(mv, m)
+	if !declared {
+		return "", "A person can declare it lost in spec.rollback.lostMembers (no stateID needed) once it has been unreadable for " + minUnreadable(mv).String() +
+			" without a break and its pod is not running." + podStopHelp(st, m)
+	}
+	fp := lostFingerprint(l)
+	if tr.Declaration == nil || tr.Declaration.Fingerprint != fp {
+		tr.Declaration = &sqlv1alpha1.MoveLostDeclaration{By: l.By, Reason: l.Reason, PodPreventedFromRestarting: l.PodPreventedFromRestarting, Fingerprint: fp, SeenAt: metav1.NewTime(st.now)}
+	}
+	d := tr.Declaration
+	if d.LapsedAt != nil {
+		return "", fmt.Sprintf("The statement by %s lapsed at %s when %s answered again; a new statement (changed reason) is needed", d.By, d.LapsedAt.UTC().Format(time.RFC3339), m)
+	}
+	if wait := minUnreadable(mv) - st.now.Sub(tr.UnreadableSince.Time); wait > 0 {
+		st.want(wait)
+		return "", fmt.Sprintf("The statement by %s is honoured only after %s unreadable without a break (%s to go)", d.By, minUnreadable(mv), wait.Round(time.Second))
+	}
+	podSeen, stopped, err := r.podStopped(ctx, st, m, l)
+	if err != nil {
+		return "", "Its pod could not be read: " + err.Error()
+	}
+	if !stopped {
+		return "", "The statement by " + d.By + " is not honoured: " + podSeen + "." + podStopHelp(st, m)
+	}
+	if d.HonouredAt == nil {
+		d.HonouredAt, d.PodSeen, d.LastReadable = mt(st.now), podSeen, tr.LastReadable.DeepCopy()
+		st.recordPending = true
+	}
+	last := "never read by the way back"
+	if d.LastReadable != nil {
+		last = fmt.Sprintf("last read at %s: %s (state %s)", d.LastReadable.At.UTC().Format(time.RFC3339), d.LastReadable.Detail, d.LastReadable.StateID)
+	}
+	r.honourLost(st, m, l, fmt.Sprintf("%s; unreadable since %s; %s; %s", lostAssertion(m), tr.UnreadableSince.UTC().Format(time.RFC3339), podSeen, last))
+	return "declared lost by " + l.By + " while unreadable (" + podSeen + "; " + last + ")", ""
+}
+
+// podStopped reports whether the operator sees that member m's pod is not running.
+func (r *Reconciler) podStopped(ctx context.Context, st *state, m string, l sqlv1alpha1.MoveLostMember) (string, bool, error) {
+	if st.set != nil {
+		name := instanceset.StatefulSetName(st.set, m)
+		pod := &corev1.Pod{}
+		err := r.reader().Get(ctx, types.NamespacedName{Name: name + "-0", Namespace: st.set.Namespace}, pod)
+		switch {
+		case apierrors.IsNotFound(err):
+			return "no pod " + name + "-0 exists", true, nil
+		case err != nil:
+			return "", false, err
+		}
+		sts := &appsv1.StatefulSet{}
+		err = r.reader().Get(ctx, types.NamespacedName{Name: name, Namespace: st.set.Namespace}, sts)
+		switch {
+		case err == nil && sts.Spec.Replicas != nil && *sts.Spec.Replicas == 0:
+			return "StatefulSet " + name + " is scaled to 0", true, nil
+		case err != nil && !apierrors.IsNotFound(err):
+			return "", false, err
+		}
+		if l.PodPreventedFromRestarting {
+			return fmt.Sprintf("pod %s-0 exists (%s); %s states it is prevented from restarting", name, pod.Status.Phase, l.By), true, nil
+		}
+		return fmt.Sprintf("pod %s-0 exists (%s) and nobody stated it is prevented from restarting", name, pod.Status.Phase), false, nil
+	}
+	if l.PodPreventedFromRestarting {
+		return l.By + " states the pod is prevented from restarting", true, nil
+	}
+	return "the member's pod cannot be looked up", false, nil
+}
+
+// podStopHelp says how to stop a member's pod from coming back.
+func podStopHelp(st *state, m string) string {
+	name, ns := "<instance set>-"+m, "<namespace>"
+	if st.set != nil {
+		name, ns = instanceset.StatefulSetName(st.set, m), st.set.Namespace
+	}
+	return fmt.Sprintf(" The member's StatefulSet starts a lost pod again by itself (the instance-set controller keeps the StatefulSet), so stop that first: "+
+		"kubectl -n %s scale statefulset %s --replicas=0 (the instance-set controller does not scale it back; the volume is kept), or keep the pod from being scheduled "+
+		"(its node cordoned and drained) and set podPreventedFromRestarting: true in the statement.", ns, name)
 }
 
 func boundText(in proofInput) string {
@@ -340,10 +559,13 @@ func (r *Reconciler) honourLost(st *state, m string, l sqlv1alpha1.MoveLostMembe
 
 // proofHelp says, in plain words, what a person can do about members that block.
 func proofHelp() string {
-	return " What a person can do, per member: bring its copy to a state the move can take a tail from or prove (make the copy holding the newest " +
-		"writes ONLINE and PRIMARY, or outside its group, so the move takes its tail WITH NORECOVERY; take other copies out of their group, e.g. " +
-		"ALTER DATABASE ... SET HADR OFF, so they are RESTORING; the move sends none of these), or declare it lost in spec.rollback.lostMembers " +
-		"[{member, by, reason, stateID}] quoting the stateID in status.wayBackObservations (not needed for a member that cannot be read)."
+	return " What a person can do, per member (the move sends none of these): " +
+		"(1) make the copy that holds the newest writes the only writable one, the group's PRIMARY or a copy outside any group recovered with RESTORE DATABASE ... WITH RECOVERY; " +
+		"the move takes its tail with BACKUP LOG ... WITH NORECOVERY and ships it back. " +
+		"(2) ALTER DATABASE ... SET HADR OFF or a REMOVE made by a person leaves a copy RESTORING outside its group: that makes it readable and declarable, not proven; " +
+		"the move proves such a copy only by the hardened position it recorded itself before its own REMOVE. " +
+		"(3) declare it lost in spec.rollback.lostMembers [{member, by, reason, stateID, podPreventedFromRestarting}] quoting the stateID in status.wayBackObservations; " +
+		"for a member that cannot be read no stateID, but it must have been unreadable without a break for spec.rollback.lostMemberMinUnreadableSeconds and its pod must not be running."
 }
 
 // choosePath decides from the persisted record and what the instances report now.
@@ -372,7 +594,11 @@ func (r *Reconciler) choosePath(ctx context.Context, st *state) (string, string,
 				}
 			}
 			if len(ahead) > 0 {
-				return "", "", fmt.Errorf("%s reports a writable copy at %s, but %s is ahead of it; the newest data is not on the writable copy. A person must look first", w, wpos, strings.Join(ahead, ", "))
+				return "", "", fmt.Errorf("%s reports a writable copy at %s and %s reports a higher position. These are different kinds of readings and do not show where the newest data is: "+
+					"a writable copy's position comes only from its own backups and restores (sys.master_files.redo_start_lsn is NULL while it is ONLINE), so it under-reports; "+
+					"the others' come from their restore history, their backups or their redo start. A person can check the writable copy's log end "+
+					"(SELECT log_end_lsn FROM sys.dm_db_log_stats(DB_ID(N'%s')) on %s) against the others, then make the copy with the newest data the only writable one, "+
+					"or declare the others lost quoting their stateID. Nothing is sent", w, wpos, strings.Join(ahead, ", "), st.mv.Spec.DatabaseName, w)
 			}
 			for _, b := range blocking {
 				if strings.HasPrefix(b, w+" ") {
@@ -556,39 +782,68 @@ func (r *Reconciler) rWaitTenantStopped(ctx context.Context, st *state) {
 	r.setRStep(st, RStepRemoveFromNewGroup)
 }
 
-func (r *Reconciler) rRemoveFromNewGroup(ctx context.Context, st *state) {
+func (r *Reconciler) rRemoveFromNewGroup(ctx context.Context, st *state) error {
 	mv := st.mv
+	rb := mv.Status.Rollback
 	t, ok := r.newTarget(st)
 	if !ok {
-		r.rbBlocked(st, "MemberUnreachable", mv.Status.Rollback.NewTierPrimary+" has no pod IP")
-		return
+		r.rbBlocked(st, "MemberUnreachable", rb.NewTierPrimary+" has no pod IP")
+		return nil
 	}
 	ndb, err := r.SQL.SourceDatabase(ctx, t, mv.Spec.DatabaseName)
 	if err != nil {
 		r.rbBlocked(st, "MemberUnreachable", err.Error())
-		return
+		return nil
 	}
 	if ndb.Group == "" {
 		r.setRStep(st, RStepNewTierTail)
-		return
+		return nil
 	}
 	if ndb.GroupRole != rolePRIMARY {
-		r.rbBlocked(st, "NotPrimary", fmt.Sprintf("%s is %s in %s, not PRIMARY; the database must be removed on the primary (move the primary there by hand or set rollback on the member that is)", mv.Status.Rollback.NewTierPrimary, ndb.GroupRole, ndb.Group))
-		return
+		r.rbBlocked(st, "NotPrimary", fmt.Sprintf("%s is %s in %s, not PRIMARY; the database must be removed on the primary (move the primary there by hand or set rollback on the member that is)", rb.NewTierPrimary, ndb.GroupRole, ndb.Group))
+		return nil
 	}
 	if ndb.Sessions > 0 {
 		r.rbBlocked(st, "TenantSessions", fmt.Sprintf("%d sessions use the new copy", ndb.Sessions))
-		return
+		return nil
 	}
-	if mv.Status.Rollback.Attempts >= maxAttempts {
+	if rb.Attempts >= maxAttempts {
 		r.rbExhausted(st, "REMOVE DATABASE on the new primary")
-		return
+		return nil
+	}
+	// The secondaries' hardened positions are read and written to the status and the operator's
+	// record before the REMOVE is sent: the only evidence that proves a copy this REMOVE leaves
+	// RESTORING outside the group (see hardenedProof).
+	rb.HardenedReadings = r.readHardened(ctx, st, ndb.Group, rb.NewTierPrimary)
+	rb.NewGroupRemoval = &sqlv1alpha1.MoveGroupRemoval{Group: ndb.Group, Primary: rb.NewTierPrimary, SentAt: metav1.NewTime(st.now)}
+	if err := r.persist(ctx, st); err != nil {
+		return err
 	}
 	if err := r.SQL.Exec(ctx, t, "", RemoveFromGroupSQL(ndb.Group, mv.Spec.DatabaseName), statementTimeout); err != nil {
-		r.rbFailed(st, fmt.Sprintf("ALTER AVAILABILITY GROUP %s REMOVE DATABASE on %s", ndb.Group, mv.Status.Rollback.NewTierPrimary), err)
-		return
+		r.rbFailed(st, fmt.Sprintf("ALTER AVAILABILITY GROUP %s REMOVE DATABASE on %s", ndb.Group, rb.NewTierPrimary), err)
+		return nil
 	}
+	rb.NewGroupRemoval.DoneAt = mt(st.now)
 	r.setRStep(st, RStepNewTierTail)
+	return nil
+}
+
+// readHardened reads, on every other recorded member, its own replica's hardened position in the
+// group (members that cannot be read or are not in the group get no reading).
+func (r *Reconciler) readHardened(ctx context.Context, st *state, ag, primary string) []sqlv1alpha1.MoveHardenedReading {
+	var out []sqlv1alpha1.MoveHardenedReading
+	for _, m := range recordedMembers(st) {
+		t, ok := st.targets[m]
+		if m == primary || !ok {
+			continue
+		}
+		ms, err := r.SQL.MemberState(ctx, t, st.mv.Spec.DatabaseName, st.mv.Status.SourceFamilyGUID)
+		if err != nil || ms.Group != ag || ms.HardenedLSN == "" {
+			continue
+		}
+		out = append(out, sqlv1alpha1.MoveHardenedReading{Member: m, Group: ms.Group, Role: ms.Role, LSN: ms.HardenedLSN, At: metav1.NewTime(st.now)})
+	}
+	return out
 }
 
 func (r *Reconciler) rNewTierTail(ctx context.Context, st *state) error {
@@ -706,12 +961,16 @@ func (r *Reconciler) rShipBack(ctx context.Context, st *state) {
 		}
 		if err != nil {
 			// Any member may have been the new tier's primary and taken log backups; only a
-			// person's statement that it is lost lets the way back go on without its msdb.
-			if _, declared := lostDeclared(mv, m); declared && recoverRecorded(mv) {
-				if !slices.Contains(rb.LostMembers, m) {
-					rb.LostMembers = append(rb.LostMembers, m)
+			// person's statement that it is lost, honoured under the same conditions as in the
+			// proof, lets the way back go on without its msdb.
+			tr := wayBackMember(mv, m)
+			if tr.UnreadableSince == nil {
+				tr.UnreadableSince = mt(st.now)
+			}
+			if recoverRecorded(mv) {
+				if proof, _ := r.unreadableLost(ctx, st, m, tr); proof != "" {
+					continue
 				}
-				continue
 			}
 			r.rbBlocked(st, "MemberUnreachable", m+"'s msdb may hold new-tier log backups and cannot be read ("+err.Error()+")."+proofHelp())
 			return
@@ -784,6 +1043,13 @@ func (r *Reconciler) rRecoverSource(ctx context.Context, st *state) {
 		}
 		r.rbBlocked(st, "NewTierNotQuiet", why)
 		return
+	}
+	if st.recordPending {
+		// An honoured statement is written to the operator's record before the recovery is sent.
+		if err := r.persist(ctx, st); err != nil {
+			r.rbBlocked(st, "RecordNotWritten", "the operator's record could not be written: "+err.Error())
+			return
+		}
 	}
 	stmt := RecoverSQL(mv.Spec.DatabaseName)
 	r.startSource(st, "source: recovery", 0, GuardTail, stmt, tailBound)

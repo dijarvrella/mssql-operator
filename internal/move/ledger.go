@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -65,6 +66,21 @@ type ledgerRecord struct {
 	// EntryHash fingerprints that entry (addresses, pins, production flag, Secret name): after an
 	// operator restart a valid but different entry is recognised as a person's stop.
 	EntryHash string `json:"entryHash,omitempty"`
+	// CopySeen are the members on which this move has seen a copy of the database (kept across
+	// attempts: the copies stay).
+	CopySeen []string `json:"copySeen,omitempty"`
+	// Hardened and Removal: the hardened positions read in the new group immediately before this
+	// move's own REMOVE on the new primary, and that REMOVE (written before it is sent).
+	Hardened []sqlv1alpha1.MoveHardenedReading `json:"hardened,omitempty"`
+	Removal  *sqlv1alpha1.MoveGroupRemoval     `json:"removal,omitempty"`
+	// Lost are the lost-member statements for unreadable members that the way back honoured, with
+	// the member's last readable observation.
+	Lost []lostRec `json:"lost,omitempty"`
+}
+
+type lostRec struct {
+	Member      string                          `json:"member"`
+	Declaration sqlv1alpha1.MoveLostDeclaration `json:"declaration"`
 }
 
 // entryHash fingerprints the non-secret part of an allowlist entry.
@@ -91,8 +107,36 @@ func recordOf(mv *sqlv1alpha1.SQLDatabaseMove) ledgerRecord {
 	}
 	if rb := mv.Status.Rollback; rb != nil {
 		rec.LostMembers = rb.LostMembers
+		rec.Hardened, rec.Removal = rb.HardenedReadings, rb.NewGroupRemoval
+	}
+	rec.CopySeen = mv.Status.MembersSeenWithCopy
+	for _, w := range mv.Status.WayBackMembers {
+		if d := w.Declaration; d != nil && d.HonouredAt != nil {
+			rec.Lost = append(rec.Lost, lostRec{Member: w.Member, Declaration: *d})
+		}
 	}
 	return rec
+}
+
+// recordFor returns the operator's record as last read or written in this pass.
+func (r *Reconciler) recordFor(ctx context.Context, st *state) (*ledgerRecord, error) {
+	if st.rec != nil {
+		return st.rec, nil
+	}
+	_, rec, err := r.readLedger(ctx, st.mv)
+	if err != nil {
+		return nil, err
+	}
+	if rec == nil || rec.UID != st.mv.UID {
+		return nil, fmt.Errorf("the operator's record %s is missing or belongs to another move", ledgerName(st.mv))
+	}
+	st.rec = rec
+	return rec, nil
+}
+
+// lostKey identifies one honoured statement.
+func lostKey(member string, d *sqlv1alpha1.MoveLostDeclaration) string {
+	return member + "|" + d.Fingerprint + "|" + d.HonouredAt.UTC().Format(time.RFC3339)
 }
 
 func (r *Reconciler) readLedger(ctx context.Context, mv *sqlv1alpha1.SQLDatabaseMove) (*corev1.ConfigMap, *ledgerRecord, error) {
@@ -167,6 +211,27 @@ func ledgerDiff(rec *ledgerRecord, now ledgerRecord) string {
 	if rec.Identity != nil && (now.Identity == nil || !sameIdentity(rec.Identity, now.Identity)) {
 		d = append(d, "status.sourceIdentity")
 	}
+	for _, m := range rec.CopySeen {
+		if !slices.Contains(now.CopySeen, m) {
+			d = append(d, "status.membersSeenWithCopy ("+m+")")
+		}
+	}
+	if rec.Removal != nil && rec.Removal.DoneAt != nil && (now.Removal == nil || now.Removal.DoneAt == nil || !now.Removal.SentAt.Equal(&rec.Removal.SentAt)) {
+		d = append(d, "status.rollback.newGroupRemoval")
+	}
+	if rec.Removal != nil && now.Removal != nil && now.Removal.SentAt.Equal(&rec.Removal.SentAt) && !slices.EqualFunc(rec.Hardened, now.Hardened, sameReading) {
+		d = append(d, "status.rollback.hardenedReadings")
+	}
+	for _, l := range rec.Lost {
+		if l.Declaration.LapsedAt == nil {
+			continue
+		}
+		for _, n := range now.Lost {
+			if n.Member == l.Member && n.Declaration.Fingerprint == l.Declaration.Fingerprint && n.Declaration.LapsedAt == nil {
+				d = append(d, "status.wayBackMembers ("+l.Member+"'s lapsed statement)")
+			}
+		}
+	}
 	switch {
 	case now.Attempt < rec.Attempt:
 		d = append(d, "status.cutoverAttempt")
@@ -198,6 +263,10 @@ func ledgerDiff(rec *ledgerRecord, now ledgerRecord) string {
 		}
 	}
 	return strings.Join(d, ", ")
+}
+
+func sameReading(a, b sqlv1alpha1.MoveHardenedReading) bool {
+	return a.Member == b.Member && a.Group == b.Group && a.Role == b.Role && a.LSN == b.LSN && a.At.Equal(&b.At)
 }
 
 func sameIdentity(a, b *sqlv1alpha1.MoveSourceIdentity) bool {
@@ -244,6 +313,34 @@ func (r *Reconciler) writeLedger(ctx context.Context, mv *sqlv1alpha1.SQLDatabas
 	for _, m := range now.LostMembers {
 		if !slices.Contains(merged.LostMembers, m) {
 			merged.LostMembers = append(merged.LostMembers, m)
+		}
+	}
+	for _, m := range now.CopySeen {
+		if !slices.Contains(merged.CopySeen, m) {
+			merged.CopySeen = append(merged.CopySeen, m)
+		}
+	}
+	if now.Removal != nil {
+		// A retried REMOVE re-reads the positions: the record keeps the readings of the latest
+		// REMOVE sent (and never loses one that is done).
+		if merged.Removal == nil || (merged.Removal.DoneAt == nil && now.Removal.SentAt.After(merged.Removal.SentAt.Time)) {
+			merged.Removal, merged.Hardened = now.Removal.DeepCopy(), now.Hardened
+		} else if now.Removal.SentAt.Equal(&merged.Removal.SentAt) && merged.Removal.DoneAt == nil && now.Removal.DoneAt != nil {
+			merged.Removal = now.Removal.DeepCopy()
+		}
+	}
+	for _, n := range now.Lost {
+		found := false
+		for i := range merged.Lost {
+			if lostKey(merged.Lost[i].Member, &merged.Lost[i].Declaration) == lostKey(n.Member, &n.Declaration) {
+				found = true
+				if merged.Lost[i].Declaration.LapsedAt == nil && n.Declaration.LapsedAt != nil {
+					merged.Lost[i].Declaration.LapsedAt = n.Declaration.LapsedAt
+				}
+			}
+		}
+		if !found {
+			merged.Lost = append(merged.Lost, n)
 		}
 	}
 	if merged.Entry == "" && entry != "" && now.PreferredPrimary != "" {

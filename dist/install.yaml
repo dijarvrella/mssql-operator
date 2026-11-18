@@ -325,6 +325,13 @@ spec:
                   last FORCE_FAILOVER: a returned old primary holding log beyond it holds transactions the new
                   primary does not have.
                 type: string
+              formerPrimaries:
+                description: |-
+                  FormerPrimaries are the members that were primary in the recorded history (the old primary of
+                  a move, a demoted stale primary): their copy may have forked at status.forkLSN.
+                items:
+                  type: string
+                type: array
               generation:
                 description: |-
                   Generation is the operator's epoch for this group, bumped (with an optimistic lock) before any
@@ -572,6 +579,11 @@ spec:
                   ServiceUID is the UID of the client Service this operator created; an EndpointSlice is written
                   only for that Service.
                 type: string
+              staleDecision:
+                description: |-
+                  StaleDecision records the last honoured discard-stale-writes decision: the annotation value,
+                  when it was honoured, and the positions.
+                type: string
               transition:
                 description: GroupTransition records a role or membership change in
                   progress (design section 3.1, point 3).
@@ -619,6 +631,20 @@ spec:
                       before its OFFLINE, is not beyond status.forkLSN; "yes" when it is; "unknown" when either
                       position cannot be read (treated as "yes"). SET ROLE, which discards what it hardened beyond
                       the fork, is sent automatically only for "no".
+                    type: string
+                  staleDecisionID:
+                    description: |-
+                      StaleDecisionID is published when StaleHoldsBeyondFork is raised: a hash of the member, this
+                      transition's generation, the fork LSN, the stale primary's last_hardened_lsn and the time it
+                      was read. Only the annotation discard-stale-writes=<this id> is honoured.
+                    type: string
+                  staleLSN:
+                    description: |-
+                      StaleLSN / StaleObservedAt: the stale primary's own last_hardened_lsn and when it was read
+                      (before OFFLINE).
+                    type: string
+                  staleObservedAt:
+                    format: date-time
                     type: string
                   startedAt:
                     format: date-time
@@ -961,6 +987,16 @@ spec:
                       LOG / RESTORE DATABASE ... WITH RECOVERY and ALTER AVAILABILITY GROUP ... ADD DATABASE on the
                       source primary). Without it the rollback stops before the first of them.
                     type: boolean
+                  lostMemberMinUnreadableSeconds:
+                    default: 300
+                    description: |-
+                      LostMemberMinUnreadableSeconds: a statement for a member that cannot be read is honoured only
+                      after the member has been unreadable, without a readable observation in between, for at least
+                      this long.
+                    format: int32
+                    maximum: 86400
+                    minimum: 60
+                    type: integer
                   lostMembers:
                     description: |-
                       LostMembers are a person's recorded statements that a member's copy is destroyed or will never
@@ -978,6 +1014,14 @@ spec:
                         member:
                           minLength: 1
                           type: string
+                        podPreventedFromRestarting:
+                          description: |-
+                            PodPreventedFromRestarting is the person's statement that the member's pod cannot start
+                            again (for example its node is cordoned and drained and nothing else matches the member's
+                            nodeSelector). Required in every statement. For a member that cannot be read the statement is
+                            honoured only when the operator sees no pod, sees the member's StatefulSet scaled to 0, or this
+                            is true: the member's StatefulSet starts a lost pod again by itself.
+                          type: boolean
                         reason:
                           maxLength: 1000
                           minLength: 10
@@ -992,6 +1036,7 @@ spec:
                       required:
                       - by
                       - member
+                      - podPreventedFromRestarting
                       - reason
                       type: object
                     maxItems: 3
@@ -1461,6 +1506,14 @@ spec:
                   - member
                   type: object
                 type: array
+              membersSeenWithCopy:
+                description: |-
+                  MembersSeenWithCopy are the members on which this move has seen a copy of the database (its
+                  own restores or a later observation). Kept in the operator's record; a member listed here
+                  that later reports no copy is not proven (detached files are invisible to SQL Server).
+                items:
+                  type: string
+                type: array
               observedGeneration:
                 format: int64
                 type: integer
@@ -1484,12 +1537,62 @@ spec:
                   completedAt:
                     format: date-time
                     type: string
+                  hardenedReadings:
+                    description: |-
+                      HardenedReadings are the positions the members of the new group reported hardened
+                      (sys.dm_hadr_database_replica_states.last_hardened_lsn of their own replica), read by this
+                      move while they were still in the group, immediately before its own REMOVE on the primary.
+                      Recorded in the operator's record before the REMOVE is sent.
+                    items:
+                      description: MoveHardenedReading is one member's hardened position
+                        as this move read it in the group.
+                      properties:
+                        at:
+                          format: date-time
+                          type: string
+                        group:
+                          type: string
+                        lsn:
+                          type: string
+                        member:
+                          type: string
+                        role:
+                          description: Role of the member's replica at the reading
+                            (SECONDARY expected).
+                          type: string
+                      required:
+                      - at
+                      - group
+                      - lsn
+                      - member
+                      - role
+                      type: object
+                    type: array
                   lostMembers:
                     description: LostMembers are the members a person declared lost
                       that this rollback honoured.
                     items:
                       type: string
                     type: array
+                  newGroupRemoval:
+                    description: NewGroupRemoval is this move's own REMOVE DATABASE
+                      on the new primary.
+                    properties:
+                      doneAt:
+                        format: date-time
+                        type: string
+                      group:
+                        type: string
+                      primary:
+                        type: string
+                      sentAt:
+                        format: date-time
+                        type: string
+                    required:
+                    - group
+                    - primary
+                    - sentAt
+                    type: object
                   newTierPrimary:
                     description: NewTierPrimary is the member that held the writable
                       new copy when the rollback started.
@@ -1721,6 +1824,112 @@ spec:
                       type: object
                     type: array
                 type: object
+              wayBackMembers:
+                description: |-
+                  WayBackMembers keep per member the last readable observation, since when it cannot be read,
+                  and a lost-member statement made while it could not be read.
+                items:
+                  description: MoveWayBackMember is what the way back keeps per member
+                    between passes.
+                  properties:
+                    declaration:
+                      description: MoveLostDeclaration is a statement for a member
+                        that could not be read, as the move saw it.
+                      properties:
+                        by:
+                          type: string
+                        fingerprint:
+                          description: Fingerprint identifies the statement's content;
+                            a changed statement is a new one.
+                          type: string
+                        honouredAt:
+                          description: HonouredAt is when its conditions held (unreadable
+                            long enough, pod not running).
+                          format: date-time
+                          type: string
+                        lapsedAt:
+                          description: |-
+                            LapsedAt: the member answered again before the source was recovered; the statement no
+                            longer counts, and a new (changed) statement is needed.
+                          format: date-time
+                          type: string
+                        lastReadable:
+                          description: LastReadable is the member's last readable
+                            observation when the statement was honoured.
+                          properties:
+                            at:
+                              format: date-time
+                              type: string
+                            detail:
+                              type: string
+                            group:
+                              type: string
+                            position:
+                              type: string
+                            role:
+                              type: string
+                            state:
+                              type: string
+                            stateID:
+                              type: string
+                          required:
+                          - at
+                          - stateID
+                          type: object
+                        podPreventedFromRestarting:
+                          type: boolean
+                        podSeen:
+                          description: PodSeen is what the operator saw of the member's
+                            pod when it honoured the statement.
+                          type: string
+                        reason:
+                          type: string
+                        seenAt:
+                          description: SeenAt is when the move first saw this statement
+                            (the declaration's time).
+                          format: date-time
+                          type: string
+                      required:
+                      - by
+                      - fingerprint
+                      - reason
+                      - seenAt
+                      type: object
+                    lastReadable:
+                      description: |-
+                        LastReadable is the last observation in which the member answered; it is never overwritten
+                        by an unreadable one.
+                      properties:
+                        at:
+                          format: date-time
+                          type: string
+                        detail:
+                          type: string
+                        group:
+                          type: string
+                        position:
+                          type: string
+                        role:
+                          type: string
+                        state:
+                          type: string
+                        stateID:
+                          type: string
+                      required:
+                      - at
+                      - stateID
+                      type: object
+                    member:
+                      type: string
+                    unreadableSince:
+                      description: 'UnreadableSince: the member has not answered since
+                        then, without a break ("" = readable).'
+                      format: date-time
+                      type: string
+                  required:
+                  - member
+                  type: object
+                type: array
               wayBackObservations:
                 description: |-
                   WayBackObservations are the members as the last pass of the way back saw them, with the

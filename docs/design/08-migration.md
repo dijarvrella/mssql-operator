@@ -452,19 +452,26 @@ or its primary).
     the allowlist entry's fingerprint is recorded at the cutover gate, so a valid but changed entry after a restart is
     a person's stop.
 
-**The way back's proof (round 4).** Once a RECOVER was recorded, each member is, as its own instance reports it
-(`status.wayBackObservations`):
+14. Review round 5: a RESTORING copy outside any group is no longer proven by the position its instance reports;
+    "no copy" is decided by name and by backup family and a vanished copy needs a person's confirmation; a statement
+    for an unreadable member is honoured only after a minimum unreadable period and with its pod not running, and
+    lapses when the member answers again; the position comparison with a writable copy says what is compared.
+
+**The way back's proof (rounds 4 and 5).** Once a RECOVER was recorded, each member is, as its own instance reports
+it (`status.wayBackObservations`):
 
 | Member state | What the way back does |
 |---|---|
-| copy does not exist | proven |
-| RESTORING, in no availability group, highest position (restore history, backups taken there, redo start) not beyond the position the source holds after shipping (or the cutover tail when nothing was shipped) | proven |
+| no copy by name and no database of the source's backup family (`sys.database_recovery_status.family_guid`, or restored from the family per msdb), and this move never saw a copy there (`status.membersSeenWithCopy`, kept in the record) | proven |
+| no copy by name or family, but this move saw a copy there before | blocks: SQL Server does not see a detached copy (`sp_detach_db`, or files left on disk); a person confirms the copy is gone by declaring it lost quoting its `stateID` |
+| another database on the member has the source's backup family (a renamed copy), with or without a copy by name | blocks as a renamed copy; brought to a provable state or declared lost quoting its `stateID` |
 | the member this rollback took the new-tier tail from WITH NORECOVERY, RESTORING at that tail | proven |
-| ONLINE and PRIMARY, or ONLINE in no group (writable), exactly one such member | the tail is taken from it, after checking that no other member reports a higher position (a member ahead blocks, with the positions) |
+| RESTORING, in no group, and this move itself recorded its hardened position while it was a SECONDARY in the new group, immediately before the move's own REMOVE on the primary; that REMOVE recorded done; reading and REMOVE in the operator's record; the reading and the position the instance reports now not beyond the position the source holds after shipping; that position includes the new-tier tail taken from the same primary after the REMOVE | proven [unverified on real SQL Server, see below] |
+| RESTORING, in no group, without such a recording (taken out of its group by a person, `SET HADR OFF` or a REMOVE the move did not send; or position unknown or beyond) | blocks: readable and declarable, not proven; a person declares it lost quoting its `stateID` |
+| ONLINE and PRIMARY, or ONLINE in no group (writable), exactly one such member | the tail is taken from it (`BACKUP LOG ... WITH NORECOVERY`), after checking that no other member reports a higher position; a member reporting higher blocks, and the condition says that the readings are of different kinds (the writable copy's position comes only from its own backups and restores, `redo_start_lsn` is NULL while ONLINE, so it under-reports) and what a person can check (`sys.dm_db_log_stats(...).log_end_lsn` on the writable copy against the others) |
 | two or more writable | blocks: a person looks first |
-| RESTORING but position unknown or beyond the shipped position | blocks (a newer new-tier log backup is shipped first if one exists) |
-| ONLINE as SECONDARY or RESOLVING, RESTORING in a group, RECOVERING, SUSPECT, any other state | blocks; the condition lists state, group, role and positions; a person brings it to a provable state (the copy with the newest writes ONLINE as primary or outside its group so the move takes its tail; other copies out of their group, e.g. `ALTER DATABASE ... SET HADR OFF`; the move sends none of these) or declares it lost quoting its `stateID` |
-| cannot be read | blocks; declaring it lost (no state id needed) lets the way back go on and gives up every write only it held |
+| ONLINE as SECONDARY or RESOLVING, RESTORING in a group, RECOVERING, SUSPECT, any other state | blocks; the condition lists state, group, role and positions; a person makes the copy with the newest writes the only writable one (PRIMARY, or outside any group recovered with `RESTORE DATABASE ... WITH RECOVERY`) so the move takes its tail, or declares the copy lost quoting its `stateID`; the move sends none of these. `SET HADR OFF` makes a copy readable and declarable, not provable |
+| cannot be read | blocks. A statement (no `stateID`) is honoured only when the member has been unreadable without a readable observation in between for `spec.rollback.lostMemberMinUnreadableSeconds` (default 300) AND the operator sees its pod is not running: no pod, or the member's StatefulSet scaled to 0, or the statement's required `podPreventedFromRestarting: true`. The member's StatefulSet starts a lost pod again by itself, so the condition tells the person to stop that first (`kubectl -n <ns> scale statefulset sqlop-<set>-<member> --replicas=0`; the instance-set controller does not scale it back, the volume is kept). The statement's time (`seenAt`), who, reason, what was seen of the pod, and the member's last readable observation (never overwritten by unreadable ones) are kept in `status.wayBackMembers` and written to the operator's record before the source's recovery is sent. If the member answers again before the source is recovered, the statement lapses (recorded; a lapsed statement never counts again, a changed one is needed) and the rules above apply |
 
 A statement for a readable member must quote the `stateID` of the observation: it cannot be set in advance or reused
 after the state changed, and it is never honoured for a writable copy. Its wording: the copy exists in state X at
@@ -472,10 +479,24 @@ position Y; declaring it lost gives up every write beyond the shipped position, 
 never started as a primary again. Before round 4 a RESOLVING ex-primary counted as "not writable" and the source could
 be recovered over its writes (reviewer probe `TestR24...`, kept as `TestR4WayBackRefusesAResolvingExPrimary`).
 
-[unverified] That `sys.master_files.redo_start_lsn` of a RESTORING ex-secondary reflects the log it received through
-the availability group (not only restores); until T-MIG shows it, a secondary that was ahead of the shipped position
-but reports a lower one would be counted as proven. The removal on the new primary is assumed to leave every
-secondary copy RESTORING outside the group (Microsoft documentation; modelled so in the fake).
+Why the position a RESTORING ex-secondary reports is not a proof (round 5): it is the highest of its restore history,
+the backups taken on it and `MAX(sys.master_files.redo_start_lsn)`. The log a secondary hardened through the group
+is in neither of the first two, and `redo_start_lsn` may be NULL or behind; such a copy can hold acknowledged writes
+beyond what was shipped and still read "at or below". The move's own reading closes that only for copies its own
+REMOVE took out of the group: a secondary cannot harden beyond its primary's log, and the primary's tail is taken
+after that REMOVE and shipped; the reading is recorded so the proof does not rest on what the instance says
+afterwards. A failover to the member and back in the seconds between the reading and the REMOVE is not excluded by
+the reading itself; the REMOVE only succeeds on the replica that is primary then, and the tail taken from it covers
+what the secondaries hardened.
+
+[unverified on real SQL Server: proof by the move's own reading] The question T-MIG must answer, recorded by
+`TestSQLServerMove` (in-group case, log line `OBSERVATION T-MIG-5`): for a secondary of the new group, what
+`sys.dm_hadr_database_replica_states.last_hardened_lsn` (own replica) reports immediately before `REMOVE DATABASE`
+on the primary, and what `sys.master_files.redo_start_lsn`, the restore history (`msdb.dbo.restorehistory`) and
+the backups taken there report for that copy after the REMOVE (and after `SET HADR OFF`), compared with the
+new-tier tail. Also unverified: that the removal on the new primary leaves every secondary copy RESTORING outside the
+group (Microsoft documentation; modelled so in the fake), and that `sys.database_recovery_status.family_guid` is set
+for a RESTORING copy (if it is NULL, a renamed RESTORING copy is seen only through the msdb restore history).
 
 **Unverified (G8), each with the test that settles it:** that `last_log_backup_lsn` is set right after `RESTORE
 ... WITH RECOVERY` so the group's `NoLogChain` check passes (`TestSQLServerMove`, both cases); that a restored
@@ -566,11 +587,17 @@ new-tier copy is writable.
     - `recoverSentTo` empty: the move restores the source WITH RECOVERY only after checking, in the same batch, that
       the source is RESTORING after this move's own tail-log backup (`status.cutover.tailURL` in the source's msdb).
     - `recoverSentTo` set: first set `confirm-delete` on the SQLDatabaseGroup and delete it. The move then takes the
-      current primary's copy out of its group, takes its tail WITH NORECOVERY, ships the new tier's log to the source,
-      and recovers the source only after reading every member again and finding none writable. A member that cannot
-      be read stops it; the only way out is `spec.rollback.lostMembers: [{member, by, reason}]`, by which a person
-      asserts that this member's copy is destroyed or will never be started again and that any write only it held
-      is given up (honoured only while the member is unreadable; recorded in status, the record and an event).
+      current primary's copy out of its group (recording the secondaries' hardened positions first), takes its tail
+      WITH NORECOVERY, ships the new tier's log to the source, and recovers the source only after proving every member
+      again (table in 8.13). A member that cannot be read stops it; the only way out is
+      `spec.rollback.lostMembers: [{member, by, reason, podPreventedFromRestarting}]`, by which a person asserts that
+      this member's copy is destroyed or will never be started again and that any write only it held is given up.
+      Honoured only after the member has been unreadable for `rollback.lostMemberMinUnreadableSeconds` (default 5
+      minutes) and with its pod not running: first `kubectl -n <ns> scale statefulset sqlop-<set>-<member>
+      --replicas=0` (its StatefulSet restarts a lost pod by itself), or keep the pod from being scheduled and set
+      `podPreventedFromRestarting: true`. Recorded in status, the record and an event; it lapses if the member
+      answers again before the source is recovered. A readable copy the move cannot prove (for example one a person
+      took out of its group with `SET HADR OFF`) is declared the same way, quoting its `stateID`.
     - By hand (move unavailable): the same order, never `RESTORE ... WITH RECOVERY` on the old copy while step 11
       shows a writable copy or a member that cannot be queried.
 13. At `RolledBack` the source is ONLINE and writable on the old primary, OUTSIDE OMS_AG, with no standby: start

@@ -350,7 +350,14 @@ func (f *fakeSQL) MemberState(_ context.Context, t Target, db, family string) (*
 	x := f.host(t.Host)
 	d := x.dbs[db]
 	if d == nil {
-		return &MemberState{}, nil
+		ms := &MemberState{}
+		for name, o := range x.dbs {
+			if family != "" && o.family == family {
+				ms.OtherCopies = append(ms.OtherCopies, name)
+			}
+		}
+		slices.Sort(ms.OtherCopies)
+		return ms, nil
 	}
 	ms := &MemberState{Exists: true, State: d.state, Group: d.group, Role: d.role}
 	for _, a := range d.applied {
@@ -366,6 +373,21 @@ func (f *fakeSQL) MemberState(_ context.Context, t Target, db, family string) (*
 	if d.state == stateRESTORING {
 		ms.RedoLSN = ms.RestoredLSN
 	}
+	if d.group != "" {
+		// A secondary hardens what its primary sent: the primary's log end (synchronous commit).
+		ms.HardenedLSN = lsn(d.lsn)
+		for _, other := range f.hosts {
+			if o := other.dbs[db]; o != nil && o.group == d.group && o.role == rolePRIMARY && o.state == stateONLINE {
+				ms.HardenedLSN = lsn(o.lsn)
+			}
+		}
+	}
+	for name, o := range x.dbs {
+		if name != db && family != "" && o.family == family {
+			ms.OtherCopies = append(ms.OtherCopies, name)
+		}
+	}
+	slices.Sort(ms.OtherCopies)
 	return ms, nil
 }
 

@@ -598,6 +598,36 @@ func (e *itEnv) moveInGroup(t *testing.T) {
 	if err := k8sClient.Delete(context.Background(), g); err != nil {
 		t.Fatal(err)
 	}
+	// OBSERVATION T-MIG-5 (design 8.13, unverified): what a former secondary reports after the move's
+	// REMOVE on the new primary, against the hardened position the move recorded before it and the
+	// new-tier tail. Logged whether or not the way back completes.
+	defer func() {
+		rb := m.get().Status.Rollback
+		if rb == nil {
+			t.Logf("OBSERVATION T-MIG-5: no rollback status")
+			return
+		}
+		tail := ""
+		if rb.NewTierTail != nil {
+			tail = rb.NewTierTail.LastLSN
+		}
+		t.Logf("OBSERVATION T-MIG-5: removal %+v, new-tier tail %q, recorded readings %+v", rb.NewGroupRemoval, tail, rb.HardenedReadings)
+		for _, in := range e.members {
+			if in.member == e.preferred {
+				continue
+			}
+			ms, err := (TDS{}).MemberState(context.Background(), in.t, database, m.get().Status.SourceFamilyGUID)
+			if err != nil {
+				t.Logf("OBSERVATION T-MIG-5: %s not readable: %v", in.member, err)
+				continue
+			}
+			t.Logf("OBSERVATION T-MIG-5: %s after REMOVE: state %s group %q restored %q backed up %q redo_start %q hardened %q other copies %v",
+				in.member, ms.State, ms.Group, ms.RestoredLSN, ms.BackedUpLSN, ms.RedoLSN, ms.HardenedLSN, ms.OtherCopies)
+		}
+		for _, o := range m.get().Status.WayBackObservations {
+			t.Logf("OBSERVATION T-MIG-5: way back saw %s: %s; proof %q", o.Member, o.Detail, o.Proof)
+		}
+	}()
 	m.drive("rollback", 10*time.Minute, nil, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })
 	checkRows(t, "the old tier after the rollback", e.old.t, database, acked)
 	src, err := (TDS{}).SourceDatabase(context.Background(), e.old.t, database)

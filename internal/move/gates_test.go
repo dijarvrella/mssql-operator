@@ -220,10 +220,13 @@ func TestR3WayBackFindsThePromotedMember(t *testing.T) {
 	}
 }
 
-// Round 3/4, A: the promoted member c dies. Nothing is recovered on the source until a person
+// Round 3/4/5, A: the promoted member c dies. Nothing is recovered on the source until a person
 // declares c lost; the condition says the newest data may be only on c. The three realistic
 // outcomes for c are modelled (its copy is never deleted to make a check pass): it stays dead, it
 // returns RESOLVING (the old role of an EXTERNAL group after a restart), it returns ONLINE as primary.
+// Round 5: a copy a person took out of the group (SET HADR OFF) is readable and declarable, not
+// proven; a statement for the unreadable c counts only after c was unreadable for the minimum period
+// (the envtest has no pods: "no pod").
 func TestR3DeadPromotedMemberOutcomes(t *testing.T) {
 	setup := func(t *testing.T) *harness {
 		h := newHarness(t, nil)
@@ -247,28 +250,37 @@ func TestR3DeadPromotedMemberOutcomes(t *testing.T) {
 		if mv.Status.Rollback != nil || c == nil || !strings.Contains(c.Message, "c cannot be read") || !strings.Contains(c.Message, "lostMembers") {
 			t.Fatalf("rollback %+v condition %+v", mv.Status.Rollback, c)
 		}
-		for _, s := range sourceWrites(h.fake) {
-			if strings.HasPrefix(s, "RESTORE DATABASE") {
-				t.Fatal("the source was recovered while the promoted member could not be read")
-			}
-		}
-		// A person takes the secondaries a and b out of the group (SET HADR OFF): RESTORING, provable.
+		noSourceRecovery(t, h, "the source was recovered while the promoted member could not be read")
+		return h
+	}
+	hadrOff := func(h *harness) {
 		h.fake.mu.Lock()
 		for _, host := range []string{ipA, ipB} {
 			d := h.fake.host(host).dbs[tdb]
 			d.group, d.role, d.state = "", "", stateRESTORING
 		}
 		h.fake.mu.Unlock()
-		return h
 	}
-	declare := func(h *harness, stateID string) {
-		h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) {
-			mv.Spec.Rollback.LostMembers = []sqlv1alpha1.MoveLostMember{{Member: "c", By: "wave owner", Reason: "node c destroyed by the provider, disk gone", StateID: stateID}}
-		})
+	declare := func(h *harness, ls ...sqlv1alpha1.MoveLostMember) {
+		h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) { mv.Spec.Rollback.LostMembers = ls })
+	}
+	lost := func(m, id string) sqlv1alpha1.MoveLostMember {
+		return sqlv1alpha1.MoveLostMember{Member: m, By: "wave owner", Reason: "copy checked by hand and given up: " + m, StateID: id}
 	}
 	t.Run("stays dead", func(t *testing.T) {
 		h := setup(t)
-		declare(h, "")
+		hadrOff(h)
+		h.step()
+		ids := stateIDs(h.get())
+		if c := cond(h.get(), CondBlocked); !strings.Contains(c.Message, "not proven by the position its instance reports") {
+			t.Fatalf("a copy taken out by SET HADR OFF counted as proven: %+v", c)
+		}
+		declare(h, lost("a", ids["a"]), lost("b", ids["b"]), lost("c", ""))
+		h.step()
+		if c := cond(h.get(), CondBlocked); h.get().Status.Rollback != nil || !strings.Contains(c.Message, "honoured only after") {
+			t.Fatalf("a statement for c was honoured before c was unreadable long enough: %+v", c)
+		}
+		h.tick(6 * time.Minute)
 		mv := h.until("rolled back on the person's statement", 20, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })
 		if !slices.Contains(mv.Status.Rollback.LostMembers, "c") || !strings.Contains(h.rec.all(), "MemberDeclaredLost") {
 			t.Fatalf("lost member not recorded: %+v", mv.Status.Rollback)
@@ -276,31 +288,23 @@ func TestR3DeadPromotedMemberOutcomes(t *testing.T) {
 	})
 	t.Run("returns RESOLVING", func(t *testing.T) {
 		h := setup(t)
+		hadrOff(h)
 		h.fake.mu.Lock()
 		delete(h.fake.failRead, ipC)
 		h.fake.host(ipC).dbs[tdb].role = "RESOLVING" // ONLINE in the group, role not set by anyone
 		h.fake.mu.Unlock()
-		declare(h, "") // a statement made while it was dead does not cover the returned copy
+		declare(h, lost("c", "")) // a statement made while it was dead does not cover the returned copy
 		for range 4 {
 			h.step()
 		}
 		mv := h.get()
-		var id string
-		for _, o := range mv.Status.WayBackObservations {
-			if o.Member == "c" {
-				id = o.StateID
-			}
-		}
-		if mv.Status.Phase == PhaseRolledBack || id == "" || !strings.Contains(cond(mv, CondBlocked).Message, "RESOLVING") {
+		ids := stateIDs(mv)
+		if mv.Status.Phase == PhaseRolledBack || ids["c"] == "" || !strings.Contains(cond(mv, CondBlocked).Message, "RESOLVING") {
 			t.Fatalf("a RESOLVING copy was not stopping the way back: phase %s observations %+v condition %+v", mv.Status.Phase, mv.Status.WayBackObservations, cond(mv, CondBlocked))
 		}
-		for _, s := range sourceWrites(h.fake) {
-			if strings.HasPrefix(s, "RESTORE DATABASE") {
-				t.Fatal("the source was recovered while a RESOLVING copy may hold newer writes")
-			}
-		}
-		declare(h, id)
-		h.until("rolled back on a statement quoting the state", 20, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })
+		noSourceRecovery(t, h, "the source was recovered while a RESOLVING copy may hold newer writes")
+		declare(h, lost("a", ids["a"]), lost("b", ids["b"]), lost("c", ids["c"]))
+		h.until("rolled back on statements quoting the states", 20, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })
 		if !strings.Contains(h.rec.all(), "never started as a primary again") {
 			t.Fatal("the statement's wording for a readable copy was not used")
 		}
@@ -318,7 +322,30 @@ func TestR3DeadPromotedMemberOutcomes(t *testing.T) {
 		if d := h.fake.db(srcHost); d.rows != want {
 			t.Fatalf("source has %d rows, want %d (c's writes)", d.rows, want)
 		}
+		// a and b left the group by the move's own REMOVE on c: proven by the readings recorded before it.
+		for _, o := range mv.Status.WayBackObservations {
+			if o.Member != "c" && !strings.Contains(o.Proof, "hardened") {
+				t.Fatalf("%s proven without the move's own reading: %+v", o.Member, o)
+			}
+		}
 	})
+}
+
+func stateIDs(mv *sqlv1alpha1.SQLDatabaseMove) map[string]string {
+	out := map[string]string{}
+	for _, o := range mv.Status.WayBackObservations {
+		out[o.Member] = o.StateID
+	}
+	return out
+}
+
+func noSourceRecovery(t *testing.T, h *harness, msg string) {
+	t.Helper()
+	for _, s := range sourceWrites(h.fake) {
+		if strings.HasPrefix(s, "RESTORE DATABASE") {
+			t.Fatal(msg)
+		}
+	}
 }
 
 // Round 2, finding 3: the recorded RECOVER target must be read not writable before the source is

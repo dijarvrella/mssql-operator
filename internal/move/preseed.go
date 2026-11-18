@@ -34,7 +34,10 @@ const stateRESTORING = "RESTORING"
 const stateONLINE = "ONLINE"
 
 // rolePRIMARY is the role_desc of a primary replica.
-const rolePRIMARY = "PRIMARY"
+const (
+	rolePRIMARY   = "PRIMARY"
+	roleSECONDARY = "SECONDARY"
+)
 
 // IdentityError: the source no longer is the pinned instance or database. Nothing is sent to it.
 type IdentityError struct{ Msg string }
@@ -251,6 +254,8 @@ func (r *Reconciler) advance(ctx context.Context, st *state, m string, apply boo
 	ms.DatabaseState = tdb.State
 	if !tdb.Exists {
 		ms.DatabaseState = "absent"
+	} else {
+		sawCopy(mv, m)
 	}
 	owned := tdb.Exists && ms.RestoreStartedAt != nil && !tdb.CreatedUTC.Before(ms.RestoreStartedAt.Add(-2*time.Second))
 	switch {

@@ -799,7 +799,13 @@ SELECT CAST(CASE WHEN d.database_id IS NULL THEN 0 ELSE 1 END AS bit), ISNULL(d.
      WHERE rh.destination_database_name = @p1 AND bs.family_guid = TRY_CONVERT(uniqueidentifier, @p2)), N''),
   ISNULL((SELECT CAST(MAX(bs.last_lsn) AS nvarchar(40)) FROM msdb.dbo.backupset bs
      WHERE bs.database_name = @p1 AND bs.family_guid = TRY_CONVERT(uniqueidentifier, @p2) AND bs.server_name = @@SERVERNAME), N''),
-  ISNULL((SELECT CAST(MAX(mf.redo_start_lsn) AS nvarchar(40)) FROM sys.master_files mf WHERE mf.database_id = @id), N'')
+  ISNULL((SELECT CAST(MAX(mf.redo_start_lsn) AS nvarchar(40)) FROM sys.master_files mf WHERE mf.database_id = @id), N''),
+  ISNULL((SELECT CAST(MAX(drs.last_hardened_lsn) AS nvarchar(40)) FROM sys.dm_hadr_database_replica_states drs WHERE drs.database_id = @id AND drs.is_local = 1), N''),
+  ISNULL((SELECT STRING_AGG(CAST(x.name AS nvarchar(max)), N'|') WITHIN GROUP (ORDER BY x.name) FROM (SELECT DISTINCT d2.name FROM sys.databases d2
+     LEFT JOIN sys.database_recovery_status rs ON rs.database_id = d2.database_id
+     WHERE d2.name <> @p1 AND (rs.family_guid = TRY_CONVERT(uniqueidentifier, @p2)
+       OR d2.name IN (SELECT rh.destination_database_name FROM msdb.dbo.restorehistory rh JOIN msdb.dbo.backupset bs ON bs.backup_set_id = rh.backup_set_id
+          WHERE bs.family_guid = TRY_CONVERT(uniqueidentifier, @p2)))) x), N'')
 FROM (SELECT 1 AS one) o
 LEFT JOIN sys.databases d ON d.database_id = @id
 LEFT JOIN sys.availability_databases_cluster adc ON adc.group_database_id = d.group_database_id
@@ -816,8 +822,13 @@ func (c TDS) MemberState(ctx context.Context, t Target, dbName, family string) (
 	ctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
 	m := &MemberState{}
-	if err := db.QueryRowContext(ctx, memberStateSQL, dbName, family).Scan(&m.Exists, &m.State, &m.Group, &m.Role, &m.RestoredLSN, &m.BackedUpLSN, &m.RedoLSN); err != nil {
+	var others string
+	if err := db.QueryRowContext(ctx, memberStateSQL, dbName, family).Scan(&m.Exists, &m.State, &m.Group, &m.Role, &m.RestoredLSN, &m.BackedUpLSN, &m.RedoLSN,
+		&m.HardenedLSN, &others); err != nil {
 		return nil, sanitize(err)
+	}
+	if others != "" {
+		m.OtherCopies = strings.Split(others, "|")
 	}
 	return m, nil
 }

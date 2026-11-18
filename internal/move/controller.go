@@ -88,6 +88,8 @@ type cachedHistory struct {
 // +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;list;create;update;delete
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;create;update
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get
+// +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get
 
 // Secrets: the source credential Secret is read by name through the namespaced Role in
 // config/sql-namespace-rbac (no cluster-wide rule is added for it); the sa Secret of the instance
@@ -106,6 +108,11 @@ type state struct {
 	ledgerOK bool
 	// lostHonoured are the members a person declared lost that the way back honoured.
 	lostHonoured []string
+	// rec is the operator's record as read or written in this pass (nil = read it again).
+	rec *ledgerRecord
+	// recordPending: a fact the way back relies on (an honoured statement) is in the status but
+	// not yet in the record; it is written before any statement is sent.
+	recordPending bool
 	// sourceLost says why a cutover that sent REMOVE cannot reach its source this pass.
 	sourceLost string
 	hist       *History
@@ -281,8 +288,13 @@ func (r *Reconciler) persist(ctx context.Context, st *state) error {
 	}
 	st.mv.ResourceVersion = obj.ResourceVersion
 	st.orig = st.mv.DeepCopy()
+	st.rec = nil
 	// The operator's own record follows before any statement is sent.
-	return r.writeLedger(ctx, st.mv, entryNote(st.endpoint))
+	if err := r.writeLedger(ctx, st.mv, entryNote(st.endpoint)); err != nil {
+		return err
+	}
+	st.recordPending = false
+	return nil
 }
 
 func (r *Reconciler) drive(ctx context.Context, st *state) (ctrl.Result, error) {

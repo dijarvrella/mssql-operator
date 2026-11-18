@@ -154,6 +154,12 @@ type MoveLostMember struct {
 	// +kubebuilder:validation:MinLength=10
 	// +kubebuilder:validation:MaxLength=1000
 	Reason string `json:"reason"`
+	// PodPreventedFromRestarting is the person's statement that the member's pod cannot start
+	// again (for example its node is cordoned and drained and nothing else matches the member's
+	// nodeSelector). Required in every statement. For a member that cannot be read the statement is
+	// honoured only when the operator sees no pod, sees the member's StatefulSet scaled to 0, or this
+	// is true: the member's StatefulSet starts a lost pod again by itself.
+	PodPreventedFromRestarting bool `json:"podPreventedFromRestarting"`
 }
 
 // MoveRollbackSpec is the person's instruction to go back to the old tier.
@@ -175,6 +181,14 @@ type MoveRollbackSpec struct {
 	// +kubebuilder:validation:MaxItems=3
 	// +optional
 	LostMembers []MoveLostMember `json:"lostMembers,omitempty"`
+	// LostMemberMinUnreadableSeconds: a statement for a member that cannot be read is honoured only
+	// after the member has been unreadable, without a readable observation in between, for at least
+	// this long.
+	// +kubebuilder:default=300
+	// +kubebuilder:validation:Minimum=60
+	// +kubebuilder:validation:Maximum=86400
+	// +optional
+	LostMemberMinUnreadableSeconds int32 `json:"lostMemberMinUnreadableSeconds,omitempty"`
 	// NewTierBackupURLPrefix is where the new tier's log backups since the cutover are (the backup
 	// job of the groups); they are shipped back to the source in a rollback after recovery. The
 	// source must hold a credential for it. Defaults to backup.urlPrefix.
@@ -494,8 +508,91 @@ type MoveRollbackStatus struct {
 	// LostMembers are the members a person declared lost that this rollback honoured.
 	// +optional
 	LostMembers []string `json:"lostMembers,omitempty"`
+	// HardenedReadings are the positions the members of the new group reported hardened
+	// (sys.dm_hadr_database_replica_states.last_hardened_lsn of their own replica), read by this
+	// move while they were still in the group, immediately before its own REMOVE on the primary.
+	// Recorded in the operator's record before the REMOVE is sent.
+	// +optional
+	HardenedReadings []MoveHardenedReading `json:"hardenedReadings,omitempty"`
+	// NewGroupRemoval is this move's own REMOVE DATABASE on the new primary.
+	// +optional
+	NewGroupRemoval *MoveGroupRemoval `json:"newGroupRemoval,omitempty"`
 	// +optional
 	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
+}
+
+// MoveHardenedReading is one member's hardened position as this move read it in the group.
+type MoveHardenedReading struct {
+	Member string `json:"member"`
+	Group  string `json:"group"`
+	// Role of the member's replica at the reading (SECONDARY expected).
+	Role string      `json:"role"`
+	LSN  string      `json:"lsn"`
+	At   metav1.Time `json:"at"`
+}
+
+// MoveGroupRemoval is the move's own ALTER AVAILABILITY GROUP ... REMOVE DATABASE on the new primary.
+type MoveGroupRemoval struct {
+	Group   string      `json:"group"`
+	Primary string      `json:"primary"`
+	SentAt  metav1.Time `json:"sentAt"`
+	// +optional
+	DoneAt *metav1.Time `json:"doneAt,omitempty"`
+}
+
+// MoveReadableObservation is a member as the way back last read it.
+type MoveReadableObservation struct {
+	StateID string `json:"stateID"`
+	// +optional
+	State string `json:"state,omitempty"`
+	// +optional
+	Group string `json:"group,omitempty"`
+	// +optional
+	Role string `json:"role,omitempty"`
+	// +optional
+	Position string `json:"position,omitempty"`
+	// +optional
+	Detail string      `json:"detail,omitempty"`
+	At     metav1.Time `json:"at"`
+}
+
+// MoveLostDeclaration is a statement for a member that could not be read, as the move saw it.
+type MoveLostDeclaration struct {
+	By     string `json:"by"`
+	Reason string `json:"reason"`
+	// +optional
+	PodPreventedFromRestarting bool `json:"podPreventedFromRestarting,omitempty"`
+	// Fingerprint identifies the statement's content; a changed statement is a new one.
+	Fingerprint string `json:"fingerprint"`
+	// SeenAt is when the move first saw this statement (the declaration's time).
+	SeenAt metav1.Time `json:"seenAt"`
+	// HonouredAt is when its conditions held (unreadable long enough, pod not running).
+	// +optional
+	HonouredAt *metav1.Time `json:"honouredAt,omitempty"`
+	// PodSeen is what the operator saw of the member's pod when it honoured the statement.
+	// +optional
+	PodSeen string `json:"podSeen,omitempty"`
+	// LastReadable is the member's last readable observation when the statement was honoured.
+	// +optional
+	LastReadable *MoveReadableObservation `json:"lastReadable,omitempty"`
+	// LapsedAt: the member answered again before the source was recovered; the statement no
+	// longer counts, and a new (changed) statement is needed.
+	// +optional
+	LapsedAt *metav1.Time `json:"lapsedAt,omitempty"`
+}
+
+// MoveWayBackMember is what the way back keeps per member between passes.
+type MoveWayBackMember struct {
+	Member string `json:"member"`
+	// LastReadable is the last observation in which the member answered; it is never overwritten
+	// by an unreadable one.
+	// +optional
+	LastReadable *MoveReadableObservation `json:"lastReadable,omitempty"`
+	// UnreadableSince: the member has not answered since then, without a break ("" = readable).
+	// +optional
+	UnreadableSince *metav1.Time `json:"unreadableSince,omitempty"`
+	// +optional
+	Declaration *MoveLostDeclaration `json:"declaration,omitempty"`
 }
 
 // MoveSourceIdentity identifies the source instance and database.
@@ -566,6 +663,15 @@ type SQLDatabaseMoveStatus struct {
 	// proof (or why there is none) that each holds nothing beyond what was shipped to the source.
 	// +optional
 	WayBackObservations []MoveMemberObservation `json:"wayBackObservations,omitempty"`
+	// WayBackMembers keep per member the last readable observation, since when it cannot be read,
+	// and a lost-member statement made while it could not be read.
+	// +optional
+	WayBackMembers []MoveWayBackMember `json:"wayBackMembers,omitempty"`
+	// MembersSeenWithCopy are the members on which this move has seen a copy of the database (its
+	// own restores or a later observation). Kept in the operator's record; a member listed here
+	// that later reports no copy is not proven (detached files are invisible to SQL Server).
+	// +optional
+	MembersSeenWithCopy []string `json:"membersSeenWithCopy,omitempty"`
 	// CutoverAttempt counts the cutover attempts that ended without touching the source; the
 	// operator's record compares against the current attempt.
 	// +optional

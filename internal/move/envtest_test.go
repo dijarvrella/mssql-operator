@@ -845,6 +845,20 @@ func TestRollbackAfterRecoveryShipsLogBack(t *testing.T) {
 			if !strings.Contains(strings.Join(stmts, "\n"), "REMOVE DATABASE [OMS_SkoolKraft]") {
 				t.Fatalf("new copy was not removed from its group: %v", stmts)
 			}
+			// The secondaries left RESTORING by that REMOVE are proven by the hardened positions the
+			// move read and recorded before it, not by what their instances report.
+			rb := h.get().Status.Rollback
+			if len(rb.HardenedReadings) != 2 || rb.NewGroupRemoval == nil || rb.NewGroupRemoval.DoneAt == nil {
+				t.Fatalf("readings %+v removal %+v", rb.HardenedReadings, rb.NewGroupRemoval)
+			}
+			if _, rec, _ := h.r.readLedger(context.Background(), h.get()); rec == nil || len(rec.Hardened) != 2 || rec.Removal == nil {
+				t.Fatalf("the readings are not in the operator's record: %+v", rec)
+			}
+			for _, o := range h.get().Status.WayBackObservations {
+				if o.Member != "b" && !strings.Contains(o.Proof, "hardened") {
+					t.Fatalf("%+v", o)
+				}
+			}
 			h.noSecrets()
 		})
 	}

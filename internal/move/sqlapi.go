@@ -92,6 +92,14 @@ type MemberState struct {
 	RestoredLSN string // highest last LSN restored onto the copy (msdb.restorehistory)
 	BackedUpLSN string // highest last LSN of a backup of the copy taken on this instance
 	RedoLSN     string // redo start LSN of a RESTORING copy (sys.master_files), "" when unknown
+	// HardenedLSN is last_hardened_lsn of the instance's own replica of the copy
+	// (sys.dm_hadr_database_replica_states, is_local = 1) while it is in a group, "" otherwise.
+	// It is not part of Position: it is recorded by the way back before its own REMOVE.
+	HardenedLSN string
+	// OtherCopies are other databases on the instance of the source's backup family (by
+	// sys.database_recovery_status.family_guid, or restored from the family per msdb): a renamed
+	// copy. Detached files are invisible to both.
+	OtherCopies []string
 }
 
 // Position is the highest position the instance reported ("" = none known).
