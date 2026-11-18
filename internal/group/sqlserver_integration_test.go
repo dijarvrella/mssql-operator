@@ -731,6 +731,9 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 		// The rest of the signature: the next move to the stuck replica is refused.
 		next := stuck[0].Replica
 		cur2 := get()
+		if cur2.Annotations == nil {
+			cur2.Annotations = map[string]string{}
+		}
 		cur2.Annotations[AnnotationMovePrimaryTo] = next
 		if err := k8sClient.Update(ctx, cur2); err != nil {
 			k.Stop("annotate: " + err.Error())
