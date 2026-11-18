@@ -290,7 +290,8 @@ func (st *state) openSeedRow(primary, m string) (SeedingInfo, bool) {
 	return row, true
 }
 
-// joinedView: 1 joined, 0 not joined, -1 unknown (unreadable or neither), with what was seen.
+// joinedView: 1 joined, 0 not joined, -1 unknown (unreadable or neither), 2 consistent with either
+// (the primary's view decides), with what was seen.
 func (st *state) ownJoined(m string) (int, string) {
 	s := st.snaps[m]
 	if s == nil {
@@ -312,6 +313,11 @@ func (st *state) ownJoined(m string) (int, string) {
 		// observed during SEEDING (run 44318389365): a local row INITIALIZING with the database
 		// RESTORING, already in the group: still being seeded, not joined yet
 		return 0, desc
+	case local == syncNOT && has && d.State == stateRESTORING && d.InGroup:
+		// observed during SEEDING (run 44328748099), but the same own view is what a joined
+		// secondary can show after a FORCE (suspended, its copy RESTORING): it cannot tell the two
+		// apart, so it defers to the primary's view (2)
+		return 2, desc
 	case local != "" && has && d.InGroup:
 		return 1, desc
 	case local == "" && (!has || (d.State == stateRESTORING && !d.InGroup)):
@@ -344,6 +350,9 @@ func (st *state) seedClassOf(primary, m string) (seedClass, string) {
 	}
 	own, ownWhy := st.ownJoined(m)
 	prim, primWhy := st.primaryJoined(primary, m)
+	if own == 2 {
+		own = prim // the member's own view is consistent with either: the primary's decides
+	}
 	joinAt := "join time unknown (no time filter)"
 	if j := st.lastJoin(m); j != nil {
 		joinAt = "joined " + j.At.UTC().Format(time.RFC3339)

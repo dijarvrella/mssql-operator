@@ -202,6 +202,13 @@ func TestBeingSeededIsDecidedByTheReplica(t *testing.T) {
 		gi.Replicas[podOf(st, "a")] = l
 		st.snaps["a"].Databases[db] = DatabaseInfo{Name: db, State: stateRESTORING, InGroup: true}
 	}
+	notSyncRestoringOwn := func(st *state) {
+		gi := st.snaps["a"].Groups[st.ag]
+		l := gi.Replicas[podOf(st, "a")]
+		l.SyncState = syncNOT
+		gi.Replicas[podOf(st, "a")] = l
+		st.snaps["a"].Databases[db] = DatabaseInfo{Name: db, State: stateRESTORING, InGroup: true}
+	}
 	joinedOwn := func(st *state) {
 		gi := st.snaps["a"].Groups[st.ag]
 		l := gi.Replicas[podOf(st, "a")]
@@ -235,6 +242,8 @@ func TestBeingSeededIsDecidedByTheReplica(t *testing.T) {
 			gi := st.snaps["b"].Groups[st.ag]
 			gi.Replicas[podOf(st, "a")] = ReplicaInfo{Server: podOf(st, "a"), Role: roleSECONDARY, Connected: connCONNECTED, SyncState: syncNOT, LastHardened: "58000000558400001"}
 		}}, seedUnclear},
+		{"own row NOT SYNCHRONIZING, RESTORING in group, primary not joined: being seeded (observed)", &SeedingInfo{"SEEDING", joined.Add(time.Second)}, []func(*state){notSyncRestoringOwn, primaryNot}, seedYes},
+		{"own row NOT SYNCHRONIZING, RESTORING in group, primary suspended: joined after a FORCE", &SeedingInfo{"CHECK_IF_SEEDING_NEEDED", joined.Add(time.Hour)}, []func(*state){notSyncRestoringOwn, primarySuspended}, seedNo},
 		{"unknown state, not joined", &SeedingInfo{"SOME_FUTURE_STATE", joined.Add(time.Second)}, []func(*state){notJoinedOwn, primaryNot}, seedYes},
 		{"empty state, not joined", &SeedingInfo{"", joined.Add(time.Second)}, []func(*state){notJoinedOwn, primaryNot}, seedYes},
 		{"CHECK_IF_SEEDING_NEEDED after FORCE, joined", &SeedingInfo{"CHECK_IF_SEEDING_NEEDED", joined.Add(time.Hour)}, []func(*state){joinedOwn, primarySuspended}, seedNo},
