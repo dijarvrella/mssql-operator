@@ -1,11 +1,14 @@
 # Lint, unit tests (envtest) and build on every pull request and on push to main.
 # No e2e job: the e2e suite needs a real cluster and is run by hand.
+# Runner: the repository variable CI_DOCKER_RUNNER (Squiderp's squiderp-docker runners in the fork
+# squiderp/mssql-operator, see docs/ci-runners.md); unset = GitHub-hosted ubuntu-24.04.
 name: ci
 
 on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -16,9 +19,27 @@ concurrency:
 
 jobs:
   check:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    runs-on: ${{ vars.CI_DOCKER_RUNNER || 'ubuntu-24.04' }}
+    # 20 min on the 4-CPU GitHub runner; the squiderp-docker runner has one CPU.
+    timeout-minutes: 40
     steps:
+      # The self-hosted runner image (ghcr.io/actions/actions-runner) lacks build tools that
+      # ubuntu-24.04 has: make for every target, gcc for cgo (go vet and the tests otherwise run with
+      # cgo off), git for the checks below and for building the custom golangci-lint.
+      - name: Install build tools (self-hosted runner)
+        if: ${{ runner.environment == 'self-hosted' }}
+        run: |
+          missing=""
+          for t in make gcc git; do command -v "$t" >/dev/null || missing="$missing $t"; done
+          [ -n "$missing" ] || { echo "nothing to install"; exit 0; }
+          echo "installing:$missing"
+          for i in 1 2 3; do
+            sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends$missing && break
+            [ "$i" = 3 ] && { echo "::error::apt-get failed three times"; exit 1; }
+            sleep $((i * 10))
+          done
+          for t in $missing; do command -v "$t"; done
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -66,14 +87,18 @@ jobs:
   # resolves is caught before merge. Runs in parallel with "check"; reuses the layer cache of the
   # image workflow on main (read) and writes only this branch's cache scope.
   image-build:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    runs-on: ${{ vars.CI_DOCKER_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
+      # The builder is a BuildKit container in the job's Docker engine (the DinD sidecar on a
+      # self-hosted runner); the action removes it, with its state, at the end of the job.
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          cleanup: true
 
       - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -82,3 +107,9 @@ jobs:
           push: false
           cache-from: type=gha
           cache-to: type=gha,mode=min
+
+      # push: false and no load: the image exists only in the BuildKit builder, which the setup
+      # action removes with its state after this step. Show what the engine holds at the end.
+      - name: Docker engine at the end of the job
+        if: ${{ always() }}
+        run: docker system df || true
