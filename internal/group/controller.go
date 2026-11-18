@@ -147,6 +147,8 @@ const observedFresh = 2 * time.Minute
 // Reconciler reconciles SQLDatabaseGroup objects.
 type Reconciler struct {
 	client.Client
+	// beforeDrive, when set (tests only), is called with the pass state right before drive.
+	beforeDrive func(*state)
 	// APIReader reads the group, its set, Secrets and Leases from the API server (no cache).
 	APIReader client.Reader
 	Snapshots *SnapshotCache
@@ -197,8 +199,9 @@ type Reconciler struct {
 
 type state struct {
 	orig, g *sqlv1alpha1.SQLDatabaseGroup
-	// startGeneration is status.generation when this reconcile started (an operator step bumps it).
-	startGeneration int64
+	// startTransition is status.transition when this reconcile started (a move that ends Done in
+	// this pass still explains its own promotion).
+	startTransition *sqlv1alpha1.GroupTransition
 	// events collected by state methods (no recorder there), emitted by the reconcile
 	events  [][3]string
 	set     *sqlv1alpha1.SQLInstanceSet
@@ -259,7 +262,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			return ctrl.Result{}, err
 		}
 	}
-	st := &state{orig: g.DeepCopy(), g: g, ag: AGName(g), startGeneration: g.Status.Generation}
+	st := &state{orig: g.DeepCopy(), g: g, ag: AGName(g), startTransition: g.Status.Transition.DeepCopy()}
 
 	set := &sqlv1alpha1.SQLInstanceSet{}
 	if err := r.reader().Get(ctx, types.NamespacedName{Name: g.Spec.InstanceSet, Namespace: g.Namespace}, set); err != nil {
@@ -297,6 +300,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	st.serviceOurs = ours
 	if err := r.observe(ctx, st); err != nil {
 		return ctrl.Result{}, err
+	}
+	// The epoch is checked before drive as well: in the first pass after a restart the ladder
+	// (rejoin, msg 4326 by position) must already see a history lost meanwhile.
+	st.watchEpoch(r.now())
+	if r.beforeDrive != nil {
+		r.beforeDrive(st)
 	}
 	requeue, err := r.drive(ctx, st)
 	if err != nil {
@@ -1292,10 +1301,7 @@ func (r *Reconciler) summarize(st *state) {
 	st.observePrimary()
 	reps, allSynced, notSynced := st.replicaStatuses()
 	g.Status.Replicas = reps
-	if snap := st.snaps[g.Status.Primary]; snap != nil && snap.Groups[st.ag] != nil {
-		st.epochWatch(snap.Groups[st.ag].Sequence, r.now())
-		g.Status.SequenceNumber = snap.Groups[st.ag].Sequence
-	}
+	st.watchEpoch(r.now())
 	st.writesBlocked()
 	if g.Status.Phase == PhaseBlocked || g.Status.Phase == PhaseInvalid {
 		setCond(g, CondReady, metav1.ConditionFalse, g.Status.Phase, "see condition Blocked")
@@ -1391,12 +1397,63 @@ func (st *state) replicaStatuses() ([]sqlv1alpha1.GroupReplicaStatus, bool, []st
 	return reps, allSynced, notSynced
 }
 
-// epochWatch reports an epoch change (high 32 bits of sequence_number) on the primary that no
-// operator step made: no transition and no new generation in this reconcile (run 44239666531: the
-// sequence number moved twice after Done, from SQL Server's own role synchronisation).
+// watchEpoch checks the recorded primary's sequence number against the last one seen (persisted,
+// or seen earlier in this pass) and records it. It runs before drive and again in summarize, so a
+// change is never recorded without being checked.
+func (st *state) watchEpoch(now time.Time) {
+	snap := st.snaps[st.g.Status.Primary]
+	if snap == nil || snap.Groups[st.ag] == nil {
+		return // unreadable: checked on the next readable pass
+	}
+	seq := snap.Groups[st.ag].Sequence
+	st.epochWatch(seq, now)
+	st.g.Status.SequenceNumber = seq
+}
+
+// promoteSent records, on the planned move, that FORCE_FAILOVER_ALLOW_DATA_LOSS went to the target
+// without an error, under the epoch recorded now. Not recorded when the epoch is unknown: the change
+// then counts as unexplained (the safe side).
+func (st *state) promoteSent(to string) {
+	t := st.g.Status.Transition
+	if t == nil || t.Kind != KindPlannedMove || t.To != to || t.PromoteSentEpoch != nil {
+		return
+	}
+	if e, ok := epoch(st.g.Status.SequenceNumber); ok {
+		v := int64(e)
+		t.PromoteSentEpoch = &v
+	}
+}
+
+// promotionExplains: the epoch change pe -> ne is the operator's own promotion: a planned move
+// recorded (persisted) FORCE as sent without an error under epoch pe, ne is exactly pe + 1, and the
+// member it promoted is observed PRIMARY under ne. Nothing else explains an epoch change: an open
+// transition (a move Blocked for hours, a Join or RequiredChange, a step whose statement failed)
+// or a new generation does not.
+func (st *state) promotionExplains(pe, ne uint64) bool {
+	for _, t := range []*sqlv1alpha1.GroupTransition{st.g.Status.Transition, st.orig.Status.Transition, st.startTransition} {
+		if t == nil || t.Kind != KindPlannedMove || t.PromoteSentEpoch == nil || *t.PromoteSentEpoch < 0 {
+			continue
+		}
+		if uint64(*t.PromoteSentEpoch) != pe || ne != pe+1 {
+			continue
+		}
+		s := st.snaps[t.To]
+		if s == nil || s.Groups[st.ag] == nil || s.Groups[st.ag].LocalRole != rolePRIMARY {
+			continue
+		}
+		if e, ok := epoch(s.Groups[st.ag].Sequence); ok && e == ne {
+			return true
+		}
+	}
+	return false
+}
+
+// epochWatch reports an epoch change (high 32 bits of sequence_number) on the primary that the
+// operator's own promotion does not explain (run 44239666531: the sequence number moved twice after
+// Done, from SQL Server's own role synchronisation).
 func (st *state) epochWatch(seq string, now time.Time) {
 	g := st.g
-	prev := st.orig.Status.SequenceNumber
+	prev := g.Status.SequenceNumber
 	if prev == "" || seq == "" {
 		return
 	}
@@ -1405,18 +1462,18 @@ func (st *state) epochWatch(seq string, now time.Time) {
 	if !ok1 || !ok2 || pe == ne {
 		return
 	}
-	if g.Status.Transition != nil || st.orig.Status.Transition != nil || g.Status.Generation != st.startGeneration {
-		return // our own step
+	if st.promotionExplains(pe, ne) {
+		return // our own promotion, exactly one epoch, to the member it promoted
 	}
 	setCond(g, CondEpochChanged, metav1.ConditionTrue, "UnexpectedEpochChange", fmt.Sprintf(
-		"the epoch of %s on the primary %s changed from %d to %d (sequence_number %s -> %s) without an operator step: something changed roles; "+
+		"the epoch of %s on the primary %s changed from %d to %d (sequence_number %s -> %s) and the operator's own promotion does not explain it: something changed roles; "+
 			"see status.replicas (own and primary views)", st.ag, g.Status.Primary, pe, ne, prev, seq))
 	// The primary history can no longer be complete: any member may have been primary in between
 	// (a manual failover A -> B and back while the operator was down or Blocked leaves no other
 	// trace). It is never set back by observation, only for a group this version creates.
 	if g.Status.PrimaryHistoryKnown || g.Status.PrimaryHistoryLost == "" {
 		g.Status.PrimaryHistoryKnown = false
-		g.Status.PrimaryHistoryLost = fmt.Sprintf("epoch %d -> %d on %s (sequence_number %s -> %s) observed at %s without an operator step",
+		g.Status.PrimaryHistoryLost = fmt.Sprintf("epoch %d -> %d on %s (sequence_number %s -> %s) observed at %s, not explained by the operator's own promotion",
 			pe, ne, g.Status.Primary, prev, seq, now.UTC().Format(time.RFC3339))
 	}
 }

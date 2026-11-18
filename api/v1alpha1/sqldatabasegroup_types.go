@@ -313,6 +313,12 @@ type GroupTransition struct {
 	// was read. Only the annotation discard-stale-writes=<this id> is honoured.
 	// +optional
 	StaleDecisionID string `json:"staleDecisionID,omitempty"`
+	// PromoteSentEpoch (KindPlannedMove) is the epoch (high 32 bits of sequence_number) recorded
+	// for the primary when FORCE_FAILOVER_ALLOW_DATA_LOSS was sent to To and returned without an
+	// error. Only an epoch change of exactly this epoch to this epoch + 1, observed on To as PRIMARY,
+	// is the operator's own step; every other epoch change loses the primary history.
+	// +optional
+	PromoteSentEpoch *int64 `json:"promoteSentEpoch,omitempty"`
 	// Observations are the last steps of the move with both views of every replica and every
 	// member's sequence number (bounded).
 	// +optional
@@ -467,8 +473,9 @@ type SQLDatabaseGroupStatus struct {
 	// +optional
 	PrimaryHistoryKnown bool `json:"primaryHistoryKnown,omitempty"`
 	// PrimaryHistoryLost says why and when the history stopped counting as complete: an epoch change
-	// no operator step explains (a person's failover, possibly and back while the operator was down
-	// or Blocked). primaryHistoryKnown then stays false for this group.
+	// other than the operator's own promotion (exactly one epoch, to the member a planned move sent
+	// FORCE to), such as a person's failover, possibly and back while the operator was down or a
+	// move sat Blocked. primaryHistoryKnown then stays false for this group.
 	// +optional
 	PrimaryHistoryLost string `json:"primaryHistoryLost,omitempty"`
 	// StaleDecisionID is the decision id of the last honoured discard-stale-writes decision, recorded

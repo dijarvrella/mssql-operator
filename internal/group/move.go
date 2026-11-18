@@ -443,7 +443,9 @@ func (r *Reconciler) promote(ctx context.Context, st *state, t *sqlv1alpha1.Grou
 		}
 	}
 	r.event(st.g, corev1.EventTypeNormal, "PlannedMovePromote", after)
-	_ = r.exec(ctx, st, to, ForceFailoverSQL(st.ag))
+	if err := r.exec(ctx, st, to, ForceFailoverSQL(st.ag)); err == nil {
+		st.promoteSent(to)
+	}
 	return time.Second, nil
 }
 

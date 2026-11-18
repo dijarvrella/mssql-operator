@@ -304,6 +304,11 @@ func (in *GroupTransition) DeepCopyInto(out *GroupTransition) {
 		in, out := &in.StaleObservedAt, &out.StaleObservedAt
 		*out = (*in).DeepCopy()
 	}
+	if in.PromoteSentEpoch != nil {
+		in, out := &in.PromoteSentEpoch, &out.PromoteSentEpoch
+		*out = new(int64)
+		**out = **in
+	}
 	if in.Observations != nil {
 		in, out := &in.Observations, &out.Observations
 		*out = make([]string, len(*in))
