@@ -60,6 +60,10 @@
 #   sudo: not used by any part of this file; no kernel module, no host iptables, no tc. The tests
 #   use docker kill/stop/start/pause/unpause, network connect/disconnect and exec, all inside the
 #   Docker engine, which a privileged DinD sidecar provides.
+# - Limits on the cluster runners (CI_DOCKER_RUNNER set; the node pool is shared with other build
+#   runners and nothing caps a job): at most SQLOP_ITEST_MAX_PARALLEL sql parts at once (default 2),
+#   and every SQL Server container capped at CONTAINER_MEMORY_MB (2304) and SQLOP_ITEST_CONTAINER_CPUS
+#   (default 1). envtest and the test process in the runner container are not capped.
 # - Parts with "host": true in the catalogue need a kernel module on the node (br_netfilter) and
 #   host iptables rules (sudo) for pairwise cuts between members. They refuse to run on a
 #   self-hosted runner (runner.environment == 'self-hosted'): they never run on the cluster's nodes.
@@ -140,8 +144,8 @@ jobs:
           # self-hosted runner).
           catalogue='[
             {"part":"smoke","set":"smoke","edition":"EnterpriseDeveloper","instances":1,"tests":"TestSQLServer(SingleReplicaGroup|TenantLogin)","instanceset":"TestSQLServerConfigureMember","rg":false,"envtest":false,"host":false,"longname":false,"timeout":10},
-            {"part":"core","set":"pr","edition":"EnterpriseDeveloper","instances":3,"tests":"TestSQLServer(SingleReplicaGroup|TenantLogin|Traps)","instanceset":"TestSQLServer","rg":true,"envtest":false,"host":false,"longname":false,"timeout":18},
             {"part":"planned-move-under-load-issue-20","set":"pr","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerOperatorBootstrapJoinMove$","instanceset":"","rg":false,"envtest":true,"host":false,"longname":false,"timeout":12},
+            {"part":"core","set":"pr","edition":"EnterpriseDeveloper","instances":3,"tests":"TestSQLServer(SingleReplicaGroup|TenantLogin|Traps)","instanceset":"TestSQLServer","rg":true,"envtest":false,"host":false,"longname":false,"timeout":18},
             {"part":"t03-three","set":"pr","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerT03ThreeReplicas$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"timeout":14},
             {"part":"t03-two","set":"pr","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerT03TwoReplicas$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"timeout":20},
             {"part":"standard-pass","set":"pr","edition":"StandardDeveloper","instances":2,"tests":"TestSQLServer(SingleReplicaGroup|OperatorBootstrapJoinMove|TenantLogin)","instanceset":"TestSQLServer","rg":false,"envtest":true,"host":false,"longname":false,"timeout":14},
@@ -257,6 +261,11 @@ jobs:
       cancel-in-progress: true
     strategy:
       fail-fast: false
+      # On the cluster runners (CI_DOCKER_RUNNER set) at most SQLOP_ITEST_MAX_PARALLEL parts at once
+      # (default 2): the CI node pool is shared with other build runners and nothing caps a job
+      # there. runner.environment is not available at this level; a set CI_DOCKER_RUNNER stands for
+      # self-hosted. GitHub-hosted: no limit. Parts start in catalogue order (planned-move, core, ...).
+      max-parallel: ${{ fromJSON(vars.CI_DOCKER_RUNNER != '' && (vars.SQLOP_ITEST_MAX_PARALLEL || '2') || '256') }}
       matrix:
         include: ${{ fromJSON(needs.gate.outputs.matrix) }}
     env:
@@ -273,8 +282,15 @@ jobs:
       # The Docker engine's memory on a self-hosted runner (the DinD sidecar's limit); empty = the
       # job's own /proc/meminfo, right on a GitHub runner.
       DOCKER_MEMORY_MB: ${{ vars.SQLOP_ITEST_DOCKER_MEMORY_MB || '' }}
-      # SQL Server refuses to start below 2000 MB; the container cap is a little above that.
+      # SQL Server refuses to start below 2000 MB; the container cap is a little above that (on every
+      # runner: 2.25 GB per instance, at most 6.75 GB for three).
       CONTAINER_MEMORY_MB: '2304'
+      # CPU cap per SQL Server container on a self-hosted runner (SQLOP_ITEST_CONTAINER_CPUS, default
+      # 1): three instances of a part take at most 3 CPUs, two parts in parallel at most 6 of the
+      # node's ~3.8, so a runaway instance cannot hold more than one CPU. On the 2-CPU GitHub runner
+      # the three instances shared 2 CPUs, so 1 each is not less than the evidence was measured with.
+      # GitHub-hosted: no CPU cap (empty).
+      CONTAINER_CPUS: ${{ vars.CI_DOCKER_RUNNER != '' && (vars.SQLOP_ITEST_CONTAINER_CPUS || '1') || '' }}
     steps:
       - name: Parts that need the host refuse self-hosted runners
         if: ${{ matrix.host && runner.environment == 'self-hosted' }}
@@ -386,7 +402,7 @@ jobs:
             # shellcheck disable=SC2086
             docker run -d --name "$name" --hostname "$name" $publish \
               --network "$SQLOP_ITEST_PEER_NETWORK" --network-alias "$alias" \
-              --memory "${CONTAINER_MEMORY_MB}m" --env-file "$RUNNER_TEMP/sa.env" \
+              --memory "${CONTAINER_MEMORY_MB}m" ${CONTAINER_CPUS:+--cpus "$CONTAINER_CPUS"} --env-file "$RUNNER_TEMP/sa.env" \
               -v sqlop-shared:/var/opt/mssql/shared \
               -e ACCEPT_EULA=Y -e MSSQL_PID="$SQLOP_ITEST_EDITION" -e MSSQL_ENABLE_HADR=1 \
               -e MSSQL_MEMORY_LIMIT_MB=2048 -e MSSQL_AGENT_ENABLED=false \
@@ -431,7 +447,7 @@ jobs:
             # published on 127.0.0.1:14334, not part of SQLOP_ITEST_INSTANCES.
             old="sqlop-itest-old-0"
             docker run -d --name "$old" --hostname "$old" -p 127.0.0.1:14334:1433 \
-              --network "$SQLOP_ITEST_PEER_NETWORK" --memory "${CONTAINER_MEMORY_MB}m" --env-file "$RUNNER_TEMP/sa.env" \
+              --network "$SQLOP_ITEST_PEER_NETWORK" --memory "${CONTAINER_MEMORY_MB}m" ${CONTAINER_CPUS:+--cpus "$CONTAINER_CPUS"} --env-file "$RUNNER_TEMP/sa.env" \
               -v sqlop-shared:/var/opt/mssql/shared \
               -e ACCEPT_EULA=Y -e MSSQL_PID=EnterpriseDeveloper -e MSSQL_ENABLE_HADR=1 -e MSSQL_MEMORY_LIMIT_MB=2048 \
               "$IMAGE" >/dev/null
@@ -444,7 +460,7 @@ jobs:
           # the node still has available (on a self-hosted runner /proc/meminfo is the node's).
           nohup bash -c 'while :; do
               t=$(date +%s)
-              docker stats --no-stream --format "{{.Name}} {{.MemUsage}}" | sed "s/^/$t /"
+              docker stats --no-stream --format "{{.Name}} {{.MemUsage}} {{.CPUPerc}}" | sed "s/^/$t /"
               awk -v t="$t" "/MemAvailable/ {print t, \"node-available\", int(\$2/1024) \"MiB\"}" /proc/meminfo
               sleep 5
             done' > "$RUNNER_TEMP/report/memory.log" 2>&1 &
@@ -514,7 +530,7 @@ jobs:
           # Does @@SERVERNAME keep a host name longer than 15 characters? The operator uses the pod
           # name (sqlop-<set>-<member>-0) as the replica name.
           name="sqlop-itest-production-a-0"
-          docker run -d --name "$name" --hostname "$name" --memory "${CONTAINER_MEMORY_MB}m" --env-file "$RUNNER_TEMP/sa.env" \
+          docker run -d --name "$name" --hostname "$name" --memory "${CONTAINER_MEMORY_MB}m" ${CONTAINER_CPUS:+--cpus "$CONTAINER_CPUS"} --env-file "$RUNNER_TEMP/sa.env" \
             -e ACCEPT_EULA=Y -e MSSQL_PID="$SQLOP_ITEST_EDITION" -e MSSQL_ENABLE_HADR=1 -e MSSQL_MEMORY_LIMIT_MB=2048 "$IMAGE" >/dev/null
           for i in $(seq 1 90); do
             docker logs "$name" 2>&1 | grep -q 'SQL Server is now ready for client connections' && break
@@ -545,6 +561,7 @@ jobs:
               m = re.match(r"([0-9.]+)\s*([A-Za-z]+)", v)
               return float(m.group(1)) * unit.get(m.group(2), 1) if m else 0.0
           peak = collections.defaultdict(float); total = collections.defaultdict(float); avail = []
+          cpu = collections.defaultdict(float)
           for line in open(sys.argv[1]):
               f = line.split()
               if len(f) < 3 or not f[0].isdigit():
@@ -552,8 +569,10 @@ jobs:
               if f[1] == "node-available":
                   avail.append(mib(f[2])); continue
               v = mib(f[2]); peak[f[1]] = max(peak[f[1]], v); total[f[0]] += v
+              if f[-1].endswith("%"):
+                  cpu[f[1]] = max(cpu[f[1]], float(f[-1].rstrip("%") or 0))
           for n, v in sorted(peak.items()):
-              print(f"peak {n}: {v:.0f} MiB")
+              print(f"peak {n}: {v:.0f} MiB, CPU {cpu.get(n, 0):.0f}% (100% = one CPU)")
           if total:
               print(f"peak sum of all containers in one sample: {max(total.values()):.0f} MiB")
           if avail:
@@ -565,7 +584,7 @@ jobs:
           {
             echo "### Runner footprint"
             echo
-            echo "Runner: \`${RUNNER_NAME}\` (${{ runner.environment }}), $(nproc) CPUs visible. Image pull: ${PULL_SECONDS:-?} s."
+            echo "Runner: \`${RUNNER_NAME}\` (${{ runner.environment }}), $(nproc) CPUs visible. Image pull: ${PULL_SECONDS:-?} s. Per container: ${CONTAINER_MEMORY_MB} MB, CPUs ${CONTAINER_CPUS:-not capped}."
             echo
             echo '```'
             echo "$starts"
