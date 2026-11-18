@@ -57,7 +57,7 @@ func (r *Reconciler) leaseValid(l *coordinationv1.Lease, now time.Time) bool {
 
 // slotState reads the member's slots: whether this move holds one, and the bytes other valid move
 // restores have reserved on the member.
-func (r *Reconciler) slotState(ctx context.Context, st *state, member string) (mine *coordinationv1.Lease, reservedByOthers int64, busy []string, err error) {
+func (r *Reconciler) slotState(ctx context.Context, st *state, member string) (mine *coordinationv1.Lease, reservedByOthers int64, err error) {
 	for i := range maxSlots(st.set) {
 		name := group.SeedSlotLeaseName(st.set.Name, member, i)
 		l := &coordinationv1.Lease{}
@@ -66,7 +66,7 @@ func (r *Reconciler) slotState(ctx context.Context, st *state, member string) (m
 			continue
 		}
 		if err != nil {
-			return nil, 0, nil, err
+			return nil, 0, err
 		}
 		h := ""
 		if l.Spec.HolderIdentity != nil {
@@ -77,13 +77,12 @@ func (r *Reconciler) slotState(ctx context.Context, st *state, member string) (m
 			continue
 		}
 		if r.leaseValid(l, st.now) {
-			busy = append(busy, name+" held by "+h)
 			if n, err := strconv.ParseInt(l.Annotations[annotationRestoreBytes], 10, 64); err == nil {
 				reservedByOthers += n
 			}
 		}
 	}
-	return mine, reservedByOthers, busy, nil
+	return mine, reservedByOthers, nil
 }
 
 // takeSlot creates or takes over an expired slot Lease for this move on member (the API server
@@ -137,7 +136,7 @@ func (r *Reconciler) takeSlot(ctx context.Context, st *state, member string, byt
 
 // renewSlot keeps this move's slot on member valid while its big restore runs.
 func (r *Reconciler) renewSlot(ctx context.Context, st *state, member string) error {
-	mine, _, _, err := r.slotState(ctx, st, member)
+	mine, _, err := r.slotState(ctx, st, member)
 	if err != nil || mine == nil {
 		return err
 	}

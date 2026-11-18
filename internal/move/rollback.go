@@ -147,9 +147,9 @@ func (r *Reconciler) rollback(ctx context.Context, st *state) error {
 		case RStepNewTierTail:
 			err = r.rNewTierTail(ctx, st)
 		case RStepShipBack:
-			err = r.rShipBack(ctx, st)
+			r.rShipBack(ctx, st)
 		case RStepRecoverSource:
-			err = r.rRecoverSource(ctx, st)
+			r.rRecoverSource(ctx, st)
 		case RStepReaddSourceGroup:
 			r.rReadd(ctx, st)
 		case RStepDone:
@@ -374,49 +374,49 @@ func (r *Reconciler) sourcePosition(ctx context.Context, st *state) (string, *Ta
 	return pos, sdb, nil
 }
 
-func (r *Reconciler) rShipBack(ctx context.Context, st *state) error {
+func (r *Reconciler) rShipBack(ctx context.Context, st *state) {
 	mv := st.mv
 	rb := mv.Status.Rollback
 	key := sourceKey(mv)
 	if job, ok := r.Runner.Get(key); ok && job.Running() {
 		st.want(3 * time.Second)
-		return nil
+		return
 	}
 	if job, ok := r.Runner.Take(key); ok && job.Err != nil {
 		r.rbFailed(st, job.Desc, job.Err)
 		if rb.Attempts >= maxAttempts {
-			return nil
+			return
 		}
 	}
 	if !mv.Spec.Rollback.AllowSourceRecovery {
 		r.rbBlocked(st, "SourceRecoveryNotAllowed", "set spec.rollback.allowSourceRecovery to let the move restore the new tier's log onto the source and recover it")
-		return nil
+		return
 	}
 	pos, sdb, err := r.sourcePosition(ctx, st)
 	if err != nil {
 		r.rbBlocked(st, "SourceUnreachable", err.Error())
-		return nil
+		return
 	}
 	if !sdb.Exists || sdb.State != stateRESTORING {
 		r.rbBlocked(st, "SourceNotRestoring", fmt.Sprintf("the source copy is %q, not RESTORING; nothing is restored onto it", sdb.State))
-		return nil
+		return
 	}
 	rb.SourceAt = &sqlv1alpha1.MoveBackupRef{Type: TypeLog, LastLSN: pos}
 	if group.CompareLSN(pos, rb.NewTierTail.LastLSN) == 0 {
 		r.setRStep(st, RStepRecoverSource)
-		return nil
+		return
 	}
 	var hs []*History
 	for _, m := range st.members {
 		t, ok := st.targets[m]
 		if !ok {
 			r.rbBlocked(st, "MemberUnreachable", m+" has no pod IP; its msdb may hold new-tier log backups")
-			return nil
+			return
 		}
 		h, err := r.SQL.History(ctx, t, mv.Spec.DatabaseName, pos, 30, historyLimit)
 		if err != nil {
 			r.rbBlocked(st, "MemberUnreachable", m+": "+err.Error())
-			return nil
+			return
 		}
 		hs = append(hs, h)
 	}
@@ -424,15 +424,15 @@ func (r *Reconciler) rShipBack(ctx context.Context, st *state) error {
 	next, err := NextBackup(h, &Applied{Type: TypeLog, LastLSN: pos}, mv.Status.SourceFamilyGUID, prefixes(mv))
 	if err != nil {
 		r.rbBlocked(st, "ChainBroken", "shipping the new tier's log back: "+err.Error())
-		return nil
+		return
 	}
 	if next == nil {
 		r.rbBlocked(st, "MissingNewTierBackup", fmt.Sprintf("the source is at LSN %s but no new-tier log backup continues it up to the new tier's tail (%s)", pos, rb.NewTierTail.LastLSN))
-		return nil
+		return
 	}
 	if rb.Attempts >= maxAttempts {
 		r.rbExhausted(st, "RESTORE LOG on the source")
-		return nil
+		return
 	}
 	stmt := RestoreLogSQL(mv.Spec.DatabaseName, next.Devices, IsDisk(next.Devices[0]))
 	allowed := mv.Spec.Rollback.AllowSourceRecovery
@@ -444,41 +444,40 @@ func (r *Reconciler) rShipBack(ctx context.Context, st *state) error {
 		return r.SQL.Exec(ctx, src, "", stmt, restoreTimeout)
 	})
 	st.want(3 * time.Second)
-	return nil
 }
 
-func (r *Reconciler) rRecoverSource(ctx context.Context, st *state) error {
+func (r *Reconciler) rRecoverSource(ctx context.Context, st *state) {
 	mv := st.mv
 	rb := mv.Status.Rollback
 	key := sourceKey(mv)
 	if job, ok := r.Runner.Get(key); ok && job.Running() {
 		st.want(3 * time.Second)
-		return nil
+		return
 	}
 	if job, ok := r.Runner.Take(key); ok && job.Err != nil {
 		r.rbFailed(st, job.Desc, job.Err)
 		if rb.Attempts >= maxAttempts {
-			return nil
+			return
 		}
 	}
 	sdb, err := r.readSource(ctx, st)
 	if err != nil {
 		r.rbBlocked(st, "SourceUnreachable", err.Error())
-		return nil
+		return
 	}
 	if sdb.Exists && sdb.State == stateONLINE {
 		rb.SourceRecoveredAt = mt(st.now)
 		r.event(mv, corev1.EventTypeNormal, "SourceRecovered", mv.Spec.DatabaseName+" is ONLINE on the source again")
 		r.setRStep(st, RStepReaddSourceGroup)
-		return nil
+		return
 	}
 	if !mv.Spec.Rollback.AllowSourceRecovery {
 		r.rbBlocked(st, "SourceRecoveryNotAllowed", fmt.Sprintf("set spec.rollback.allowSourceRecovery to let the move run RESTORE DATABASE %s WITH RECOVERY on the source", quoteName(mv.Spec.DatabaseName)))
-		return nil
+		return
 	}
 	if rb.Attempts >= maxAttempts {
 		r.rbExhausted(st, "RESTORE DATABASE WITH RECOVERY on the source")
-		return nil
+		return
 	}
 	stmt := RecoverSQL(mv.Spec.DatabaseName)
 	src, allowed := st.source, mv.Spec.Rollback.AllowSourceRecovery
@@ -489,7 +488,6 @@ func (r *Reconciler) rRecoverSource(ctx context.Context, st *state) error {
 		return r.SQL.Exec(ctx, src, "", stmt, restoreTimeout)
 	})
 	st.want(3 * time.Second)
-	return nil
 }
 
 func (r *Reconciler) rReadd(ctx context.Context, st *state) {

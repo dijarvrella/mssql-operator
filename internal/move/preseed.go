@@ -425,7 +425,7 @@ func (r *Reconciler) startFull(ctx context.Context, st *state, m string, ms *sql
 		ms.State, ms.Message = MemberBlocked, err.Error()
 		return nil
 	}
-	_, reserved, _, err := r.slotState(ctx, st, m)
+	_, reserved, err := r.slotState(ctx, st, m)
 	if err != nil {
 		return err
 	}

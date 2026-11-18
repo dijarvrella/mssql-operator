@@ -169,15 +169,15 @@ func newHarness(t *testing.T, mutate func(*sqlv1alpha1.SQLDatabaseMove)) *harnes
 
 	h.fake = newFakeSQL(h.clock)
 	h.fake.host(srcHost).dbs[tdb] = &fakeDB{state: stateONLINE, group: srcAG, role: rolePRIMARY, family: "fam-1", rows: 100, created: h.now.Add(-1000 * time.Hour)}
-	h.fake.takeBackup(srcHost, tdb, TypeFull, diskPfx+"full_1.bak", h.now.Add(-48*time.Hour))
+	h.fake.takeBackup(srcHost, TypeFull, diskPfx+"full_1.bak", h.now.Add(-48*time.Hour))
 	h.write(10)
-	h.fake.takeBackup(srcHost, tdb, TypeLog, diskPfx+"log_1.trn", h.now.Add(-47*time.Hour))
+	h.fake.takeBackup(srcHost, TypeLog, diskPfx+"log_1.trn", h.now.Add(-47*time.Hour))
 	h.write(10)
-	h.fake.takeBackup(srcHost, tdb, TypeDiff, diskPfx+"diff_1.bak", h.now.Add(-24*time.Hour))
+	h.fake.takeBackup(srcHost, TypeDiff, diskPfx+"diff_1.bak", h.now.Add(-24*time.Hour))
 	h.write(10)
-	h.fake.takeBackup(srcHost, tdb, TypeLog, diskPfx+"log_2.trn", h.now.Add(-30*time.Minute))
+	h.fake.takeBackup(srcHost, TypeLog, diskPfx+"log_2.trn", h.now.Add(-30*time.Minute))
 	h.write(10)
-	h.fake.takeBackup(srcHost, tdb, TypeLog, diskPfx+"log_3.trn", h.now.Add(-15*time.Minute))
+	h.fake.takeBackup(srcHost, TypeLog, diskPfx+"log_3.trn", h.now.Add(-15*time.Minute))
 
 	h.r = h.newReconciler()
 	mv := &sqlv1alpha1.SQLDatabaseMove{
@@ -361,8 +361,9 @@ func TestPreSeedRestoresChainAndFollows(t *testing.T) {
 		}
 	}
 	// Order on a member: full, differential, then only the logs after it (log_1 is contained).
-	var got []string
-	for _, s := range h.fake.execs(ipB) {
+	stmts := h.fake.execs(ipB)
+	got := make([]string, 0, len(stmts))
+	for _, s := range stmts {
 		got = append(got, s[:strings.Index(s, " FROM")])
 	}
 	if strings.Join(got, "|") != "RESTORE DATABASE [OMS_SkoolKraft]|RESTORE DATABASE [OMS_SkoolKraft]|RESTORE LOG [OMS_SkoolKraft]|RESTORE LOG [OMS_SkoolKraft]" {
@@ -373,7 +374,7 @@ func TestPreSeedRestoresChainAndFollows(t *testing.T) {
 	}
 	// A new log backup on the source is followed.
 	h.write(5)
-	h.fake.takeBackup(srcHost, tdb, TypeLog, diskPfx+"log_4.trn", h.clock())
+	h.fake.takeBackup(srcHost, TypeLog, diskPfx+"log_4.trn", h.clock())
 	h.tick(2 * time.Minute)
 	h.until("log_4 applied", 20, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
 		for _, ms := range mv.Status.Members {
@@ -436,7 +437,7 @@ func TestCutoverHappyPath(t *testing.T) {
 	h.until("waiting for marker", 5, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
 		return mv.Status.Cutover != nil && mv.Status.Cutover.Step == StepWaitTenantStopped
 	})
-	h.fake.db(srcHost, tdb).sessions = 3
+	h.fake.db(srcHost).sessions = 3
 	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) { mv.Spec.Cutover.TenantStopped = true })
 	mv := h.until("sessions refused", 3, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
 		c := cond(mv, CondBlocked)
@@ -445,9 +446,9 @@ func TestCutoverHappyPath(t *testing.T) {
 	if mv.Status.Cutover.Step != StepWaitTenantStopped || len(sourceWrites(h.fake)) != 0 {
 		t.Fatal("must not pass the session check")
 	}
-	h.fake.db(srcHost, tdb).sessions = 0
+	h.fake.db(srcHost).sessions = 0
 	// A last log backup arrives during the stop: caught up before the tail.
-	h.fake.takeBackup(srcHost, tdb, TypeLog, diskPfx+"log_4.trn", h.clock())
+	h.fake.takeBackup(srcHost, TypeLog, diskPfx+"log_4.trn", h.clock())
 	h.until("group created", 60, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
 		return mv.Status.Cutover != nil && mv.Status.Cutover.GroupCreated
 	})
@@ -466,14 +467,14 @@ func TestCutoverHappyPath(t *testing.T) {
 			}
 		}
 	}
-	if d := h.fake.db(srcHost, tdb); d.state != stateRESTORING {
+	if d := h.fake.db(srcHost); d.state != stateRESTORING {
 		t.Fatalf("source copy %s", d.state)
 	}
 	c := mv.Status.Cutover
 	if c.StoppedAt == nil || c.PublishedAt == nil || c.RecoveredAt == nil || c.Tail == nil || c.PublishedAddress == "" {
 		t.Fatalf("cutover record incomplete: %+v", c)
 	}
-	if !mv.Status.Verification.DataMatch || mv.Status.Verification.Tables[0].SourceRows != h.fake.db(ipB, tdb).rows {
+	if !mv.Status.Verification.DataMatch || mv.Status.Verification.Tables[0].SourceRows != h.fake.db(ipB).rows {
 		t.Fatalf("verification %+v", mv.Status.Verification)
 	}
 	if !strings.Contains(mv.Status.Verification.LoginTest, "oms_skoolkraft") {
@@ -521,12 +522,12 @@ func TestChainBreakStopsPreSeed(t *testing.T) {
 	h := newHarness(t, nil)
 	h.until("ready", 40, ready)
 	// log_4 is lost (not in the history), log_5 continues after it.
-	h.fake.takeBackup(srcHost, tdb, TypeLog, diskPfx+"log_4.trn", h.clock())
+	h.fake.takeBackup(srcHost, TypeLog, diskPfx+"log_4.trn", h.clock())
 	h.fake.mu.Lock()
 	hist := h.fake.host(srcHost).history
 	h.fake.host(srcHost).history = hist[:len(hist)-1]
 	h.fake.mu.Unlock()
-	h.fake.takeBackup(srcHost, tdb, TypeLog, diskPfx+"log_5.trn", h.clock())
+	h.fake.takeBackup(srcHost, TypeLog, diskPfx+"log_5.trn", h.clock())
 	h.tick(2 * time.Minute)
 	mv := h.until("chain break", 10, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.ChainBreak != "" })
 	if mv.Status.Phase != PhaseBlocked || cond(mv, CondBlocked).Reason != "ChainBroken" {
@@ -577,7 +578,10 @@ func TestRestoreSlotsAreShared(t *testing.T) {
 		hold := fmt.Sprintf("group-%d", i)
 		d := int32(120)
 		now := metav1.NewMicroTime(h.clock())
-		l := leaseFor(h.ns, group.SeedSlotLeaseName("tier1", "a", i), hold, d, now)
+		l := &coordinationv1.Lease{
+			ObjectMeta: metav1.ObjectMeta{Name: group.SeedSlotLeaseName("tier1", "a", i), Namespace: h.ns},
+			Spec:       coordinationv1.LeaseSpec{HolderIdentity: &hold, LeaseDurationSeconds: &d, AcquireTime: &now, RenewTime: &now},
+		}
 		if err := k8sClient.Create(ctx, l); err != nil {
 			t.Fatal(err)
 		}
@@ -743,12 +747,12 @@ func TestRollbackAfterTailNeedsItsSwitch(t *testing.T) {
 	if len(w) != 2 || w[0] != "RESTORE DATABASE [OMS_SkoolKraft] WITH RECOVERY;" || w[1] != "ALTER AVAILABILITY GROUP [OMS_AG] ADD DATABASE [OMS_SkoolKraft];" {
 		t.Fatalf("rollback statements on the source: %v", w)
 	}
-	d := h.fake.db(srcHost, tdb)
+	d := h.fake.db(srcHost)
 	if d.state != stateONLINE || d.group != srcAG {
 		t.Fatalf("source %+v", d)
 	}
 	for _, host := range []string{ipA, ipB, ipC} {
-		if s := h.fake.db(host, tdb).state; s != stateRESTORING {
+		if s := h.fake.db(host).state; s != stateRESTORING {
 			t.Fatalf("%s copy is %s; nothing must be recovered there", host, s)
 		}
 	}
@@ -767,13 +771,13 @@ func TestRollbackAfterRecoveryShipsLogBack(t *testing.T) {
 				d.rows += 7
 				d.lsn += 7
 				h.fake.mu.Unlock()
-				h.fake.takeBackup(ipB, tdb, TypeLog, diskPfx+"newtier_log_1.trn", h.clock())
+				h.fake.takeBackup(ipB, TypeLog, diskPfx+"newtier_log_1.trn", h.clock())
 				h.fake.mu.Lock()
 				d.rows += 3
 				d.lsn += 3
 				h.fake.mu.Unlock()
 			}
-			want := h.fake.db(ipB, tdb).rows
+			want := h.fake.db(ipB).rows
 			h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) {
 				mv.Spec.Rollback.Requested = true
 				mv.Spec.Rollback.AllowSourceRecovery = true
@@ -788,12 +792,12 @@ func TestRollbackAfterRecoveryShipsLogBack(t *testing.T) {
 			if err := k8sClient.Delete(context.Background(), g); err != nil {
 				t.Fatal(err)
 			}
-			mv = h.until("rolled back", 30, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })
-			d := h.fake.db(srcHost, tdb)
+			h.until("rolled back", 30, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })
+			d := h.fake.db(srcHost)
 			if d.state != stateONLINE || d.group != srcAG || d.rows != want {
 				t.Fatalf("source after rollback: %s in %q with %d rows, want %d", d.state, d.group, d.rows, want)
 			}
-			if s := h.fake.db(ipB, tdb).state; s != stateRESTORING {
+			if s := h.fake.db(ipB).state; s != stateRESTORING {
 				t.Fatalf("new copy is %s", s)
 			}
 			stmts := h.fake.execs(ipB)
@@ -844,12 +848,5 @@ func TestValidation(t *testing.T) {
 	mv.Spec.Cutover.Requested = true
 	if err := k8sClient.Update(context.Background(), mv); err == nil {
 		t.Fatal("a cutover request without a window was accepted")
-	}
-}
-
-func leaseFor(ns, name, holder string, dur int32, now metav1.MicroTime) *coordinationv1.Lease {
-	return &coordinationv1.Lease{
-		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
-		Spec:       coordinationv1.LeaseSpec{HolderIdentity: &holder, LeaseDurationSeconds: &dur, AcquireTime: &now, RenewTime: &now},
 	}
 }

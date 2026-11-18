@@ -78,7 +78,7 @@ func TestNextBackupWithoutDiffUsesEveryLog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var ids []string
+	ids := make([]string, 0, len(p))
 	for _, b := range p {
 		ids = append(ids, b.UUID)
 	}
