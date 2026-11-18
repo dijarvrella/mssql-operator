@@ -1532,6 +1532,27 @@ spec:
                         restore history is read from this time on.
                       format: date-time
                       type: string
+                    copyIdentity:
+                      description: |-
+                        CopyIdentity is the identity of the copy this chain's restores built, read on the member after
+                        its full restore: a dropped and re-restored copy has another (round 7).
+                      properties:
+                        created:
+                          description: Created is sys.databases.create_date in UTC,
+                            to the millisecond.
+                          type: string
+                        databaseGUID:
+                          description: DatabaseGUID is sys.database_recovery_status.database_guid
+                            ("" when not readable).
+                          type: string
+                        databaseID:
+                          description: DatabaseID is sys.databases.database_id.
+                          format: int32
+                          type: integer
+                      required:
+                      - created
+                      - databaseID
+                      type: object
                     databaseState:
                       description: DatabaseState as the member reports it (RESTORING,
                         ONLINE, absent).
@@ -1681,6 +1702,14 @@ spec:
                   completedAt:
                     format: date-time
                     type: string
+                  groupFormerPrimaries:
+                    description: |-
+                      GroupFormerPrimaries are the members the new group's status listed as former primaries
+                      (primaryHistory, formerPrimaries) while the way back waited for its deletion; their hardened
+                      readings prove nothing.
+                    items:
+                      type: string
+                    type: array
                   hardenedReadings:
                     description: |-
                       HardenedReadings are the positions the members of the new group reported hardened
@@ -1699,6 +1728,14 @@ spec:
                         lsn:
                           type: string
                         member:
+                          type: string
+                        primarySuspended:
+                          type: boolean
+                        primarySync:
+                          description: |-
+                            PrimarySync and PrimarySuspended are the member's replica as the primary showed it at the
+                            reading (sys.dm_hadr_database_replica_states on the primary); the reading proves nothing
+                            unless SYNCHRONIZED and not suspended.
                           type: string
                         role:
                           description: Role of the member's replica at the reading
@@ -1725,6 +1762,11 @@ spec:
                       doneAt:
                         format: date-time
                         type: string
+                      doneInferred:
+                        description: |-
+                          DoneInferred: the operator stopped between the REMOVE and its "done" record; DoneAt is the
+                          later observation of the database out of the group ("inferred after restart").
+                        type: boolean
                       group:
                         type: string
                       primary:
@@ -2064,6 +2106,11 @@ spec:
                       - stateID
                       type: object
                     member:
+                      type: string
+                    noPodSince:
+                      description: 'NoPodSince: the member''s pod has been absent
+                        at every observation since then.'
+                      format: date-time
                       type: string
                     unreadableSince:
                       description: 'UnreadableSince: the member has not answered since

@@ -237,6 +237,9 @@ func lostAssertion(m string) string {
 // RESOLVING, SECONDARY, in a group, a renamed copy, a copy that vanished, member unreadable) blocks,
 // with a condition that lists what was seen per member.
 
+// identityTime formats a create_date for a copy identity (UTC, milliseconds).
+func identityTime(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05.000") }
+
 // foldRestore adds one restore (backup type, first and last LSN) to a member's restore digest.
 func foldRestore(digest, typ, first, last string) string {
 	sum := sha256.Sum256([]byte(digest + "|" + typ + "|" + first + "|" + last))
@@ -263,7 +266,9 @@ func (r *Reconciler) neverRecovered(ctx context.Context, st *state) (map[string]
 	mv := st.mv
 	ok, why := map[string]bool{}, map[string]string{}
 	c := mv.Status.Cutover
-	if !recoverRecorded(mv) || c.GroupCreated {
+	if !recoverRecorded(mv) || c.GroupCreated || !createGroup(mv) {
+		// With group.create=false an existing SQLDatabaseGroup could have adopted the recovered copy
+		// without the move recording anything: the rule never applies.
 		return ok, why
 	}
 	rec, err := r.recordFor(ctx, st)
@@ -302,6 +307,8 @@ func (r *Reconciler) restoresMatch(ctx context.Context, st *state, rec *ledgerRe
 		return "no pod IP"
 	case ms.ChainStartedAt == nil || ms.RestoresConfirmed == 0:
 		return "this move recorded no restore on it"
+	case ms.CopyIdentity == nil:
+		return "this move never recorded the identity of the copy it built there"
 	case ms.Sending != nil || ms.Running != "":
 		return "a restore of this move is not confirmed"
 	case !slices.Contains(rec.Restores, restoreRecOf(ms)):
@@ -317,6 +324,10 @@ func (r *Reconciler) restoresMatch(ctx context.Context, st *state, rec *ledgerRe
 	a, err := r.SQL.RestoreAudit(ctx, t, mv.Spec.DatabaseName, ag, ms.ChainStartedAt.Time)
 	if err != nil {
 		return "its restore history cannot be read: " + err.Error()
+	}
+	if id := ms.CopyIdentity; a.DatabaseID != id.DatabaseID || identityTime(a.CreatedUTC) != id.Created || (id.DatabaseGUID != "" && !strings.EqualFold(a.DatabaseGUID, id.DatabaseGUID)) {
+		return fmt.Sprintf("the copy there is not the one this move built (database_id %d, created %s, guid %q; recorded %d, %s, %q)",
+			a.DatabaseID, identityTime(a.CreatedUTC), a.DatabaseGUID, id.DatabaseID, id.Created, id.DatabaseGUID)
 	}
 	if a.AGExists {
 		return "an availability group named " + ag + " exists on it"
@@ -415,6 +426,7 @@ func (r *Reconciler) proveMembers(ctx context.Context, st *state, in proofInput)
 			if tr.UnreadableSince == nil {
 				tr.UnreadableSince = mt(st.now)
 			}
+			r.observePod(ctx, st, m, tr)
 			if proof, why := r.unreadableLost(ctx, st, m, tr); proof != "" {
 				o.Proof = proof
 			} else {
@@ -506,6 +518,10 @@ func (r *Reconciler) hardenedProof(ctx context.Context, st *state, m, pos string
 			rd.Role, rd.Group, rd.LSN, rd.At.UTC().Format(time.RFC3339), rm.SentAt.UTC().Format(time.RFC3339))
 	case rm.DoneAt == nil:
 		return "", "this move's REMOVE on " + rm.Primary + " is not recorded done"
+	case rd.PrimarySync != "SYNCHRONIZED" || rd.PrimarySuspended:
+		return "", fmt.Sprintf("at the reading the primary showed it %q, suspended %v: a reading proves something only from a SYNCHRONIZED, not suspended secondary", rd.PrimarySync, rd.PrimarySuspended)
+	case slices.Contains(rb.GroupFormerPrimaries, m):
+		return "", "the group's status lists it as a former primary: it may hold another fork's log at lower positions"
 	}
 	rec, err := r.recordFor(ctx, st)
 	if err != nil {
@@ -533,7 +549,7 @@ func (r *Reconciler) hardenedProof(ctx context.Context, st *state, m, pos string
 // readableAgain keeps the member's last readable observation and lets a statement made while it
 // could not be read lapse: the readable rules apply again.
 func (r *Reconciler) readableAgain(st *state, m string, tr *sqlv1alpha1.MoveWayBackMember, o *sqlv1alpha1.MoveReadableObservation) {
-	tr.UnreadableSince, tr.LastReadable = nil, o
+	tr.UnreadableSince, tr.LastReadable, tr.NoPodSince = nil, o, nil
 	d := tr.Declaration
 	if d == nil || d.LapsedAt != nil {
 		return
@@ -585,7 +601,7 @@ func (r *Reconciler) unreadableLost(ctx context.Context, st *state, m string, tr
 		st.want(wait)
 		return "", fmt.Sprintf("The statement by %s is honoured only after %s unreadable without a break (%s to go)", d.By, minUnreadable(mv), wait.Round(time.Second))
 	}
-	podSeen, stopped, err := r.podStopped(ctx, st, m, l)
+	podSeen, stopped, err := r.podStopped(ctx, st, m, l, tr)
 	if err != nil {
 		return "", "Its pod could not be read: " + err.Error()
 	}
@@ -605,17 +621,29 @@ func (r *Reconciler) unreadableLost(ctx context.Context, st *state, m string, tr
 }
 
 // podStopped reports whether the operator sees that member m's pod is not running.
-func (r *Reconciler) podStopped(ctx context.Context, st *state, m string, l sqlv1alpha1.MoveLostMember) (string, bool, error) {
+// "No pod" counts only when the pod was absent at two observations at least noPodSpan apart (a pod
+// being recreated is absent for a moment).
+const noPodSpan = 30 * time.Second
+
+func (r *Reconciler) podStopped(ctx context.Context, st *state, m string, l sqlv1alpha1.MoveLostMember, tr *sqlv1alpha1.MoveWayBackMember) (string, bool, error) {
 	if st.set != nil {
 		name := instanceset.StatefulSetName(st.set, m)
 		pod := &corev1.Pod{}
 		err := r.reader().Get(ctx, types.NamespacedName{Name: name + "-0", Namespace: st.set.Namespace}, pod)
 		switch {
 		case apierrors.IsNotFound(err):
-			return "no pod " + name + "-0 exists", true, nil
+			if tr.NoPodSince == nil {
+				tr.NoPodSince = mt(st.now)
+			}
+			if since := tr.NoPodSince.Time; st.now.Sub(since) >= noPodSpan {
+				return fmt.Sprintf("no pod %s-0 exists (absent at every observation since %s)", name, since.UTC().Format(time.RFC3339)), true, nil
+			}
+			st.want(noPodSpan)
+			return fmt.Sprintf("no pod %s-0 exists now (first seen absent at %s; it must still be absent %s later)", name, tr.NoPodSince.UTC().Format(time.RFC3339), noPodSpan), false, nil
 		case err != nil:
 			return "", false, err
 		}
+		tr.NoPodSince = nil
 		sts := &appsv1.StatefulSet{}
 		err = r.reader().Get(ctx, types.NamespacedName{Name: name, Namespace: st.set.Namespace}, sts)
 		switch {
@@ -633,6 +661,23 @@ func (r *Reconciler) podStopped(ctx context.Context, st *state, m string, l sqlv
 		return l.By + " states the pod is prevented from restarting", true, nil
 	}
 	return "the member's pod cannot be looked up", false, nil
+}
+
+// observePod notes on every unreadable observation whether the member's pod exists.
+func (r *Reconciler) observePod(ctx context.Context, st *state, m string, tr *sqlv1alpha1.MoveWayBackMember) {
+	if st.set == nil {
+		return
+	}
+	pod := &corev1.Pod{}
+	err := r.reader().Get(ctx, types.NamespacedName{Name: instanceset.PodName(st.set, m), Namespace: st.set.Namespace}, pod)
+	switch {
+	case apierrors.IsNotFound(err):
+		if tr.NoPodSince == nil {
+			tr.NoPodSince = mt(st.now)
+		}
+	case err == nil:
+		tr.NoPodSince = nil
+	}
 }
 
 // podStopHelp says how to stop a member's pod from coming back.
@@ -854,6 +899,17 @@ func (r *Reconciler) rWaitGroupDeleted(ctx context.Context, st *state) error {
 		return err
 	}
 	if g != nil {
+		rb := st.mv.Status.Rollback
+		for _, p := range g.Status.PrimaryHistory {
+			if p.Ended && !slices.Contains(rb.GroupFormerPrimaries, p.Member) {
+				rb.GroupFormerPrimaries = append(rb.GroupFormerPrimaries, p.Member)
+			}
+		}
+		for _, m := range g.Status.FormerPrimaries {
+			if !slices.Contains(rb.GroupFormerPrimaries, m) {
+				rb.GroupFormerPrimaries = append(rb.GroupFormerPrimaries, m)
+			}
+		}
 		r.rbBlocked(st, "WaitingForGroupDeletion", fmt.Sprintf("delete SQLDatabaseGroup %s first (annotation %s=%s, then kubectl delete). Its availability group, database and Service stay; "+
 			"the move then makes the new copy unwritable and ships its log back. The move never deletes a group itself", g.Name, group.AnnotationConfirmDelete, g.Name))
 		setCond(st.mv, CondBlocked, metav1.ConditionFalse, "Waiting", "")
@@ -905,6 +961,12 @@ func (r *Reconciler) rRemoveFromNewGroup(ctx context.Context, st *state) error {
 		return nil
 	}
 	if ndb.Group == "" {
+		if rm := rb.NewGroupRemoval; rm != nil && rm.DoneAt == nil {
+			// The operator stopped between this move's REMOVE and its "done" record: the database
+			// is observed out of the group now, after the readings and the REMOVE were recorded.
+			rm.DoneAt, rm.DoneInferred = mt(st.now), true
+			r.event(mv, corev1.EventTypeNormal, "RemoveDoneInferred", "the database is out of "+rm.Group+" on "+rm.Primary+"; REMOVE recorded done at this observation (inferred after restart)")
+		}
 		r.setRStep(st, RStepNewTierTail)
 		return nil
 	}
@@ -923,7 +985,7 @@ func (r *Reconciler) rRemoveFromNewGroup(ctx context.Context, st *state) error {
 	// The secondaries' hardened positions are read and written to the status and the operator's
 	// record before the REMOVE is sent: the only evidence that proves a copy this REMOVE leaves
 	// RESTORING outside the group (see hardenedProof).
-	rb.HardenedReadings = r.readHardened(ctx, st, ndb.Group, rb.NewTierPrimary)
+	rb.HardenedReadings = r.readHardened(ctx, st, t, ndb.Group, rb.NewTierPrimary)
 	rb.NewGroupRemoval = &sqlv1alpha1.MoveGroupRemoval{Group: ndb.Group, Primary: rb.NewTierPrimary, SentAt: metav1.NewTime(st.now)}
 	if err := r.persist(ctx, st); err != nil {
 		return err
@@ -939,8 +1001,13 @@ func (r *Reconciler) rRemoveFromNewGroup(ctx context.Context, st *state) error {
 
 // readHardened reads, on every other recorded member, its own replica's hardened position in the
 // group (members that cannot be read or are not in the group get no reading).
-func (r *Reconciler) readHardened(ctx context.Context, st *state, ag, primary string) []sqlv1alpha1.MoveHardenedReading {
+func (r *Reconciler) readHardened(ctx context.Context, st *state, pt Target, ag, primary string) []sqlv1alpha1.MoveHardenedReading {
 	var out []sqlv1alpha1.MoveHardenedReading
+	// The primary's view of each replica (SYNCHRONIZED, suspended), read in the same pass.
+	view, err := r.SQL.PrimaryView(ctx, pt, ag, st.mv.Spec.DatabaseName)
+	if err != nil {
+		view = nil
+	}
 	for _, m := range recordedMembers(st) {
 		t, ok := st.targets[m]
 		if m == primary || !ok {
@@ -950,7 +1017,13 @@ func (r *Reconciler) readHardened(ctx context.Context, st *state, ag, primary st
 		if err != nil || ms.Group != ag || ms.HardenedLSN == "" {
 			continue
 		}
-		out = append(out, sqlv1alpha1.MoveHardenedReading{Member: m, Group: ms.Group, Role: ms.Role, LSN: ms.HardenedLSN, At: metav1.NewTime(st.now)})
+		rd := sqlv1alpha1.MoveHardenedReading{Member: m, Group: ms.Group, Role: ms.Role, LSN: ms.HardenedLSN, At: metav1.NewTime(st.now)}
+		if st.set != nil {
+			if v, ok := view[instanceset.PodName(st.set, m)]; ok {
+				rd.PrimarySync, rd.PrimarySuspended = v.SyncState, v.Suspended
+			}
+		}
+		out = append(out, rd)
 	}
 	return out
 }
@@ -1076,6 +1149,7 @@ func (r *Reconciler) rShipBack(ctx context.Context, st *state) {
 			if tr.UnreadableSince == nil {
 				tr.UnreadableSince = mt(st.now)
 			}
+			r.observePod(ctx, st, m, tr)
 			if recoverRecorded(mv) {
 				if proof, _ := r.unreadableLost(ctx, st, m, tr); proof != "" {
 					continue

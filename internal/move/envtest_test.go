@@ -855,7 +855,7 @@ func TestRollbackAfterRecoveryShipsLogBack(t *testing.T) {
 			// The secondaries left RESTORING by that REMOVE are proven by the hardened positions the
 			// move read and recorded before it, not by what their instances report.
 			rb := h.get().Status.Rollback
-			if len(rb.HardenedReadings) != 2 || rb.NewGroupRemoval == nil || rb.NewGroupRemoval.DoneAt == nil {
+			if len(rb.HardenedReadings) != 2 || rb.NewGroupRemoval == nil || rb.NewGroupRemoval.DoneAt == nil || rb.HardenedReadings[0].PrimarySync != "SYNCHRONIZED" {
 				t.Fatalf("readings %+v removal %+v", rb.HardenedReadings, rb.NewGroupRemoval)
 			}
 			if _, rec, _ := h.r.readLedger(context.Background(), h.get()); rec == nil || len(rec.Hardened) != 2 || rec.Removal == nil {

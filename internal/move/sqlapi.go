@@ -63,7 +63,10 @@ type TargetDB struct {
 	State      string
 	InGroup    bool
 	CreatedUTC time.Time
-	NowUTC     time.Time // the instance's clock
+	// DatabaseID and DatabaseGUID (sys.database_recovery_status, "" when NULL) identify the copy.
+	DatabaseID   int32
+	DatabaseGUID string
+	NowUTC       time.Time // the instance's clock
 	// Applied is the restore with the highest last LSN of the family since the given time (from
 	// msdb restorehistory), nil when none.
 	Applied *Applied
@@ -114,6 +117,16 @@ type RestoreAudit struct {
 	BackupsTaken int
 	// AGExists: an availability group of the given name exists on the instance.
 	AGExists bool
+	// Identity of the database now (DatabaseID 0 = no database of the name).
+	DatabaseID   int32
+	CreatedUTC   time.Time
+	DatabaseGUID string
+}
+
+// ReplicaView is a replica of the database as the group's primary shows it.
+type ReplicaView struct {
+	SyncState string
+	Suspended bool
 }
 
 // AuditRestore is one restore history row.
@@ -152,6 +165,8 @@ type SQL interface {
 	// RestoreAudit reads the restore history of db since the time, the backups of it taken there
 	// since then, and whether an availability group named ag exists.
 	RestoreAudit(ctx context.Context, t Target, db, ag string, since time.Time) (*RestoreAudit, error)
+	// PrimaryView reads, on the group's primary, every replica of db (by replica server name).
+	PrimaryView(ctx context.Context, t Target, ag, db string) (map[string]ReplicaView, error)
 	FileList(ctx context.Context, t Target, devices []string, disk bool) ([]FileInfo, error)
 	Space(ctx context.Context, t Target) (*Space, error)
 	// TableChecks reads metadata row counts (sys.dm_db_partition_stats, no scan) of the given

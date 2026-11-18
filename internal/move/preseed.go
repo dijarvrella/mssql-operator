@@ -258,6 +258,10 @@ func (r *Reconciler) advance(ctx context.Context, st *state, m string, apply boo
 		sawCopy(mv, m)
 	}
 	owned := tdb.Exists && ms.RestoreStartedAt != nil && !tdb.CreatedUTC.Before(ms.RestoreStartedAt.Add(-2*time.Second))
+	if tdb.Exists && ms.CopyIdentity == nil && ms.ChainStartedAt != nil && ms.RestoresConfirmed > 0 && !tdb.CreatedUTC.Before(ms.ChainStartedAt.Add(-2*time.Second)) {
+		// The copy this chain's full restore built (the "never recovered" proof is bound to it).
+		ms.CopyIdentity = &sqlv1alpha1.MoveCopyIdentity{DatabaseID: tdb.DatabaseID, Created: identityTime(tdb.CreatedUTC), DatabaseGUID: tdb.DatabaseGUID}
+	}
 	switch {
 	case !tdb.Exists:
 		if ms.LastApplied != nil && ms.State != MemberReset {
@@ -523,7 +527,7 @@ func (r *Reconciler) startFull(ctx context.Context, st *state, m string, ms *sql
 	}
 	ms.ChainStartedAt = mt(clock)
 	ms.LastApplied = nil
-	ms.RestoresConfirmed, ms.RestoreDigest, ms.Sending = 0, "", ref(full)
+	ms.RestoresConfirmed, ms.RestoreDigest, ms.Sending, ms.CopyIdentity = 0, "", ref(full), nil
 	desc := "full " + strings.Join(full.Devices, ",")
 	ms.State, ms.Running, ms.RunningSince, ms.Message = MemberRestoring, desc, mt(st.now), ""
 	// On record before the statement is sent.

@@ -22,6 +22,7 @@ package move
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"slices"
 	"strings"
@@ -41,7 +42,10 @@ import (
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 )
 
-const r5Group = "oms-skoolkraft-ag"
+const (
+	r5Group      = "oms-skoolkraft-ag"
+	synchronized = "SYNCHRONIZED"
+)
 
 type r5env struct {
 	t   *testing.T
@@ -157,8 +161,8 @@ func TestR5RestoringOutsideIsNotProvenByPosition(t *testing.T) {
 	removeAt := e.now.Add(-9 * time.Minute)
 	rb.NewGroupRemoval = &sqlv1alpha1.MoveGroupRemoval{Group: r5Group, Primary: "b", SentAt: metav1.NewTime(removeAt), DoneAt: mt(removeAt)}
 	rb.HardenedReadings = []sqlv1alpha1.MoveHardenedReading{
-		{Member: "a", Group: r5Group, Role: roleSECONDARY, LSN: "180", At: metav1.NewTime(removeAt)},
-		{Member: "c", Group: r5Group, Role: roleSECONDARY, LSN: "180", At: metav1.NewTime(removeAt)},
+		{Member: "a", Group: r5Group, Role: roleSECONDARY, LSN: "180", At: metav1.NewTime(removeAt), PrimarySync: synchronized},
+		{Member: "c", Group: r5Group, Role: roleSECONDARY, LSN: "180", At: metav1.NewTime(removeAt), PrimarySync: synchronized},
 	}
 	if q := e.quiet(); !strings.Contains(q, "not in the operator's record") {
 		t.Fatalf("a reading missing from the record proved a copy: %q", q)
@@ -435,6 +439,26 @@ func TestR6NeverRecoveredFallsBack(t *testing.T) {
 			h.fake.mu.Unlock()
 		}, "an availability group named"},
 		{"extra restore on one member", "a", func(h *harness, host string) { extraRestore(h, host, false) }, "does not match the"},
+		// The reviewer's round-6 sequence: the copy is recovered and written to, dropped together
+		// with its msdb history, and restored again from the same backups. Count and digest are the
+		// same; only the copy's identity tells it apart.
+		{"dropped with its history and restored again", "a", func(h *harness, host string) {
+			h.tick(time.Minute)
+			h.fake.mu.Lock()
+			defer h.fake.mu.Unlock()
+			x := h.fake.host(host)
+			old := x.dbs[tdb]
+			var again []fakeRestore
+			for _, rr := range x.restores {
+				if rr.db == tdb {
+					again = append(again, fakeRestore{at: h.fake.now(), db: tdb, b: rr.b})
+				}
+			}
+			x.restores = again
+			h.fake.seq++
+			x.dbs[tdb] = &fakeDB{state: stateRESTORING, created: h.fake.now(), family: old.family, rows: old.rows, applied: old.applied,
+				id: old.id, guid: fmt.Sprintf("guid-%d", h.fake.seq)}
+		}, "is not the one this move built"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h, target := setup(t)
@@ -459,5 +483,121 @@ func TestR6NeverRecoveredFallsBack(t *testing.T) {
 			})
 			h.until("rolled back", 20, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })
 		})
+	}
+}
+
+// Round 7, point 2: the operator stopped between the new tier's REMOVE and its "done" record. The
+// next pass sees the database out of the group and records the REMOVE done at that observation
+// (inferred after restart), so the readings recorded before it can still prove the copies.
+func TestR7RemoveDoneInferredAfterRestart(t *testing.T) {
+	ctx := context.Background()
+	e := newR5(t)
+	e.tookTailFromB()
+	e.copyAt(ipA, tdb, stateRESTORING, "", "", "150")
+	e.copyAt(ipC, tdb, stateRESTORING, "", "", "150")
+	b := e.copyAt(ipB, tdb, stateONLINE, "", "", "150") // out of the group, the tail not yet taken
+	b.lsn = 200
+	rb := e.st.mv.Status.Rollback
+	rb.Step, rb.NewTierTail = RStepRemoveFromNewGroup, nil
+	sent := e.now.Add(-time.Minute)
+	rb.NewGroupRemoval = &sqlv1alpha1.MoveGroupRemoval{Group: r5Group, Primary: "b", SentAt: metav1.NewTime(sent)}
+	rb.HardenedReadings = []sqlv1alpha1.MoveHardenedReading{
+		{Member: "a", Group: r5Group, Role: roleSECONDARY, LSN: "180", At: metav1.NewTime(sent), PrimarySync: synchronized},
+		{Member: "c", Group: r5Group, Role: roleSECONDARY, LSN: "180", At: metav1.NewTime(sent), PrimarySync: synchronized},
+	}
+	if err := e.r.writeLedger(ctx, e.st.mv, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.r.rRemoveFromNewGroup(ctx, e.st); err != nil {
+		t.Fatal(err)
+	}
+	if rm := rb.NewGroupRemoval; rm.DoneAt == nil || !rm.DoneInferred || rb.Step != RStepNewTierTail {
+		t.Fatalf("removal %+v step %s", rm, rb.Step)
+	}
+	if err := e.r.writeLedger(ctx, e.st.mv, ""); err != nil {
+		t.Fatal(err)
+	}
+	// The tail is taken from b and shipped: a and c are proven by the readings.
+	e.tookTailFromB()
+	e.st.mv.Status.Rollback.NewGroupRemoval, e.st.mv.Status.Rollback.HardenedReadings = rb.NewGroupRemoval, rb.HardenedReadings
+	if q := e.quiet(); q != "" {
+		t.Fatalf("the readings did not prove the copies after the inferred REMOVE: %q", q)
+	}
+}
+
+// Round 7, point 4: a reading proves something only from a secondary the primary showed SYNCHRONIZED
+// and not suspended, and never from a member the group's status lists as a former primary.
+func TestR7ReadingNeedsASynchronizedSecondary(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		edit  func(rb *sqlv1alpha1.MoveRollbackStatus)
+		want  string
+		fails bool
+	}{
+		{"synchronized", func(*sqlv1alpha1.MoveRollbackStatus) {}, "", false},
+		{"synchronizing", func(rb *sqlv1alpha1.MoveRollbackStatus) { rb.HardenedReadings[0].PrimarySync = "SYNCHRONIZING" }, `"SYNCHRONIZING"`, true},
+		{"suspended", func(rb *sqlv1alpha1.MoveRollbackStatus) { rb.HardenedReadings[0].PrimarySuspended = true }, "suspended true", true},
+		{"no view", func(rb *sqlv1alpha1.MoveRollbackStatus) { rb.HardenedReadings[0].PrimarySync = "" }, `showed it ""`, true},
+		{"former primary", func(rb *sqlv1alpha1.MoveRollbackStatus) { rb.GroupFormerPrimaries = []string{"a"} }, "former primary", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newR5(t)
+			e.tookTailFromB()
+			e.copyAt(ipA, tdb, stateRESTORING, "", "", "150")
+			e.copyAt(ipC, tdb, stateRESTORING, "", "", "150")
+			rb := e.st.mv.Status.Rollback
+			at := e.now.Add(-9 * time.Minute)
+			rb.NewGroupRemoval = &sqlv1alpha1.MoveGroupRemoval{Group: r5Group, Primary: "b", SentAt: metav1.NewTime(at), DoneAt: mt(at)}
+			rb.HardenedReadings = []sqlv1alpha1.MoveHardenedReading{
+				{Member: "a", Group: r5Group, Role: roleSECONDARY, LSN: "180", At: metav1.NewTime(at), PrimarySync: synchronized},
+				{Member: "c", Group: r5Group, Role: roleSECONDARY, LSN: "180", At: metav1.NewTime(at), PrimarySync: synchronized},
+			}
+			tc.edit(rb)
+			if err := e.r.writeLedger(context.Background(), e.st.mv, ""); err != nil {
+				t.Fatal(err)
+			}
+			q := e.quiet()
+			if tc.fails != (q != "") || !strings.Contains(q, tc.want) {
+				t.Fatalf("quiet %q", q)
+			}
+			if tc.fails && e.obs("a").Proof != "" {
+				t.Fatalf("a proven: %+v", e.obs("a"))
+			}
+		})
+	}
+}
+
+// Round 7, point 3: with group.create=false an existing SQLDatabaseGroup could have adopted the
+// recovered copy without the move recording it: "never recovered" never applies.
+func TestR7NeverRecoveredNeedsTheMoveToCreateTheGroup(t *testing.T) {
+	ctx := context.Background()
+	e := newR5(t)
+	mv := e.st.mv
+	chain := e.now.Add(-time.Hour)
+	full := BackupSet{Type: TypeFull, FirstLSN: "1", LastLSN: "150", FamilyGUID: "fam-1"}
+	for _, m := range []string{"a", "b", "c"} {
+		host := map[string]string{"a": ipA, "b": ipB, "c": ipC}[m]
+		d := e.copyAt(host, tdb, stateRESTORING, "", "", "150")
+		d.id, d.guid, d.created = 7, "guid-"+m, chain.Add(time.Second)
+		e.f.mu.Lock()
+		e.f.host(host).restores = []fakeRestore{{at: chain.Add(time.Second), db: tdb, b: full}}
+		e.f.mu.Unlock()
+		ms := memberStatus(mv, m)
+		ms.ChainStartedAt, ms.RestoresConfirmed = mt(chain), 1
+		ms.RestoreDigest = foldRestore("", full.Type, full.FirstLSN, full.LastLSN)
+		ms.CopyIdentity = &sqlv1alpha1.MoveCopyIdentity{DatabaseID: 7, Created: identityTime(d.created), DatabaseGUID: "guid-" + m}
+	}
+	if err := e.r.writeLedger(ctx, mv, ""); err != nil {
+		t.Fatal(err)
+	}
+	e.st.rec = nil
+	if ok, why := e.r.neverRecovered(ctx, e.st); len(ok) != 3 {
+		t.Fatalf("the move-built copies were not proven: %v %v", ok, why)
+	}
+	no := false
+	mv.Spec.Group.Create = &no
+	e.st.rec = nil
+	if ok, _ := e.r.neverRecovered(ctx, e.st); len(ok) != 0 {
+		t.Fatalf("never recovered applied with a referenced group: %v", ok)
 	}
 }

@@ -86,6 +86,10 @@ type restoreRec struct {
 	Chain  string `json:"chain"`
 	Count  int32  `json:"count"`
 	Digest string `json:"digest"`
+	// The copy's identity (database_id, create_date, database_guid) once read.
+	DatabaseID   int32  `json:"databaseID,omitempty"`
+	Created      string `json:"created,omitempty"`
+	DatabaseGUID string `json:"databaseGUID,omitempty"`
 }
 
 func restoreRecOf(ms *sqlv1alpha1.MoveMemberStatus) restoreRec {
@@ -93,7 +97,11 @@ func restoreRecOf(ms *sqlv1alpha1.MoveMemberStatus) restoreRec {
 	if ms.ChainStartedAt != nil {
 		chain = ms.ChainStartedAt.UTC().Format(time.RFC3339)
 	}
-	return restoreRec{Member: ms.Member, Chain: chain, Count: ms.RestoresConfirmed, Digest: ms.RestoreDigest}
+	out := restoreRec{Member: ms.Member, Chain: chain, Count: ms.RestoresConfirmed, Digest: ms.RestoreDigest}
+	if id := ms.CopyIdentity; id != nil {
+		out.DatabaseID, out.Created, out.DatabaseGUID = id.DatabaseID, id.Created, id.DatabaseGUID
+	}
+	return out
 }
 
 type lostRec struct {
@@ -284,7 +292,8 @@ func wayBackDiff(rec *ledgerRecord, now ledgerRecord) []string {
 	}
 	for _, r := range rec.Restores {
 		for _, n := range now.Restores {
-			if n.Member == r.Member && n.Chain == r.Chain && (n.Count < r.Count || (n.Count == r.Count && n.Digest != r.Digest)) {
+			if n.Member == r.Member && n.Chain == r.Chain && (n.Count < r.Count || (n.Count == r.Count && n.Digest != r.Digest) ||
+				(r.Created != "" && (n.Created != r.Created || n.DatabaseID != r.DatabaseID || n.DatabaseGUID != r.DatabaseGUID))) {
 				d = append(d, "status.members["+r.Member+"].restoreDigest")
 			}
 		}

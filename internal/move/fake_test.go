@@ -26,6 +26,11 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
+	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 )
 
 // fakeSQL simulates the source and the members closely enough for the controller: databases with
@@ -57,6 +62,10 @@ type fakeSQL struct {
 	// after is called (locked) after a statement was applied.
 	after func(host, stmt string)
 	seq   int
+	// setName names the instance set whose pods are the replicas (replica server names).
+	setName string
+	// view overrides how the primary shows a member's replica (host -> view).
+	view map[string]ReplicaView
 }
 
 type fakeCall struct {
@@ -81,6 +90,8 @@ type fakeDB struct {
 	sessions int
 	applied  []fakeBackup
 	recovery string // last applied LSN at recovery
+	id       int32  // database_id
+	guid     string // database_guid
 }
 
 type fakeHost struct {
@@ -275,6 +286,7 @@ func (f *fakeSQL) TargetDatabase(_ context.Context, t Target, db, family string,
 		return out, nil
 	}
 	out.Exists, out.State, out.InGroup, out.CreatedUTC = true, d.state, d.group != "", d.created
+	out.DatabaseID, out.DatabaseGUID = d.id, d.guid
 	var best *BackupSet
 	for i := range x.restores {
 		rr := &x.restores[i]
@@ -299,6 +311,9 @@ func (f *fakeSQL) RestoreAudit(_ context.Context, t Target, db, ag string, since
 	}
 	x := f.host(t.Host)
 	out := &RestoreAudit{AGExists: x.ags[ag]}
+	if d := x.dbs[db]; d != nil {
+		out.DatabaseID, out.CreatedUTC, out.DatabaseGUID = d.id, d.created, d.guid
+	}
 	for _, d := range x.dbs {
 		if d.group == ag {
 			out.AGExists = true
@@ -318,6 +333,34 @@ func (f *fakeSQL) RestoreAudit(_ context.Context, t Target, db, ag string, since
 		if !b.Finished.Before(since) {
 			out.BackupsTaken++
 		}
+	}
+	return out, nil
+}
+
+// PrimaryView implements SQL: the replicas of db in group ag, keyed by pod name (SYNCHRONIZED and
+// not suspended unless overridden in f.view).
+func (f *fakeSQL) PrimaryView(_ context.Context, t Target, ag, db string) (map[string]ReplicaView, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.readErr(t); err != nil {
+		return nil, err
+	}
+	setName := f.setName
+	if setName == "" {
+		setName = "tier1"
+	}
+	set := &sqlv1alpha1.SQLInstanceSet{ObjectMeta: metav1.ObjectMeta{Name: setName}}
+	out := map[string]ReplicaView{}
+	for host, m := range map[string]string{ipA: "a", ipB: "b", ipC: "c"} {
+		d := f.host(host).dbs[db]
+		if d == nil || d.group != ag {
+			continue
+		}
+		v := ReplicaView{SyncState: "SYNCHRONIZED"}
+		if o, ok := f.view[host]; ok {
+			v = o
+		}
+		out[instanceset.PodName(set, m)] = v
 	}
 	return out, nil
 }
@@ -571,7 +614,8 @@ func (f *fakeSQL) Exec(_ context.Context, t Target, dbName, stmt string, _ time.
 			if d != nil && !strings.Contains(stmt, "REPLACE") {
 				return &SQLError{Number: 1834, Numbers: []int32{1834, 3013}, Message: "database exists"}
 			}
-			nd := &fakeDB{state: stateRESTORING, created: now, family: b.FamilyGUID, rows: b.rows}
+			f.seq++
+			nd := &fakeDB{state: stateRESTORING, created: now, family: b.FamilyGUID, rows: b.rows, id: int32(100 + f.seq), guid: fmt.Sprintf("guid-%d", f.seq)}
 			if d != nil {
 				nd.created = d.created
 			}

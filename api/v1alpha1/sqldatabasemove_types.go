@@ -339,8 +339,23 @@ type MoveMemberStatus struct {
 	RestoresConfirmed int32 `json:"restoresConfirmed,omitempty"`
 	// +optional
 	RestoreDigest string `json:"restoreDigest,omitempty"`
+	// CopyIdentity is the identity of the copy this chain's restores built, read on the member after
+	// its full restore: a dropped and re-restored copy has another (round 7).
+	// +optional
+	CopyIdentity *MoveCopyIdentity `json:"copyIdentity,omitempty"`
 	// +optional
 	Message string `json:"message,omitempty"`
+}
+
+// MoveCopyIdentity identifies one database copy on an instance.
+type MoveCopyIdentity struct {
+	// DatabaseID is sys.databases.database_id.
+	DatabaseID int32 `json:"databaseID"`
+	// Created is sys.databases.create_date in UTC, to the millisecond.
+	Created string `json:"created"`
+	// DatabaseGUID is sys.database_recovery_status.database_guid ("" when not readable).
+	// +optional
+	DatabaseGUID string `json:"databaseGUID,omitempty"`
 }
 
 // MoveTableCheck is one verified table.
@@ -527,6 +542,11 @@ type MoveRollbackStatus struct {
 	// NewGroupRemoval is this move's own REMOVE DATABASE on the new primary.
 	// +optional
 	NewGroupRemoval *MoveGroupRemoval `json:"newGroupRemoval,omitempty"`
+	// GroupFormerPrimaries are the members the new group's status listed as former primaries
+	// (primaryHistory, formerPrimaries) while the way back waited for its deletion; their hardened
+	// readings prove nothing.
+	// +optional
+	GroupFormerPrimaries []string `json:"groupFormerPrimaries,omitempty"`
 	// +optional
 	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
 }
@@ -539,6 +559,13 @@ type MoveHardenedReading struct {
 	Role string      `json:"role"`
 	LSN  string      `json:"lsn"`
 	At   metav1.Time `json:"at"`
+	// PrimarySync and PrimarySuspended are the member's replica as the primary showed it at the
+	// reading (sys.dm_hadr_database_replica_states on the primary); the reading proves nothing
+	// unless SYNCHRONIZED and not suspended.
+	// +optional
+	PrimarySync string `json:"primarySync,omitempty"`
+	// +optional
+	PrimarySuspended bool `json:"primarySuspended,omitempty"`
 }
 
 // MoveGroupRemoval is the move's own ALTER AVAILABILITY GROUP ... REMOVE DATABASE on the new primary.
@@ -548,6 +575,10 @@ type MoveGroupRemoval struct {
 	SentAt  metav1.Time `json:"sentAt"`
 	// +optional
 	DoneAt *metav1.Time `json:"doneAt,omitempty"`
+	// DoneInferred: the operator stopped between the REMOVE and its "done" record; DoneAt is the
+	// later observation of the database out of the group ("inferred after restart").
+	// +optional
+	DoneInferred bool `json:"doneInferred,omitempty"`
 }
 
 // MoveReadableObservation is a member as the way back last read it.
@@ -601,6 +632,9 @@ type MoveWayBackMember struct {
 	// UnreadableSince: the member has not answered since then, without a break ("" = readable).
 	// +optional
 	UnreadableSince *metav1.Time `json:"unreadableSince,omitempty"`
+	// NoPodSince: the member's pod has been absent at every observation since then.
+	// +optional
+	NoPodSince *metav1.Time `json:"noPodSince,omitempty"`
 	// +optional
 	Declaration *MoveLostDeclaration `json:"declaration,omitempty"`
 }

@@ -334,8 +334,9 @@ func (c TDS) SourceDatabase(ctx context.Context, t Target, dbName string) (*Sour
 const targetDBSQL = `SET NOCOUNT ON;
 DECLARE @off int = DATEDIFF(minute, GETDATE(), GETUTCDATE());
 SELECT CONVERT(varchar(33), SYSUTCDATETIME(), 126), CAST(CASE WHEN d.database_id IS NULL THEN 0 ELSE 1 END AS bit), ISNULL(d.state_desc, N''),
-  ISNULL(CONVERT(varchar(33), DATEADD(minute, @off, d.create_date), 126), ''), CAST(CASE WHEN d.group_database_id IS NULL THEN 0 ELSE 1 END AS bit)
-FROM (SELECT 1 AS one) o LEFT JOIN sys.databases d ON d.name = @p1;
+  ISNULL(CONVERT(varchar(33), DATEADD(minute, @off, d.create_date), 126), ''), CAST(CASE WHEN d.group_database_id IS NULL THEN 0 ELSE 1 END AS bit),
+  ISNULL(d.database_id, 0), ISNULL(CONVERT(nvarchar(36), rs.database_guid), N'')
+FROM (SELECT 1 AS one) o LEFT JOIN sys.databases d ON d.name = @p1 LEFT JOIN sys.database_recovery_status rs ON rs.database_id = d.database_id;
 SELECT TOP (1) CONVERT(nvarchar(36), bs.backup_set_uuid), bs.type, CAST(bs.first_lsn AS nvarchar(40)), CAST(bs.last_lsn AS nvarchar(40)),
   (SELECT STRING_AGG(CAST(mf.physical_device_name AS nvarchar(max)), N'|') WITHIN GROUP (ORDER BY mf.family_sequence_number)
      FROM msdb.dbo.backupmediafamily mf WHERE mf.media_set_id = bs.media_set_id AND mf.mirror = 0)
@@ -353,7 +354,42 @@ FROM msdb.dbo.restorehistory rh LEFT JOIN msdb.dbo.backupset bs ON bs.backup_set
 WHERE rh.destination_database_name = @p1 AND rh.restore_date >= @since
 ORDER BY rh.restore_date, rh.restore_history_id;
 SELECT (SELECT COUNT(*) FROM msdb.dbo.backupset b WHERE b.database_name = @p1 AND b.server_name = @@SERVERNAME AND b.backup_start_date >= @since),
-  CAST(CASE WHEN EXISTS (SELECT 1 FROM sys.availability_groups ag WHERE ag.name = @p2) THEN 1 ELSE 0 END AS bit);`
+  CAST(CASE WHEN EXISTS (SELECT 1 FROM sys.availability_groups ag WHERE ag.name = @p2) THEN 1 ELSE 0 END AS bit),
+  ISNULL(d.database_id, 0), ISNULL(CONVERT(varchar(33), DATEADD(minute, @off, d.create_date), 126), ''), ISNULL(CONVERT(nvarchar(36), rs.database_guid), N'')
+FROM (SELECT 1 AS one) o LEFT JOIN sys.databases d ON d.name = @p1 LEFT JOIN sys.database_recovery_status rs ON rs.database_id = d.database_id;`
+
+const primaryViewSQL = `SET NOCOUNT ON; SET LOCK_TIMEOUT 5000;
+SELECT ar.replica_server_name, ISNULL(drs.synchronization_state_desc, N''), CAST(ISNULL(drs.is_suspended, 0) AS bit)
+FROM sys.availability_groups ag
+JOIN sys.availability_replicas ar ON ar.group_id = ag.group_id
+JOIN sys.dm_hadr_database_replica_states drs ON drs.replica_id = ar.replica_id AND drs.group_id = ag.group_id
+WHERE ag.name = @p1 AND drs.database_id = DB_ID(@p2);`
+
+// PrimaryView implements SQL.
+func (c TDS) PrimaryView(ctx context.Context, t Target, ag, dbName string) (map[string]ReplicaView, error) {
+	db, err := c.open(t, "", readTimeout)
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	rows, err := db.QueryContext(ctx, primaryViewSQL, ag, dbName)
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := map[string]ReplicaView{}
+	for rows.Next() {
+		var server string
+		var v ReplicaView
+		if err := rows.Scan(&server, &v.SyncState, &v.Suspended); err != nil {
+			return nil, sanitize(err)
+		}
+		out[server] = v
+	}
+	return out, sanitize(rows.Err())
+}
 
 // RestoreAudit implements SQL.
 func (c TDS) RestoreAudit(ctx context.Context, t Target, dbName, ag string, since time.Time) (*RestoreAudit, error) {
@@ -380,9 +416,11 @@ func (c TDS) RestoreAudit(ctx context.Context, t Target, dbName, ag string, sinc
 	if !rows.NextResultSet() || !rows.Next() {
 		return nil, errors.New("restore audit: no second result")
 	}
-	if err := rows.Scan(&out.BackupsTaken, &out.AGExists); err != nil {
+	var created string
+	if err := rows.Scan(&out.BackupsTaken, &out.AGExists, &out.DatabaseID, &created, &out.DatabaseGUID); err != nil {
 		return nil, sanitize(err)
 	}
+	out.CreatedUTC = parseUTC(created)
 	return out, sanitize(rows.Err())
 }
 
@@ -403,7 +441,7 @@ func (c TDS) TargetDatabase(ctx context.Context, t Target, dbName, family string
 	out := &TargetDB{}
 	if rows.Next() {
 		var now, created string
-		if err := rows.Scan(&now, &out.Exists, &out.State, &created, &out.InGroup); err != nil {
+		if err := rows.Scan(&now, &out.Exists, &out.State, &created, &out.InGroup, &out.DatabaseID, &out.DatabaseGUID); err != nil {
 			return nil, sanitize(err)
 		}
 		out.NowUTC, out.CreatedUTC = parseUTC(now), parseUTC(created)
