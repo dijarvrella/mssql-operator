@@ -485,7 +485,7 @@ func (r *Reconciler) sourceTarget(ctx context.Context, st *state) (bool, error) 
 		snap, held := r.entrySnapshot(st.mv)
 		switch {
 		case bad != "" && held:
-			ep, ok = snap, true
+			ep, ok, bad = snap, true, ""
 		case bad != "":
 			st.sourceLost = "the source allowlist is invalid or missing and this operator process holds no snapshot of the entry (it restarted): the source cannot be reached"
 			return false, nil

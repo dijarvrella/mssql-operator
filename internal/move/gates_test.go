@@ -250,6 +250,10 @@ func TestR3DeadPromotedMemberBlocksUntilDeclaredLost(t *testing.T) {
 			t.Fatal("the source was recovered while the promoted member could not be read")
 		}
 	}
+	// What the person asserts: c's copy is gone for good (the fake models the destroyed disk).
+	h.fake.mu.Lock()
+	delete(h.fake.host(ipC).dbs, tdb)
+	h.fake.mu.Unlock()
 	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) {
 		mv.Spec.Rollback.LostMembers = []sqlv1alpha1.MoveLostMember{{Member: "c", By: "wave owner", Reason: "node c destroyed by the provider, disk gone"}}
 	})
