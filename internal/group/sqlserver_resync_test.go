@@ -255,6 +255,8 @@ func TestSQLServerResyncAfterMove(t *testing.T) {
 			}
 		}
 		k.Number("first acknowledged write on the new primary after FAILOVER", "%v %s", wrote, first.Round(time.Millisecond))
+		po := sqltest.ProbeWrite(cur.Conn(), database, 70_000_000+int64(i)*10_000, 4*time.Second)
+		k.Number("write on the OLD primary after FAILOVER", "%s", po.String())
 		d, ok, last := sqltest.Poll(30*time.Second, synced(e, next, ag, rest...))
 		k.Number("all replicas SYNCHRONIZED with no further statement", "%v after %s (%s)", ok, d.Round(time.Millisecond), last)
 		v := k.Step("after FAILOVER", ins...)

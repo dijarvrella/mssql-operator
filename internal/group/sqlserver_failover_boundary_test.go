@@ -46,6 +46,8 @@ type fbCase struct {
 	before func(k *sqltest.Case, old, target, third *sqltest.Instance) func()
 	// during runs concurrently with FAILOVER (the incident's restart of the old primary).
 	during func(k *sqltest.Case, old *sqltest.Instance)
+	// history runs on the healthy group before the writer starts (the group's past).
+	history func(k *sqltest.Case, ins []*sqltest.Instance)
 }
 
 func TestSQLServerFailoverBoundary(t *testing.T) {
@@ -87,6 +89,54 @@ func TestSQLServerFailoverBoundary(t *testing.T) {
 			k.Note("start: %v", err)
 		}
 	}
+	// A forced promotion round trip in move.go's order, ending healthy with the original primary:
+	// OFFLINE, FORCE on b, SET ROLE + RESUME on a, SET ROLE / 5 s / RESUME on c; then back.
+	forcedHistory := func(k *sqltest.Case, ins []*sqltest.Instance) {
+		forced := func(from, to *sqltest.Instance) {
+			_ = k.Run(from, "history: OFFLINE", OfflineSQL(k.AG))
+			sqltest.Poll(10*time.Second, func() (bool, string) { r := roleOf(k.Env, from, k.AG); return r != rolePRIMARY, r })
+			_ = k.Run(to, "history: FORCE_FAILOVER_ALLOW_DATA_LOSS", ForceFailoverSQL(k.AG))
+			for _, in := range ins {
+				if in == to {
+					continue
+				}
+				_ = k.Run(in, "history: SET (ROLE = SECONDARY)", SetRoleSecondarySQL(k.AG))
+			}
+			time.Sleep(5 * time.Second)
+			for _, in := range ins {
+				if in != to {
+					_ = k.Run(in, "history: RESUME", UnguardedResumeSQL(k.Database))
+				}
+			}
+			rest := []*sqltest.Instance{}
+			for _, in := range ins {
+				if in != to {
+					rest = append(rest, in)
+				}
+			}
+			_, ok, st := sqltest.Poll(60*time.Second, synced(k.Env, to, k.AG, rest...))
+			k.Note("history: forced move %s -> %s healthy again: %v (%s)", from.Member, to.Member, ok, st)
+		}
+		forced(ins[0], ins[1])
+		forced(ins[1], ins[0])
+	}
+	// The third replica removed and added back (ADD REPLICA + JOIN + automatic seeding).
+	readdHistory := func(k *sqltest.Case, ins []*sqltest.Instance) {
+		third := ins[2]
+		_ = k.Run(ins[0], "history: REMOVE REPLICA (third)", externalCluster+fmt.Sprintf("ALTER AVAILABILITY GROUP %s REMOVE REPLICA ON %s;", quoteName(k.AG), quoteString(third.Container)))
+		_ = k.Run(third, "history: drop the third replica's group and copy", fmt.Sprintf(
+			"IF EXISTS (SELECT 1 FROM sys.availability_groups WHERE name = N'%[2]s') DROP AVAILABILITY GROUP [%[2]s];\nIF DB_ID(N'%[1]s') IS NOT NULL DROP DATABASE [%[1]s];", k.Database, k.AG))
+		def := replicaDefs(k.Env, []*sqltest.Instance{third})[0]
+		_ = k.Run(ins[0], "history: ADD REPLICA (third)", externalCluster+fmt.Sprintf(
+			"ALTER AVAILABILITY GROUP %s ADD REPLICA ON %s WITH (ENDPOINT_URL = %s, AVAILABILITY_MODE = SYNCHRONOUS_COMMIT, FAILOVER_MODE = EXTERNAL, SEEDING_MODE = AUTOMATIC, SECONDARY_ROLE (ALLOW_CONNECTIONS = NO));",
+			quoteName(k.AG), quoteString(def.ServerName), quoteString(def.EndpointURL)))
+		_ = k.Run(third, "history: JOIN (third)", JoinSQL(k.AG))
+		if roleOf(k.Env, third, k.AG) == roleRESOLVING {
+			_ = k.Run(third, "history: SET (ROLE = SECONDARY)", SetRoleSecondarySQL(k.AG))
+		}
+		_, ok, st := sqltest.Poll(60*time.Second, synced(k.Env, ins[0], k.AG, ins[1:]...))
+		k.Note("history: third replica re-added and SYNCHRONIZED: %v (%s)", ok, st)
+	}
 	cases := []fbCase{
 		{id: "FBa three replicas, REQUIRED 1, healthy", replicas: 3, required: 1, dbs: 1},
 		{id: "FBb two replicas, REQUIRED 1, healthy", replicas: 2, required: 1, dbs: 1},
@@ -102,6 +152,8 @@ func TestSQLServerFailoverBoundary(t *testing.T) {
 		{id: "FBi two replicas, REQUIRED 0, ten databases in one group", replicas: 2, required: 0, dbs: 10},
 		{id: "FBi-h two replicas, REQUIRED 0, ten databases, old primary restarted concurrently", replicas: 2, required: 0, dbs: 10, during: restartOld},
 		{id: "FBj three replicas, REQUIRED 1, FAILOVER without the external_cluster session context", replicas: 3, required: 1, dbs: 1, noCtx: true},
+		{id: "FBk three replicas, REQUIRED 1, healthy after two forced promotions (move.go order)", replicas: 3, required: 1, dbs: 1, history: forcedHistory},
+		{id: "FBl three replicas, REQUIRED 1, healthy after the third replica was removed and re-added", replicas: 3, required: 1, dbs: 1, history: readdHistory},
 	}
 	for n, c := range cases {
 		t.Run(fmt.Sprintf("case-%02d", n), func(t *testing.T) {
@@ -160,6 +212,10 @@ func runFailoverBoundary(t *testing.T, e *sqltest.Env, ins []*sqltest.Instance, 
 	k.WaitFor("all secondaries SYNCHRONIZED", 4*time.Minute, synced(e, old, ag, ins[1:]...))
 	if c.required > 0 {
 		k.Must(old, fmt.Sprintf("REQUIRED=%d", c.required), SetRequiredSQL(ag, c.required))
+	}
+	if c.history != nil {
+		c.history(k, ins)
+		k.Step("after the history, before the writer", ins...)
 	}
 	w := sqltest.NewWriter(base, 0, func() (sqltest.Conn, bool) { return old.Conn(), true })
 	w.Start()
