@@ -7,6 +7,10 @@
 # traps, T28, remedies, FAILOVER boundary). Results go to the job summary and an artifact.
 #
 # When it runs (runner minutes are metered on this private repository):
+# The part "planned-move-under-load-known-defect-issue-20" runs the operator's own controller through
+# planned moves (T01). main's planned-move code fails it with a write outage after Done (issue #20,
+# docs/design/14-real-sql-findings.md 14.2); it stays red, and is never skipped, until the fix lands.
+#
 # - full matrix (about 90 runner-minutes, ~25 min wall): workflow_dispatch; a pull request that
 #   carries the label `sql-integration`; the nightly schedule, but only when main changed since the
 #   last successful nightly;
@@ -54,7 +58,8 @@ jobs:
           HAS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'sql-integration') }}
         run: |
           full='[
-            {"edition":"EnterpriseDeveloper","instances":3,"part":"core","tests":"TestSQLServer(SingleReplica|OperatorBootstrap|TenantLogin|Traps)","instanceset":"TestSQLServer","rg":true,"envtest":true},
+            {"edition":"EnterpriseDeveloper","instances":3,"part":"core","tests":"TestSQLServer(SingleReplica|TenantLogin|Traps)","instanceset":"TestSQLServer","rg":true,"envtest":true},
+            {"edition":"EnterpriseDeveloper","instances":3,"part":"planned-move-under-load-known-defect-issue-20","tests":"TestSQLServerOperatorBootstrapJoinMove","instanceset":"","rg":false,"envtest":true},
             {"edition":"EnterpriseDeveloper","instances":3,"part":"t03-three","tests":"TestSQLServerT03ThreeReplicas","instanceset":"","rg":false,"envtest":false},
             {"edition":"EnterpriseDeveloper","instances":3,"part":"t03-two","tests":"TestSQLServerT03TwoReplicas","instanceset":"","rg":false,"envtest":false},
             {"edition":"EnterpriseDeveloper","instances":3,"part":"resync","tests":"TestSQLServerResyncAfterMove","instanceset":"","rg":false,"envtest":false},

@@ -85,6 +85,26 @@ partial-partition and COPY_ONLY rejoin cases are in the follow-up PR #28 and its
 7. **The old primary's `end_of_log_lsn` is not its log end** (C14); keep it evidence only (3.5.1).
 8. **The non-forced FAILOVER is unsafe** (C15, C16): rejected (coordinator decision 2026-11-18).
 
+**main's planned-move code fails T01** (matrix part `planned-move-under-load-known-defect-issue-20`,
+red until SQLOP-6's fix lands; `--allow-planned-moves` is off by default and no manifest sets it).
+Timeline of the failing move a -> b in run 44246701128 (150 MB database, writer running), from the
+old primary a's error log:
+
+| Time | Event |
+|---|---|
+| 05:52:14.30 | a PRIMARY_NORMAL -> RESOLVING_NORMAL (the operator's OFFLINE) |
+| 05:52:16.97 | a RESOLVING_NORMAL -> SECONDARY_NORMAL (the operator's SET ROLE) |
+| 05:52:17.25 | "Starting up database 'OMS_ItestT01'"; the operator's guarded RESUME runs about now and does nothing (a not suspended yet) |
+| 05:52:18.00 | "Cannot join database 'OMS_ItestT01' to availability group ... The database has already joined the availability group." |
+| 05:52:21.50 | "data movement for database 'OMS_ItestT01' has been suspended for the following reason: "failover from partner" (SUSPEND_FROM_PARTNER)" |
+| 05:52:21.51 | "63 transactions rolled forward ... Recovery completed for database OMS_ItestT01 in 5 second(s)" |
+| from 05:52:21 | new primary b: "Unable to access database ... because it lacks a quorum of nodes for high availability" (988) |
+
+So the old primary is suspended at the end of its database recovery after SET ROLE (here 4.5 s
+later); a RESUME sent before that is lost. A fixed wait is therefore not a sufficient rule (the
+remedy-rate test's 1 s held on 5 MB idle databases whose recovery is instant): RESUME only when the
+member is out of recovery and the new primary shows it suspended, verify from the primary, repeat.
+
 ## 14.3 Recommended sequences (for SQLOP-6)
 
 Exit condition everywhere (the replica's own row lied, C7): on the **new primary**, for every other
@@ -100,7 +120,7 @@ every state.
 | 1 | on a: `OFFLINE` | a RESOLVING (27 ms in H) | proven, H |
 | 2 | none | b's own `last_hardened_lsn` >= c's (equal in H) | proven, H; C9 asserted from N |
 | 3 | on b: `FORCE_FAILOVER_ALLOW_DATA_LOSS` | b PRIMARY (106 ms in H) | proven, H |
-| 4 | on a and on c: `SET (ROLE = SECONDARY)`; wait W (>= 1 s); `ALTER DATABASE [db] SET HADR RESUME` without a local guard | exit condition from b's rows; repeat with longer W | C17: W = 0 failed 5 of 5, W >= 1 s succeeded 25 of 25 (N) |
+| 4 | on a and on c: `SET (ROLE = SECONDARY)`; wait until the member's own database is no longer RECOVERING and b shows it SUSPEND_FROM_PARTNER (or SYNCHRONIZED); `ALTER DATABASE [db] SET HADR RESUME` without a local guard | exit condition from b's rows; repeat | C17 (fixed W: 0 s failed 5/5, >= 1 s 25/25 on 5 MB); 14.2 timeline (recovery took 5 s on 150 MB) |
 | 5 | if step 4 keeps failing: rejoin keeping the copy (14.4) | exit condition | proven on 5 MB (H) and 1 GB (N) |
 | 6 | publish b's address | — | operator |
 

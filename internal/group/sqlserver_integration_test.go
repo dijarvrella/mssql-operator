@@ -656,8 +656,34 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 		if _, resumed, _ := sqltest.Poll(wait, ackAfter(end)); !resumed {
 			o := w.OutageIn(start, time.Now())
 			evidence(fmt.Sprintf("FAIL: move %s->%s reported Done, but the new primary acknowledged no write within %s of the move starting", from, to, outageLimit), start)
-			k.Failf("WRITE OUTAGE: after the planned move %s -> %s (controller: Done after %s) the new primary acknowledged no write within %s of the move starting: %v",
-				from, to, took.Round(time.Millisecond), outageLimit, o.ErrorCounts)
+			// The signature seen, so a different failure in this part is told apart from the known
+			// one (issue #20): each other replica as the new primary sees it and its own database
+			// state, and the refused writes.
+			sig := []string{}
+			pv := e.Observe(e.Member(to), ag, database)
+			for _, in := range ins {
+				if in.Member == to {
+					continue
+				}
+				r := pv.Row(in.Member)
+				own := e.Observe(in, ag, database)
+				role := "other replica"
+				if in.Member == from {
+					role = "old primary"
+				}
+				sig = append(sig, fmt.Sprintf("%s %s: on the new primary %s/%s suspended=%v %s; own database %s", role, in.Member,
+					r.Connected, r.SyncState, r.Suspended, r.SuspendReason, own.DBState))
+			}
+			n988 := 0
+			for msg, n := range o.ErrorCounts {
+				if strings.Contains(msg, "msg 988") {
+					n988 += n
+				}
+			}
+			sig = append(sig, fmt.Sprintf("writes refused with msg 988: %d; no acknowledged write for %s since the move started", n988, time.Since(start).Round(time.Second)))
+			k.Number("signature seen", "%s", strings.Join(sig, "; "))
+			k.Failf("WRITE OUTAGE after the planned move %s -> %s (controller: Done after %s; known defect issue #20 if the signature shows the old primary SUSPEND_FROM_PARTNER after its recovery): %s",
+				from, to, took.Round(time.Millisecond), strings.Join(sig, "; "))
 			// Diagnostic only (the test has failed): does the corrected follow-up restore writes?
 			var secs []*sqltest.Instance
 			for _, in := range ins {
