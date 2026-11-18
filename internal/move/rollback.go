@@ -178,49 +178,132 @@ func (r *Reconciler) rollback(ctx context.Context, st *state) error {
 func (r *Reconciler) choosePath(ctx context.Context, st *state) (string, string, error) {
 	mv := st.mv
 	c := mv.Status.Cutover
-	var online []string
-	for _, m := range st.members {
-		t, ok := st.targets[m]
-		if !ok {
-			if c != nil && c.RecoveredAt != nil {
-				return "", "", fmt.Errorf("member %s has no pod IP; the rollback needs to see every member", m)
-			}
-			continue
+	writableOn, unreadable := r.writableMembers(ctx, st)
+	if len(writableOn) > 1 {
+		return "", "", fmt.Errorf("more than one member copy is writable (%s); a person must look first", strings.Join(writableOn, ", "))
+	}
+	// The persisted record decides first: once RECOVER was recorded for a member, its copy may be
+	// writable whatever is observed now (or cannot be read), so only the way back that takes it back
+	// first is allowed, unless every member is read, none is writable and the group is gone.
+	if c != nil && c.RecoverSentTo != "" {
+		if len(writableOn) == 1 && writableOn[0] != c.RecoverSentTo {
+			return "", "", fmt.Errorf("the copy on %s is writable but RECOVER was recorded for %s; a person must look first", writableOn[0], c.RecoverSentTo)
 		}
-		ndb, err := r.SQL.SourceDatabase(ctx, t, mv.Spec.DatabaseName)
+		if len(unreadable) > 0 || len(writableOn) == 1 {
+			return PathAfterRecovery, c.RecoverSentTo, nil
+		}
+		g, err := r.getGroup(ctx, st)
 		if err != nil {
-			return "", "", fmt.Errorf("member %s not readable: %v", m, err)
+			return "", "", err
 		}
-		if writable(ndb) {
-			online = append(online, m)
+		if g != nil {
+			return "", "", fmt.Errorf("RECOVER was recorded for %s and SQLDatabaseGroup %s exists; delete the group first (annotation %s) so the move can see the new tier quiet", c.RecoverSentTo, g.Name, group.AnnotationConfirmDelete)
 		}
-	}
-	if len(online) > 1 {
-		return "", "", fmt.Errorf("more than one member holds an ONLINE copy (%s); a person must look first", strings.Join(online, ", "))
-	}
-	if len(online) == 1 || (c != nil && c.RecoveredAt != nil) {
-		prim := mv.Spec.Group.PreferredPrimary
-		if len(online) == 1 {
-			prim = online[0]
+	} else {
+		if len(unreadable) > 0 {
+			return "", "", fmt.Errorf("members cannot be read (%s); the way back is chosen only when every member is read", strings.Join(unreadable, ", "))
 		}
-		return PathAfterRecovery, prim, nil
+		if len(writableOn) > 0 {
+			return "", "", fmt.Errorf("a member copy is writable (%s) although this move recorded no recovery; a person must look first", strings.Join(writableOn, ", "))
+		}
 	}
 	sdb, err := r.readSource(ctx, st)
 	if err != nil {
 		return "", "", err
 	}
 	if sdb.Exists && sdb.State == stateRESTORING {
+		if c == nil || c.TailURL == "" || c.Tail == nil {
+			return "", "", fmt.Errorf("the source copy is RESTORING but this move recorded no tail-log backup; it is not recovered by the move")
+		}
+		ok, err := r.tailInSourceHistory(ctx, st)
+		if err != nil {
+			return "", "", err
+		}
+		if !ok {
+			return "", "", fmt.Errorf("the source copy is RESTORING but the source's msdb does not show this move's tail-log backup %s; it is not recovered by the move", c.TailURL)
+		}
 		return PathAfterTail, "", nil
 	}
 	return PathBeforeTail, "", nil
 }
 
-// sourceRecoveryWrite is the only path for statements that change the source during a rollback.
-func (r *Reconciler) sourceRecoveryWrite(ctx context.Context, st *state, stmt string) error {
-	if !st.mv.Spec.Rollback.AllowSourceRecovery {
-		return errors.New("refused: spec.rollback.allowSourceRecovery is false")
+// tailInSourceHistory reports whether the source's msdb shows this move's own tail-log backup.
+func (r *Reconciler) tailInSourceHistory(ctx context.Context, st *state) (bool, error) {
+	c := st.mv.Status.Cutover
+	from := ""
+	if c.Tail != nil && c.Tail.FirstLSN != "" {
+		from = c.Tail.FirstLSN
 	}
-	return r.SQL.Exec(ctx, st.source, "", stmt, statementTimeout)
+	h, err := r.SQL.History(ctx, st.source, st.mv.Spec.DatabaseName, from, 60, historyLimit)
+	if err != nil {
+		return false, err
+	}
+	for _, l := range h.Logs {
+		if len(l.Devices) == 1 && l.Devices[0] == c.TailURL && strings.EqualFold(l.FamilyGUID, st.mv.Status.SourceFamilyGUID) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// newTierQuiet is checked before any statement that makes the source writable or moves it: no
+// new-tier copy may be writable, every member must be readable, and the group object must be gone
+// whenever a recovery was recorded.
+func (r *Reconciler) newTierQuiet(ctx context.Context, st *state) (string, error) {
+	writableOn, unreadable := r.writableMembers(ctx, st)
+	if len(unreadable) > 0 {
+		return "members cannot be read (" + strings.Join(unreadable, ", ") + "); the source is not recovered until every member is read", nil
+	}
+	if len(writableOn) > 0 {
+		return "a new-tier copy is writable (" + strings.Join(writableOn, ", ") + "); the source is never recovered while one is", nil
+	}
+	if c := st.mv.Status.Cutover; c != nil && c.RecoverSentTo != "" {
+		g, err := r.getGroup(ctx, st)
+		if err != nil {
+			return "", err
+		}
+		if g != nil {
+			return "SQLDatabaseGroup " + g.Name + " still exists", nil
+		}
+	}
+	return "", nil
+}
+
+// sourceRecoveryWrite sends a rollback statement to the source behind its switch and the identity
+// guard (same batch). guard is GuardTail (RESTORING after this move's tail) or GuardOnlineNoGroup.
+func (r *Reconciler) sourceRecoveryWrite(ctx context.Context, st *state, guard, stmt string, bound time.Duration) error {
+	batch, err := sourceRecoveryBatch(st, guard, stmt)
+	if err != nil {
+		return err
+	}
+	return r.SQL.Exec(ctx, st.source, "", batch, bound)
+}
+
+// sourceRecoveryBatch builds the guarded batch in the reconcile (never in a statement's goroutine).
+func sourceRecoveryBatch(st *state, guard, stmt string) (string, error) {
+	if !st.mv.Spec.Rollback.AllowSourceRecovery {
+		return "", errors.New("refused: spec.rollback.allowSourceRecovery is false")
+	}
+	if st.mv.Status.SourceIdentity == nil {
+		return "", errors.New("refused: the source's identity is not pinned")
+	}
+	tail := ""
+	if c := st.mv.Status.Cutover; c != nil {
+		tail = c.TailURL
+	}
+	return GuardSQL(st.identity(), st.mv.Spec.DatabaseName, guard, tail) + stmt, nil
+}
+
+// startSource runs a guarded rollback statement on the source in the background.
+func (r *Reconciler) startSource(st *state, desc string, bytes int64, guard, stmt string, bound time.Duration) {
+	src := st.source
+	batch, err := sourceRecoveryBatch(st, guard, stmt)
+	r.Runner.Start(sourceKey(st.mv), desc, bytes, st.now, func(ctx context.Context) error {
+		if err != nil {
+			return err
+		}
+		return r.SQL.Exec(ctx, src, "", batch, bound)
+	})
 }
 
 func (r *Reconciler) rWaitGroupDeleted(ctx context.Context, st *state) error {
@@ -394,7 +477,7 @@ func (r *Reconciler) rShipBack(ctx context.Context, st *state) {
 	}
 	pos, sdb, err := r.sourcePosition(ctx, st)
 	if err != nil {
-		r.rbBlocked(st, "SourceUnreachable", err.Error())
+		r.rbBlocked(st, sourceReason(err), err.Error())
 		return
 	}
 	if !sdb.Exists || sdb.State != stateRESTORING {
@@ -435,14 +518,7 @@ func (r *Reconciler) rShipBack(ctx context.Context, st *state) {
 		return
 	}
 	stmt := RestoreLogSQL(mv.Spec.DatabaseName, next.Devices, IsDisk(next.Devices[0]))
-	allowed := mv.Spec.Rollback.AllowSourceRecovery
-	src := st.source
-	r.Runner.Start(key, "source: restore log "+strings.Join(next.Devices, ","), next.Bytes, st.now, func(ctx context.Context) error {
-		if !allowed {
-			return errors.New("refused: spec.rollback.allowSourceRecovery is false")
-		}
-		return r.SQL.Exec(ctx, src, "", stmt, longBound(next.Bytes))
-	})
+	r.startSource(st, "source: restore log "+strings.Join(next.Devices, ","), next.Bytes, GuardTail, stmt, longBound(next.Bytes))
 	st.want(3 * time.Second)
 }
 
@@ -462,7 +538,7 @@ func (r *Reconciler) rRecoverSource(ctx context.Context, st *state) {
 	}
 	sdb, err := r.readSource(ctx, st)
 	if err != nil {
-		r.rbBlocked(st, "SourceUnreachable", err.Error())
+		r.rbBlocked(st, sourceReason(err), err.Error())
 		return
 	}
 	if sdb.Exists && sdb.State == stateONLINE {
@@ -479,14 +555,18 @@ func (r *Reconciler) rRecoverSource(ctx context.Context, st *state) {
 		r.rbExhausted(st, "RESTORE DATABASE WITH RECOVERY on the source")
 		return
 	}
-	stmt := RecoverSQL(mv.Spec.DatabaseName)
-	src, allowed := st.source, mv.Spec.Rollback.AllowSourceRecovery
-	r.Runner.Start(key, "source: recovery", 0, st.now, func(ctx context.Context) error {
-		if !allowed {
-			return errors.New("refused: spec.rollback.allowSourceRecovery is false")
+	// Never two writable copies: every member read, none writable, the group gone when a recovery
+	// was recorded. The guard in the batch checks that the source copy is RESTORING after this
+	// move's own tail-log backup.
+	if why, err := r.newTierQuiet(ctx, st); err != nil || why != "" {
+		if err != nil {
+			why = err.Error()
 		}
-		return r.SQL.Exec(ctx, src, "", stmt, tailBound)
-	})
+		r.rbBlocked(st, "NewTierNotQuiet", why)
+		return
+	}
+	stmt := RecoverSQL(mv.Spec.DatabaseName)
+	r.startSource(st, "source: recovery", 0, GuardTail, stmt, tailBound)
 	st.want(3 * time.Second)
 }
 
@@ -494,14 +574,14 @@ func (r *Reconciler) rReadd(ctx context.Context, st *state) {
 	mv := st.mv
 	rb := mv.Status.Rollback
 	ag := mv.Spec.Source.AvailabilityGroup
-	if ag == "" || mv.Status.Cutover == nil || mv.Status.Cutover.RemovedFromSourceGroupAt == nil {
+	if c := mv.Status.Cutover; ag == "" || c == nil || (c.RemoveSentAt == nil && c.RemovedFromSourceGroupAt == nil) {
 		// The move never removed the database from a group: nothing to add back.
 		r.setRStep(st, RStepDone)
 		return
 	}
 	sdb, err := r.readSource(ctx, st)
 	if err != nil {
-		r.rbBlocked(st, "SourceUnreachable", err.Error())
+		r.rbBlocked(st, sourceReason(err), err.Error())
 		return
 	}
 	if strings.EqualFold(sdb.Group, ag) {
@@ -527,7 +607,7 @@ func (r *Reconciler) rReadd(ctx context.Context, st *state) {
 		r.rbExhausted(st, "ADD DATABASE on the source")
 		return
 	}
-	if err := r.sourceRecoveryWrite(ctx, st, AddToGroupSQL(ag, mv.Spec.DatabaseName)); err != nil {
+	if err := r.sourceRecoveryWrite(ctx, st, GuardOnlineNoGroup, AddToGroupSQL(ag, mv.Spec.DatabaseName), statementTimeout); err != nil {
 		r.rbFailed(st, fmt.Sprintf("ALTER AVAILABILITY GROUP %s ADD DATABASE on %s", ag, sdb.Server), err)
 		return
 	}

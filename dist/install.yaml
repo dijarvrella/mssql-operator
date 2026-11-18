@@ -769,8 +769,11 @@ spec:
                     type: boolean
                 type: object
               source:
-                description: MoveSource describes how to reach the database on the
-                  old tier.
+                description: |-
+                  MoveSource names the source. The address, the credential and the pinned server certificate
+                  come from the operator's allowlist of source endpoints (flag --move-sources-file, a file only
+                  cluster admins control), never from the move object: whoever may create a move can only pick an
+                  endpoint an admin listed. Immutable once the source's identity is recorded (first read).
                 properties:
                   availabilityGroup:
                     description: |-
@@ -778,59 +781,20 @@ spec:
                       the database is removed from it on the source primary (behind allowSourceTailLogBackup).
                     pattern: ^[A-Za-z_][A-Za-z0-9_-]{0,127}$
                     type: string
-                  credentialsSecretRef:
-                    description: |-
-                      CredentialsSecretRef: the login used for every source statement. Reads need VIEW SERVER STATE
-                      and msdb read; the switched statements (see allowSourceTailLogBackup and
-                      rollback.allowSourceRecovery) need ALTER AVAILABILITY GROUP, BACKUP LOG and RESTORE rights.
-                    properties:
-                      name:
-                        minLength: 1
-                        type: string
-                      passwordKey:
-                        default: password
-                        type: string
-                      usernameKey:
-                        default: username
-                        type: string
-                    required:
-                    - name
-                    type: object
-                  historyHosts:
-                    description: |-
-                      HistoryHosts are the other instances of the source group (host:port or host). Backups are
-                      recorded in the msdb of the instance that took them, so after a failover of the old group the
-                      chain is split between instances; their histories are merged (read only).
-                    items:
-                      type: string
-                    maxItems: 4
-                    type: array
-                  host:
-                    description: 'Host of the source primary (for OMS_AG: the listener,
-                      or the primary pod''s address).'
-                    minLength: 1
+                  endpoint:
+                    description: Endpoint is the name of an entry of the operator's
+                      source allowlist.
+                    pattern: ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$
                     type: string
-                  port:
-                    default: 1433
-                    format: int32
-                    maximum: 65535
-                    minimum: 1
-                    type: integer
                 required:
-                - credentialsSecretRef
-                - host
+                - endpoint
                 type: object
               verification:
-                description: MoveVerificationSpec bounds the data check at cutover.
+                description: |-
+                  MoveVerificationSpec selects the tables whose row counts are compared at cutover. Only metadata
+                  is read (sys.dm_db_partition_stats), on the source in the same pass as the tail-log backup and
+                  on the recovered copy: no table is scanned on the shared primary.
                 properties:
-                  checksumMaxRows:
-                    default: 200000
-                    description: |-
-                      ChecksumMaxRows: tables up to this many rows also get CHECKSUM_AGG(BINARY_CHECKSUM(*)); larger
-                      ones are compared by COUNT_BIG(*) only.
-                    format: int64
-                    minimum: 0
-                    type: integer
                   sampleTables:
                     default: 20
                     format: int32
@@ -867,6 +831,12 @@ spec:
           status:
             description: SQLDatabaseMoveStatus is the observed state.
             properties:
+              abortedWindowStart:
+                description: |-
+                  AbortedWindowStart: a cutover in this window was aborted after REMOVE (the database was
+                  re-added); a new cutover needs a new window.
+                format: date-time
+                type: string
               chainBreak:
                 description: |-
                   ChainBreak, once set, stops pre-seed until a person resets it (annotation
@@ -952,6 +922,21 @@ spec:
                   groupReadyAt:
                     format: date-time
                     type: string
+                  members:
+                    items:
+                      type: string
+                    type: array
+                  outsideGroupSeconds:
+                    description: |-
+                      OutsideGroupSeconds: time the source database spent ONLINE outside its group (REMOVE to tail
+                      or re-add).
+                    format: int64
+                    type: integer
+                  preferredPrimary:
+                    description: |-
+                      PreferredPrimary and Members are recorded when the cutover starts and used from then on (the
+                      spec fields are immutable from then on as well).
+                    type: string
                   publishedAddress:
                     type: string
                   publishedAt:
@@ -959,10 +944,29 @@ spec:
                       at the new primary and every check passed.'
                     format: date-time
                     type: string
+                  readdedAt:
+                    description: 'ReaddedAt: the tail could not be taken in time after
+                      REMOVE and the database was added back.'
+                    format: date-time
+                    type: string
+                  recoverSentAt:
+                    format: date-time
+                    type: string
+                  recoverSentTo:
+                    description: |-
+                      RecoverSentTo is the one member RESTORE ... WITH RECOVERY was (or is about to be) sent to,
+                      recorded with a locked write before the statement. No other member is ever recovered.
+                    type: string
                   recoveredAt:
                     description: |-
                       RecoveredAt: RESTORE ... WITH RECOVERY on the preferred primary; from here the new copy is the
                       only writable one.
+                    format: date-time
+                    type: string
+                  removeSentAt:
+                    description: |-
+                      RemoveSentAt is recorded before REMOVE DATABASE is sent; only then may "the database is in no
+                      group" be read as "already removed".
                     format: date-time
                     type: string
                   removedFromSourceGroupAt:
@@ -1307,6 +1311,43 @@ spec:
                   SourceFamilyGUID identifies the source database's backup family; every backup applied must
                   carry it.
                 type: string
+              sourceIdentity:
+                description: |-
+                  SourceIdentity is pinned at the first read of the source; every source statement re-checks it
+                  in its own batch and refuses on any difference.
+                properties:
+                  address:
+                    type: string
+                  brokerGUID:
+                    type: string
+                  endpoint:
+                    description: Endpoint is the allowlist entry and Address its host:port,
+                      as pinned.
+                    type: string
+                  familyGUID:
+                    description: FamilyGUID of the database (sys.database_recovery_status).
+                    type: string
+                  groupID:
+                    type: string
+                  groupName:
+                    description: GroupName and GroupID of the availability group the
+                      database was in ("" = none).
+                    type: string
+                  pinnedAt:
+                    format: date-time
+                    type: string
+                  server:
+                    description: Server is @@SERVERNAME; BrokerGUID the service_broker_guid
+                      of msdb (unique per installation).
+                    type: string
+                required:
+                - address
+                - brokerGUID
+                - endpoint
+                - familyGUID
+                - pinnedAt
+                - server
+                type: object
               sourceLastLogBackup:
                 description: SourceLastLogBackup is the newest log backup in the source's
                   history.
@@ -1372,17 +1413,13 @@ spec:
                       properties:
                         match:
                           type: boolean
-                        sourceChecksum:
-                          format: int64
-                          type: integer
                         sourceRows:
+                          description: SourceRows from sys.dm_db_partition_stats on
+                            the source (metadata, no scan).
                           format: int64
                           type: integer
                         table:
                           type: string
-                        targetChecksum:
-                          format: int64
-                          type: integer
                         targetRows:
                           format: int64
                           type: integer
@@ -1395,6 +1432,18 @@ spec:
         required:
         - spec
         type: object
+        x-kubernetes-validations:
+        - message: spec.source cannot change once the source's identity is recorded
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.sourceIdentity) || (self.spec.source.endpoint
+            == oldSelf.spec.source.endpoint && has(self.spec.source.availabilityGroup)
+            == has(oldSelf.spec.source.availabilityGroup) && (!has(self.spec.source.availabilityGroup)
+            || self.spec.source.availabilityGroup == oldSelf.spec.source.availabilityGroup))'
+        - message: spec.group.preferredPrimary and members cannot change once the
+            cutover has started
+          rule: '!has(oldSelf.status) || !has(oldSelf.status.cutover) || (self.spec.group.preferredPrimary
+            == oldSelf.spec.group.preferredPrimary && has(self.spec.group.members)
+            == has(oldSelf.spec.group.members) && (!has(self.spec.group.members) ||
+            self.spec.group.members == oldSelf.spec.group.members))'
     served: true
     storage: true
     subresources:

@@ -41,11 +41,21 @@ type fakeSQL struct {
 	fail map[string]error
 	// failRead: host -> error for every read.
 	failRead map[string]error
-	seq      int
+	// identity overrides what a host reports (server name, broker GUID) and what its guard sees.
+	identity map[string][2]string
+	// guardIdentity, when set for a host, is what SQL Server itself sees in a statement's batch
+	// (models a change between the read and the write).
+	guardIdentity map[string][2]string
+	// reads counts every read per host.
+	reads map[string]int
+	// after is called (locked) after a statement was applied.
+	after func(host, stmt string)
+	seq   int
 }
 
 type fakeCall struct {
 	Host, DB, Stmt string
+	Guarded        bool
 }
 
 type fakeBackup struct {
@@ -83,7 +93,8 @@ type fakeRestore struct {
 }
 
 func newFakeSQL(now func() time.Time) *fakeSQL {
-	return &fakeSQL{now: now, hosts: map[string]*fakeHost{}, store: map[string]*fakeBackup{}, fail: map[string]error{}, failRead: map[string]error{}}
+	return &fakeSQL{now: now, hosts: map[string]*fakeHost{}, store: map[string]*fakeBackup{}, fail: map[string]error{}, failRead: map[string]error{},
+		identity: map[string][2]string{}, guardIdentity: map[string][2]string{}, reads: map[string]int{}}
 }
 
 func (f *fakeSQL) host(h string) *fakeHost {
@@ -142,16 +153,6 @@ func (f *fakeSQL) takeBackupLocked(h, db, typ, device string, finished time.Time
 	return b
 }
 
-func (f *fakeSQL) record(t Target, db, stmt string) error {
-	f.calls = append(f.calls, fakeCall{Host: t.Host, DB: db, Stmt: stmt})
-	for k, err := range f.fail {
-		if strings.Contains(stmt, k) {
-			return err
-		}
-	}
-	return nil
-}
-
 // execs returns the statements sent to host.
 func (f *fakeSQL) execs(host string) []string {
 	f.mu.Lock()
@@ -181,7 +182,16 @@ func (f *fakeSQL) db(h string) *fakeDB {
 	return f.host(h).dbs[tdb]
 }
 
+// ident is what host reports: server name and msdb broker GUID.
+func (f *fakeSQL) ident(host string) (string, string) {
+	if id, ok := f.identity[host]; ok {
+		return id[0], id[1]
+	}
+	return host, "broker-" + host
+}
+
 func (f *fakeSQL) readErr(t Target) error {
+	f.reads[t.Host]++
 	if err := f.failRead[t.Host]; err != nil {
 		return err
 	}
@@ -230,10 +240,16 @@ func (f *fakeSQL) SourceDatabase(_ context.Context, t Target, db string) (*Sourc
 	}
 	d := f.host(t.Host).dbs[db]
 	if d == nil {
-		return &SourceDB{Server: t.Host}, nil
+		server, broker := f.ident(t.Host)
+		return &SourceDB{Server: server, BrokerGUID: broker}, nil
 	}
-	return &SourceDB{Exists: true, State: d.state, RecoveryModel: "FULL", Updateability: "READ_WRITE", Group: d.group, GroupRole: d.role,
-		FamilyGUID: d.family, Sessions: d.sessions, Server: t.Host}, nil
+	server, broker := f.ident(t.Host)
+	gid := ""
+	if d.group != "" {
+		gid = "gid-" + d.group
+	}
+	return &SourceDB{Exists: true, State: d.state, RecoveryModel: "FULL", Updateability: "READ_WRITE", Group: d.group, GroupID: gid, GroupRole: d.role,
+		FamilyGUID: d.family, Sessions: d.sessions, Server: server, BrokerGUID: broker}, nil
 }
 
 func (f *fakeSQL) TargetDatabase(_ context.Context, t Target, db, family string, since time.Time) (*TargetDB, error) {
@@ -281,15 +297,14 @@ func (f *fakeSQL) Space(_ context.Context, t Target) (*Space, error) {
 	return &Space{DataDir: "/var/opt/mssql/data/", LogDir: "/var/opt/mssql/data/", DataFree: x.free, LogFree: x.free, SameVolume: true}, nil
 }
 
-func (f *fakeSQL) TableChecks(_ context.Context, t Target, db string, _ []string, _ int32, _ int64) ([]TableCheck, error) {
+func (f *fakeSQL) TableChecks(_ context.Context, t Target, db string, _ []string, _ int32) ([]TableCheck, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	d := f.host(t.Host).dbs[db]
 	if d == nil {
 		return nil, errors.New("no database")
 	}
-	cs := d.rows * 7
-	return []TableCheck{{Table: "dbo.Orders", Rows: d.rows, Checksum: &cs}}, nil
+	return []TableCheck{{Table: "dbo.Orders", Rows: d.rows}}, nil
 }
 
 func (f *fakeSQL) FullTextCatalogs(_ context.Context, _ Target, _ string) ([]FullTextCatalog, error) {
@@ -309,12 +324,93 @@ var (
 	reAdd        = regexp.MustCompile(`^ALTER AVAILABILITY GROUP \[([^\]]+)\] ADD DATABASE \[([^\]]+)\];$`)
 )
 
+var (
+	reGuardServer = regexp.MustCompile(`@@SERVERNAME <> N'([^']*)'`)
+	reGuardBroker = regexp.MustCompile(`service_broker_guid = TRY_CONVERT\(uniqueidentifier, N'([^']*)'\)`)
+	reGuardFamily = regexp.MustCompile(`family_guid = TRY_CONVERT\(uniqueidentifier, N'([^']*)'\)`)
+	reGuardGroup  = regexp.MustCompile(`adc.group_id = TRY_CONVERT\(uniqueidentifier, N'([^']*)'\)`)
+	reGuardDevice = regexp.MustCompile(`physical_device_name = N'([^']*)'`)
+)
+
+// guard evaluates a GuardSQL prefix against the host's state the way SQL Server would.
+func (f *fakeSQL) guard(host, db, g string) error {
+	server, broker := f.ident(host)
+	if id, ok := f.guardIdentity[host]; ok {
+		server, broker = id[0], id[1]
+	}
+	if m := reGuardServer.FindStringSubmatch(g); m == nil || m[1] != server {
+		return &SQLError{Number: 51001, Message: "server"}
+	}
+	if m := reGuardBroker.FindStringSubmatch(g); m == nil || m[1] != broker {
+		return &SQLError{Number: 51001, Message: "broker"}
+	}
+	d := f.host(host).dbs[db]
+	fam := ""
+	if m := reGuardFamily.FindStringSubmatch(g); m != nil {
+		fam = m[1]
+	}
+	switch {
+	case strings.Contains(g, "51002"):
+		if d == nil || d.state != stateONLINE || d.family != fam {
+			return &SQLError{Number: 51002, Message: "database"}
+		}
+		if strings.Contains(g, "51003") {
+			m := reGuardGroup.FindStringSubmatch(g)
+			if d.group == "" || m == nil || "gid-"+d.group != m[1] || d.role != rolePRIMARY {
+				return &SQLError{Number: 51003, Message: "group"}
+			}
+		}
+		if strings.Contains(g, "51004") && d.group != "" {
+			return &SQLError{Number: 51004, Message: "in a group"}
+		}
+	case strings.Contains(g, "51005"):
+		dev := ""
+		if m := reGuardDevice.FindStringSubmatch(g); m != nil {
+			dev = m[1]
+		}
+		found := false
+		for _, b := range f.host(host).history {
+			if b.Type == TypeLog && b.Devices[0] == dev && b.FamilyGUID == fam {
+				found = true
+			}
+		}
+		if d == nil || d.state != stateRESTORING || !found {
+			return &SQLError{Number: 51005, Message: "tail"}
+		}
+	}
+	return nil
+}
+
 func (f *fakeSQL) Exec(_ context.Context, t Target, dbName, stmt string, _ time.Duration) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if err := f.record(t, dbName, stmt); err != nil {
-		return err
+	guard := ""
+	if g, rest, ok := strings.Cut(stmt, GuardEnd); ok {
+		guard, stmt = g, rest
 	}
+	f.calls = append(f.calls, fakeCall{Host: t.Host, DB: dbName, Stmt: stmt, Guarded: guard != ""})
+	for k, err := range f.fail {
+		if strings.Contains(stmt, k) {
+			return err
+		}
+	}
+	if guard != "" {
+		db := tdb
+		for _, re := range []*regexp.Regexp{reRemove, reAdd} {
+			if m := re.FindStringSubmatch(stmt); m != nil {
+				db = m[2]
+			}
+		}
+		if err := f.guard(t.Host, db, guard); err != nil {
+			f.calls[len(f.calls)-1].Stmt = "REFUSED BY GUARD: " + stmt
+			return err
+		}
+	}
+	defer func() {
+		if f.after != nil {
+			f.after(t.Host, stmt)
+		}
+	}()
 	x := f.host(t.Host)
 	now := f.now()
 	switch {

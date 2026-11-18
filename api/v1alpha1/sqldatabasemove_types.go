@@ -20,45 +20,19 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-// MoveCredentialsRef names a Secret in the move's namespace (the SQL namespace) holding the login
-// for the source. It is read by name only (namespaced Role, config/sql-namespace-rbac); its values
-// never appear in status, events or logs.
-type MoveCredentialsRef struct {
-	// +kubebuilder:validation:MinLength=1
-	Name string `json:"name"`
-	// +kubebuilder:default=username
-	// +optional
-	UsernameKey string `json:"usernameKey,omitempty"`
-	// +kubebuilder:default=password
-	// +optional
-	PasswordKey string `json:"passwordKey,omitempty"`
-}
-
-// MoveSource describes how to reach the database on the old tier.
+// MoveSource names the source. The address, the credential and the pinned server certificate
+// come from the operator's allowlist of source endpoints (flag --move-sources-file, a file only
+// cluster admins control), never from the move object: whoever may create a move can only pick an
+// endpoint an admin listed. Immutable once the source's identity is recorded (first read).
 type MoveSource struct {
-	// Host of the source primary (for OMS_AG: the listener, or the primary pod's address).
-	// +kubebuilder:validation:MinLength=1
-	Host string `json:"host"`
-	// +kubebuilder:default=1433
-	// +kubebuilder:validation:Minimum=1
-	// +kubebuilder:validation:Maximum=65535
-	// +optional
-	Port int32 `json:"port,omitempty"`
-	// CredentialsSecretRef: the login used for every source statement. Reads need VIEW SERVER STATE
-	// and msdb read; the switched statements (see allowSourceTailLogBackup and
-	// rollback.allowSourceRecovery) need ALTER AVAILABILITY GROUP, BACKUP LOG and RESTORE rights.
-	CredentialsSecretRef MoveCredentialsRef `json:"credentialsSecretRef"`
+	// Endpoint is the name of an entry of the operator's source allowlist.
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$`
+	Endpoint string `json:"endpoint"`
 	// AvailabilityGroup the source database belongs to (OMS_AG); empty when it is in none. At cutover
 	// the database is removed from it on the source primary (behind allowSourceTailLogBackup).
 	// +kubebuilder:validation:Pattern=`^[A-Za-z_][A-Za-z0-9_-]{0,127}$`
 	// +optional
 	AvailabilityGroup string `json:"availabilityGroup,omitempty"`
-	// HistoryHosts are the other instances of the source group (host:port or host). Backups are
-	// recorded in the msdb of the instance that took them, so after a failover of the old group the
-	// chain is split between instances; their histories are merged (read only).
-	// +kubebuilder:validation:MaxItems=4
-	// +optional
-	HistoryHosts []string `json:"historyHosts,omitempty"`
 }
 
 // MoveBackupSpec is where the source's backups are and where the tail-log backup goes.
@@ -166,7 +140,9 @@ type MoveRollbackSpec struct {
 	NewTierBackupURLPrefix string `json:"newTierBackupURLPrefix,omitempty"`
 }
 
-// MoveVerificationSpec bounds the data check at cutover.
+// MoveVerificationSpec selects the tables whose row counts are compared at cutover. Only metadata
+// is read (sys.dm_db_partition_stats), on the source in the same pass as the tail-log backup and
+// on the recovered copy: no table is scanned on the shared primary.
 type MoveVerificationSpec struct {
 	// Tables (schema.table) compared; empty means the sampleTables largest user tables by rows.
 	// +kubebuilder:validation:MaxItems=50
@@ -177,12 +153,6 @@ type MoveVerificationSpec struct {
 	// +kubebuilder:validation:Maximum=100
 	// +optional
 	SampleTables int32 `json:"sampleTables,omitempty"`
-	// ChecksumMaxRows: tables up to this many rows also get CHECKSUM_AGG(BINARY_CHECKSUM(*)); larger
-	// ones are compared by COUNT_BIG(*) only.
-	// +kubebuilder:default=200000
-	// +kubebuilder:validation:Minimum=0
-	// +optional
-	ChecksumMaxRows int64 `json:"checksumMaxRows,omitempty"`
 }
 
 // FullTextRebuild selects the full-text step of the cutover.
@@ -309,14 +279,11 @@ type MoveMemberStatus struct {
 // MoveTableCheck is one verified table.
 type MoveTableCheck struct {
 	Table string `json:"table"`
+	// SourceRows from sys.dm_db_partition_stats on the source (metadata, no scan).
 	// +optional
 	SourceRows int64 `json:"sourceRows"`
 	// +optional
-	SourceChecksum *int64 `json:"sourceChecksum,omitempty"`
-	// +optional
 	TargetRows *int64 `json:"targetRows,omitempty"`
-	// +optional
-	TargetChecksum *int64 `json:"targetChecksum,omitempty"`
 	// +optional
 	Match bool `json:"match,omitempty"`
 }
@@ -364,6 +331,29 @@ type MoveCutoverStatus struct {
 	// TenantStoppedAt: the marker was seen and the source showed no session in the database.
 	// +optional
 	TenantStoppedAt *metav1.Time `json:"tenantStoppedAt,omitempty"`
+	// PreferredPrimary and Members are recorded when the cutover starts and used from then on (the
+	// spec fields are immutable from then on as well).
+	// +optional
+	PreferredPrimary string `json:"preferredPrimary,omitempty"`
+	// +optional
+	Members []string `json:"members,omitempty"`
+	// RemoveSentAt is recorded before REMOVE DATABASE is sent; only then may "the database is in no
+	// group" be read as "already removed".
+	// +optional
+	RemoveSentAt *metav1.Time `json:"removeSentAt,omitempty"`
+	// ReaddedAt: the tail could not be taken in time after REMOVE and the database was added back.
+	// +optional
+	ReaddedAt *metav1.Time `json:"readdedAt,omitempty"`
+	// OutsideGroupSeconds: time the source database spent ONLINE outside its group (REMOVE to tail
+	// or re-add).
+	// +optional
+	OutsideGroupSeconds int64 `json:"outsideGroupSeconds,omitempty"`
+	// RecoverSentTo is the one member RESTORE ... WITH RECOVERY was (or is about to be) sent to,
+	// recorded with a locked write before the statement. No other member is ever recovered.
+	// +optional
+	RecoverSentTo string `json:"recoverSentTo,omitempty"`
+	// +optional
+	RecoverSentAt *metav1.Time `json:"recoverSentAt,omitempty"`
 	// RemovedFromSourceGroupAt: ALTER AVAILABILITY GROUP ... REMOVE DATABASE ran on the source.
 	// +optional
 	RemovedFromSourceGroupAt *metav1.Time `json:"removedFromSourceGroupAt,omitempty"`
@@ -435,6 +425,24 @@ type MoveRollbackStatus struct {
 	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
 }
 
+// MoveSourceIdentity identifies the source instance and database.
+type MoveSourceIdentity struct {
+	// Endpoint is the allowlist entry and Address its host:port, as pinned.
+	Endpoint string `json:"endpoint"`
+	Address  string `json:"address"`
+	// Server is @@SERVERNAME; BrokerGUID the service_broker_guid of msdb (unique per installation).
+	Server     string `json:"server"`
+	BrokerGUID string `json:"brokerGUID"`
+	// FamilyGUID of the database (sys.database_recovery_status).
+	FamilyGUID string `json:"familyGUID"`
+	// GroupName and GroupID of the availability group the database was in ("" = none).
+	// +optional
+	GroupName string `json:"groupName,omitempty"`
+	// +optional
+	GroupID  string      `json:"groupID,omitempty"`
+	PinnedAt metav1.Time `json:"pinnedAt"`
+}
+
 // SQLDatabaseMoveStatus is the observed state.
 type SQLDatabaseMoveStatus struct {
 	// +optional
@@ -450,6 +458,14 @@ type SQLDatabaseMoveStatus struct {
 	// SourceServer is @@SERVERNAME of the source primary as last read.
 	// +optional
 	SourceServer string `json:"sourceServer,omitempty"`
+	// SourceIdentity is pinned at the first read of the source; every source statement re-checks it
+	// in its own batch and refuses on any difference.
+	// +optional
+	SourceIdentity *MoveSourceIdentity `json:"sourceIdentity,omitempty"`
+	// AbortedWindowStart: a cutover in this window was aborted after REMOVE (the database was
+	// re-added); a new cutover needs a new window.
+	// +optional
+	AbortedWindowStart *metav1.Time `json:"abortedWindowStart,omitempty"`
 	// +optional
 	SourceDatabaseState string `json:"sourceDatabaseState,omitempty"`
 	// +optional
@@ -500,6 +516,8 @@ type SQLDatabaseMoveStatus struct {
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Step",type=string,JSONPath=`.status.cutover.step`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.sourceIdentity) || (self.spec.source.endpoint == oldSelf.spec.source.endpoint && has(self.spec.source.availabilityGroup) == has(oldSelf.spec.source.availabilityGroup) && (!has(self.spec.source.availabilityGroup) || self.spec.source.availabilityGroup == oldSelf.spec.source.availabilityGroup))",message="spec.source cannot change once the source's identity is recorded"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.cutover) || (self.spec.group.preferredPrimary == oldSelf.spec.group.preferredPrimary && has(self.spec.group.members) == has(oldSelf.spec.group.members) && (!has(self.spec.group.members) || self.spec.group.members == oldSelf.spec.group.members))",message="spec.group.preferredPrimary and members cannot change once the cutover has started"
 
 // SQLDatabaseMove moves one database from the old tier (OMS_AG) into an SQLDatabaseGroup:
 // pre-seed from the source's backups, a cutover only on a person's instruction, and a way back.

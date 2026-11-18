@@ -36,13 +36,21 @@ const stateONLINE = "ONLINE"
 // rolePRIMARY is the role_desc of a primary replica.
 const rolePRIMARY = "PRIMARY"
 
-// readSource reads the source database on the source primary and records its identity. A change
-// of the database family (re-created or restored on the source) is a chain break.
+// IdentityError: the source no longer is the pinned instance or database. Nothing is sent to it.
+type IdentityError struct{ Msg string }
+
+func (e *IdentityError) Error() string { return e.Msg }
+
+// readSource reads the source database on the source primary. The first successful read pins the
+// source's identity (address, @@SERVERNAME, msdb's service broker GUID, the database's family and
+// its availability group); every later read is compared with it and any difference is an
+// IdentityError, before and during the cutover alike. Pinning needs the database ONLINE: a source
+// first seen RESTORING is not pinned (it could be a copy left by something else).
 func (r *Reconciler) readSource(ctx context.Context, st *state) (*SourceDB, error) {
 	mv := st.mv
 	sdb, err := r.SQL.SourceDatabase(ctx, st.source, mv.Spec.DatabaseName)
 	if err != nil {
-		return nil, fmt.Errorf("source %s: %w", st.source.Host, err)
+		return nil, fmt.Errorf("source %s: %w", st.endpoint.Name, err)
 	}
 	mv.Status.SourceServer = sdb.Server
 	mv.Status.SourceDatabaseState = sdb.State
@@ -50,14 +58,50 @@ func (r *Reconciler) readSource(ctx context.Context, st *state) (*SourceDB, erro
 	if !sdb.Exists {
 		return sdb, nil
 	}
-	switch {
-	case mv.Status.SourceFamilyGUID == "":
-		mv.Status.SourceFamilyGUID = sdb.FamilyGUID
-	case sdb.FamilyGUID != "" && !strings.EqualFold(sdb.FamilyGUID, mv.Status.SourceFamilyGUID) && mv.Status.Cutover == nil:
-		mv.Status.ChainBreak = fmt.Sprintf("the source database's backup family changed from %s to %s (re-created or restored on the source); the members' copies cannot follow it",
-			mv.Status.SourceFamilyGUID, sdb.FamilyGUID)
+	id := mv.Status.SourceIdentity
+	if id == nil {
+		if sdb.State != stateONLINE || sdb.BrokerGUID == "" || sdb.FamilyGUID == "" || sdb.Server == "" {
+			return sdb, &IdentityError{Msg: fmt.Sprintf("the source cannot be pinned: database %s is %q on %q (an ONLINE database with a backup family is needed for the first read)", mv.Spec.DatabaseName, sdb.State, sdb.Server)}
+		}
+		id = &sqlv1alpha1.MoveSourceIdentity{Endpoint: mv.Spec.Source.Endpoint, Address: st.endpoint.Address(), Server: sdb.Server,
+			BrokerGUID: sdb.BrokerGUID, FamilyGUID: sdb.FamilyGUID, PinnedAt: metav1.NewTime(st.now)}
+		if sdb.Group != "" && strings.EqualFold(sdb.Group, mv.Spec.Source.AvailabilityGroup) {
+			id.GroupName, id.GroupID = sdb.Group, sdb.GroupID
+		}
+		mv.Status.SourceIdentity = id
+		if mv.Status.SourceFamilyGUID == "" {
+			mv.Status.SourceFamilyGUID = sdb.FamilyGUID
+		}
+		r.event(mv, corev1.EventTypeNormal, "SourcePinned", fmt.Sprintf("source pinned: %s at %s, msdb broker %s, family %s, group %q", id.Server, id.Address, id.BrokerGUID, id.FamilyGUID, id.GroupName))
+	}
+	if msg := identityDiff(id, st.endpoint.Address(), sdb); msg != "" {
+		return sdb, &IdentityError{Msg: msg}
 	}
 	return sdb, nil
+}
+
+// identityDiff compares a source read with the pinned identity ("" = same).
+func identityDiff(id *sqlv1alpha1.MoveSourceIdentity, addr string, sdb *SourceDB) string {
+	var d []string
+	if !strings.EqualFold(id.Address, addr) {
+		d = append(d, fmt.Sprintf("address %s (pinned %s)", addr, id.Address))
+	}
+	if !strings.EqualFold(sdb.Server, id.Server) {
+		d = append(d, fmt.Sprintf("server %s (pinned %s)", sdb.Server, id.Server))
+	}
+	if !strings.EqualFold(sdb.BrokerGUID, id.BrokerGUID) {
+		d = append(d, fmt.Sprintf("msdb broker %s (pinned %s)", sdb.BrokerGUID, id.BrokerGUID))
+	}
+	if sdb.FamilyGUID != "" && !strings.EqualFold(sdb.FamilyGUID, id.FamilyGUID) {
+		d = append(d, fmt.Sprintf("database family %s (pinned %s)", sdb.FamilyGUID, id.FamilyGUID))
+	}
+	if sdb.Group != "" && !strings.EqualFold(sdb.GroupID, id.GroupID) {
+		d = append(d, fmt.Sprintf("availability group %s %s (pinned %q %s)", sdb.Group, sdb.GroupID, id.GroupName, id.GroupID))
+	}
+	if len(d) == 0 {
+		return ""
+	}
+	return "the source is not the pinned one: " + strings.Join(d, ", ") + "; nothing is sent to it. A failover of the old group or an edited allowlist entry needs a new move"
 }
 
 // preseed restores and follows the source's backups on every member. With catchUp the spec's
@@ -73,7 +117,7 @@ func (r *Reconciler) preseed(ctx context.Context, st *state, catchUp bool) error
 	}
 	sdb, err := r.readSource(ctx, st)
 	if err != nil {
-		r.blockedSoft(st, "SourceUnreachable", err.Error())
+		r.blockedSoft(st, sourceReason(err), err.Error())
 		return nil
 	}
 	if !sdb.Exists {
@@ -85,7 +129,7 @@ func (r *Reconciler) preseed(ctx context.Context, st *state, catchUp bool) error
 		return nil
 	}
 	if err := r.readHistory(ctx, st, false); err != nil {
-		r.blockedSoft(st, "SourceUnreachable", err.Error())
+		r.blockedSoft(st, sourceReason(err), err.Error())
 		return nil
 	}
 	r.recordHistory(st)
@@ -490,4 +534,13 @@ func (r *Reconciler) atLSN(st *state, lsn string) (bool, []string) {
 		}
 	}
 	return len(behind) == 0, behind
+}
+
+// sourceReason names the condition reason for a failed source read.
+func sourceReason(err error) string {
+	var ie *IdentityError
+	if errors.As(err, &ie) {
+		return "SourceIdentityChanged"
+	}
+	return "SourceUnreachable"
 }

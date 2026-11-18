@@ -1,8 +1,9 @@
 # Applied once in the SQL namespace (the samples use "sqlop") when a database is moved from the old
-# tier (SQLDatabaseMove, SQLOP-9). The move reads the login for the source (spec.source.
-# credentialsSecretRef) by name only: get on the named Secrets, no list or watch, nothing else.
-# Add each Secret a move names to resourceNames (onboarding step of a wave); one Secret normally
-# serves every move of the wave. Values never appear in status, events or logs.
+# tier (SQLDatabaseMove, SQLOP-9). The move reads the login for the source by name only: the Secret
+# named by the source's entry in the operator's allowlist (--move-sources-file, written by cluster
+# admins), never by the move object. get on the named Secrets, no list or watch, nothing else.
+# Values never appear in status, events or logs. Create rights on sqldatabasemoves are for cluster
+# admins only.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:

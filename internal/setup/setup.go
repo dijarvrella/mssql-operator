@@ -58,6 +58,9 @@ type Options struct {
 	DatabaseGroup *group.Reconciler
 	// ResourceGovernor lets tests replace the Resource Governor controller's SQL access.
 	ResourceGovernor *rg.Reconciler
+	// MoveSourcesFile is --move-sources-file, the allowlist of old-tier sources ("" = no source
+	// access for the move controller).
+	MoveSourcesFile string
 	// DatabaseMove lets tests replace the move controller's SQL access; nil uses the real one.
 	DatabaseMove *move.Reconciler
 }
@@ -103,6 +106,13 @@ func Controllers(mgr ctrl.Manager, opts Options) error {
 	mr := opts.DatabaseMove
 	if mr == nil {
 		mr = &move.Reconciler{}
+	}
+	if mr.Sources == nil {
+		sources, err := move.LoadSources(opts.MoveSourcesFile)
+		if err != nil {
+			return err
+		}
+		mr.Sources = sources
 	}
 	if err := mr.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("SQLDatabaseMove controller: %w", err)

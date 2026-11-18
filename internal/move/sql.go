@@ -180,3 +180,52 @@ func TailDevice(prefix, db, kind, stamp string, attempt int32) string {
 	}
 	return fmt.Sprintf("%s%s%s_%s_%s_%d.trn", prefix, sep, safeFilePart(db), kind, stamp, attempt)
 }
+
+// Identity is what a source statement re-checks in its own batch.
+type Identity struct {
+	Server, BrokerGUID, FamilyGUID string
+	GroupID                        string // availability group the database must be in as PRIMARY ("" = none)
+}
+
+// GuardEnd ends the guard part of a batch (the fake SQL side in the tests splits on it).
+const GuardEnd = "-- sqlop:guard-end\n"
+
+// Guard states.
+const (
+	GuardOnlineInGroup = "online-in-group" // ONLINE, in GroupID, the local replica PRIMARY
+	GuardOnlineNoGroup = "online-no-group" // ONLINE and in no availability group
+	GuardTail          = "tail"            // RESTORING after this move's own tail-log backup (device)
+)
+
+// GuardSQL prefixes a source statement: the batch stops with an error (THROW, before the
+// statement) unless the instance is the pinned one (server name and msdb's service broker GUID),
+// the database has the pinned family, and it is in the expected state. For GuardTail the source's
+// msdb must show this move's tail device for the database and family.
+func GuardSQL(id Identity, db, state, tailDevice string) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "IF @@SERVERNAME <> %s OR NOT EXISTS (SELECT 1 FROM sys.databases WHERE name = N'msdb' AND service_broker_guid = TRY_CONVERT(uniqueidentifier, %s))\n"+
+		"    THROW 51001, N'sqlop: the source instance is not the pinned one; nothing was sent', 1;\n", quoteString(id.Server), quoteString(id.BrokerGUID))
+	switch state {
+	case GuardOnlineInGroup, GuardOnlineNoGroup:
+		fmt.Fprintf(&b, "IF NOT EXISTS (SELECT 1 FROM sys.databases d JOIN sys.database_recovery_status rs ON rs.database_id = d.database_id "+
+			"WHERE d.name = %s AND d.state_desc = N'ONLINE' AND rs.family_guid = TRY_CONVERT(uniqueidentifier, %s))\n"+
+			"    THROW 51002, N'sqlop: the source database is not the pinned one or not ONLINE; nothing was sent', 1;\n", quoteString(db), quoteString(id.FamilyGUID))
+		if state == GuardOnlineInGroup {
+			fmt.Fprintf(&b, "IF NOT EXISTS (SELECT 1 FROM sys.databases d JOIN sys.availability_databases_cluster adc ON adc.group_database_id = d.group_database_id "+
+				"JOIN sys.dm_hadr_availability_replica_states ars ON ars.group_id = adc.group_id AND ars.is_local = 1 "+
+				"WHERE d.name = %s AND adc.group_id = TRY_CONVERT(uniqueidentifier, %s) AND ars.role_desc = N'PRIMARY')\n"+
+				"    THROW 51003, N'sqlop: the source database is not in the pinned availability group on its primary; nothing was sent', 1;\n", quoteString(db), quoteString(id.GroupID))
+		} else {
+			fmt.Fprintf(&b, "IF EXISTS (SELECT 1 FROM sys.databases WHERE name = %s AND group_database_id IS NOT NULL)\n"+
+				"    THROW 51004, N'sqlop: the source database is in an availability group; nothing was sent', 1;\n", quoteString(db))
+		}
+	case GuardTail:
+		fmt.Fprintf(&b, "IF NOT EXISTS (SELECT 1 FROM sys.databases WHERE name = %s AND state_desc = N'RESTORING') OR NOT EXISTS ("+
+			"SELECT 1 FROM msdb.dbo.backupset bs JOIN msdb.dbo.backupmediafamily mf ON mf.media_set_id = bs.media_set_id "+
+			"WHERE bs.database_name = %s AND bs.type = 'L' AND bs.family_guid = TRY_CONVERT(uniqueidentifier, %s) AND mf.physical_device_name = %s)\n"+
+			"    THROW 51005, N'sqlop: the source copy is not RESTORING after this move''s own tail-log backup; nothing was sent', 1;\n",
+			quoteString(db), quoteString(db), quoteString(id.FamilyGUID), quoteString(tailDevice))
+	}
+	b.WriteString(GuardEnd)
+	return b.String()
+}

@@ -185,11 +185,10 @@ func newHarness(t *testing.T, mutate func(*sqlv1alpha1.SQLDatabaseMove)) *harnes
 		Spec: sqlv1alpha1.SQLDatabaseMoveSpec{
 			InstanceSet:  "tier1",
 			DatabaseName: tdb,
-			Source: sqlv1alpha1.MoveSource{Host: srcHost, AvailabilityGroup: srcAG,
-				CredentialsSecretRef: sqlv1alpha1.MoveCredentialsRef{Name: "legacy-sa"}},
-			Backup:  sqlv1alpha1.MoveBackupSpec{URLPrefix: diskPfx},
-			Group:   sqlv1alpha1.MoveGroupSpec{Name: groupName, PreferredPrimary: "b"},
-			PreSeed: true,
+			Source:       sqlv1alpha1.MoveSource{Endpoint: "oms-ag", AvailabilityGroup: srcAG},
+			Backup:       sqlv1alpha1.MoveBackupSpec{URLPrefix: diskPfx},
+			Group:        sqlv1alpha1.MoveGroupSpec{Name: groupName, PreferredPrimary: "b"},
+			PreSeed:      true,
 		},
 	}
 	if mutate != nil {
@@ -200,7 +199,9 @@ func newHarness(t *testing.T, mutate func(*sqlv1alpha1.SQLDatabaseMove)) *harnes
 }
 
 func (h *harness) newReconciler() *Reconciler {
-	return &Reconciler{Client: k8sClient, APIReader: k8sClient, SQL: h.fake, Runner: &Runner{}, Recorder: h.rec, Now: h.clock}
+	return &Reconciler{Client: k8sClient, APIReader: k8sClient, SQL: h.fake, Runner: &Runner{}, Recorder: h.rec, Now: h.clock,
+		Sources: map[string]SourceEndpoint{"oms-ag": {Name: "oms-ag", Host: srcHost, Port: 1433,
+			CredentialsSecret: SecretRef{Namespace: h.ns, Name: "legacy-sa", UsernameKey: "username", PasswordKey: "password"}}}}
 }
 
 // write adds rows on the source (a tenant writing).
@@ -288,7 +289,21 @@ func cond(mv *sqlv1alpha1.SQLDatabaseMove, typ string) *metav1.Condition {
 	return apimeta.FindStatusCondition(mv.Status.Conditions, typ)
 }
 
-func sourceWrites(f *fakeSQL) []string { return f.execs(srcHost) }
+// sourceWrites returns the statements sent to the source; every one must carry the identity guard.
+func sourceWrites(f *fakeSQL) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []string
+	for _, c := range f.calls {
+		if c.Host == srcHost {
+			if !c.Guarded {
+				panic("a statement reached the source without the identity guard: " + c.Stmt)
+			}
+			out = append(out, c.Stmt)
+		}
+	}
+	return out
+}
 
 // ready: ReadyForCutover with every member at the source's newest log backup and nothing running.
 func ready(mv *sqlv1alpha1.SQLDatabaseMove) bool {
@@ -616,7 +631,6 @@ func TestCutoverFailureAtEveryStepResumes(t *testing.T) {
 		name, fail, where string
 	}{
 		{"remove", "REMOVE DATABASE", "on the old tier, unchanged"},
-		{"tail", "BACKUP LOG", "on the old tier"},
 		{"applytail", "RESTORE LOG [OMS_SkoolKraft] FROM DISK = N'" + diskPfx + "OMS_SkoolKraft_tail_", "nowhere writable"},
 		{"recover", "WITH RECOVERY", "nowhere writable"},
 		{"fulltext", "FULLTEXT CATALOG", "on the new tier only"},

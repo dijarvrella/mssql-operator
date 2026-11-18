@@ -19,6 +19,7 @@ package move
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -47,7 +48,7 @@ func stepIndex(s string) int {
 
 // sourceTouched: a statement that changes the source may have run (REMOVE DATABASE or the tail).
 func sourceTouched(c *sqlv1alpha1.MoveCutoverStatus) bool {
-	return c != nil && (c.RemovedFromSourceGroupAt != nil || c.TailURL != "" || stepIndex(c.Step) >= stepIndex(StepRemoveFromSourceGroup))
+	return c != nil && (c.RemoveSentAt != nil || c.RemovedFromSourceGroupAt != nil || c.TailURL != "")
 }
 
 func (r *Reconciler) setStep(st *state, step string) {
@@ -103,7 +104,7 @@ func manualState(st *state) string {
 		return fmt.Sprintf(". Where the tenant is: nowhere writable. The source copy is RESTORING after the tail-log backup %s; no member copy is recovered. Way back without loss: roll back (spec.rollback.requested + allowSourceRecovery), which runs RESTORE DATABASE %s WITH RECOVERY on the source. Way forward: retry.", c.TailURL, db)
 	default:
 		return fmt.Sprintf(". Where the tenant is: on the new tier only. The member %s holds the only writable copy (recovered %s); the source copy is RESTORING. The tenant's pods must not start until status.phase is CutOver; roll back with spec.rollback.requested.",
-			st.mv.Spec.Group.PreferredPrimary, c.RecoveredAt.UTC().Format(time.RFC3339))
+			c.RecoverSentTo, c.RecoveredAt.UTC().Format(time.RFC3339))
 	}
 }
 
@@ -120,6 +121,10 @@ func (r *Reconciler) gate(ctx context.Context, st *state) string {
 		return "spec.allowSourceTailLogBackup is false: the cutover needs the tail-log backup on the source (and REMOVE DATABASE when the source is in a group)"
 	case mv.Status.ChainBreak != "":
 		return "the log chain is broken: " + mv.Status.ChainBreak
+	case mv.Status.AbortedWindowStart != nil && cs.WindowStart.Equal(mv.Status.AbortedWindowStart):
+		return "a cutover in this window was aborted after REMOVE (the database was added back to its group); set a new window to try again"
+	case mv.Status.SourceIdentity == nil:
+		return "the source's identity is not pinned yet"
 	}
 	if c := apimeta.FindStatusCondition(mv.Status.Conditions, CondReadyForCutover); c == nil || c.Status != metav1.ConditionTrue {
 		why := "pre-seed is not ready"
@@ -194,7 +199,8 @@ func (r *Reconciler) cutover(ctx context.Context, st *state) error {
 			return nil
 		}
 		cs := mv.Spec.Cutover
-		mv.Status.Cutover = &sqlv1alpha1.MoveCutoverStatus{StartedAt: mt(st.now), RequestedBy: cs.RequestedBy, WindowStart: cs.WindowStart, WindowEnd: cs.WindowEnd}
+		mv.Status.Cutover = &sqlv1alpha1.MoveCutoverStatus{StartedAt: mt(st.now), RequestedBy: cs.RequestedBy, WindowStart: cs.WindowStart, WindowEnd: cs.WindowEnd,
+			PreferredPrimary: mv.Spec.Group.PreferredPrimary, Members: slices.Clone(st.members)}
 		r.setStep(st, StepWaitTenantStopped)
 		r.event(mv, corev1.EventTypeNormal, "CutoverStarted", fmt.Sprintf("cutover requested by %s for the window %s..%s", cs.RequestedBy,
 			cs.WindowStart.UTC().Format(time.RFC3339), cs.WindowEnd.UTC().Format(time.RFC3339)))
@@ -272,7 +278,7 @@ func (r *Reconciler) stepWaitTenantStopped(ctx context.Context, st *state) {
 	}
 	sdb, err := r.readSource(ctx, st)
 	if err != nil {
-		r.cutoverBlocked(st, "SourceUnreachable", err.Error())
+		r.cutoverBlocked(st, sourceReason(err), err.Error())
 		return
 	}
 	if msg := sourceUsable(st, sdb); msg != "" {
@@ -307,7 +313,7 @@ func sourceUsable(st *state, sdb *SourceDB) string {
 
 func (r *Reconciler) stepCatchUp(ctx context.Context, st *state) error {
 	if err := r.readHistory(ctx, st, st.mv.Status.Cutover.StepStartedAt != nil && st.now.Sub(st.mv.Status.Cutover.StepStartedAt.Time) < 5*time.Second); err != nil {
-		r.cutoverBlocked(st, "SourceUnreachable", err.Error())
+		r.cutoverBlocked(st, sourceReason(err), err.Error())
 		return nil
 	}
 	r.recordHistory(st)
@@ -354,42 +360,80 @@ func (r *Reconciler) blockedMembers(st *state) string {
 	return strings.Join(out, "; ")
 }
 
+// capture reads the source's metadata row counts (sys.dm_db_partition_stats: no table scan on the
+// shared primary). Called with the tenant stopped and zero sessions observed in the same pass; the
+// last capture is the one taken immediately before the tail-log backup.
+func (r *Reconciler) capture(ctx context.Context, st *state) error {
+	mv := st.mv
+	v := mv.Spec.Verification
+	sample := v.SampleTables
+	if sample == 0 {
+		sample = 20
+	}
+	checks, err := r.SQL.TableChecks(ctx, st.source, mv.Spec.DatabaseName, v.Tables, sample)
+	if err != nil {
+		return err
+	}
+	vs := &sqlv1alpha1.MoveVerificationStatus{CapturedAt: mt(st.now)}
+	for _, tc := range checks {
+		vs.Tables = append(vs.Tables, sqlv1alpha1.MoveTableCheck{Table: tc.Table, SourceRows: tc.Rows})
+	}
+	mv.Status.Verification = vs
+	return nil
+}
+
 func (r *Reconciler) stepCapture(ctx context.Context, st *state) {
 	mv := st.mv
 	sdb, err := r.readSource(ctx, st)
 	if err != nil {
-		r.cutoverBlocked(st, "SourceUnreachable", err.Error())
+		r.cutoverBlocked(st, sourceReason(err), err.Error())
 		return
 	}
 	if sdb.Sessions > 0 {
 		r.cutoverBlocked(st, "TenantSessions", fmt.Sprintf("%d sessions use %s on the source again; waiting for zero", sdb.Sessions, mv.Spec.DatabaseName))
 		return
 	}
-	v := mv.Spec.Verification
-	sample, maxRows := v.SampleTables, v.ChecksumMaxRows
-	if sample == 0 {
-		sample = 20
-	}
-	checks, err := r.SQL.TableChecks(ctx, st.source, mv.Spec.DatabaseName, v.Tables, sample, maxRows)
-	if err != nil {
-		r.failed(st, "reading the verification counts on the source", err)
+	if err := r.capture(ctx, st); err != nil {
+		r.failed(st, "reading the metadata row counts on the source", err)
 		return
 	}
-	vs := &sqlv1alpha1.MoveVerificationStatus{CapturedAt: mt(st.now)}
-	for _, tc := range checks {
-		vs.Tables = append(vs.Tables, sqlv1alpha1.MoveTableCheck{Table: tc.Table, SourceRows: tc.Rows, SourceChecksum: tc.Checksum})
-	}
-	mv.Status.Verification = vs
 	r.setStep(st, StepRemoveFromSourceGroup)
 }
 
-// sourceWrite is the only path for statements that change the source during the cutover. It
-// re-checks the switch at the moment of sending.
-func (r *Reconciler) sourceWrite(ctx context.Context, st *state, stmt string) error {
-	if !st.mv.Spec.AllowSourceTailLogBackup {
-		return fmt.Errorf("refused: spec.allowSourceTailLogBackup is false")
+// sourceGate tells whether a cutover statement may be sent to the source now: the switch is on,
+// the instruction stands, now is inside the planned window, and the tenant-stopped marker is set.
+// It is checked before EVERY source statement of the cutover, not only at its start.
+func sourceGate(st *state) string {
+	mv := st.mv
+	cs := mv.Spec.Cutover
+	switch {
+	case !mv.Spec.AllowSourceTailLogBackup:
+		return "spec.allowSourceTailLogBackup is false"
+	case !cs.Requested:
+		return "spec.cutover.requested was withdrawn"
+	case cs.WindowStart == nil || cs.WindowEnd == nil || st.now.Before(cs.WindowStart.Time) || !st.now.Before(cs.WindowEnd.Time):
+		return "now is outside the planned window"
+	case !cs.TenantStopped:
+		return "spec.cutover.tenantStopped is not set"
 	}
-	return r.SQL.Exec(ctx, st.source, "", stmt, statementTimeout)
+	return ""
+}
+
+func (st *state) identity() Identity {
+	id := st.mv.Status.SourceIdentity
+	return Identity{Server: id.Server, BrokerGUID: id.BrokerGUID, FamilyGUID: id.FamilyGUID, GroupID: id.GroupID}
+}
+
+// sourceWrite sends a cutover statement to the source behind the gate and the identity guard
+// (checked by SQL Server in the same batch, before the statement).
+func (r *Reconciler) sourceWrite(ctx context.Context, st *state, guard, stmt string) error {
+	if why := sourceGate(st); why != "" {
+		return fmt.Errorf("refused: %s", why)
+	}
+	if st.mv.Status.SourceIdentity == nil {
+		return fmt.Errorf("refused: the source's identity is not pinned")
+	}
+	return r.SQL.Exec(ctx, st.source, "", GuardSQL(st.identity(), st.mv.Spec.DatabaseName, guard, "")+stmt, statementTimeout)
 }
 
 func (r *Reconciler) stepRemoveFromSourceGroup(ctx context.Context, st *state) error {
@@ -400,16 +444,20 @@ func (r *Reconciler) stepRemoveFromSourceGroup(ctx context.Context, st *state) e
 		r.setStep(st, StepTailLogBackup)
 		return nil
 	}
-	if !mv.Spec.AllowSourceTailLogBackup {
-		r.cutoverBlocked(st, "SourceWritesNotAllowed", "spec.allowSourceTailLogBackup was switched off; nothing is sent to the source")
+	if why := sourceGate(st); why != "" {
+		r.cutoverBlocked(st, "SourceWriteNotAllowed", why+"; REMOVE DATABASE is not sent")
 		return nil
 	}
 	sdb, err := r.readSource(ctx, st)
 	if err != nil {
-		r.cutoverBlocked(st, "SourceUnreachable", err.Error())
+		r.cutoverBlocked(st, sourceReason(err), err.Error())
 		return nil
 	}
-	if sdb.Group == "" && sdb.Exists {
+	if sdb.Exists && sdb.Group == "" {
+		if c.RemoveSentAt == nil {
+			r.cutoverBlocked(st, "SourceNotInGroup", fmt.Sprintf("the source database is in no availability group although this move never removed it from %s; nothing is sent. Check the source", ag))
+			return nil
+		}
 		if c.RemovedFromSourceGroupAt == nil {
 			c.RemovedFromSourceGroupAt = mt(st.now)
 		}
@@ -421,17 +469,20 @@ func (r *Reconciler) stepRemoveFromSourceGroup(ctx context.Context, st *state) e
 		return nil
 	}
 	if sdb.Sessions > 0 {
-		r.cutoverBlocked(st, "TenantSessions", fmt.Sprintf("%d sessions use %s on the source; waiting for zero before removing it from %s", sdb.Sessions, mv.Spec.DatabaseName, ag))
+		r.cutoverBlocked(st, "TenantSessions", fmt.Sprintf("%d sessions use %s on the source; REMOVE DATABASE waits for zero", sdb.Sessions, mv.Spec.DatabaseName))
 		return nil
 	}
 	if !st.mayTry() {
 		r.exhausted(st, "ALTER AVAILABILITY GROUP REMOVE DATABASE")
 		return nil
 	}
+	// On record (locked write) before the statement: only then may "in no group" later be read as
+	// "removed by this move".
+	c.RemoveSentAt = mt(st.now)
 	if err := r.persist(ctx, st); err != nil {
 		return err
 	}
-	if err := r.sourceWrite(ctx, st, RemoveFromGroupSQL(ag, mv.Spec.DatabaseName)); err != nil {
+	if err := r.sourceWrite(ctx, st, GuardOnlineInGroup, RemoveFromGroupSQL(ag, mv.Spec.DatabaseName)); err != nil {
 		r.failed(st, fmt.Sprintf("ALTER AVAILABILITY GROUP %s REMOVE DATABASE on %s", ag, sdb.Server), err)
 		return nil
 	}
@@ -440,6 +491,10 @@ func (r *Reconciler) stepRemoveFromSourceGroup(ctx context.Context, st *state) e
 	r.setStep(st, StepTailLogBackup)
 	return nil
 }
+
+// tailDeadline bounds the time the source spends ONLINE outside its group between REMOVE and the
+// tail-log backup; past it the database is added back and the cutover stops.
+const tailDeadline = 5 * time.Minute
 
 func (r *Reconciler) stepTail(ctx context.Context, st *state) error {
 	mv := st.mv
@@ -453,13 +508,13 @@ func (r *Reconciler) stepTail(ctx context.Context, st *state) error {
 	job, finished := r.Runner.Take(key)
 	sdb, err := r.readSource(ctx, st)
 	if err != nil {
-		r.cutoverBlocked(st, "SourceUnreachable", err.Error())
+		r.cutoverBlocked(st, sourceReason(err), err.Error())
 		return nil
 	}
 	if c.TailURL != "" {
 		// Did the attempt on record complete? The source's history is the truth.
 		if err := r.readHistory(ctx, st, true); err != nil {
-			r.cutoverBlocked(st, "SourceUnreachable", err.Error())
+			r.cutoverBlocked(st, sourceReason(err), err.Error())
 			return nil
 		}
 		for i := range st.hist.Logs {
@@ -467,6 +522,9 @@ func (r *Reconciler) stepTail(ctx context.Context, st *state) error {
 			if len(l.Devices) == 1 && l.Devices[0] == c.TailURL {
 				c.Tail = ref(l)
 				c.StoppedAt = mt(l.Finished)
+				if c.RemoveSentAt != nil {
+					c.OutsideGroupSeconds = int64(l.Finished.Sub(c.RemoveSentAt.Time).Seconds())
+				}
 				r.event(mv, corev1.EventTypeNormal, "TailLogBackupTaken", fmt.Sprintf("tail-log backup %s (LSN %s-%s); the source copy is RESTORING", c.TailURL, l.FirstLSN, l.LastLSN))
 				r.setStep(st, StepApplyTail)
 				return nil
@@ -479,10 +537,19 @@ func (r *Reconciler) stepTail(ctx context.Context, st *state) error {
 		}
 		if finished && job.Err != nil {
 			r.failed(st, "BACKUP LOG ... WITH NORECOVERY on the source", job.Err)
-			if !st.mayTry() {
-				return nil
-			}
 		}
+	}
+	// Too long outside the group, or the window or the instruction is gone: put it back.
+	gate := sourceGate(st)
+	late := c.RemoveSentAt != nil && st.now.Sub(c.RemoveSentAt.Time) > tailDeadline
+	if gate != "" || late || !st.mayTry() {
+		why := gate
+		if late {
+			why = fmt.Sprintf("the tail-log backup was not taken within %s of REMOVE", tailDeadline)
+		} else if why == "" {
+			why = fmt.Sprintf("the tail-log backup failed %d times", maxAttempts)
+		}
+		return r.abortAfterRemove(ctx, st, sdb, why)
 	}
 	if msg := sourceUsable(st, sdb); msg != "" {
 		r.cutoverBlocked(st, "SourceNotReady", msg)
@@ -493,15 +560,15 @@ func (r *Reconciler) stepTail(ctx context.Context, st *state) error {
 		return nil
 	}
 	if sdb.Sessions > 0 {
-		r.cutoverBlocked(st, "TenantSessions", fmt.Sprintf("%d sessions use %s on the source; the tail-log backup waits for zero", sdb.Sessions, mv.Spec.DatabaseName))
+		r.cutoverBlocked(st, "TenantSessions", fmt.Sprintf("%d sessions use %s on the source; the tail-log backup waits for zero (at most %s after REMOVE, then the database is added back)",
+			sdb.Sessions, mv.Spec.DatabaseName, tailDeadline))
+		st.want(5 * time.Second)
 		return nil
 	}
-	if !mv.Spec.AllowSourceTailLogBackup {
-		r.cutoverBlocked(st, "SourceWritesNotAllowed", "spec.allowSourceTailLogBackup was switched off; nothing is sent to the source")
-		return nil
-	}
-	if !st.mayTry() {
-		r.exhausted(st, "BACKUP LOG ... WITH NORECOVERY on the source")
+	// The counts the new copy is compared with, read in this pass with zero sessions observed;
+	// BACKUP LOG WITH NORECOVERY needs exclusive access, so nothing can change them in between.
+	if err := r.capture(ctx, st); err != nil {
+		r.failed(st, "reading the metadata row counts on the source", err)
 		return nil
 	}
 	c.TailAttempt++
@@ -510,13 +577,9 @@ func (r *Reconciler) stepTail(ctx context.Context, st *state) error {
 	if err := r.persist(ctx, st); err != nil {
 		return err
 	}
-	stmt := TailLogBackupSQL(mv.Spec.DatabaseName, c.TailURL, IsDisk(mv.Spec.Backup.URLPrefix))
-	allowed := mv.Spec.AllowSourceTailLogBackup
+	stmt := GuardSQL(st.identity(), mv.Spec.DatabaseName, GuardOnlineNoGroup, "") + TailLogBackupSQL(mv.Spec.DatabaseName, c.TailURL, IsDisk(mv.Spec.Backup.URLPrefix))
 	src := st.source
 	r.Runner.Start(key, "tail-log backup "+c.TailURL, 0, st.now, func(ctx context.Context) error {
-		if !allowed {
-			return fmt.Errorf("refused: spec.allowSourceTailLogBackup is false")
-		}
 		return r.SQL.Exec(ctx, src, "", stmt, tailBound)
 	})
 	r.event(mv, corev1.EventTypeNormal, "TailLogBackupStarted", "BACKUP LOG WITH NORECOVERY to "+c.TailURL)
@@ -524,15 +587,50 @@ func (r *Reconciler) stepTail(ctx context.Context, st *state) error {
 	return nil
 }
 
+// abortAfterRemove ends a cutover whose tail-log backup cannot be taken now: when the move removed
+// the database from its group, it is added back (behind the same switch and the identity guard).
+// The source stays ONLINE and writable on the old tier; a new cutover needs a new window.
+func (r *Reconciler) abortAfterRemove(ctx context.Context, st *state, sdb *SourceDB, why string) error {
+	mv := st.mv
+	c := mv.Status.Cutover
+	ag := mv.Spec.Source.AvailabilityGroup
+	if sdb.State != stateONLINE {
+		r.cutoverBlocked(st, "SourceNotReady", why+fmt.Sprintf("; the source copy is %q, so nothing is added back", sdb.State))
+		return nil
+	}
+	outside := ""
+	if ag != "" && c.RemoveSentAt != nil && sdb.Group == "" {
+		if !mv.Spec.AllowSourceTailLogBackup {
+			r.cutoverBlocked(st, "SourceWriteNotAllowed", why+"; adding it back to "+ag+" needs spec.allowSourceTailLogBackup")
+			return nil
+		}
+		err := r.SQL.Exec(ctx, st.source, "", GuardSQL(st.identity(), mv.Spec.DatabaseName, GuardOnlineNoGroup, "")+AddToGroupSQL(ag, mv.Spec.DatabaseName), statementTimeout)
+		if err != nil {
+			r.failed(st, "adding the database back to "+ag+" ("+why+")", err)
+			return nil
+		}
+		c.ReaddedAt = mt(st.now)
+		c.OutsideGroupSeconds = int64(st.now.Sub(c.RemoveSentAt.Time).Seconds())
+		outside = fmt.Sprintf("; it was outside %s for %ds and is back in it", ag, c.OutsideGroupSeconds)
+	}
+	msg := "cutover stopped before the tail-log backup: " + why + outside + ". The tenant is on the old tier; its old secondary copy needs to rejoin if it was removed (see the runbook). A new cutover needs a new window"
+	r.event(mv, corev1.EventTypeWarning, "CutoverAborted", msg)
+	mv.Status.AbortedWindowStart = c.WindowStart
+	mv.Status.Cutover = nil
+	setCond(mv, CondCutover, metav1.ConditionFalse, "Aborted", msg)
+	setCond(mv, CondBlocked, metav1.ConditionFalse, "None", "")
+	return nil
+}
+
 func (r *Reconciler) stepApplyTail(ctx context.Context, st *state) error {
 	c := st.mv.Status.Cutover
 	if err := r.readHistory(ctx, st, false); err != nil {
-		r.cutoverBlocked(st, "SourceUnreachable", err.Error())
+		r.cutoverBlocked(st, sourceReason(err), err.Error())
 		return nil
 	}
 	if st.hist.FindByLastLSN(c.Tail.LastLSN) == nil {
 		if err := r.readHistory(ctx, st, true); err != nil {
-			r.cutoverBlocked(st, "SourceUnreachable", err.Error())
+			r.cutoverBlocked(st, sourceReason(err), err.Error())
 			return nil
 		}
 	}
@@ -558,37 +656,94 @@ func (r *Reconciler) stepApplyTail(ctx context.Context, st *state) error {
 	return nil
 }
 
+// recordedMembers are the members recorded when the cutover started (the spec's otherwise).
+func recordedMembers(st *state) []string {
+	if c := st.mv.Status.Cutover; c != nil && len(c.Members) > 0 {
+		return c.Members
+	}
+	return st.members
+}
+
+// recordedPrimary is the preferred primary recorded when the cutover started.
+func recordedPrimary(mv *sqlv1alpha1.SQLDatabaseMove) string {
+	if c := mv.Status.Cutover; c != nil && c.PreferredPrimary != "" {
+		return c.PreferredPrimary
+	}
+	return mv.Spec.Group.PreferredPrimary
+}
+
+// writableMembers reads every recorded member: the members whose copy is writable, and the members
+// that could not be read (a copy that cannot be read cannot be proven not writable).
+func (r *Reconciler) writableMembers(ctx context.Context, st *state) (writableOn, unreadable []string) {
+	for _, m := range recordedMembers(st) {
+		t, ok := st.targets[m]
+		if !ok {
+			unreadable = append(unreadable, m+" (no pod IP)")
+			continue
+		}
+		d, err := r.SQL.SourceDatabase(ctx, t, st.mv.Spec.DatabaseName)
+		if err != nil {
+			unreadable = append(unreadable, m+" ("+err.Error()+")")
+			continue
+		}
+		if writable(d) {
+			writableOn = append(writableOn, m)
+		}
+	}
+	return writableOn, unreadable
+}
+
+// stepRecover recovers exactly one member, the one recorded at the start of the cutover. The
+// member is recorded as RECOVER's target with a locked write before the statement; no other member
+// is ever recovered, and nothing is recovered while any member cannot be read or another copy is
+// writable.
 func (r *Reconciler) stepRecover(ctx context.Context, st *state) {
 	mv := st.mv
 	c := mv.Status.Cutover
-	pp := mv.Spec.Group.PreferredPrimary
+	pp := recordedPrimary(mv)
+	if c.RecoverSentTo != "" && c.RecoverSentTo != pp {
+		r.cutoverBlocked(st, "RecoverRecordedForOther", fmt.Sprintf("RESTORE ... WITH RECOVERY was recorded for %s, not %s; no other member is recovered", c.RecoverSentTo, pp))
+		return
+	}
 	key := memberKey(mv, pp)
 	if job, ok := r.Runner.Get(key); ok && job.Running() {
 		st.want(3 * time.Second)
 		return
 	}
 	job, finished := r.Runner.Take(key)
-	t, ok := st.targets[pp]
-	if !ok {
-		r.cutoverBlocked(st, "MemberUnreachable", "the preferred primary "+pp+" has no pod IP")
+	writableOn, unreadable := r.writableMembers(ctx, st)
+	if len(unreadable) > 0 {
+		msg := "members cannot be read: " + strings.Join(unreadable, ", ") + "; nothing is recovered until every member is read"
+		if c.RecoverSentTo != "" {
+			msg = fmt.Sprintf("RESTORE ... WITH RECOVERY was sent to %s; waiting to read every member (%s). No other member is ever recovered", c.RecoverSentTo, strings.Join(unreadable, ", "))
+		}
+		r.cutoverBlocked(st, "MemberUnreadable", msg)
+		st.want(10 * time.Second)
 		return
 	}
-	since := time.Time{}
-	if ms := memberStatus(mv, pp); ms.ChainStartedAt != nil {
-		since = ms.ChainStartedAt.Time
+	for _, m := range writableOn {
+		if m != pp {
+			r.cutoverBlocked(st, "OtherCopyWritable", fmt.Sprintf("the copy on %s is writable although only %s may be recovered; nothing more is recovered. A person must look first", m, pp))
+			return
+		}
 	}
-	tdb, err := r.SQL.TargetDatabase(ctx, t, mv.Spec.DatabaseName, mv.Status.SourceFamilyGUID, since)
-	if err != nil {
-		r.cutoverBlocked(st, "MemberUnreachable", pp+": "+err.Error())
-		return
-	}
-	if tdb.Exists && tdb.State == stateONLINE {
+	if slices.Contains(writableOn, pp) {
 		if c.RecoveredAt == nil {
 			c.RecoveredAt = mt(st.now)
 		}
 		memberStatus(mv, pp).State = MemberRecovered
 		r.event(mv, corev1.EventTypeNormal, "Recovered", fmt.Sprintf("%s recovered on %s; it is the only writable copy", mv.Spec.DatabaseName, pp))
 		r.setStep(st, StepGroup)
+		return
+	}
+	t := st.targets[pp]
+	since := time.Time{}
+	if ms := memberStatus(mv, pp); ms.ChainStartedAt != nil {
+		since = ms.ChainStartedAt.Time
+	}
+	tdb, err := r.SQL.TargetDatabase(ctx, t, mv.Spec.DatabaseName, mv.Status.SourceFamilyGUID, since)
+	if err != nil {
+		r.cutoverBlocked(st, "MemberUnreadable", pp+": "+err.Error())
 		return
 	}
 	if !tdb.Exists || tdb.State != stateRESTORING || tdb.Applied == nil || group.CompareLSN(tdb.Applied.LastLSN, c.Tail.LastLSN) != 0 {
@@ -603,6 +758,11 @@ func (r *Reconciler) stepRecover(ctx context.Context, st *state) {
 	}
 	if !st.mayTry() {
 		r.exhausted(st, "RESTORE DATABASE WITH RECOVERY on "+pp)
+		return
+	}
+	c.RecoverSentTo, c.RecoverSentAt = pp, mt(st.now)
+	if err := r.persist(ctx, st); err != nil {
+		r.cutoverBlocked(st, "StatusNotWritten", "recording the recovery target failed ("+err.Error()+"); nothing is sent")
 		return
 	}
 	r.start(st, key, "recovery", 0, t, RecoverSQL(mv.Spec.DatabaseName))
@@ -852,7 +1012,7 @@ func (r *Reconciler) stepVerify(ctx context.Context, st *state) error {
 	for _, tc := range vs.Tables {
 		tables = append(tables, tc.Table)
 	}
-	checks, err := r.SQL.TableChecks(ctx, t, mv.Spec.DatabaseName, tables, int32(len(tables)), mv.Spec.Verification.ChecksumMaxRows)
+	checks, err := r.SQL.TableChecks(ctx, t, mv.Spec.DatabaseName, tables, int32(len(tables)))
 	if err != nil {
 		r.failed(st, "reading the verification counts on the new primary", err)
 		return nil
@@ -870,8 +1030,8 @@ func (r *Reconciler) stepVerify(ctx context.Context, st *state) error {
 			continue
 		}
 		rows := n.Rows
-		tc.TargetRows, tc.TargetChecksum = &rows, n.Checksum
-		tc.Match = n.Rows == tc.SourceRows && ((tc.SourceChecksum == nil) == (n.Checksum == nil)) && (tc.SourceChecksum == nil || *tc.SourceChecksum == *n.Checksum)
+		tc.TargetRows = &rows
+		tc.Match = n.Rows == tc.SourceRows && n.Rows >= 0
 		if !tc.Match {
 			bad = append(bad, fmt.Sprintf("%s: source %d rows, new %d", tc.Table, tc.SourceRows, n.Rows))
 		}

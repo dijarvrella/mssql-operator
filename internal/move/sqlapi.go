@@ -33,12 +33,16 @@ type SourceDB struct {
 	RecoveryModel string
 	Updateability string
 	Group         string // availability group the database is in ("" = none)
+	GroupID       string // its group_id
 	GroupRole     string // the instance's role in that group (PRIMARY, SECONDARY)
 	FamilyGUID    string
 	// Sessions counts other user sessions whose current database is this one, or that hold a
 	// lock in it (excluding the move's own session).
 	Sessions int
 	Server   string // @@SERVERNAME
+	// BrokerGUID is msdb's service_broker_guid: unique per installation, it tells two instances
+	// with the same name apart.
+	BrokerGUID string
 }
 
 // TargetDB is the database on a member (or on the source in a rollback).
@@ -60,11 +64,10 @@ type Space struct {
 	SameVolume        bool
 }
 
-// TableCheck is a row count (and checksum for small tables) of one table.
+// TableCheck is the metadata row count of one table (-1: the table does not exist).
 type TableCheck struct {
-	Table    string // schema.table
-	Rows     int64
-	Checksum *int64
+	Table string // schema.table
+	Rows  int64
 }
 
 // FullTextCatalog is a catalog with one indexed column to probe ("" when it indexes nothing).
@@ -84,9 +87,9 @@ type SQL interface {
 	TargetDatabase(ctx context.Context, t Target, db, family string, since time.Time) (*TargetDB, error)
 	FileList(ctx context.Context, t Target, devices []string, disk bool) ([]FileInfo, error)
 	Space(ctx context.Context, t Target) (*Space, error)
-	// TableChecks counts the given tables (schema.table), or the sample largest user tables when
-	// tables is empty; tables up to checksumMaxRows rows also get CHECKSUM_AGG(BINARY_CHECKSUM(*)).
-	TableChecks(ctx context.Context, t Target, db string, tables []string, sample int32, checksumMaxRows int64) ([]TableCheck, error)
+	// TableChecks reads metadata row counts (sys.dm_db_partition_stats, no scan) of the given
+	// tables (schema.table), or of the sample largest user tables when tables is empty.
+	TableChecks(ctx context.Context, t Target, db string, tables []string, sample int32) ([]TableCheck, error)
 	FullTextCatalogs(ctx context.Context, t Target, db string) ([]FullTextCatalog, error)
 	// Exec runs one statement in database db ("" = master) with the given timeout.
 	Exec(ctx context.Context, t Target, db, stmt string, timeout time.Duration) error

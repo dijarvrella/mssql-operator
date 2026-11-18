@@ -18,7 +18,11 @@ package move
 
 import (
 	"context"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net"
@@ -29,6 +33,7 @@ import (
 	"time"
 
 	mssql "github.com/microsoft/go-mssqldb"
+	"github.com/microsoft/go-mssqldb/msdsn"
 )
 
 // readTimeout bounds every read; reads on the source also set LOCK_TIMEOUT so they never wait
@@ -37,29 +42,68 @@ const readTimeout = 20 * time.Second
 
 // TDS implements SQL over direct TDS connections (one short-lived connection per call; a move
 // makes a few calls a minute).
-type TDS struct{}
+//
+// Every connection has a per-read cap ("connection timeout", which go-mssqldb applies to every
+// read including the login): the call's own bound plus readCapMargin. It is what ends a call to an
+// instance that accepts the connection and never answers; the context alone does not end the
+// login phase (SQLOP-8 regression). A RESTORE, BACKUP or RECOVER runs on its own connection whose
+// cap is its explicit bound (minutes to hours), watched for progress from a second connection with
+// an ordinary cap.
+type TDS struct {
+	// Pins maps host:port to the hex SHA-256 of the certificate the server must present (from the
+	// source allowlist). The TLS handshake, which precedes the login, fails on any other
+	// certificate, so no credential reaches an impostor.
+	Pins map[string]string
+}
 
-func (TDS) open(t Target, database string) (*sql.DB, error) {
+// readCapMargin is added to each call's bound to form its per-read cap.
+const readCapMargin = 5 * time.Second
+
+func (c TDS) open(t Target, database string, bound time.Duration) (*sql.DB, error) {
 	if database == "" {
 		database = "master"
 	}
-	u := &url.URL{Scheme: "sqlserver", User: url.UserPassword(t.User, t.Password), Host: net.JoinHostPort(t.Host, strconv.Itoa(t.Port))}
+	addr := net.JoinHostPort(t.Host, strconv.Itoa(t.Port))
+	u := &url.URL{Scheme: "sqlserver", User: url.UserPassword(t.User, t.Password), Host: addr}
 	q := url.Values{}
 	q.Set("database", database)
 	q.Set("encrypt", "true")
 	q.Set("TrustServerCertificate", "true")
-	// No "connection timeout": go-mssqldb applies it to every read, so a RESTORE or a JOIN that
-	// runs longer would fail (docs/design/14-real-sql-findings.md). Every call is bounded by its
-	// context instead; dialling alone is bounded here.
+	q.Set("connection timeout", strconv.Itoa(int((bound+readCapMargin+time.Second-1)/time.Second)))
 	q.Set("dial timeout", "5")
 	q.Set("app name", "mssql-operator-move")
 	u.RawQuery = q.Encode()
-	db, err := sql.Open("sqlserver", u.String())
+	cfg, err := msdsn.Parse(u.String())
 	if err != nil {
 		return nil, err
 	}
+	if pin := c.Pins[addr]; pin != "" {
+		tc := &tls.Config{MinVersion: tls.VersionTLS12}
+		if cfg.TLSConfig != nil {
+			tc = cfg.TLSConfig.Clone()
+		}
+		// The chain of a self-signed certificate cannot be verified; the pin replaces it.
+		tc.InsecureSkipVerify = true
+		tc.VerifyPeerCertificate = pinVerifier(addr, pin)
+		cfg.TLSConfig = tc
+	}
+	db := sql.OpenDB(mssql.NewConnectorConfig(cfg))
 	db.SetMaxOpenConns(1)
 	return db, nil
+}
+
+// pinVerifier accepts only a server certificate whose DER SHA-256 is pin.
+func pinVerifier(addr, pin string) func([][]byte, [][]*x509.Certificate) error {
+	return func(raw [][]byte, _ [][]*x509.Certificate) error {
+		if len(raw) == 0 {
+			return errors.New("the server presented no certificate")
+		}
+		sum := sha256.Sum256(raw[0])
+		if !strings.EqualFold(hex.EncodeToString(sum[:]), pin) {
+			return fmt.Errorf("the server certificate of %s does not match the pinned SHA-256", addr)
+		}
+		return nil
+	}
 }
 
 // sanitize keeps the SQL error number and message and drops anything that could carry the
@@ -159,7 +203,7 @@ ORDER BY CASE WHEN bs.backup_set_uuid = @full THEN 0 WHEN bs.type = 'I' THEN 1 E
 
 // History implements SQL.
 func (c TDS) History(ctx context.Context, t Target, dbName, fromLSN string, days int32, limit int) (*History, error) {
-	db, err := c.open(t, "")
+	db, err := c.open(t, "", readTimeout)
 	if err != nil {
 		return nil, sanitize(err)
 	}
@@ -206,11 +250,12 @@ func (c TDS) History(ctx context.Context, t Target, dbName, fromLSN string, days
 const sourceDBSQL = `SET NOCOUNT ON; SET LOCK_TIMEOUT 5000;
 SELECT CAST(CASE WHEN d.database_id IS NULL THEN 0 ELSE 1 END AS bit), ISNULL(d.state_desc, N''), ISNULL(d.recovery_model_desc, N''),
   ISNULL(CAST(DATABASEPROPERTYEX(d.name, 'Updateability') AS nvarchar(20)), N''),
-  ISNULL(ag.name, N''), ISNULL(ars.role_desc, N''), ISNULL(CONVERT(nvarchar(36), rs.family_guid), N''),
+  ISNULL(ag.name, N''), ISNULL(CONVERT(nvarchar(36), ag.group_id), N''), ISNULL(ars.role_desc, N''), ISNULL(CONVERT(nvarchar(36), rs.family_guid), N''),
   (SELECT COUNT(*) FROM (
      SELECT s.session_id FROM sys.dm_exec_sessions s WHERE s.database_id = d.database_id AND s.is_user_process = 1 AND s.session_id <> @@SPID
      UNION SELECT l.request_session_id FROM sys.dm_tran_locks l WHERE l.resource_database_id = d.database_id AND l.request_session_id <> @@SPID AND l.request_session_id > 0) x),
-  CAST(@@SERVERNAME AS nvarchar(128))
+  CAST(@@SERVERNAME AS nvarchar(128)),
+  ISNULL((SELECT CONVERT(nvarchar(36), service_broker_guid) FROM sys.databases WHERE name = N'msdb'), N'')
 FROM (SELECT 1 AS one) o
 LEFT JOIN sys.databases d ON d.name = @p1
 LEFT JOIN sys.database_recovery_status rs ON rs.database_id = d.database_id
@@ -220,7 +265,7 @@ LEFT JOIN sys.dm_hadr_availability_replica_states ars ON ars.group_id = ag.group
 
 // SourceDatabase implements SQL.
 func (c TDS) SourceDatabase(ctx context.Context, t Target, dbName string) (*SourceDB, error) {
-	db, err := c.open(t, "")
+	db, err := c.open(t, "", readTimeout)
 	if err != nil {
 		return nil, sanitize(err)
 	}
@@ -228,7 +273,7 @@ func (c TDS) SourceDatabase(ctx context.Context, t Target, dbName string) (*Sour
 	ctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
 	s := &SourceDB{}
-	if err := db.QueryRowContext(ctx, sourceDBSQL, dbName).Scan(&s.Exists, &s.State, &s.RecoveryModel, &s.Updateability, &s.Group, &s.GroupRole, &s.FamilyGUID, &s.Sessions, &s.Server); err != nil {
+	if err := db.QueryRowContext(ctx, sourceDBSQL, dbName).Scan(&s.Exists, &s.State, &s.RecoveryModel, &s.Updateability, &s.Group, &s.GroupID, &s.GroupRole, &s.FamilyGUID, &s.Sessions, &s.Server, &s.BrokerGUID); err != nil {
 		return nil, sanitize(err)
 	}
 	return s, nil
@@ -249,7 +294,7 @@ ORDER BY bs.last_lsn DESC, rh.restore_history_id DESC;`
 
 // TargetDatabase implements SQL.
 func (c TDS) TargetDatabase(ctx context.Context, t Target, dbName, family string, since time.Time) (*TargetDB, error) {
-	db, err := c.open(t, "")
+	db, err := c.open(t, "", readTimeout)
 	if err != nil {
 		return nil, sanitize(err)
 	}
@@ -283,7 +328,7 @@ func (c TDS) TargetDatabase(ctx context.Context, t Target, dbName, family string
 
 // FileList implements SQL (RESTORE FILELISTONLY reads the backup header from the store).
 func (c TDS) FileList(ctx context.Context, t Target, devices []string, disk bool) ([]FileInfo, error) {
-	db, err := c.open(t, "")
+	db, err := c.open(t, "", 2*time.Minute)
 	if err != nil {
 		return nil, sanitize(err)
 	}
@@ -355,7 +400,7 @@ FROM sys.master_files mf CROSS APPLY sys.dm_os_volume_stats(mf.database_id, mf.f
 // Space implements SQL: free bytes of the volumes holding the default data and log directories
 // (longest volume mount point that prefixes the directory).
 func (c TDS) Space(ctx context.Context, t Target) (*Space, error) {
-	db, err := c.open(t, "")
+	db, err := c.open(t, "", readTimeout)
 	if err != nil {
 		return nil, sanitize(err)
 	}
@@ -405,64 +450,66 @@ func (c TDS) Space(ctx context.Context, t Target) (*Space, error) {
 	return s, sanitize(rows.Err())
 }
 
-const sampleTablesSQL = `SET NOCOUNT ON;
-SELECT TOP (CAST(@p1 AS int)) s.name, t.name, SUM(p.rows)
+// tableRowsSQL reads row counts from metadata only (sys.dm_db_partition_stats: heap or clustered
+// index, every partition); no table is scanned.
+const tableRowsSQL = `SET NOCOUNT ON; SET LOCK_TIMEOUT 5000;
+SELECT s.name, t.name, SUM(ps.row_count)
 FROM sys.tables t JOIN sys.schemas s ON s.schema_id = t.schema_id
-JOIN sys.partitions p ON p.object_id = t.object_id AND p.index_id IN (0, 1)
+JOIN sys.dm_db_partition_stats ps ON ps.object_id = t.object_id AND ps.index_id IN (0, 1)
 WHERE t.is_ms_shipped = 0
-GROUP BY s.name, t.name ORDER BY SUM(p.rows) DESC, s.name, t.name;`
+GROUP BY s.name, t.name ORDER BY SUM(ps.row_count) DESC, s.name, t.name;`
 
-// TableChecks implements SQL.
-func (c TDS) TableChecks(ctx context.Context, t Target, dbName string, tables []string, sample int32, checksumMaxRows int64) ([]TableCheck, error) {
-	db, err := c.open(t, dbName)
+// TableChecks implements SQL: metadata row counts of the named tables, or of the sample largest.
+func (c TDS) TableChecks(ctx context.Context, t Target, dbName string, tables []string, sample int32) ([]TableCheck, error) {
+	db, err := c.open(t, dbName, readTimeout)
 	if err != nil {
 		return nil, sanitize(err)
 	}
 	defer func() { _ = db.Close() }()
-	if len(tables) == 0 {
-		qctx, cancel := context.WithTimeout(ctx, readTimeout)
-		rows, err := db.QueryContext(qctx, sampleTablesSQL, strconv.Itoa(int(sample)))
-		if err != nil {
-			cancel()
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	rows, err := db.QueryContext(ctx, tableRowsSQL)
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var all []TableCheck
+	for rows.Next() {
+		var sch, n string
+		var r int64
+		if err := rows.Scan(&sch, &n, &r); err != nil {
 			return nil, sanitize(err)
 		}
-		for rows.Next() {
-			var s, n string
-			var r int64
-			if err := rows.Scan(&s, &n, &r); err != nil {
-				_ = rows.Close()
-				cancel()
-				return nil, sanitize(err)
-			}
-			tables = append(tables, s+"."+n)
-		}
-		_ = rows.Close()
-		cancel()
+		all = append(all, TableCheck{Table: sch + "." + n, Rows: r})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, sanitize(err)
+	}
+	return pickTables(all, tables, sample), nil
+}
+
+// pickTables keeps the named tables (in their order; a missing one is reported with Rows -1), or
+// the first sample of all (already ordered by rows).
+func pickTables(all []TableCheck, tables []string, sample int32) []TableCheck {
+	if len(tables) == 0 {
+		return all[:min(len(all), int(sample))]
+	}
+	by := map[string]TableCheck{}
+	for _, tc := range all {
+		by[strings.ToLower(tc.Table)] = tc
 	}
 	out := make([]TableCheck, 0, len(tables))
 	for _, tb := range tables {
-		schema, name, ok := strings.Cut(tb, ".")
+		if !strings.Contains(tb, ".") {
+			tb = "dbo." + tb
+		}
+		tc, ok := by[strings.ToLower(tb)]
 		if !ok {
-			schema, name = "dbo", tb
-		}
-		obj := quoteName(schema) + "." + quoteName(name)
-		qctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
-		tc := TableCheck{Table: schema + "." + name}
-		err := db.QueryRowContext(qctx, "SELECT COUNT_BIG(*) FROM "+obj+";").Scan(&tc.Rows)
-		if err == nil && tc.Rows <= checksumMaxRows {
-			var cs sql.NullInt64
-			if err = db.QueryRowContext(qctx, "SELECT CHECKSUM_AGG(BINARY_CHECKSUM(*)) FROM "+obj+";").Scan(&cs); err == nil {
-				v := cs.Int64
-				tc.Checksum = &v
-			}
-		}
-		cancel()
-		if err != nil {
-			return nil, fmt.Errorf("table %s: %w", tc.Table, sanitize(err))
+			tc = TableCheck{Table: tb, Rows: -1}
 		}
 		out = append(out, tc)
 	}
-	return out, nil
+	return out
 }
 
 const fullTextSQL = `SET NOCOUNT ON;
@@ -478,7 +525,7 @@ ORDER BY c.name;`
 
 // FullTextCatalogs implements SQL.
 func (c TDS) FullTextCatalogs(ctx context.Context, t Target, dbName string) ([]FullTextCatalog, error) {
-	db, err := c.open(t, dbName)
+	db, err := c.open(t, dbName, readTimeout)
 	if err != nil {
 		return nil, sanitize(err)
 	}
@@ -507,7 +554,7 @@ func (c TDS) FullTextCatalogs(ctx context.Context, t Target, dbName string) ([]F
 // session every watchEvery); when the progress does not move for stallAfter the statement is
 // cancelled and reported as stalled, so a hung restore is not waited for until its bound.
 func (c TDS) Exec(ctx context.Context, t Target, dbName, stmt string, timeout time.Duration) error {
-	db, err := c.open(t, dbName)
+	db, err := c.open(t, dbName, timeout)
 	if err != nil {
 		return sanitize(err)
 	}
@@ -549,7 +596,7 @@ const (
 // watch cancels the statement of session spid when its percent_complete has not moved for
 // stallAfter. Watch reads that fail are ignored (the statement's own bound still holds).
 func (c TDS) watch(t Target, spid int, cancel context.CancelFunc, stalled chan<- string, done <-chan struct{}) {
-	mon, err := c.open(t, "")
+	mon, err := c.open(t, "", readTimeout)
 	if err != nil {
 		return
 	}
@@ -584,7 +631,7 @@ func (c TDS) watch(t Target, spid int, cancel context.CancelFunc, stalled chan<-
 
 // LoginTest implements SQL.
 func (c TDS) LoginTest(ctx context.Context, t Target, dbName string) (string, error) {
-	db, err := c.open(t, dbName)
+	db, err := c.open(t, dbName, readTimeout)
 	if err != nil {
 		return "", sanitize(err)
 	}

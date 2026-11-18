@@ -31,15 +31,21 @@ package move
 //     the backups go TO DISK there; the controller's code path is the same as with URL (the device
 //     clause is the only difference).
 //
-// It creates a database on the old tier, takes full, differential and log backups while a writer
-// inserts rows, pre-seeds the targets with the real controller (TDS), cuts over with the real group
-// controller (CREATE, manual-seeding JOIN), checks that every acknowledged row is on the new
-// primary, then exercises the way back before the tenant started (new copy taken back WITH
-// NORECOVERY, its log shipped to the old tier, old tier recovered) and checks every row again.
+// Two databases, each with full, differential and log backups taken while a writer inserts rows:
+//
+//   - OMS_MoveT1 lives in a single-replica availability group on the old tier (CLUSTER_TYPE
+//     EXTERNAL): the cutover REMOVEs it from that group on the real server; the response of the
+//     RECOVER statement is lost once (the statement runs, the move sees an error) and the move must
+//     observe the recovered copy instead of recovering another; every acknowledged row is checked on
+//     the new primary; then the way back after recovery before the tenant started (new copy taken
+//     back WITH NORECOVERY, its log shipped to the old tier, the old tier recovered and ADDed back).
+//   - OMS_MoveT2 is in no group: RECOVER fails (not executed) until the attempts are used up, then
+//     the way back after the tail (RESTORE WITH RECOVERY on the old tier only) and every row checked.
 
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -57,6 +63,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 	"github.com/dijarvrella/mssql-operator/internal/group"
@@ -216,6 +223,42 @@ func configureEndpoints(t *testing.T, set string, ins []itInstance) {
 	}
 }
 
+// faultSQL wraps the real client: lostOnce runs a statement and then reports an error once (a lost
+// response); refuse fails a statement without running it.
+type faultSQL struct {
+	TDS
+	mu       sync.Mutex
+	lostOnce string
+	refuse   string
+}
+
+func (f *faultSQL) Exec(ctx context.Context, t Target, db, stmt string, timeout time.Duration) error {
+	f.mu.Lock()
+	refuse, lost := f.refuse != "" && strings.Contains(stmt, f.refuse), f.lostOnce != "" && strings.Contains(stmt, f.lostOnce)
+	if lost {
+		f.lostOnce = ""
+	}
+	f.mu.Unlock()
+	if refuse {
+		return errors.New("injected: statement not sent")
+	}
+	err := f.TDS.Exec(ctx, t, db, stmt, timeout)
+	if lost && err == nil {
+		return errors.New("injected: the response was lost after the statement ran")
+	}
+	return err
+}
+
+type itEnv struct {
+	t         *testing.T
+	pw        string
+	ns, set   string
+	members   []itInstance
+	old       itInstance
+	prefix    string
+	preferred string
+}
+
 func TestSQLServerMove(t *testing.T) {
 	spec, pwFile, dir := os.Getenv("SQLOP_ITEST_INSTANCES"), os.Getenv("SQLOP_ITEST_PASSWORD_FILE"), os.Getenv("SQLOP_ITEST_SHARED_PATH")
 	switch {
@@ -232,10 +275,9 @@ func TestSQLServerMove(t *testing.T) {
 	if err != nil {
 		t.Fatal("password file")
 	}
-	pw := strings.TrimSpace(string(raw))
+	e := &itEnv{t: t, pw: strings.TrimSpace(string(raw)), set: envOr("SQLOP_ITEST_SET", "itest"), ns: envOr("SQLOP_ITEST_NAMESPACE", "sqlop"),
+		prefix: strings.TrimSuffix(dir, "/") + "/"}
 	network := envOr("SQLOP_ITEST_CONTROL_NETWORK", "bridge")
-	setName, ns := envOr("SQLOP_ITEST_SET", "itest"), envOr("SQLOP_ITEST_NAMESPACE", "sqlop")
-	var members []itInstance
 	for part := range strings.SplitSeq(spec, ",") {
 		m, c, ok := strings.Cut(strings.TrimSpace(part), "=")
 		if !ok {
@@ -245,83 +287,44 @@ func TestSQLServerMove(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		members = append(members, itInstance{member: m, container: c, t: Target{Host: ip, Port: 1433, User: "sa", Password: pw}})
+		e.members = append(e.members, itInstance{member: m, container: c, t: Target{Host: ip, Port: 1433, User: "sa", Password: e.pw}})
 	}
-	var old itInstance
 	if c := os.Getenv("SQLOP_ITEST_OLD_TIER_CONTAINER"); c != "" {
 		port, _ := strconv.Atoi(envOr("SQLOP_TEST_SQL_PORT_OLD", "14334"))
-		old = itInstance{member: "old", container: c, t: Target{Host: "127.0.0.1", Port: port, User: "sa", Password: pw}}
+		e.old = itInstance{member: "old", container: c, t: Target{Host: "127.0.0.1", Port: port, User: "sa", Password: e.pw}}
 	} else {
-		if len(members) < 3 {
+		if len(e.members) < 3 {
 			t.Skip("needs three instances (or two plus the old tier)")
 		}
-		old, members = members[len(members)-1], members[:len(members)-1]
-		t.Logf("no old-tier container: member %s plays the old tier", old.member)
+		e.old, e.members = e.members[len(e.members)-1], e.members[:len(e.members)-1]
+		t.Logf("no old-tier container: member %s plays the old tier", e.old.member)
 	}
-	if len(members) < 2 {
+	if len(e.members) < 2 {
 		t.Skip("needs two target members")
 	}
-	const database = "OMS_MoveT1"
-	ctx := context.Background()
-	prefix := strings.TrimSuffix(dir, "/") + "/"
-	cleanup := func() {
-		for _, in := range append([]itInstance{old}, members...) {
-			db, err := openDB(in.t, "master")
-			if err != nil {
-				continue
-			}
-			c, cancel := context.WithTimeout(ctx, time.Minute)
-			_, _ = db.ExecContext(c, fmt.Sprintf("IF EXISTS (SELECT 1 FROM sys.availability_groups WHERE name = N'%[1]s') DROP AVAILABILITY GROUP [%[1]s];", group.DefaultAGName(database)))
-			_, _ = db.ExecContext(c, fmt.Sprintf("IF DB_ID(N'%[1]s') IS NOT NULL BEGIN IF DATABASEPROPERTYEX(N'%[1]s','Status') = 'ONLINE' ALTER DATABASE [%[1]s] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [%[1]s]; END", database))
-			cancel()
-			_ = db.Close()
-		}
-	}
-	cleanup()
-	t.Cleanup(cleanup)
-	ins := make([]itInstance, 0, len(members))
-	ins = append(ins, members...)
-	configureEndpoints(t, setName, ins)
+	e.preferred = e.members[1].member
+	configureEndpoints(t, e.set, append(append([]itInstance{}, e.members...), e.old))
+	e.setup()
+	t.Run("in-group,lost-recover-response,rollback-after-recovery", func(t *testing.T) { e.moveInGroup(t) })
+	t.Run("no-group,rollback-after-tail", func(t *testing.T) { e.moveRollbackAfterTail(t) })
+}
 
-	// The old tier: database, ledger, a writer, full + differential + log backups.
-	run(t, old.t, "master", fmt.Sprintf("CREATE DATABASE [%[1]s]; ALTER DATABASE [%[1]s] SET RECOVERY FULL;", database))
-	run(t, old.t, database, "CREATE TABLE dbo.ledger (id bigint PRIMARY KEY, at datetime2 NOT NULL);")
-	n := 0
-	backup := func(kind string) {
-		n++
-		switch kind {
-		case "full":
-			run(t, old.t, "master", fmt.Sprintf("BACKUP DATABASE [%s] TO DISK = N'%s%s_full_%d.bak' WITH INIT, FORMAT, CHECKSUM;", database, prefix, database, n))
-		case "diff":
-			run(t, old.t, "master", fmt.Sprintf("BACKUP DATABASE [%s] TO DISK = N'%s%s_diff_%d.bak' WITH DIFFERENTIAL, INIT, FORMAT, CHECKSUM;", database, prefix, database, n))
-		default:
-			run(t, old.t, "master", fmt.Sprintf("BACKUP LOG [%s] TO DISK = N'%s%s_log_%d.trn' WITH INIT, FORMAT, CHECKSUM;", database, prefix, database, n))
-		}
-	}
-	w := startWriter(t, old.t, database)
-	backup("full")
-	time.Sleep(2 * time.Second)
-	backup("log")
-	time.Sleep(2 * time.Second)
-	backup("diff")
-	time.Sleep(2 * time.Second)
-	backup("log")
-
-	// API objects.
-	if err := k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: ns}}); err != nil && !apierrors.IsAlreadyExists(err) {
+func (e *itEnv) setup() {
+	t, ctx := e.t, context.Background()
+	if err := k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: e.ns}}); err != nil && !apierrors.IsAlreadyExists(err) {
 		t.Fatal(err)
 	}
 	for name, data := range map[string]map[string][]byte{
-		"sa-move":   {"password": []byte(pw)},
-		"legacy-sa": {"username": []byte("sa"), "password": []byte(pw)},
+		"sa-move":   {"password": []byte(e.pw)},
+		"legacy-sa": {"username": []byte("sa"), "password": []byte(e.pw)},
 	} {
-		if err := k8sClient.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns}, Data: data}); err != nil && !apierrors.IsAlreadyExists(err) {
+		if err := k8sClient.Create(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: e.ns}, Data: data}); err != nil && !apierrors.IsAlreadyExists(err) {
 			t.Fatal(err)
 		}
 	}
 	res := corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2"), corev1.ResourceMemory: resource.MustParse("32Gi")}
 	set := &sqlv1alpha1.SQLInstanceSet{
-		ObjectMeta: metav1.ObjectMeta{Name: setName, Namespace: ns},
+		ObjectMeta: metav1.ObjectMeta{Name: e.set, Namespace: e.ns},
 		Spec: sqlv1alpha1.SQLInstanceSetSpec{
 			Edition: sqlv1alpha1.SQLEdition(envOr("SQLOP_ITEST_EDITION", "EnterpriseDeveloper")), AcceptEULA: true, Image: "mcr.microsoft.com/mssql/server@sha256:" + strings.Repeat("a", 64),
 			SAPasswordSecretRef: corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "sa-move"}, Key: "password"},
@@ -333,26 +336,102 @@ func TestSQLServerMove(t *testing.T) {
 	for _, m := range []string{"a", "b", "c"} {
 		set.Spec.Members = append(set.Spec.Members, sqlv1alpha1.InstanceSetMember{Name: m, NodeSelector: map[string]string{"m": m}})
 	}
-	if err := k8sClient.Create(ctx, set); err != nil {
+	if err := k8sClient.Create(ctx, set); err != nil && !apierrors.IsAlreadyExists(err) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = k8sClient.Delete(context.Background(), set) })
-	var placement []string
-	for _, in := range members {
+	set.Status.Members = nil
+	for _, in := range e.members {
 		set.Status.Members = append(set.Status.Members, sqlv1alpha1.MemberStatus{Name: in.member, PodIP: in.t.Host, Ready: true, Reachable: true, Configured: true})
-		placement = append(placement, in.member)
 	}
 	if err := k8sClient.Status().Update(ctx, set); err != nil {
 		t.Fatal(err)
 	}
-	preferred := members[1].member
+}
+
+func (e *itEnv) cleanup(database, oldAG string) {
+	ctx := context.Background()
+	for _, in := range append([]itInstance{e.old}, e.members...) {
+		db, err := openDB(in.t, "master")
+		if err != nil {
+			continue
+		}
+		c, cancel := context.WithTimeout(ctx, time.Minute)
+		for _, ag := range []string{group.DefaultAGName(database), oldAG} {
+			if ag != "" {
+				_, _ = db.ExecContext(c, fmt.Sprintf("EXEC sp_set_session_context @key = N'external_cluster', @value = N'yes'; IF EXISTS (SELECT 1 FROM sys.availability_groups WHERE name = N'%[1]s') DROP AVAILABILITY GROUP [%[1]s];", ag))
+			}
+		}
+		_, _ = db.ExecContext(c, fmt.Sprintf("IF DB_ID(N'%[1]s') IS NOT NULL BEGIN IF DATABASEPROPERTYEX(N'%[1]s','Status') = 'ONLINE' ALTER DATABASE [%[1]s] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [%[1]s]; END", database))
+		cancel()
+		_ = db.Close()
+	}
+}
+
+// oldTier creates the database with a ledger on the old tier (optionally in a single-replica
+// EXTERNAL availability group), starts a writer and takes full, log, differential and log backups.
+func (e *itEnv) oldTier(t *testing.T, database, ag string) (*writer, func(string)) {
+	run(t, e.old.t, "master", fmt.Sprintf("CREATE DATABASE [%[1]s]; ALTER DATABASE [%[1]s] SET RECOVERY FULL;", database))
+	run(t, e.old.t, database, "CREATE TABLE dbo.ledger (id bigint PRIMARY KEY, at datetime2 NOT NULL);")
+	n := 0
+	backup := func(kind string) {
+		n++
+		switch kind {
+		case "full":
+			run(t, e.old.t, "master", fmt.Sprintf("BACKUP DATABASE [%s] TO DISK = N'%s%s_full_%d.bak' WITH INIT, FORMAT, CHECKSUM;", database, e.prefix, database, n))
+		case "diff":
+			run(t, e.old.t, "master", fmt.Sprintf("BACKUP DATABASE [%s] TO DISK = N'%s%s_diff_%d.bak' WITH DIFFERENTIAL, INIT, FORMAT, CHECKSUM;", database, e.prefix, database, n))
+		default:
+			run(t, e.old.t, "master", fmt.Sprintf("BACKUP LOG [%s] TO DISK = N'%s%s_log_%d.trn' WITH INIT, FORMAT, CHECKSUM;", database, e.prefix, database, n))
+		}
+	}
+	backup("full")
+	if ag != "" {
+		db, err := openDB(e.old.t, "master")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var server string
+		if err := db.QueryRow("SELECT CAST(@@SERVERNAME AS nvarchar(128))").Scan(&server); err != nil {
+			t.Fatal(err)
+		}
+		_ = db.Close()
+		run(t, e.old.t, "master", group.CreateGroupSQL(ag, database, false, "Automatic", false,
+			[]group.ReplicaDef{{ServerName: server, EndpointURL: "TCP://" + e.old.container + ":5022"}}))
+	}
+	w := startWriter(t, e.old.t, database)
+	time.Sleep(2 * time.Second)
+	backup("log")
+	time.Sleep(2 * time.Second)
+	backup("diff")
+	time.Sleep(2 * time.Second)
+	backup("log")
+	return w, backup
+}
+
+// mover drives the move controller and the group controller against the real instances.
+type mover struct {
+	t    *testing.T
+	e    *itEnv
+	key  types.NamespacedName
+	r    *Reconciler
+	gr   *group.Reconciler
+	last string
+}
+
+func (e *itEnv) newMove(t *testing.T, name, database, ag string, sql SQL) *mover {
+	ctx := context.Background()
+	var placement []string
+	for _, in := range e.members {
+		placement = append(placement, in.member)
+	}
 	mv := &sqlv1alpha1.SQLDatabaseMove{
-		ObjectMeta: metav1.ObjectMeta{Name: "itest-move", Namespace: ns},
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: e.ns},
 		Spec: sqlv1alpha1.SQLDatabaseMoveSpec{
-			InstanceSet: setName, DatabaseName: database,
-			Source:  sqlv1alpha1.MoveSource{Host: old.t.Host, Port: int32(old.t.Port), CredentialsSecretRef: sqlv1alpha1.MoveCredentialsRef{Name: "legacy-sa"}},
-			Backup:  sqlv1alpha1.MoveBackupSpec{URLPrefix: prefix},
-			Group:   sqlv1alpha1.MoveGroupSpec{Name: "itest-move", Members: placement, PreferredPrimary: preferred},
+			InstanceSet: e.set, DatabaseName: database,
+			Source:  sqlv1alpha1.MoveSource{Endpoint: "old-tier", AvailabilityGroup: ag},
+			Backup:  sqlv1alpha1.MoveBackupSpec{URLPrefix: e.prefix},
+			Group:   sqlv1alpha1.MoveGroupSpec{Name: name, Members: placement, PreferredPrimary: e.preferred},
 			PreSeed: true, MinFreeGiB: 1,
 		},
 	}
@@ -360,152 +439,210 @@ func TestSQLServerMove(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		cur := &sqlv1alpha1.SQLDatabaseMove{}
-		if k8sClient.Get(context.Background(), types.NamespacedName{Name: "itest-move", Namespace: ns}, cur) == nil {
-			cur.Finalizers = nil
-			_ = k8sClient.Update(context.Background(), cur)
-			_ = k8sClient.Delete(context.Background(), cur)
+		for _, obj := range []client.Object{&sqlv1alpha1.SQLDatabaseMove{}, &sqlv1alpha1.SQLDatabaseGroup{}} {
+			if k8sClient.Get(context.Background(), types.NamespacedName{Name: name, Namespace: e.ns}, obj) == nil {
+				obj.SetFinalizers(nil)
+				_ = k8sClient.Update(context.Background(), obj)
+				_ = k8sClient.Delete(context.Background(), obj)
+			}
 		}
 	})
-
-	r := &Reconciler{Client: k8sClient, APIReader: k8sClient, SQL: TDS{}, Runner: &Runner{}, HistoryEvery: 2 * time.Second}
+	sources := map[string]SourceEndpoint{"old-tier": {Name: "old-tier", Host: e.old.t.Host, Port: e.old.t.Port,
+		CredentialsSecret: SecretRef{Namespace: e.ns, Name: "legacy-sa", UsernameKey: "username", PasswordKey: "password"}}}
 	pool := &group.Pool{}
-	gr := &group.Reconciler{Client: k8sClient, Snapshots: &group.SnapshotCache{Observer: pool, TTL: 100 * time.Millisecond}, Exec: pool, Query: pool}
-	key := types.NamespacedName{Name: "itest-move", Namespace: ns}
-	gkey := types.NamespacedName{Name: "itest-move", Namespace: ns}
-	get := func() *sqlv1alpha1.SQLDatabaseMove {
-		cur := &sqlv1alpha1.SQLDatabaseMove{}
-		if err := k8sClient.Get(ctx, key, cur); err != nil {
-			t.Fatal(err)
-		}
-		return cur
-	}
-	update := func(fn func(*sqlv1alpha1.SQLDatabaseMove)) {
-		for range 10 {
-			cur := get()
-			fn(cur)
-			if err := k8sClient.Update(ctx, cur); err == nil {
-				return
-			} else if !apierrors.IsConflict(err) {
-				t.Fatal(err)
-			}
-		}
-		t.Fatal("update conflicts")
-	}
-	last := ""
-	drive := func(what string, timeout time.Duration, every func(), done func(*sqlv1alpha1.SQLDatabaseMove) bool) {
-		t.Helper()
-		start := time.Now()
-		for {
-			if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
-				t.Logf("move reconcile error (retried): %v", err)
-			}
-			if _, err := gr.Reconcile(ctx, ctrl.Request{NamespacedName: gkey}); err != nil {
-				t.Logf("group reconcile error (retried): %v", err)
-			}
-			cur := get()
-			label := cur.Status.Phase
-			if c := cur.Status.Cutover; c != nil {
-				label += " step " + c.Step
-			}
-			if rb := cur.Status.Rollback; rb != nil {
-				label += " rollback " + rb.Path + "/" + rb.Step
-			}
-			if b := cond(cur, CondBlocked); b != nil && b.Status == metav1.ConditionTrue {
-				label += " blocked " + b.Reason + ": " + b.Message
-			}
-			if label != last {
-				t.Logf("%s [%s]: %s", what, time.Since(start).Round(time.Second), label)
-				last = label
-			}
-			if done(cur) {
-				return
-			}
-			if time.Since(start) > timeout {
-				t.Fatalf("%s: not done after %s; %s", what, timeout, label)
-			}
-			if every != nil {
-				every()
-			}
-			time.Sleep(time.Second)
-		}
-	}
+	return &mover{t: t, e: e, key: types.NamespacedName{Name: name, Namespace: e.ns},
+		r:  &Reconciler{Client: k8sClient, APIReader: k8sClient, SQL: sql, Runner: &Runner{}, HistoryEvery: 2 * time.Second, Sources: sources},
+		gr: &group.Reconciler{Client: k8sClient, Snapshots: &group.SnapshotCache{Observer: pool, TTL: 100 * time.Millisecond}, Exec: pool, Query: pool}}
+}
 
-	// Pre-seed while the tenant keeps writing and the old tier keeps taking log backups.
-	lastLog := time.Now()
-	logs := func() {
-		if time.Since(lastLog) > 5*time.Second {
+func (m *mover) get() *sqlv1alpha1.SQLDatabaseMove {
+	cur := &sqlv1alpha1.SQLDatabaseMove{}
+	if err := k8sClient.Get(context.Background(), m.key, cur); err != nil {
+		m.t.Fatal(err)
+	}
+	return cur
+}
+
+func (m *mover) update(fn func(*sqlv1alpha1.SQLDatabaseMove)) {
+	for range 10 {
+		cur := m.get()
+		fn(cur)
+		if err := k8sClient.Update(context.Background(), cur); err == nil {
+			return
+		} else if !apierrors.IsConflict(err) {
+			m.t.Fatal(err)
+		}
+	}
+	m.t.Fatal("update conflicts")
+}
+
+func (m *mover) drive(what string, timeout time.Duration, every func(), done func(*sqlv1alpha1.SQLDatabaseMove) bool) {
+	m.t.Helper()
+	ctx, start := context.Background(), time.Now()
+	for {
+		if _, err := m.r.Reconcile(ctx, ctrl.Request{NamespacedName: m.key}); err != nil {
+			m.t.Logf("move reconcile error (retried): %v", err)
+		}
+		if _, err := m.gr.Reconcile(ctx, ctrl.Request{NamespacedName: m.key}); err != nil {
+			m.t.Logf("group reconcile error (retried): %v", err)
+		}
+		cur := m.get()
+		label := cur.Status.Phase
+		if c := cur.Status.Cutover; c != nil {
+			label += " step " + c.Step
+		}
+		if rb := cur.Status.Rollback; rb != nil {
+			label += " rollback " + rb.Path + "/" + rb.Step
+		}
+		if b := cond(cur, CondBlocked); b != nil && b.Status == metav1.ConditionTrue {
+			label += " blocked " + b.Reason + ": " + b.Message
+		}
+		if label != m.last {
+			m.t.Logf("%s [%s]: %s", what, time.Since(start).Round(time.Second), label)
+			m.last = label
+		}
+		if done(cur) {
+			return
+		}
+		if time.Since(start) > timeout {
+			m.t.Fatalf("%s: not done after %s; %s", what, timeout, label)
+		}
+		if every != nil {
+			every()
+		}
+		time.Sleep(time.Second)
+	}
+}
+
+// preseedAndStop pre-seeds while the writer runs, then stops the tenant and requests the cutover.
+func (m *mover) preseedAndStop(w *writer, backup func(string)) []int64 {
+	last := time.Now()
+	m.drive("pre-seed", 6*time.Minute, func() {
+		if time.Since(last) > 5*time.Second {
 			backup("log")
-			lastLog = time.Now()
+			last = time.Now()
 		}
-	}
-	drive("pre-seed", 6*time.Minute, logs, func(m *sqlv1alpha1.SQLDatabaseMove) bool { return m.Status.Phase == PhaseReadyForCutover })
-	backup("log")
-	drive("following the newest log", 2*time.Minute, nil, func(m *sqlv1alpha1.SQLDatabaseMove) bool {
-		return m.Status.Phase == PhaseReadyForCutover && m.Status.SourceLastLogBackup != nil && m.Status.Members[0].LastApplied != nil &&
-			m.Status.Members[0].LastApplied.LastLSN == m.Status.SourceLastLogBackup.LastLSN
-	})
-
-	// The stop: the tenant halts; the person sets the instruction, the switch and the marker.
+	}, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseReadyForCutover })
 	acked := w.halt()
-	t.Logf("writer acknowledged %d rows on the old tier", len(acked))
-	update(func(m *sqlv1alpha1.SQLDatabaseMove) {
-		m.Spec.Cutover = sqlv1alpha1.MoveCutoverSpec{Requested: true, RequestedBy: "itest", TenantStopped: true,
+	backup("log")
+	m.t.Logf("writer acknowledged %d rows on the old tier", len(acked))
+	m.update(func(mv *sqlv1alpha1.SQLDatabaseMove) {
+		mv.Spec.Cutover = sqlv1alpha1.MoveCutoverSpec{Requested: true, RequestedBy: "itest", TenantStopped: true,
 			WindowStart: &metav1.Time{Time: time.Now().Add(-time.Minute)}, WindowEnd: &metav1.Time{Time: time.Now().Add(time.Hour)}}
-		m.Spec.AllowSourceTailLogBackup = true
+		mv.Spec.AllowSourceTailLogBackup = true
 	})
-	drive("cutover", 10*time.Minute, nil, func(m *sqlv1alpha1.SQLDatabaseMove) bool { return m.Status.Phase == PhaseCutOver })
-	cur := get()
-	c := cur.Status.Cutover
-	t.Logf("cutover: tail %s at %s, recovered %s, group ready %s, published %s; SQL-side stop %d s",
-		c.TailURL, c.StoppedAt.UTC().Format(time.RFC3339), c.RecoveredAt.UTC().Format(time.RFC3339), c.GroupReadyAt.UTC().Format(time.RFC3339),
-		c.PublishedAt.UTC().Format(time.RFC3339), c.WriteOutageSeconds)
+	return acked
+}
 
-	var prim Target
-	for _, in := range members {
-		if in.member == preferred {
-			prim = in.t
+func (e *itEnv) target(member string) Target {
+	for _, in := range e.members {
+		if in.member == member {
+			return in.t
 		}
 	}
-	got := ids(t, prim, database)
+	return Target{}
+}
+
+func checkRows(t *testing.T, where string, tg Target, database string, acked []int64) {
+	got := ids(t, tg, database)
 	for _, id := range acked {
 		if !got[id] {
-			t.Fatalf("acknowledged row %d is missing on the new primary", id)
+			t.Fatalf("acknowledged row %d is missing on %s", id, where)
 		}
 	}
-	t.Logf("all %d acknowledged rows are on the new primary %s (%d rows there)", len(acked), preferred, len(got))
+	t.Logf("all %d acknowledged rows are on %s (%d rows there)", len(acked), where, len(got))
+}
 
-	// The way back before the tenant started on the new tier.
-	update(func(m *sqlv1alpha1.SQLDatabaseMove) {
-		m.Spec.Rollback = sqlv1alpha1.MoveRollbackSpec{Requested: true, AllowSourceRecovery: true, Reason: "itest: way back before start"}
+func (e *itEnv) moveInGroup(t *testing.T) {
+	const database, oldAG = "OMS_MoveT1", "OLDT_AG"
+	e.cleanup(database, oldAG)
+	t.Cleanup(func() { e.cleanup(database, oldAG) })
+	w, backup := e.oldTier(t, database, oldAG)
+	f := &faultSQL{lostOnce: "WITH RECOVERY;"}
+	m := e.newMove(t, "itest-move-1", database, oldAG, f)
+	acked := m.preseedAndStop(w, backup)
+	m.drive("cutover", 10*time.Minute, nil, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseCutOver })
+	c := m.get().Status.Cutover
+	if c.RecoverSentTo != e.preferred || c.RemovedFromSourceGroupAt == nil {
+		t.Fatalf("cutover record %+v", c)
+	}
+	t.Logf("cutover: removed from %s, tail %s, recovered on %s (one lost response), outside the group %d s, SQL-side stop %d s",
+		oldAG, c.TailURL, c.RecoverSentTo, c.OutsideGroupSeconds, c.WriteOutageSeconds)
+	for _, in := range e.members {
+		d, err := (TDS{}).SourceDatabase(context.Background(), in.t, database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if in.member != e.preferred && writable(d) {
+			t.Fatalf("%s is writable too", in.member)
+		}
+	}
+	checkRows(t, "the new primary", e.target(e.preferred), database, acked)
+
+	m.update(func(mv *sqlv1alpha1.SQLDatabaseMove) {
+		mv.Spec.Rollback = sqlv1alpha1.MoveRollbackSpec{Requested: true, AllowSourceRecovery: true, Reason: "itest: way back before start"}
 	})
-	drive("rollback waits for the group", 2*time.Minute, nil, func(m *sqlv1alpha1.SQLDatabaseMove) bool {
-		return m.Status.Rollback != nil && m.Status.Rollback.Step == RStepWaitGroupDeleted
+	m.drive("rollback waits for the group", 2*time.Minute, nil, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+		return mv.Status.Rollback != nil && mv.Status.Rollback.Step == RStepWaitGroupDeleted
 	})
 	g := &sqlv1alpha1.SQLDatabaseGroup{}
-	if err := k8sClient.Get(ctx, gkey, g); err != nil {
+	if err := k8sClient.Get(context.Background(), m.key, g); err != nil {
 		t.Fatal(err)
 	}
 	g.Annotations = map[string]string{sqlv1alpha1.AnnotationConfirmDelete: g.Name}
-	if err := k8sClient.Update(ctx, g); err != nil {
+	if err := k8sClient.Update(context.Background(), g); err != nil {
 		t.Fatal(err)
 	}
-	if err := k8sClient.Delete(ctx, g); err != nil {
+	if err := k8sClient.Delete(context.Background(), g); err != nil {
 		t.Fatal(err)
 	}
-	drive("rollback", 10*time.Minute, nil, func(m *sqlv1alpha1.SQLDatabaseMove) bool { return m.Status.Phase == PhaseRolledBack })
-	back := ids(t, old.t, database)
-	for _, id := range acked {
-		if !back[id] {
-			t.Fatalf("acknowledged row %d is missing on the old tier after the rollback", id)
-		}
-	}
-	src, err := TDS{}.SourceDatabase(ctx, prim, database)
+	m.drive("rollback", 10*time.Minute, nil, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })
+	checkRows(t, "the old tier after the rollback", e.old.t, database, acked)
+	src, err := (TDS{}).SourceDatabase(context.Background(), e.old.t, database)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if src.State != stateRESTORING {
-		t.Fatalf("the new copy on %s is %s after the rollback, want RESTORING", preferred, src.State)
+	if src.Group != oldAG {
+		t.Fatalf("the old tier's database is in %q after the rollback, want %s", src.Group, oldAG)
 	}
-	t.Logf("rolled back: every acknowledged row is on the old tier, which is ONLINE; the new copy is RESTORING")
+	nd, err := (TDS{}).SourceDatabase(context.Background(), e.target(e.preferred), database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nd.State != stateRESTORING {
+		t.Fatalf("the new copy is %s after the rollback, want RESTORING", nd.State)
+	}
+}
+
+func (e *itEnv) moveRollbackAfterTail(t *testing.T) {
+	const database = "OMS_MoveT2"
+	e.cleanup(database, "")
+	t.Cleanup(func() { e.cleanup(database, "") })
+	w, backup := e.oldTier(t, database, "")
+	f := &faultSQL{refuse: "WITH RECOVERY;"}
+	m := e.newMove(t, "itest-move-2", database, "", f)
+	acked := m.preseedAndStop(w, backup)
+	m.drive("cutover until recovery is refused", 10*time.Minute, nil, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+		return mv.Status.Cutover != nil && mv.Status.Cutover.Step == StepRecover && mv.Status.Cutover.Attempts >= maxAttempts
+	})
+	f.mu.Lock()
+	f.refuse = ""
+	f.mu.Unlock()
+	m.update(func(mv *sqlv1alpha1.SQLDatabaseMove) {
+		mv.Spec.Rollback = sqlv1alpha1.MoveRollbackSpec{Requested: true, AllowSourceRecovery: true, Reason: "itest: way back after the tail"}
+	})
+	m.drive("rollback after the tail", 5*time.Minute, nil, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })
+	if p := m.get().Status.Rollback.Path; p != PathAfterTail {
+		t.Fatalf("rollback path %s, want %s", p, PathAfterTail)
+	}
+	checkRows(t, "the old tier after the rollback", e.old.t, database, acked)
+	for _, in := range e.members {
+		d, err := (TDS{}).SourceDatabase(context.Background(), in.t, database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if writable(d) {
+			t.Fatalf("%s holds a writable copy after the rollback", in.member)
+		}
+	}
 }

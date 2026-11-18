@@ -1,0 +1,19 @@
+# The operator's source allowlist for SQLDatabaseMove (flag --move-sources-file). Mount it into the
+# operator Deployment from a ConfigMap in sqlop-system that only cluster admins write. Without it the
+# move controller has no source access. Not part of the default installer.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mssql-operator-move-sources
+  namespace: sqlop-system
+data:
+  move-sources.yaml: |
+    sources:
+    - name: oms-ag
+      host: oms-ag-listener.sql-ag.svc.cluster.local
+      port: 1433
+      historyHosts:
+      - oms-ag-0.oms-ag.sql-ag.svc.cluster.local
+      - oms-ag-1.oms-ag.sql-ag.svc.cluster.local
+      credentialsSecret: {namespace: sqlop, name: sqlop-legacy-sa}
+      # certificateSHA256: <64 hex: SHA-256 of the old tier's DER server certificate>

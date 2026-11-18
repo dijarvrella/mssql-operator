@@ -108,8 +108,14 @@ What could make it long:
 
 ## 8.6 Rollback rules
 
-- **Before step 11 (no tenant writes on the new tier):** restore the old copy with `RESTORE DATABASE [OMS_X] WITH RECOVERY`
-  on the old primary, `ALTER AVAILABILITY GROUP [OMS_AG] ADD DATABASE [OMS_X]` (old secondary re-seeds or
+- **Before step 11 (no tenant writes on the new tier):** the old copy may be recovered ONLY when no new-tier
+  copy is writable: first, on EVERY member, `SELECT d.state_desc, ISNULL(ars.role_desc, N'') FROM sys.databases d
+  LEFT JOIN sys.dm_hadr_availability_replica_states ars ON ars.group_id = (SELECT group_id FROM
+  sys.availability_databases_cluster WHERE group_database_id = d.group_database_id) AND ars.is_local = 1 WHERE d.name =
+  N'OMS_X';` must show no row with `ONLINE` and (no group or role `PRIMARY`). If a member copy was recovered, it is taken
+  back first (remove it from its group, `BACKUP LOG ... WITH NORECOVERY` on it, apply that backup to the old copy); the
+  move's rollback does this in that order and refuses otherwise (8.12, 8.14). Only then `RESTORE DATABASE [OMS_X] WITH
+  RECOVERY` on the old primary, `ALTER AVAILABILITY GROUP [OMS_AG] ADD DATABASE [OMS_X]` (old secondary re-seeds or
   rejoins), scale up with the old values. No data loss.
 - **After step 11, within `rollbackWindow`:** the move controller has been applying the new tier's log backups
   onto the old copy (RESTORING) since cutover. Rollback: stop the tenant, tail-log backup on the new primary
@@ -183,8 +189,7 @@ namespace next to its `SQLInstanceSet`:
 | Field | Meaning |
 |---|---|
 | `instanceSet`, `databaseName` | target set; the new copies keep the source name (immutable) |
-| `source.host`, `source.port`, `source.availabilityGroup`, `source.historyHosts` | the source primary (listener), its group (`OMS_AG`), the other old instances whose msdb history is merged |
-| `source.credentialsSecretRef` | `{name, usernameKey, passwordKey}`: a Secret in the SQL namespace, read by name through the Role `config/sql-namespace-rbac/move-source-role.yaml` (get on the named Secret only) |
+| `source.endpoint`, `source.availabilityGroup` | an entry of the operator's source allowlist, and the source group (`OMS_AG`); immutable once the source is pinned (CEL) |
 | `backup.urlPrefix` | `s3://...` (FROM URL, credential = the set's `spec.backupCredential`, checked) or an absolute directory (FROM DISK; used by CI) |
 | `backup.historyDays` | bound of the history read (default 15) |
 | `group` | `name`, `create` (default true), `members`, `preferredPrimary`, `availabilityGroupName`, `requiredSynchronizedSecondaries`, `service`, `login` |
@@ -201,6 +206,31 @@ times, reset member failure counters), `reset-chain` (new value: clear a recorde
 `confirm-delete` (delete a move during a cutover or rollback). Phases: Pending, Restoring, Following,
 ReadyForCutover, CuttingOver, CutOver, RollingBack, RolledBack, Finalized, Blocked, Invalid.
 Conditions: Valid, ReadyForCutover, Blocked, Cutover, TenantMayStart, Rollback.
+
+**Source allowlist (G7).** The address, port, history hosts, credential Secret and certificate pin of a
+source come from the operator flag `--move-sources-file` (YAML `sources: [{name, host, port, historyHosts,
+credentialsSecret: {namespace, name, usernameKey, passwordKey}, certificateSHA256, historyCertificateSHA256}]`),
+a file mounted from a ConfigMap in `sqlop-system` that only cluster admins write. Default empty: the move controller
+then reads and writes no old-tier instance (`Blocked SourceNotAllowed`). A move names an entry and nothing else, so
+whoever may create a move cannot point the old tier's `sa` credential at another address. Create rights on
+`sqldatabasemoves` are for cluster admins only (the operator's RBAC grants no create; no aggregated role grants it).
+TLS: SQL Server in a pod presents a self-signed certificate, so there is no chain to verify; with
+`certificateSHA256` the connection pins the server certificate (SHA-256 of the DER) in the TLS handshake, which in
+TDS precedes the login, so no credential reaches a server presenting another certificate (implemented with
+go-mssqldb's `TLSConfig.VerifyPeerCertificate`). Without a pin the residual risk is a man in the middle on the
+cluster network presenting its own certificate and receiving the credential; it needs control of the address the
+entry names. The old tier's certificate is read with `openssl s_client` against the TDS port during onboarding
+[unverified: SQL Server's TDS prelogin wraps TLS, so the thumbprint is best taken from the certificate file on the
+old pods, `/var/opt/mssql/secrets` or the error log].
+
+**Source identity (G3).** The first read pins `@@SERVERNAME`, msdb's `service_broker_guid` (unique per
+installation), the database's family GUID and its availability group id, with the allowlist address
+(`status.sourceIdentity`). Every later read is compared with it, before and during the cutover; the family check never
+switches off. Every statement sent to the source carries a guard in the same batch (`GuardSQL`): `THROW` before the
+statement unless the server name and broker GUID are the pinned ones, the database has the pinned family and is in
+the expected state (ONLINE in the pinned group on its primary for REMOVE; ONLINE in no group for the tail and ADD;
+RESTORING with this move's own tail device in msdb for the rollback's RESTORE statements). "In no group" is read as
+"already removed" only if `cutover.removeSentAt` was recorded (locked write) before REMOVE.
 
 **Chain discovery: from the source's msdb, not from an S3 listing.** One bounded read per minute per
 source instance (`internal/move/tds.go` `historySQL`): `msdb.dbo.backupset` rows of the database
@@ -229,10 +259,11 @@ in-process bound is 4 statements per member over all moves. Status per member: l
 and LSN, lag behind the source's last log backup, pending backups and bytes, measured restore rate and
 expected catch-up time.
 
-**Long statements.** RESTORE and BACKUP statements run outside the reconcile (an in-process
-runner, one statement per member and move) on their own connection, which has no per-read
-timeout (go-mssqldb's `connection timeout` caps every read and would cut a RESTORE that sends
-nothing for minutes). Each is bounded explicitly: 15 min plus the backup's size at a floor rate of
+**Long statements and read caps (G4).** Every connection has a per-read cap (go-mssqldb's `connection
+timeout`, applied to every read including the login): the call's own bound plus 5 s, so a frozen instance that
+accepts the connection and never answers ends the call (regression test `TestG4SilentSourceEndsAtTheReadCap`).
+RESTORE and BACKUP statements run outside the reconcile (an in-process runner, one statement per member and move)
+on their own connection whose cap is the statement's explicit bound. Each is bounded: 15 min plus the backup's size at a floor rate of
 5 MiB/s (a 67 GB full: about 3.9 h), 12 h at most; tail-log backups and recoveries 1 h. Every
 statement allowed more than 5 minutes is watched from a second connection
 (`sys.dm_exec_requests.percent_complete` of its session every 30 s) and cancelled when the progress
@@ -248,19 +279,33 @@ operator restart at any point:
 |---|---|---|
 | WaitTenantStopped | waits for `cutover.tenantStopped`; refuses while the source shows sessions in the database (`sys.dm_exec_sessions` by database plus `sys.dm_tran_locks`); kills nothing | 0 sessions, source ONLINE, primary of `source.availabilityGroup` |
 | CatchUp | fresh history; every member applies every log backup that exists | every member at the source's last log LSN |
-| Capture | row counts (and checksums of small tables) on the source | sessions still 0 |
-| RemoveFromSourceGroup | source statement 1 | the source reports the database in no group |
-| TailLogBackup | device recorded first, then source statement 2 | the backup is in the source's msdb, the source copy is RESTORING |
+| Capture | metadata row counts on the source (`sys.dm_db_partition_stats`, no scan) | sessions still 0 |
+| RemoveFromSourceGroup | gate (switch, instruction, window, marker) and zero sessions in this pass; `removeSentAt` recorded; source statement 1 (guarded) | the source reports the database in no group |
+| TailLogBackup | in the same pass: gate, zero sessions, metadata counts again; device recorded; source statement 2 (guarded). If the tail cannot be taken within 5 minutes of REMOVE, or the window or instruction is gone, the database is ADDed back (guarded, same switch), the cutover stops (`Cutover=False Aborted`, time outside the group reported) and a new window is needed | the backup is in the source's msdb, the source copy is RESTORING; `outsideGroupSeconds` |
 | ApplyTail | members restore up to and including the tail WITH NORECOVERY | every member at the tail's last LSN |
-| Recover | `RESTORE DATABASE ... WITH RECOVERY` on the preferred primary only | it is ONLINE; the others stay RESTORING |
+| Recover | every member read (an unreadable member means wait); no other copy writable; `recoverSentTo` recorded with a locked write; `RESTORE DATABASE ... WITH RECOVERY` on the member recorded at the start of the cutover only, never another (G1) | it is ONLINE; the others stay RESTORING |
 | Group | creates the `SQLDatabaseGroup` (Adopt, seeding Manual, label `move`) or uses the referenced one | Healthy, Ready, Protected, every member joined and SYNCHRONIZED, client address set |
 | FullText | probe or rebuild per catalog on the primary | statements succeed |
 | Login | waits for `LoginsReady`, connects as the active tenant login (operator credential Secret) | `DB_NAME()` and `db_owner` |
-| Verify | counts and checksums on the new primary vs Capture | all equal; group still Protected |
+| Verify | metadata row counts on the new primary vs those read on the source just before the tail (G6) | all equal; group still Protected |
 | Publish | the group's EndpointSlice points at the primary | `stoppedAt`, `publishedAt`, `writeOutageSeconds` recorded; `TenantMayStart=True` |
 
 A failed statement step is retried at most 3 times, then waits for the `retry` annotation. Before the
 first source statement, withdrawing `cutover.requested` or the window ending aborts back to following.
+`group.preferredPrimary` and `group.members` are recorded when the cutover starts and are immutable from then on
+(CEL on the object and a controller check). At most one move that is not finalized exists per source database
+(same allowlist entry, same address or same pinned instance), whatever its target; the older object wins.
+
+**What the verification proves (G6).** Only metadata is read on the shared primary: row counts from
+`sys.dm_db_partition_stats` (heap or clustered index, all partitions) of the 20 largest tables (or the listed ones),
+read with the tenant stopped and zero sessions in the same pass as the tail-log backup, which needs exclusive
+access. On the recovered copy the same counts are read. Together with the LSN check (every member at the tail's
+last LSN before recovery) this proves that the copy is the source at the tail and that no table lost or gained rows
+by count; it does not prove cell-level equality (an update that changes no count is not seen) and relies on the
+metadata counts being exact, which they are for committed data on SQL Server 2005 and later
+[unverified on our data: T-MIG compares exact counts on the new tier]. A full comparison would need a scan; when
+wanted, it is done on the new tier only (COUNT_BIG on the recovered copy against a copy restored elsewhere), never
+on the old primary.
 
 **Group adoption path** (checked, not changed): `internal/group` bootstrap Adopt accepts an ONLINE
 FULL-recovery database on the preferred primary; with seeding Manual the RESTORING copies on the
@@ -275,11 +320,15 @@ change).
 
 | # | Statement | Where | Switch | Effect on the old tier |
 |---|---|---|---|---|
-| 1 | `ALTER AVAILABILITY GROUP [OMS_AG] REMOVE DATABASE [db];` | source primary, cutover | `allowSourceTailLogBackup` | the database leaves OMS_AG; the primary copy stays ONLINE; the old secondary's copy stays RESTORING (unprotected from here) |
-| 2 | `BACKUP LOG [db] TO URL/DISK = N'<prefix>/<db>_tail_<ts>_<n>.trn' WITH NORECOVERY, CHECKSUM, COMPRESSION;` | source primary, cutover | `allowSourceTailLogBackup` | the source copy becomes RESTORING: nothing can write it; needs exclusive access, so it also fails while any session uses it |
+| 1 | `ALTER AVAILABILITY GROUP [OMS_AG] REMOVE DATABASE [db];` | source primary, cutover | `allowSourceTailLogBackup` + window + marker | the database leaves OMS_AG; the primary copy stays ONLINE; the old secondary's copy stays RESTORING (unprotected from here) |
+| 2 | `BACKUP LOG [db] TO URL/DISK = N'<prefix>/<db>_tail_<ts>_<n>.trn' WITH NORECOVERY, CHECKSUM, COMPRESSION;` | source primary, cutover | `allowSourceTailLogBackup` + window + marker | the source copy becomes RESTORING: nothing can write it; needs exclusive access, so it also fails while any session uses it |
 | 3 | `RESTORE LOG [db] FROM URL/DISK = N'<new-tier log>' WITH NORECOVERY, CHECKSUM;` (repeated) | source primary, rollback after recovery | `rollback.allowSourceRecovery` | the source copy follows the new tier's log; stays RESTORING |
 | 4 | `RESTORE DATABASE [db] WITH RECOVERY;` | source primary, rollback | `rollback.allowSourceRecovery` | the source copy is ONLINE and writable again |
-| 5 | `ALTER AVAILABILITY GROUP [OMS_AG] ADD DATABASE [db];` | source primary, rollback (only if the move removed it) | `rollback.allowSourceRecovery` | back in OMS_AG on the primary; the old secondary must rejoin by hand (restore the backups since the removal there, `SET HADR AVAILABILITY GROUP`) or be re-seeded |
+| 5 | `ALTER AVAILABILITY GROUP [OMS_AG] ADD DATABASE [db];` | source primary, rollback (only if the move recorded REMOVE), or automatically after a late tail | `rollback.allowSourceRecovery` (rollback); `allowSourceTailLogBackup` (late tail) | back in OMS_AG on the primary; the old secondary must rejoin by hand (restore the backups since the removal there, `SET HADR AVAILABILITY GROUP`) or be re-seeded |
+
+Every statement in this table is sent with the identity guard in the same batch (above), and the cutover's
+statements only while the gate holds at that moment (switch, instruction, window, marker). The automatic re-add
+after a late tail is statement 5 under `allowSourceTailLogBackup`.
 
 Every other source access is a read (`msdb.dbo.backupset` / `backupmediafamily`, `sys.databases`,
 `sys.dm_exec_sessions`, `sys.dm_tran_locks`, `msdb.dbo.restorehistory` during a rollback, and the
@@ -293,7 +342,10 @@ The switches are checked when the step starts and again inside the statement's c
 | pre-seed (any) | ONLINE in OMS_AG | RESTORING, partial | old tier, untouched | phase Blocked/Restoring, member message (ChainBroken, StaleCopy, InsufficientSpace, ...) |
 | WaitTenantStopped, CatchUp, Capture | ONLINE in OMS_AG | RESTORING | old tier; restart the pods with the old values | CuttingOver, Blocked `TenantSessions`/`MemberBlocked`/...: "on the old tier, unchanged" |
 | RemoveFromSourceGroup failed | ONLINE in OMS_AG | RESTORING | old tier | `StepFailed` "on the old tier, unchanged" |
-| after Remove, Tail failed | ONLINE, outside OMS_AG | RESTORING | old tier (unprotected); rollback re-adds | `StepFailed` "on the old tier; ... tail-log backup did not complete" |
+| after Remove, tail not taken within 5 min, window over, or 3 failures | ONLINE, added back to OMS_AG | RESTORING | old tier | `Cutover=False Aborted` with the time outside the group; a new window is needed |
+| after Remove, re-add failed | ONLINE, outside OMS_AG | RESTORING | old tier (unprotected) | `StepFailed`; rollback re-adds |
+| source answers with another identity | unchanged | unchanged | where it was | `SourceIdentityChanged`; no statement is sent |
+| RECOVER sent, member unreadable | RESTORING | one possibly ONLINE | new tier at most (one copy) | `MemberUnreadable`; no other member is ever recovered |
 | ApplyTail or Recover failed | RESTORING | RESTORING | nowhere writable (no loss: the tail is in the store) | "nowhere writable"; way back = rollback (statement 4, 5); way forward = retry |
 | Group, FullText, Login, Verify, Publish | RESTORING | one ONLINE (preferred primary), others RESTORING or joined | new tier only, tenant not started | "on the new tier only"; `GroupNotReady` / `VerificationFailed` / `StepFailed`; rollback available |
 | CutOver | RESTORING | group Healthy and Protected | new tier | `TenantMayStart=True` with the Secret and the address |
@@ -328,41 +380,77 @@ or its primary).
 9. Backups to a directory (`FROM DISK`) are supported next to URLs, for CI and shared volumes; same
    code path.
 
+10. Review gates of PR #25: source allowlist instead of a free address and credential (G7), pinned and guarded
+    source identity (G3), recorded recovery target (G1), one move per source database and a rollback that
+    recovers the source only after its own tail and with the new tier provably quiet (G2), per-read caps (G4),
+    window and marker at every source statement with an automatic re-add (G5), metadata-only verification (G6).
+
+**Unverified (G8), each with the test that settles it:** that `last_log_backup_lsn` is set right after `RESTORE
+... WITH RECOVERY` so the group's `NoLogChain` check passes (`TestSQLServerMove`, both cases); that a restored
+backup keeps its `backup_set_uuid` in the target's msdb, which lets the differential be chosen
+(`TestSQLServerMove` pre-seed log: a full, a differential, then logs); that `REMOVE DATABASE` on an EXTERNAL
+group needs no session context (`TestSQLServerMove` in-group case, on the old-tier instance);
+that `percent_complete` moves during the redo phase (a long restore in the scale test T27; the watchdog cancels after
+15 minutes without progress); that restored copies join without seeding (`TestSQLServerMove`, group Healthy);
+that `sys.dm_db_partition_stats` counts equal exact counts on our tenants (T-MIG); Standard edition (the group
+never reports Protected: the move test skips it).
+
 Not built: continuous reverse shipping, an automatic rejoin of OMS_AG's old secondary, the platform
 items of 9.9 (backup CronJobs for groups, exporter, alerts, chart values), and a metric for the stop.
 
 ## 8.14 Runbook: one tenant
 
 Before the evening (days ahead):
-1. Check the instance set holds the backup credential for the prefix (`kubectl -n sqlop get sqlinstanceset
-   production -o jsonpath='{.spec.backupCredential.url}'`) and the source Secret is named in
-   `config/sql-namespace-rbac/move-source-role.yaml` (applied).
+1. A cluster admin adds the old tier to the operator's source allowlist (`--move-sources-file`, the ConfigMap
+   in `sqlop-system`): name, listener host and port, the other old instances, the credential Secret and, when
+   known, the certificate SHA-256; the operator is restarted to read it. The Secret is named in
+   `config/sql-namespace-rbac/move-source-role.yaml` (applied). Check the instance set holds the backup
+   credential for the prefix (`kubectl -n sqlop get sqlinstanceset production -o jsonpath='{.spec.backupCredential.url}'`).
 2. Check no same-named database exists on the members (`SELECT name, state_desc FROM sys.databases`);
    drop stale copies by hand after a copy-only backup.
-3. Apply the move (sample `config/samples/sqlop_v1alpha1_sqldatabasemove.yaml`) with `preSeed: true`.
+3. A cluster admin applies the move (sample `config/samples/sqlop_v1alpha1_sqldatabasemove.yaml`, `source.endpoint`
+   = the allowlist entry) with `preSeed: true`. Check `status.sourceIdentity` names the expected server.
 4. Watch `kubectl -n sqlop get sqlmove` until `ReadyForCutover`; `status.members[*]` shows lag, pending
    bytes and expected catch-up. A `ChainBroken` condition stops here: take a new full backup on the
    source and set the `reset-chain` annotation.
 
 The stop:
 5. Announce; suspend the tenant's refresh CronJobs; avoid the old log-backup minutes (:14-:16, ...).
-6. Patch the move: `cutover.requested: true`, `windowStart`/`windowEnd`, `requestedBy`,
-   `allowSourceTailLogBackup: true`. The move goes `CuttingOver`, step `WaitTenantStopped`.
+6. Patch the move: `cutover.requested: true`, `windowStart`/`windowEnd` (the window must hold until the tail
+   is taken: every source statement checks it), `requestedBy`, `allowSourceTailLogBackup: true`. The move goes
+   `CuttingOver`, step `WaitTenantStopped`.
 7. Scale every tenant workload to 0, pause its ECP channels; then set `cutover.tenantStopped: true`.
-   If `TenantSessions` shows, find the sessions on the old primary and stop their clients.
+   If `TenantSessions` shows, find the sessions on the old primary and stop their clients. REMOVE is sent only
+   with zero sessions; if sessions come back before the tail, the move adds the database back after 5 minutes
+   and stops (`Cutover=False Aborted`): find them, then set a new window.
 8. Watch the steps; `stoppedAt` is the tail-log backup. On `GroupNotReady`, `VerificationFailed` or
    `StepFailed`, decide within 30 minutes: fix and set the `retry` annotation, or roll back (step 11).
+   `MemberUnreadable` after RECOVER means wait for the member: never recover another one by hand.
 9. At `CutOver` (`TenantMayStart=True`), switch the tenant's values to `sql.secretName: oms-sql-login`,
    Argo sync, scale up; run the health and parity checks (8.5).
-10. Record `status.cutover.writeOutageSeconds` and the tenant's own stop in the wave log.
+10. Record `status.cutover.writeOutageSeconds` and `outsideGroupSeconds` and the tenant's own stop in the wave log.
 
-The way back (until finalize):
-11. Set `rollback.requested: true` and `rollback.allowSourceRecovery: true`. After recovery on the new
-    tier: scale the tenant to 0 (marker stays true), set `confirm-delete` on the group and delete it;
-    the move takes the new copy back WITH NORECOVERY, ships its log to the source, recovers the source and
-    re-adds it to OMS_AG. At `RolledBack`, start the tenant with the old values and re-join or re-seed the
-    old secondary.
+The way back (until finalize). Each step names what to check first; the old copy is never made writable while a
+new-tier copy is writable.
+11. Check: `status.cutover.recoverSentTo`. On EVERY member of `status.cutover.members` run
+    `SELECT d.state_desc, d.group_database_id, ISNULL(ars.role_desc, N'') FROM sys.databases d LEFT JOIN
+    sys.availability_databases_cluster adc ON adc.group_database_id = d.group_database_id LEFT JOIN
+    sys.dm_hadr_availability_replica_states ars ON ars.group_id = adc.group_id AND ars.is_local = 1 WHERE d.name = N'<db>';`
+    A copy is writable when `state_desc = ONLINE` and (`group_database_id` is NULL or the role is `PRIMARY`).
+    A member that cannot be queried counts as writable.
+12. Scale the tenant to 0 and keep `cutover.tenantStopped: true`. Set `rollback.requested: true` and
+    `rollback.allowSourceRecovery: true`.
+    - If `recoverSentTo` is empty and step 11 shows no writable copy: the move restores the source WITH
+      RECOVERY only after checking, in the same batch, that the source is RESTORING after this move's own
+      tail-log backup (`status.cutover.tailURL` in the source's msdb), and adds it back to OMS_AG.
+    - If `recoverSentTo` is set (or a copy is writable): first set `confirm-delete` on the SQLDatabaseGroup and
+      delete it; the move then removes the new copy from its group, takes its tail WITH NORECOVERY (step 11 must
+      now show no writable copy), ships the new tier's log to the source, and recovers the source only after
+      reading every member again and finding none writable.
+    - By hand (move unavailable): the same order, never `RESTORE ... WITH RECOVERY` on the old copy while step 11
+      shows a writable copy.
+13. At `RolledBack`, start the tenant with the old values; re-join or re-seed the old secondary of OMS_AG.
 
 After the rollback window:
-12. Set `finalize: true`; `status.cleanup` lists the copies a person may drop (the RESTORING source copy
+14. Set `finalize: true`; `status.cleanup` lists the copies a person may drop (the RESTORING source copy
     and its old secondary, or after a rollback the members' copies and the empty availability group).

@@ -52,6 +52,9 @@ type Reconciler struct {
 	Now       func() time.Time
 	// HistoryEvery overrides how often the source history is re-read (tests); 0 = one minute.
 	HistoryEvery time.Duration
+	// Sources is the operator's allowlist of source endpoints (--move-sources-file). Empty
+	// disables every source access: no move reads or writes any old-tier instance.
+	Sources map[string]SourceEndpoint
 
 	mu      sync.Mutex
 	history map[types.UID]cachedHistory
@@ -83,6 +86,7 @@ type state struct {
 	podIP    map[string]string
 	source   Target
 	others   []Target // HistoryHosts
+	endpoint SourceEndpoint
 	hist     *History
 	histOK   bool // every history host answered this read
 	now      time.Time
@@ -195,8 +199,11 @@ func Validate(mv *sqlv1alpha1.SQLDatabaseMove, set *sqlv1alpha1.SQLInstanceSet) 
 			p = append(p, fmt.Sprintf("backup location %s is not covered by the instance set's backup credential (spec.backupCredential.url); the members cannot read it", pre))
 		}
 	}
-	if (mv.Spec.Cutover.Requested || mv.Spec.AllowSourceTailLogBackup) && mv.Spec.Source.CredentialsSecretRef.Name == "" {
-		p = append(p, "source.credentialsSecretRef.name is required")
+	if c := mv.Status.Cutover; c != nil && c.PreferredPrimary != "" && (c.PreferredPrimary != mv.Spec.Group.PreferredPrimary || !slices.Equal(c.Members, members)) {
+		p = append(p, fmt.Sprintf("group.preferredPrimary/members differ from the values recorded when the cutover started (%s, %v); they cannot change during a cutover", c.PreferredPrimary, c.Members))
+	}
+	if id := mv.Status.SourceIdentity; id != nil && id.Endpoint != mv.Spec.Source.Endpoint {
+		p = append(p, fmt.Sprintf("source.endpoint differs from the endpoint pinned at the first read (%s)", id.Endpoint))
 	}
 	return p
 }
@@ -320,25 +327,44 @@ func (r *Reconciler) invalid(st *state, msg string) {
 	setCond(st.mv, CondValid, metav1.ConditionFalse, "SpecInvalid", msg)
 }
 
-// conflict refuses a second move of the same database into the same instance set, or into the
-// same group (the older object wins).
+// conflict refuses a second move of the same database into the same instance set or the same
+// group, and a second move of the same SOURCE database (same allowlist endpoint, or the same
+// pinned source instance) whatever its target: at most one move per source database that is not
+// finalized. The older object wins; the newer does nothing.
 func (r *Reconciler) conflict(ctx context.Context, mv *sqlv1alpha1.SQLDatabaseMove) (string, error) {
 	list := &sqlv1alpha1.SQLDatabaseMoveList{}
-	if err := r.List(ctx, list, client.InNamespace(mv.Namespace)); err != nil {
+	if err := r.List(ctx, list); err != nil {
 		return "", err
+	}
+	sameSource := func(o *sqlv1alpha1.SQLDatabaseMove) bool {
+		if !strings.EqualFold(o.Spec.DatabaseName, mv.Spec.DatabaseName) {
+			return false
+		}
+		if o.Spec.Source.Endpoint == mv.Spec.Source.Endpoint {
+			return true
+		}
+		a, b := o.Status.SourceIdentity, mv.Status.SourceIdentity
+		if a != nil && b != nil && (strings.EqualFold(a.BrokerGUID, b.BrokerGUID) || strings.EqualFold(a.Server, b.Server) || a.Address == b.Address) {
+			return true
+		}
+		// The same address under two allowlist names.
+		ea, oka := r.Sources[o.Spec.Source.Endpoint]
+		eb, okb := r.Sources[mv.Spec.Source.Endpoint]
+		return oka && okb && strings.EqualFold(ea.Address(), eb.Address())
 	}
 	for i := range list.Items {
 		o := &list.Items[i]
-		if o.Name == mv.Name || o.Status.Phase == PhaseFinalized || o.Status.Phase == PhaseRolledBack {
+		if (o.Name == mv.Name && o.Namespace == mv.Namespace) || o.Status.Phase == PhaseFinalized {
 			continue
 		}
-		same := (o.Spec.InstanceSet == mv.Spec.InstanceSet && strings.EqualFold(o.Spec.DatabaseName, mv.Spec.DatabaseName)) || o.Spec.Group.Name == mv.Spec.Group.Name
-		if !same {
+		sameTarget := o.Namespace == mv.Namespace && ((o.Spec.InstanceSet == mv.Spec.InstanceSet && strings.EqualFold(o.Spec.DatabaseName, mv.Spec.DatabaseName)) || o.Spec.Group.Name == mv.Spec.Group.Name)
+		if !sameTarget && !sameSource(o) {
 			continue
 		}
-		older := o.CreationTimestamp.Before(&mv.CreationTimestamp) || (o.CreationTimestamp.Equal(&mv.CreationTimestamp) && o.Name < mv.Name)
+		older := o.CreationTimestamp.Before(&mv.CreationTimestamp) || (o.CreationTimestamp.Equal(&mv.CreationTimestamp) && o.Namespace+"/"+o.Name < mv.Namespace+"/"+mv.Name)
 		if older {
-			return fmt.Sprintf("SQLDatabaseMove %s already moves database %s or into group %s; this move does nothing", o.Name, o.Spec.DatabaseName, o.Spec.Group.Name), nil
+			return fmt.Sprintf("SQLDatabaseMove %s/%s already moves database %s (source %s, group %s) and is not finalized; this move does nothing",
+				o.Namespace, o.Name, o.Spec.DatabaseName, o.Spec.Source.Endpoint, o.Spec.Group.Name), nil
 		}
 	}
 	return "", nil
@@ -376,40 +402,42 @@ func splitHostPort(hp string, def int) (string, int) {
 	return hp, def
 }
 
-// sourceTarget reads the source credential Secret (by name, in the move's namespace).
+// sourceTarget resolves the move's source from the operator's allowlist and reads the credential
+// Secret the allowlist entry names (by name, through the namespaced Role). The move object names
+// only the entry.
 func (r *Reconciler) sourceTarget(ctx context.Context, st *state) (bool, error) {
-	ref := st.mv.Spec.Source.CredentialsSecretRef
+	ep, ok := r.Sources[st.mv.Spec.Source.Endpoint]
+	if !ok {
+		st.mv.Status.Phase = phaseUnlessActive(st.mv, PhaseBlocked)
+		why := "the operator's source allowlist (--move-sources-file) is empty: the move controller has no source access"
+		if len(r.Sources) > 0 {
+			why = fmt.Sprintf("source endpoint %q is not in the operator's source allowlist (--move-sources-file)", st.mv.Spec.Source.Endpoint)
+		}
+		setCond(st.mv, CondBlocked, metav1.ConditionTrue, "SourceNotAllowed", why+"; nothing is read from or sent to any old-tier instance")
+		return false, nil
+	}
+	ref := ep.CredentialsSecret
 	s := &corev1.Secret{}
-	if err := r.reader().Get(ctx, types.NamespacedName{Name: ref.Name, Namespace: st.mv.Namespace}, s); err != nil {
+	if err := r.reader().Get(ctx, types.NamespacedName{Name: ref.Name, Namespace: ref.Namespace}, s); err != nil {
 		if apierrors.IsNotFound(err) || apierrors.IsForbidden(err) {
 			st.mv.Status.Phase = phaseUnlessActive(st.mv, PhaseBlocked)
 			setCond(st.mv, CondBlocked, metav1.ConditionTrue, "SourceCredentials", fmt.Sprintf(
-				"the source credential Secret %s/%s cannot be read (%s); create it and the Role of config/sql-namespace-rbac that names it",
-				st.mv.Namespace, ref.Name, apierrors.ReasonForError(err)))
+				"the source credential Secret %s/%s of endpoint %s cannot be read (%s); create it and the Role of config/sql-namespace-rbac that names it",
+				ref.Namespace, ref.Name, ep.Name, apierrors.ReasonForError(err)))
 			return false, nil
 		}
 		return false, err
 	}
-	uk, pk := ref.UsernameKey, ref.PasswordKey
-	if uk == "" {
-		uk = "username"
-	}
-	if pk == "" {
-		pk = "password"
-	}
-	user, pw := string(s.Data[uk]), string(s.Data[pk])
+	user, pw := string(s.Data[ref.UsernameKey]), string(s.Data[ref.PasswordKey])
 	if user == "" || pw == "" {
 		st.mv.Status.Phase = phaseUnlessActive(st.mv, PhaseBlocked)
-		setCond(st.mv, CondBlocked, metav1.ConditionTrue, "SourceCredentials", fmt.Sprintf("the source credential Secret %s/%s has no %s or %s key", st.mv.Namespace, ref.Name, uk, pk))
+		setCond(st.mv, CondBlocked, metav1.ConditionTrue, "SourceCredentials", fmt.Sprintf("the source credential Secret %s/%s has no %s or %s key", ref.Namespace, ref.Name, ref.UsernameKey, ref.PasswordKey))
 		return false, nil
 	}
-	port := int(st.mv.Spec.Source.Port)
-	if port == 0 {
-		port = 1433
-	}
-	st.source = Target{Host: st.mv.Spec.Source.Host, Port: port, User: user, Password: pw}
+	st.endpoint = ep
+	st.source = Target{Host: ep.Host, Port: ep.Port, User: user, Password: pw}
 	st.others = nil
-	for _, hp := range st.mv.Spec.Source.HistoryHosts {
+	for _, hp := range ep.HistoryHosts {
 		h, p := splitHostPort(hp, 1433)
 		st.others = append(st.others, Target{Host: h, Port: p, User: user, Password: pw})
 	}
@@ -559,7 +587,7 @@ func (r *Reconciler) finalize(st *state) {
 	var notes []string
 	server := mv.Status.SourceServer
 	if server == "" {
-		server = mv.Spec.Source.Host
+		server = mv.Spec.Source.Endpoint
 	}
 	if mv.Status.Phase == PhaseCutOver {
 		notes = append(notes,

@@ -10,10 +10,8 @@ spec:
   instanceSet: production
   databaseName: OMS_SkoolKraft
   source:
-    host: oms-ag-listener.sql-ag.svc.cluster.local
+    endpoint: oms-ag        # an entry of the operator's --move-sources-file allowlist (address, Secret, pin)
     availabilityGroup: OMS_AG
-    credentialsSecretRef:
-      name: sqlop-legacy-sa
   backup:
     urlPrefix: s3://s3.us-east-va.io.cloud.ovh.us/squiderp-oms-attachments/_sqlbackup/OMS_SkoolKraft/
   group:

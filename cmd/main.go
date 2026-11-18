@@ -64,6 +64,7 @@ func main() {
 	var enableLegacy bool
 	var allowPlannedMoves bool
 	var allowAutomaticResync, allowAutomaticRejoin bool
+	var moveSourcesFile string
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -95,6 +96,9 @@ func main() {
 		"Let the operator rejoin a replica by itself (REMOVE REPLICA, DROP AVAILABILITY GROUP on that member, "+
 			"log restore, ADD REPLICA, JOIN, attach) for groups that also opt in (spec.resync.automaticRejoin). "+
 			"Off by default: it only reports.")
+	flag.StringVar(&moveSourcesFile, "move-sources-file", "",
+		"Allowlist of old-tier source endpoints for SQLDatabaseMove (address, credential Secret, certificate pin). "+
+			"Empty (the default) disables every source access of the move controller. Mount it from a ConfigMap only cluster admins write.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
 	// Zap logger defaults to production (structured JSON). Pass --zap-devel=true on
@@ -208,6 +212,7 @@ func main() {
 		AllowPlannedMoves:       allowPlannedMoves,
 		AllowAutomaticResync:    allowAutomaticResync,
 		AllowAutomaticRejoin:    allowAutomaticRejoin,
+		MoveSourcesFile:         moveSourcesFile,
 	}); err != nil {
 		setupLog.Error(err, "Failed to set up controllers")
 		os.Exit(1)

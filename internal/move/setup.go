@@ -37,7 +37,13 @@ import (
 // statement requeues its move at once; a change of a group requeues the move that names it.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.SQL == nil {
-		r.SQL = TDS{}
+		pins := map[string]string{}
+		for _, s := range r.Sources {
+			for addr, pin := range s.Pins() {
+				pins[addr] = pin
+			}
+		}
+		r.SQL = TDS{Pins: pins}
 	}
 	if r.APIReader == nil {
 		r.APIReader = mgr.GetAPIReader()
