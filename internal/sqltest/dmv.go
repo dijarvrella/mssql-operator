@@ -18,6 +18,7 @@ package sqltest
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 )
@@ -254,4 +255,40 @@ func (e *Env) Seeding(in *Instance, ag string) (auto, phys []SeedingRow, errText
 		return auto, phys, Describe(err)
 	}
 	return auto, phys, ""
+}
+
+// ErrorLog returns the SQL Server error log lines of an instance written since a moment (the
+// current log file), optionally only those containing one of the given substrings.
+func (e *Env) ErrorLog(in *Instance, since time.Time, contains ...string) ([]string, string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	db, err := OpenCap(in.Conn(), "master", 15*time.Second)
+	if err != nil {
+		return nil, Describe(err)
+	}
+	defer func() { _ = db.Close() }()
+	// The error log's time base is the instance's local time; the containers run in UTC.
+	rows, err := db.QueryContext(ctx, "EXEC xp_readerrorlog 0, 1, NULL, NULL, @p1, NULL, N'asc';", since.UTC().Add(-time.Second).Format("2006-01-02 15:04:05"))
+	if err != nil {
+		return nil, Describe(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []string
+	for rows.Next() {
+		var at time.Time
+		var proc, text string
+		if err := rows.Scan(&at, &proc, &text); err != nil {
+			return out, Describe(err)
+		}
+		keep := len(contains) == 0
+		for _, c := range contains {
+			if strings.Contains(text, c) {
+				keep = true
+			}
+		}
+		if keep {
+			out = append(out, at.Format("15:04:05.00")+" "+proc+" "+oneLine(text))
+		}
+	}
+	return out, ""
 }

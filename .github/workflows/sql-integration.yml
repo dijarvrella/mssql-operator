@@ -81,7 +81,8 @@ jobs:
         # The Enterprise cases are split over four runners so a full run stays near 20 minutes:
         # "core" (instance set, single replica, operator-driven T01, tenant logins, traps, Resource
         # Governor), the two T03 sets (promotion after loss of the primary, three and two replicas)
-        # and "resync" (what brings the third replica back after a move).
+        # "resync" (what brings the third replica back after a move) and "failover-boundary" (where a
+        # plain FAILOVER stops demoting the old primary).
         include:
           - edition: EnterpriseDeveloper
             instances: 3
@@ -105,6 +106,12 @@ jobs:
             instances: 3
             part: resync
             tests: 'TestSQLServerResyncAfterMove'
+            instanceset: false
+            rg: false
+          - edition: EnterpriseDeveloper
+            instances: 3
+            part: failover-boundary
+            tests: 'TestSQLServerFailoverBoundary'
             instanceset: false
             rg: false
           - edition: StandardDeveloper
