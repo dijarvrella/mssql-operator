@@ -180,7 +180,13 @@ func createDatabase(t *testing.T, in *sqltest.Instance, name string, fillerMB in
 		run(name, fmt.Sprintf(`IF OBJECT_ID(N'dbo.filler') IS NULL CREATE TABLE dbo.filler (id int IDENTITY PRIMARY KEY, pad char(1000) NOT NULL DEFAULT 'x');
 INSERT dbo.filler (pad) SELECT TOP (%d) 'x' FROM sys.all_columns a CROSS JOIN sys.all_columns b;`, fillerMB*900))
 	}
-	run("master", fmt.Sprintf("BACKUP DATABASE [%[1]s] TO DISK = N'/var/opt/mssql/data/%[1]s.bak' WITH INIT, FORMAT;", name))
+	// The full backup only starts the log chain; for large databases it goes to /dev/null so the
+	// runner's disk (about 13 GB free for three instances) holds the data, not a copy of it.
+	target := fmt.Sprintf("/var/opt/mssql/data/%s.bak", name)
+	if fillerMB >= 200 {
+		target = "/dev/null"
+	}
+	run("master", fmt.Sprintf("BACKUP DATABASE [%s] TO DISK = N'%s' WITH INIT, FORMAT;", name, target))
 }
 
 // cleanupGroup drops the group and the database on every member.
