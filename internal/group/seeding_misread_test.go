@@ -229,7 +229,12 @@ func TestBeingSeededIsDecidedByTheReplica(t *testing.T) {
 		{"SEEDING, not joined", &SeedingInfo{"SEEDING", joined.Add(time.Second)}, []func(*state){notJoinedOwn, primaryAbsent}, seedYes},
 		{"CHECK_IF_SEEDING_NEEDED, not joined", &SeedingInfo{"CHECK_IF_SEEDING_NEEDED", joined.Add(time.Second)}, []func(*state){notJoinedOwn, primaryNot}, seedYes},
 		{"CATCHUP, RESTORING not in group", &SeedingInfo{"CATCHUP", joined.Add(time.Second)}, []func(*state){restoringOwn, primaryNot}, seedYes},
-		{"SEEDING, own row INITIALIZING in the group (observed)", &SeedingInfo{"SEEDING", joined.Add(time.Second)}, []func(*state){initializingOwn, primaryNot}, seedYes},
+		{"own row INITIALIZING, primary not joined: being seeded", &SeedingInfo{"SEEDING", joined.Add(time.Second)}, []func(*state){initializingOwn, primaryNot}, seedYes},
+		{"own row INITIALIZING, primary joined (suspended): unclear, held", &SeedingInfo{"SEEDING", joined.Add(time.Second)}, []func(*state){initializingOwn, primarySuspended}, seedUnclear},
+		{"own row INITIALIZING, primary joined (hardened LSN): unclear, held", &SeedingInfo{"CATCHUP", joined.Add(time.Second)}, []func(*state){initializingOwn, func(st *state) {
+			gi := st.snaps["b"].Groups[st.ag]
+			gi.Replicas[podOf(st, "a")] = ReplicaInfo{Server: podOf(st, "a"), Role: roleSECONDARY, Connected: connCONNECTED, SyncState: syncNOT, LastHardened: "58000000558400001"}
+		}}, seedUnclear},
 		{"unknown state, not joined", &SeedingInfo{"SOME_FUTURE_STATE", joined.Add(time.Second)}, []func(*state){notJoinedOwn, primaryNot}, seedYes},
 		{"empty state, not joined", &SeedingInfo{"", joined.Add(time.Second)}, []func(*state){notJoinedOwn, primaryNot}, seedYes},
 		{"CHECK_IF_SEEDING_NEEDED after FORCE, joined", &SeedingInfo{"CHECK_IF_SEEDING_NEEDED", joined.Add(time.Hour)}, []func(*state){joinedOwn, primarySuspended}, seedNo},
@@ -265,6 +270,38 @@ func TestBeingSeededIsDecidedByTheReplica(t *testing.T) {
 	}
 }
 
+// Unit: a member whose own row is INITIALIZING is never sent anything by the ladder, whether the
+// primary shows it not joined (being seeded) or joined (unclear), also after the backstop when the
+// primary does not show it CONNECTED with SUSPEND_FROM_PARTNER.
+func TestInitializingMemberGetsNothing(t *testing.T) {
+	for _, primaryJoined := range []bool{false, true} {
+		st := unitState(t)
+		st.g.Status.Primary = "b"
+		gi := st.snaps["b"].Groups[st.ag]
+		gi.Seeding = map[string]SeedingInfo{podOf(st, "a"): {State: "SEEDING", StartUTC: time.Now()}}
+		ri := ReplicaInfo{Server: podOf(st, "a"), Role: roleSECONDARY, Connected: connCONNECTED, SyncState: syncNOT, LastHardened: "0"}
+		want := rcSeeding
+		if primaryJoined {
+			ri.LastHardened = "58000000558400001" // joined on the primary's view: unclear
+			want = rcSeedUnclear
+		}
+		gi.Replicas[podOf(st, "a")] = ri
+		own := st.snaps["a"].Groups[st.ag]
+		l := own.Replicas[podOf(st, "a")]
+		l.SyncState = syncINITIALIZING
+		own.Replicas[podOf(st, "a")] = l
+		st.snaps["a"].Databases[db] = DatabaseInfo{Name: db, State: stateRESTORING, InGroup: true}
+		for _, distrust := range []bool{false, true} {
+			if rc, _ := st.replicaCase("b", "a", "c", distrust); rc != want {
+				t.Fatalf("primary joined=%v distrust=%v: case %d, want %d (nothing sent)", primaryJoined, distrust, rc, want)
+			}
+		}
+		if seeding, _ := st.seedingMembers(nil, time.Now().Add(time.Hour)); !seeding["a"] {
+			t.Fatalf("primary joined=%v: the slot and the seed Lease hold", primaryJoined)
+		}
+	}
+}
+
 // Unit: the join time comes from the member's own clock; without it there is no time filter.
 func TestJoinTimeIsTheMembersClock(t *testing.T) {
 	st := unitState(t)
@@ -278,6 +315,14 @@ func TestJoinTimeIsTheMembersClock(t *testing.T) {
 	st.recordJoin("a")
 	if j := st.lastJoin("a"); j != nil {
 		t.Fatalf("an unreadable member clock removes the record (no time filter): %+v", j)
+	}
+	if len(st.events) != 1 || st.events[0][1] != "JoinTimeUnknown" {
+		t.Fatalf("an unknown join time is visible as an event: %v", st.events)
+	}
+	st.snaps["b"].Groups[st.ag].Seeding = map[string]SeedingInfo{podOf(st, "a"): {State: "SEEDING", StartUTC: at}}
+	st.g.Status.Primary = "b"
+	if got := st.seedingStatus("b", "a"); !strings.Contains(got, "join time unknown") {
+		t.Fatalf("status says the join time is unknown: %q", got)
 	}
 }
 

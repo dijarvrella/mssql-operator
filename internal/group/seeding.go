@@ -23,6 +23,7 @@ import (
 	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -343,8 +344,12 @@ func (st *state) seedClassOf(primary, m string) (seedClass, string) {
 	}
 	own, ownWhy := st.ownJoined(m)
 	prim, primWhy := st.primaryJoined(primary, m)
-	why := fmt.Sprintf("open seeding row toward %s (state %s since %s); its own view: %s; %s's view: %s",
-		m, nz(row.State, "unknown"), row.StartUTC.Format(time.RFC3339), ownWhy, primary, primWhy)
+	joinAt := "join time unknown (no time filter)"
+	if j := st.lastJoin(m); j != nil {
+		joinAt = "joined " + j.At.UTC().Format(time.RFC3339)
+	}
+	why := fmt.Sprintf("open seeding row toward %s (state %s since %s; %s); its own view: %s; %s's view: %s",
+		m, nz(row.State, "unknown"), row.StartUTC.Format(time.RFC3339), joinAt, ownWhy, primary, primWhy)
 	switch {
 	case own == 1 && prim == 1:
 		return seedNo, why
@@ -395,6 +400,11 @@ func (st *state) recordJoin(m string) {
 	}
 	if !at.IsZero() {
 		joins = append(joins, sqlv1alpha1.MemberJoin{Member: m, At: metav1.NewTime(at)})
+	} else {
+		// Safe (no time filter: an older row counts) but must be visible: an event now, and
+		// status.replicas[].seeding says "join time unknown" while a row is open.
+		st.events = append(st.events, [3]string{corev1.EventTypeWarning, "JoinTimeUnknown", fmt.Sprintf(
+			"the instance time of %s could not be read in the pass that sends its JOIN (the snapshot's last result set was empty): no join time is recorded, so seeding rows of an earlier incarnation are not filtered out", m)})
 	}
 	st.g.Status.MemberJoins = joins
 }
