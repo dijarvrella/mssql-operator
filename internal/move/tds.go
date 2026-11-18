@@ -47,7 +47,9 @@ func (TDS) open(t Target, database string) (*sql.DB, error) {
 	q.Set("database", database)
 	q.Set("encrypt", "true")
 	q.Set("TrustServerCertificate", "true")
-	q.Set("connection timeout", "10")
+	// No "connection timeout": go-mssqldb applies it to every read, so a RESTORE or a JOIN that
+	// runs longer would fail (docs/design/14-real-sql-findings.md). Every call is bounded by its
+	// context instead; dialling alone is bounded here.
 	q.Set("dial timeout", "5")
 	q.Set("app name", "mssql-operator-move")
 	u.RawQuery = q.Encode()

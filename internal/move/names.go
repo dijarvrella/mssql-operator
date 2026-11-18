@@ -22,27 +22,25 @@ import (
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 )
 
-// Names derived from the API group (sqlv1alpha1.GroupVersion.Group), never written as literals.
-var (
+// Keys, from the API group's key prefix (api/v1alpha1/keys.go); never written as literals.
+const (
 	// Finalizer keeps a move from disappearing in the middle of a cutover or rollback.
-	Finalizer = key("move")
+	Finalizer = sqlv1alpha1.KeyPrefix + "move"
 	// LabelMove marks the SQLDatabaseGroup and the restore slot Leases a move created.
-	LabelMove = key("move")
+	LabelMove = sqlv1alpha1.KeyPrefix + "move"
 	// AnnotationRetry: a new value lets a step that failed three times be tried again.
-	AnnotationRetry = key("retry")
+	AnnotationRetry = sqlv1alpha1.KeyPrefix + "retry"
 	// AnnotationResetChain: a new value clears a recorded chain break and the members' progress, so
 	// pre-seed starts again from the newest full backup. It never drops a database: the members'
 	// copies must be dropped by hand first (or are restored over only when the move created them).
-	AnnotationResetChain = key("reset-chain")
+	AnnotationResetChain = sqlv1alpha1.KeyPrefix + "reset-chain"
 	// AnnotationConfirmDelete must equal the move's name to delete it during a cutover or rollback.
-	AnnotationConfirmDelete = key("confirm-delete")
+	AnnotationConfirmDelete = sqlv1alpha1.AnnotationConfirmDelete
 	// annotationRestoreBytes on a restore slot Lease: bytes the restore will allocate (disk budget).
-	annotationRestoreBytes = key("restore-bytes")
-	labelMember            = key("member")
-	labelSeedSlot          = key("seed-slot")
+	annotationRestoreBytes = sqlv1alpha1.KeyPrefix + "restore-bytes"
+	labelMember            = sqlv1alpha1.LabelMember
+	labelSeedSlot          = sqlv1alpha1.LabelSeedSlot
 )
-
-func key(name string) string { return sqlv1alpha1.GroupVersion.Group + "/" + name }
 
 // Phases.
 const (
