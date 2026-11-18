@@ -567,6 +567,7 @@ func TestG7AllowlistParsing(t *testing.T) {
   historyHosts: [oms-ag-1.oms-ag.sql-ag.svc.cluster.local]
   credentialsSecret: {namespace: sqlop, name: sqlop-legacy-sa}
   certificateSHA256: ` + strings.Repeat("ab", 32) + `
+  historyCertificateSHA256: {oms-ag-1.oms-ag.sql-ag.svc.cluster.local: ` + strings.Repeat("cd", 32) + `}
   production: true
 `))
 	if err != nil {
