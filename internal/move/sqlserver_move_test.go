@@ -447,7 +447,7 @@ func (e *itEnv) newMove(t *testing.T, name, database, ag string, sql SQL) *mover
 			}
 		}
 	})
-	sources := map[string]SourceEndpoint{"old-tier": {Name: "old-tier", Host: e.old.t.Host, Port: e.old.t.Port,
+	sources := map[string]SourceEndpoint{"old-tier": {Name: "old-tier", Host: e.old.t.Host, Port: e.old.t.Port, Production: boolp(false),
 		CredentialsSecret: SecretRef{Namespace: e.ns, Name: "legacy-sa", UsernameKey: "username", PasswordKey: "password"}}}
 	pool := &group.Pool{}
 	return &mover{t: t, e: e, key: types.NamespacedName{Name: name, Namespace: e.ns},

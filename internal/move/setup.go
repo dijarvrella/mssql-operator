@@ -18,7 +18,6 @@ package move
 
 import (
 	"context"
-	"maps"
 	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -37,12 +36,16 @@ import (
 // instance set, groups, Secrets (by name only) and Leases are read from the API server. A finished
 // statement requeues its move at once; a change of a group requeues the move that names it.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
+	if r.pins == nil {
+		r.pins = NewPinSet(nil)
+	}
+	if r.Sources != nil {
+		r.setSources(r.Sources, "", "")
+	} else if err := mgr.Add(&allowlistLoader{r: r}); err != nil {
+		return err
+	}
 	if r.SQL == nil {
-		pins := map[string]string{}
-		for _, s := range r.Sources {
-			maps.Copy(pins, s.Pins())
-		}
-		r.SQL = TDS{Pins: pins}
+		r.SQL = TDS{Pins: r.pins}
 	}
 	if r.APIReader == nil {
 		r.APIReader = mgr.GetAPIReader()

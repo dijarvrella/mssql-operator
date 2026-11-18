@@ -17,13 +17,20 @@ limitations under the License.
 package move
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"os"
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/yaml"
 )
 
@@ -50,6 +57,9 @@ type SourceEndpoint struct {
 	CertificateSHA256 string `json:"certificateSHA256,omitempty"`
 	// HistoryCertificateSHA256 maps a history host (as written in HistoryHosts) to its pin.
 	HistoryCertificateSHA256 map[string]string `json:"historyCertificateSHA256,omitempty"`
+	// Production must be stated. A production entry needs certificateSHA256 (and a pin for every
+	// history host); an entry without pins is accepted only with production: false (CI, tests).
+	Production *bool `json:"production"`
 }
 
 // SecretRef names a Secret and its keys.
@@ -107,6 +117,12 @@ func ParseSources(raw []byte) (map[string]SourceEndpoint, error) {
 				return nil, fmt.Errorf("move source %s: historyCertificateSHA256[%s] must be 64 hex characters", s.Name, h)
 			}
 		}
+		if s.Production == nil {
+			return nil, fmt.Errorf("move source %s: production must be set to true or false", s.Name)
+		}
+		if *s.Production && s.CertificateSHA256 == "" {
+			return nil, fmt.Errorf("move source %s: a production entry needs certificateSHA256 (the old tier's persistent server certificate)", s.Name)
+		}
 		if _, dup := out[s.Name]; dup {
 			return nil, fmt.Errorf("move source %s is listed twice", s.Name)
 		}
@@ -121,7 +137,36 @@ func ParseSources(raw []byte) (map[string]SourceEndpoint, error) {
 		}
 		out[s.Name] = s
 	}
+	// One address, one pin: two entries naming the same address with different pins (or one with
+	// and one without) are refused, so the pin of an address never depends on map order.
+	byAddr := map[string]string{}
+	for _, s := range out {
+		for _, addr := range s.Addresses() {
+			pin := s.Pins()[addr]
+			if old, seen := byAddr[addr]; seen && old != pin {
+				return nil, fmt.Errorf("address %s is listed with different certificate pins", addr)
+			}
+			byAddr[addr] = pin
+		}
+		if *s.Production {
+			for _, addr := range s.Addresses() {
+				if s.Pins()[addr] == "" {
+					return nil, fmt.Errorf("move source %s: production entry without a pin for %s", s.Name, addr)
+				}
+			}
+		}
+	}
 	return out, nil
+}
+
+// Addresses lists host:port of the entry and of its history hosts.
+func (s SourceEndpoint) Addresses() []string {
+	out := []string{s.Address()}
+	for _, hp := range s.HistoryHosts {
+		h, p := splitHostPort(hp, 1433)
+		out = append(out, net.JoinHostPort(h, strconv.Itoa(p)))
+	}
+	return out
 }
 
 // Address is host:port of the entry.
@@ -143,4 +188,101 @@ func (s SourceEndpoint) Pins() map[string]string {
 		}
 	}
 	return out
+}
+
+// allowlistLoader re-reads the allowlist file every allowlistEvery and swaps it in only when it
+// parses and validates; a file that is missing or invalid leaves the move controller with NO source
+// access (fail closed), reported on every move, in the log and in the metric
+// sqlop_move_source_allowlist_valid. It never stops the manager.
+type allowlistLoader struct{ r *Reconciler }
+
+const allowlistEvery = 30 * time.Second
+
+var allowlistValid = prometheus.NewGauge(prometheus.GaugeOpts{
+	Name: "sqlop_move_source_allowlist_valid",
+	Help: "1 when the move controller's source allowlist (--move-sources-file) was read and is valid, 0 otherwise (source access disabled).",
+})
+
+func init() { metrics.Registry.MustRegister(allowlistValid) }
+
+// Start implements manager.Runnable.
+func (l *allowlistLoader) Start(ctx context.Context) error {
+	l.r.reloadSources(ctx)
+	t := time.NewTicker(allowlistEvery)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-t.C:
+			l.r.reloadSources(ctx)
+		}
+	}
+}
+
+// reloadSources reads the file; a changed, valid file is swapped in, anything else fails closed.
+func (r *Reconciler) reloadSources(ctx context.Context) {
+	log := logf.FromContext(ctx).WithName("move-sources")
+	if r.SourcesFile == "" {
+		r.setSources(map[string]SourceEndpoint{}, "", "")
+		return
+	}
+	raw, err := os.ReadFile(r.SourcesFile)
+	if err != nil {
+		if r.setSources(nil, "the source allowlist file cannot be read ("+err.Error()+")", "") {
+			log.Error(err, "move source allowlist unreadable; source access disabled")
+		}
+		return
+	}
+	sum := sha256.Sum256(raw)
+	h := hex.EncodeToString(sum[:])
+	r.srcMu.RLock()
+	same := h == r.sourcesSum
+	r.srcMu.RUnlock()
+	if same {
+		return
+	}
+	m, err := ParseSources(raw)
+	if err != nil {
+		if r.setSources(nil, "the source allowlist is invalid ("+err.Error()+")", h) {
+			log.Error(err, "move source allowlist invalid; source access disabled")
+		}
+		return
+	}
+	r.setSources(m, "", h)
+	log.Info("move source allowlist loaded", "entries", len(m))
+}
+
+// setSources swaps the allowlist and the certificate pins; it reports whether anything changed.
+func (r *Reconciler) setSources(m map[string]SourceEndpoint, errMsg, sum string) bool {
+	pins := map[string]string{}
+	for _, s := range m {
+		for addr, pin := range s.Pins() {
+			pins[addr] = pin
+		}
+	}
+	r.srcMu.Lock()
+	changed := errMsg != r.sourcesErr || sum != r.sourcesSum || len(m) != len(r.current)
+	r.current, r.sourcesErr, r.sourcesSum = m, errMsg, sum
+	r.srcMu.Unlock()
+	if r.pins == nil {
+		r.pins = NewPinSet(nil)
+	}
+	r.pins.Set(pins)
+	if errMsg == "" {
+		allowlistValid.Set(1)
+	} else {
+		allowlistValid.Set(0)
+	}
+	return changed
+}
+
+// sources returns the allowlist in force and the reason it is disabled ("" = valid).
+func (r *Reconciler) sources() (map[string]SourceEndpoint, string) {
+	r.srcMu.RLock()
+	defer r.srcMu.RUnlock()
+	if r.current == nil && r.sourcesErr == "" && r.Sources != nil {
+		return r.Sources, ""
+	}
+	return r.current, r.sourcesErr
 }

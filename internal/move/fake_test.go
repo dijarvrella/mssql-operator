@@ -48,6 +48,10 @@ type fakeSQL struct {
 	guardIdentity map[string][2]string
 	// failChecks makes TableChecks fail.
 	failChecks bool
+	// rowsDelta is added to the counts a member reports (a verification mismatch).
+	rowsDelta int64
+	// blockTail, when set, holds the tail statement until it is closed.
+	blockTail chan struct{}
 	// reads counts every read per host.
 	reads map[string]int
 	// after is called (locked) after a statement was applied.
@@ -306,7 +310,39 @@ func (f *fakeSQL) TableChecks(_ context.Context, t Target, db string, _ []string
 	if d == nil || f.failChecks {
 		return nil, errors.New("no database")
 	}
-	return []TableCheck{{Table: "dbo.Orders", Rows: d.rows}}, nil
+	rows := d.rows
+	if t.Host != srcHost {
+		rows += f.rowsDelta
+	}
+	return []TableCheck{{Table: "dbo.Orders", Rows: rows}}, nil
+}
+
+func (f *fakeSQL) ExecCapture(ctx context.Context, t Target, stmt string, timeout time.Duration) ([]TableCheck, error) {
+	guard, rest, _ := strings.Cut(stmt, GuardEnd)
+	capture, body, ok := strings.Cut(rest, CaptureEnd)
+	if !ok || !strings.Contains(capture, "dm_db_partition_stats") {
+		return nil, errors.New("fake: the tail batch has no count read")
+	}
+	f.mu.Lock()
+	block := f.blockTail
+	f.mu.Unlock()
+	if block != nil {
+		<-block
+	}
+	f.mu.Lock()
+	var rows int64
+	if d := f.host(t.Host).dbs[tdb]; d != nil {
+		rows = d.rows
+	}
+	f.mu.Unlock()
+	if err := f.Exec(ctx, t, "", guard+GuardEnd+body, timeout); err != nil {
+		return nil, err
+	}
+	return []TableCheck{{Table: "dbo.Orders", Rows: rows}}, nil
+}
+
+func (f *fakeSQL) GroupInfo(_ context.Context, t Target, ag string) (*GroupInfo, error) {
+	return &GroupInfo{Required: 1, Replicas: []ReplicaInfo{{Server: t.Host, Role: rolePRIMARY, SeedingMode: "AUTOMATIC"}, {Server: "old-secondary", Role: "SECONDARY", SeedingMode: "AUTOMATIC"}}}, nil
 }
 
 func (f *fakeSQL) FullTextCatalogs(_ context.Context, _ Target, _ string) ([]FullTextCatalog, error) {

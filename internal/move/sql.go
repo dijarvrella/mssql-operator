@@ -220,12 +220,30 @@ func GuardSQL(id Identity, db, state, tailDevice string) string {
 				"    THROW 51004, N'sqlop: the source database is in an availability group; nothing was sent', 1;\n", quoteString(db))
 		}
 	case GuardTail:
-		fmt.Fprintf(&b, "IF NOT EXISTS (SELECT 1 FROM sys.databases WHERE name = %s AND state_desc = N'RESTORING') OR NOT EXISTS ("+
-			"SELECT 1 FROM msdb.dbo.backupset bs JOIN msdb.dbo.backupmediafamily mf ON mf.media_set_id = bs.media_set_id "+
-			"WHERE bs.database_name = %s AND bs.type = 'L' AND bs.family_guid = TRY_CONVERT(uniqueidentifier, %s) AND mf.physical_device_name = %s)\n"+
+		// The RESTORING copy must be the one the tail left: created before the tail started, and
+		// no database restore onto it since (log restores of the way back are allowed).
+		fmt.Fprintf(&b, "IF NOT EXISTS (SELECT 1 FROM sys.databases d JOIN msdb.dbo.backupset bs ON bs.database_name = d.name "+
+			"JOIN msdb.dbo.backupmediafamily mf ON mf.media_set_id = bs.media_set_id "+
+			"WHERE d.name = %s AND d.state_desc = N'RESTORING' AND bs.type = 'L' AND bs.family_guid = TRY_CONVERT(uniqueidentifier, %s) "+
+			"AND mf.physical_device_name = %s AND d.create_date <= bs.backup_start_date "+
+			"AND NOT EXISTS (SELECT 1 FROM msdb.dbo.restorehistory rh WHERE rh.destination_database_name = d.name AND rh.restore_type = 'D' AND rh.restore_date >= bs.backup_start_date))\n"+
 			"    THROW 51005, N'sqlop: the source copy is not RESTORING after this move''s own tail-log backup; nothing was sent', 1;\n",
-			quoteString(db), quoteString(db), quoteString(id.FamilyGUID), quoteString(tailDevice))
+			quoteString(db), quoteString(id.FamilyGUID), quoteString(tailDevice))
 	}
 	b.WriteString(GuardEnd)
 	return b.String()
+}
+
+// CaptureEnd ends the count read of a tail batch (the fake SQL side in the tests splits on it).
+const CaptureEnd = "-- sqlop:capture-end\n"
+
+// TailCaptureSQL reads the database's metadata row counts from master (three-part names), in the
+// same batch as, and immediately before, the tail-log backup: the reference the new copy is
+// compared with. The read holds no lock once it has finished, so BACKUP LOG still gets exclusive
+// access.
+func TailCaptureSQL(db string) string {
+	q := quoteName(db)
+	return fmt.Sprintf("SELECT s.name, t.name, SUM(ps.row_count) FROM %[1]s.sys.tables t JOIN %[1]s.sys.schemas s ON s.schema_id = t.schema_id "+
+		"JOIN %[1]s.sys.dm_db_partition_stats ps ON ps.object_id = t.object_id AND ps.index_id IN (0, 1) WHERE t.is_ms_shipped = 0 "+
+		"GROUP BY s.name, t.name ORDER BY SUM(ps.row_count) DESC, s.name, t.name;\n", q) + CaptureEnd
 }

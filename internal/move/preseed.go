@@ -59,6 +59,9 @@ func (r *Reconciler) readSource(ctx context.Context, st *state) (*SourceDB, erro
 		return sdb, nil
 	}
 	id := mv.Status.SourceIdentity
+	if id == nil && moveProgressed(mv) {
+		return sdb, &IdentityError{Msg: "status.sourceIdentity is missing although the move has made progress; the source is never pinned again (restore the status from ConfigMap " + ledgerName(mv) + ")"}
+	}
 	if id == nil {
 		if sdb.State != stateONLINE || sdb.BrokerGUID == "" || sdb.FamilyGUID == "" || sdb.Server == "" {
 			return sdb, &IdentityError{Msg: fmt.Sprintf("the source cannot be pinned: database %s is %q on %q (an ONLINE database with a backup family is needed for the first read)", mv.Spec.DatabaseName, sdb.State, sdb.Server)}
@@ -246,6 +249,9 @@ func (r *Reconciler) advance(ctx context.Context, st *state, m string, apply boo
 		return nil
 	}
 	ms.DatabaseState = tdb.State
+	if tdb.Exists && tdb.State == stateONLINE {
+		ms.SeenOnline = true
+	}
 	if !tdb.Exists {
 		ms.DatabaseState = "absent"
 	}
@@ -543,4 +549,17 @@ func sourceReason(err error) string {
 		return ReasonSourceIdentity
 	}
 	return "SourceUnreachable"
+}
+
+// moveProgressed: the move has done something that depended on the pinned source.
+func moveProgressed(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+	if mv.Status.SourceFamilyGUID != "" || mv.Status.Cutover != nil || mv.Status.Rollback != nil {
+		return true
+	}
+	for _, m := range mv.Status.Members {
+		if m.RestoreStartedAt != nil {
+			return true
+		}
+	}
+	return false
 }

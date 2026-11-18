@@ -569,6 +569,24 @@ spec:
                   MoveCutoverSpec is the person's instruction for the stop. The controller never starts a cutover
                   by itself.
                 properties:
+                  acceptVerificationMismatch:
+                    description: |-
+                      AcceptVerificationMismatch is a person's recorded decision to go on although the row counts of
+                      the new copy differ from the reference read with the tail (the alternative is a rollback). It
+                      is honoured only while the move shows VerificationFailed.
+                    properties:
+                      by:
+                        maxLength: 200
+                        minLength: 1
+                        type: string
+                      reason:
+                        maxLength: 1000
+                        minLength: 10
+                        type: string
+                    required:
+                    - by
+                    - reason
+                    type: object
                   groupReadyTimeoutSeconds:
                     default: 900
                     description: |-
@@ -922,14 +940,20 @@ spec:
                   groupReadyAt:
                     format: date-time
                     type: string
+                  haltedAt:
+                    description: |-
+                      HaltedAt: the cutover stopped after REMOVE without a tail (alarm, window over, failures). The
+                      source is ONLINE outside its group; nothing more is sent until the retry annotation changes.
+                      The move never adds the database back by itself.
+                    format: date-time
+                    type: string
                   members:
                     items:
                       type: string
                     type: array
                   outsideGroupSeconds:
-                    description: |-
-                      OutsideGroupSeconds: time the source database spent ONLINE outside its group (REMOVE to tail
-                      or re-add).
+                    description: 'OutsideGroupSeconds: time the source database spent
+                      ONLINE outside its group (REMOVE to tail).'
                     format: int64
                     type: integer
                   preferredPrimary:
@@ -942,11 +966,6 @@ spec:
                   publishedAt:
                     description: 'PublishedAt: the group''s client address points
                       at the new primary and every check passed.'
-                    format: date-time
-                    type: string
-                  readdedAt:
-                    description: 'ReaddedAt: the tail could not be taken in time after
-                      REMOVE and the database was added back.'
                     format: date-time
                     type: string
                   recoverSentAt:
@@ -1024,6 +1043,11 @@ spec:
                   tailAttempt:
                     format: int32
                     type: integer
+                  tailClockFrom:
+                    description: 'TailClockFrom restarts the alarm clock of the tail
+                      after a retry (default: RemoveSentAt).'
+                    format: date-time
+                    type: string
                   tailURL:
                     description: TailURL is the device of the tail-log backup attempt
                       in progress (recorded before it runs).
@@ -1032,6 +1056,13 @@ spec:
                     description: 'TenantStoppedAt: the marker was seen and the source
                       showed no session in the database.'
                     format: date-time
+                    type: string
+                  verificationAcceptedBy:
+                    description: |-
+                      VerificationAcceptedBy and VerificationAcceptedReason record a person's decision to accept a
+                      verification mismatch (spec.cutover.acceptVerificationMismatch).
+                    type: string
+                  verificationAcceptedReason:
                     type: string
                   verifiedAt:
                     format: date-time
@@ -1193,6 +1224,11 @@ spec:
                     runningSince:
                       format: date-time
                       type: string
+                    seenOnline:
+                      description: |-
+                        SeenOnline: this move observed the member's copy ONLINE at least once. A member never seen
+                        ONLINE and never sent RECOVER cannot hold a writable copy made by this move.
+                      type: boolean
                     state:
                       description: 'State: Pending, Restoring, Following, AtTail,
                         Recovered, Blocked.'
@@ -1265,6 +1301,11 @@ spec:
                     description: |-
                       Path: BeforeTail (source never stopped), AfterTail (source RESTORING, new copy not recovered),
                       AfterRecovery (new copy was writable: its log is shipped back).
+                    type: string
+                  readdReport:
+                    description: |-
+                      ReaddReport is what was checked on the old tier before ADD DATABASE (REQUIRED, seeding mode,
+                      the old secondary's copy).
                     type: string
                   readdedToSourceGroupAt:
                     format: date-time
@@ -1406,6 +1447,11 @@ spec:
                   loginTest:
                     description: LoginTest is the result of connecting as the tenant
                       login to the new primary.
+                    type: string
+                  reference:
+                    description: |-
+                      Reference says how the source counts were read (in the tail's own batch, or the fallback read
+                      in the same pass just before it).
                     type: string
                   tables:
                     items:

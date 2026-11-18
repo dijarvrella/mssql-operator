@@ -112,12 +112,27 @@ type MoveCutoverSpec struct {
 	// +kubebuilder:validation:Minimum=0
 	// +optional
 	MaxLagSeconds int32 `json:"maxLagSeconds,omitempty"`
+	// AcceptVerificationMismatch is a person's recorded decision to go on although the row counts of
+	// the new copy differ from the reference read with the tail (the alternative is a rollback). It
+	// is honoured only while the move shows VerificationFailed.
+	// +optional
+	AcceptVerificationMismatch *MoveDecision `json:"acceptVerificationMismatch,omitempty"`
 	// GroupReadyTimeoutSeconds bounds the wait for the new group to be Healthy and Protected before
 	// the move reports GroupNotReady (it never acts on the timeout by itself).
 	// +kubebuilder:default=900
 	// +kubebuilder:validation:Minimum=60
 	// +optional
 	GroupReadyTimeoutSeconds int32 `json:"groupReadyTimeoutSeconds,omitempty"`
+}
+
+// MoveDecision is a person's recorded decision.
+type MoveDecision struct {
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=200
+	By string `json:"by"`
+	// +kubebuilder:validation:MinLength=10
+	// +kubebuilder:validation:MaxLength=1000
+	Reason string `json:"reason"`
 }
 
 // MoveRollbackSpec is the person's instruction to go back to the old tier.
@@ -269,6 +284,10 @@ type MoveMemberStatus struct {
 	Running string `json:"running,omitempty"`
 	// +optional
 	RunningSince *metav1.Time `json:"runningSince,omitempty"`
+	// SeenOnline: this move observed the member's copy ONLINE at least once. A member never seen
+	// ONLINE and never sent RECOVER cannot hold a writable copy made by this move.
+	// +optional
+	SeenOnline bool `json:"seenOnline,omitempty"`
 	// Failures counts consecutive failed restores (reset by success).
 	// +optional
 	Failures int32 `json:"failures,omitempty"`
@@ -293,6 +312,10 @@ type MoveVerificationStatus struct {
 	// CapturedAt: counts read on the source (tenant stopped, no sessions) before the tail backup.
 	// +optional
 	CapturedAt *metav1.Time `json:"capturedAt,omitempty"`
+	// Reference says how the source counts were read (in the tail's own batch, or the fallback read
+	// in the same pass just before it).
+	// +optional
+	Reference string `json:"reference,omitempty"`
 	// +optional
 	CheckedAt *metav1.Time `json:"checkedAt,omitempty"`
 	// +optional
@@ -341,11 +364,21 @@ type MoveCutoverStatus struct {
 	// group" be read as "already removed".
 	// +optional
 	RemoveSentAt *metav1.Time `json:"removeSentAt,omitempty"`
-	// ReaddedAt: the tail could not be taken in time after REMOVE and the database was added back.
+	// TailClockFrom restarts the alarm clock of the tail after a retry (default: RemoveSentAt).
 	// +optional
-	ReaddedAt *metav1.Time `json:"readdedAt,omitempty"`
-	// OutsideGroupSeconds: time the source database spent ONLINE outside its group (REMOVE to tail
-	// or re-add).
+	TailClockFrom *metav1.Time `json:"tailClockFrom,omitempty"`
+	// HaltedAt: the cutover stopped after REMOVE without a tail (alarm, window over, failures). The
+	// source is ONLINE outside its group; nothing more is sent until the retry annotation changes.
+	// The move never adds the database back by itself.
+	// +optional
+	HaltedAt *metav1.Time `json:"haltedAt,omitempty"`
+	// VerificationAcceptedBy and VerificationAcceptedReason record a person's decision to accept a
+	// verification mismatch (spec.cutover.acceptVerificationMismatch).
+	// +optional
+	VerificationAcceptedBy string `json:"verificationAcceptedBy,omitempty"`
+	// +optional
+	VerificationAcceptedReason string `json:"verificationAcceptedReason,omitempty"`
+	// OutsideGroupSeconds: time the source database spent ONLINE outside its group (REMOVE to tail).
 	// +optional
 	OutsideGroupSeconds int64 `json:"outsideGroupSeconds,omitempty"`
 	// RecoverSentTo is the one member RESTORE ... WITH RECOVERY was (or is about to be) sent to,
@@ -421,6 +454,10 @@ type MoveRollbackStatus struct {
 	SourceRecoveredAt *metav1.Time `json:"sourceRecoveredAt,omitempty"`
 	// +optional
 	ReaddedToSourceGroupAt *metav1.Time `json:"readdedToSourceGroupAt,omitempty"`
+	// ReaddReport is what was checked on the old tier before ADD DATABASE (REQUIRED, seeding mode,
+	// the old secondary's copy).
+	// +optional
+	ReaddReport string `json:"readdReport,omitempty"`
 	// +optional
 	CompletedAt *metav1.Time `json:"completedAt,omitempty"`
 }

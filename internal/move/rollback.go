@@ -158,7 +158,12 @@ func (r *Reconciler) rollback(ctx context.Context, st *state) error {
 				rb.CompletedAt = mt(st.now)
 				r.event(mv, corev1.EventTypeNormal, "RolledBack", "the source copy is ONLINE again; start the tenant with its old values")
 			}
-			setCond(mv, CondRollback, metav1.ConditionFalse, "Done", "rolled back: the tenant's database is ONLINE on the old tier ("+mv.Status.SourceServer+"); start the tenant with its old values. Set spec.finalize to list the clean-up")
+			msg := "rolled back: the tenant's database is ONLINE on the old tier (" + mv.Status.SourceServer + "); start the tenant with its old values. Set spec.finalize to list the clean-up"
+			if c := mv.Status.Cutover; mv.Spec.Source.AvailabilityGroup != "" && c != nil && (c.RemoveSentAt != nil || c.RemovedFromSourceGroupAt != nil) {
+				msg = "rolled back: back on the old tier (" + mv.Status.SourceServer + ") WITHOUT a standby until a person completes the rejoin of the old secondary (" +
+					rb.ReaddReport + "). Start the tenant with its old values; see runbook 8.14 for the rejoin. Set spec.finalize to list the clean-up"
+			}
+			setCond(mv, CondRollback, metav1.ConditionFalse, "Done", msg)
 			return nil
 		}
 		if err != nil {
@@ -175,10 +180,27 @@ func (r *Reconciler) rollback(ctx context.Context, st *state) error {
 }
 
 // choosePath observes where the data is.
+// rollbackMembers reads the members for the way back. A member that cannot be read blocks only if
+// it could hold a writable copy made by this move: it is the recorded RECOVER target, or this
+// move saw its copy ONLINE at some time. A member never sent RECOVER and never seen ONLINE cannot
+// (a dead member of that kind does not stop the way back).
+func (r *Reconciler) rollbackMembers(ctx context.Context, st *state) (writableOn, blocking []string) {
+	w, unreadable := r.writableMembers(ctx, st)
+	c := st.mv.Status.Cutover
+	for _, u := range unreadable {
+		m, _, _ := strings.Cut(u, " ")
+		mayBeWritable := (c != nil && c.RecoverSentTo == m) || memberStatus(st.mv, m).SeenOnline
+		if mayBeWritable {
+			blocking = append(blocking, u)
+		}
+	}
+	return w, blocking
+}
+
 func (r *Reconciler) choosePath(ctx context.Context, st *state) (string, string, error) {
 	mv := st.mv
 	c := mv.Status.Cutover
-	writableOn, unreadable := r.writableMembers(ctx, st)
+	writableOn, unreadable := r.rollbackMembers(ctx, st)
 	if len(writableOn) > 1 {
 		return "", "", fmt.Errorf("more than one member copy is writable (%s); a person must look first", strings.Join(writableOn, ", "))
 	}
@@ -250,7 +272,7 @@ func (r *Reconciler) tailInSourceHistory(ctx context.Context, st *state) (bool, 
 // new-tier copy may be writable, every member must be readable, and the group object must be gone
 // whenever a recovery was recorded.
 func (r *Reconciler) newTierQuiet(ctx context.Context, st *state) (string, error) {
-	writableOn, unreadable := r.writableMembers(ctx, st)
+	writableOn, unreadable := r.rollbackMembers(ctx, st)
 	if len(unreadable) > 0 {
 		return "members cannot be read (" + strings.Join(unreadable, ", ") + "); the source is not recovered until every member is read", nil
 	}
@@ -493,11 +515,20 @@ func (r *Reconciler) rShipBack(ctx context.Context, st *state) {
 	for _, m := range st.members {
 		t, ok := st.targets[m]
 		if !ok {
+			if mv.Status.Cutover.RecoverSentTo != m && !memberStatus(mv, m).SeenOnline {
+				continue
+			}
 			r.rbBlocked(st, "MemberUnreachable", m+" has no pod IP; its msdb may hold new-tier log backups")
 			return
 		}
 		h, err := r.SQL.History(ctx, t, mv.Spec.DatabaseName, pos, 30, historyLimit)
 		if err != nil {
+			// A member never sent RECOVER and never seen ONLINE was never the new primary, so it
+			// took no log backup of the new tier (backups run on the primary); a backup missing for
+			// any other reason shows as a chain break below, never as silent loss.
+			if mv.Status.Cutover.RecoverSentTo != m && !memberStatus(mv, m).SeenOnline {
+				continue
+			}
 			r.rbBlocked(st, "MemberUnreachable", m+": "+err.Error())
 			return
 		}
@@ -607,6 +638,14 @@ func (r *Reconciler) rReadd(ctx context.Context, st *state) {
 		r.rbExhausted(st, "ADD DATABASE on the source")
 		return
 	}
+	// Check and report before the statement; nothing on the old tier is ever dropped.
+	report, err := r.readdReport(ctx, st, ag)
+	if err != nil {
+		r.rbBlocked(st, sourceReason(err), "reading the old group before ADD DATABASE: "+err.Error())
+		return
+	}
+	rb.ReaddReport = report
+	r.event(mv, corev1.EventTypeWarning, "ReaddCheck", report)
 	if err := r.sourceRecoveryWrite(ctx, st, GuardOnlineNoGroup, AddToGroupSQL(ag, mv.Spec.DatabaseName), statementTimeout); err != nil {
 		r.rbFailed(st, fmt.Sprintf("ALTER AVAILABILITY GROUP %s ADD DATABASE on %s", ag, sdb.Server), err)
 		return
@@ -620,4 +659,38 @@ func (r *Reconciler) rReadd(ctx context.Context, st *state) {
 // writable whatever sys.databases shows for it).
 func writable(d *SourceDB) bool {
 	return d.Exists && d.State == stateONLINE && (d.Group == "" || d.GroupRole == rolePRIMARY)
+}
+
+// readdReport reads, before ADD DATABASE on the old primary: the old group's REQUIRED value and
+// seeding modes, and the old secondaries' copies of the database (from the allowlist's history
+// hosts). Read only; it never changes the old tier.
+func (r *Reconciler) readdReport(ctx context.Context, st *state, ag string) (string, error) {
+	mv := st.mv
+	gi, err := r.SQL.GroupInfo(ctx, st.source, ag)
+	if err != nil {
+		return "", err
+	}
+	var parts []string
+	var seeding []string
+	for _, rp := range gi.Replicas {
+		seeding = append(seeding, fmt.Sprintf("%s %s seeding %s", rp.Server, rp.Role, rp.SeedingMode))
+	}
+	parts = append(parts, fmt.Sprintf("old group %s: REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT=%d; replicas: %s", ag, gi.Required, strings.Join(seeding, ", ")))
+	for i, o := range st.others {
+		d, err := r.SQL.SourceDatabase(ctx, o, mv.Spec.DatabaseName)
+		name := st.endpoint.HistoryHosts[i]
+		switch {
+		case err != nil:
+			parts = append(parts, fmt.Sprintf("old secondary %s not readable (%v)", name, err))
+		case !d.Exists:
+			parts = append(parts, fmt.Sprintf("old secondary %s holds no copy of %s", name, mv.Spec.DatabaseName))
+		default:
+			parts = append(parts, fmt.Sprintf("old secondary %s holds a copy of %s, %s, in group %q: automatic seeding to it will fail until a person checks and drops that copy (runbook 8.14)",
+				name, mv.Spec.DatabaseName, d.State, d.Group))
+		}
+	}
+	if gi.Required >= 1 {
+		parts = append(parts, fmt.Sprintf("WARNING: with REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT=%d the database will refuse commits once in %s until a secondary is synchronized again", gi.Required, ag))
+	}
+	return strings.Join(parts, "; "), nil
 }

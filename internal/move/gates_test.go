@@ -163,35 +163,56 @@ func TestG2RollbackDoesNotRecoverAForeignRestoringSource(t *testing.T) {
 	}
 }
 
-// G2: after RECOVER was recorded, a rollback with a member unreadable waits; the source is not
-// recovered on the strength of an observation.
-func TestG2RollbackAfterRecoverRecordedWaitsForEveryMember(t *testing.T) {
+// Round 2, finding 3: a member that was never sent RECOVER and never seen ONLINE cannot hold a
+// writable copy of this move: its death does not stop the way back.
+func TestR2DeadNeverRecoveredMemberDoesNotBlockTheWayBack(t *testing.T) {
 	h := newHarness(t, nil)
 	h.cutOver()
 	h.fake.mu.Lock()
-	h.fake.failRead[ipC] = errors.New("unreachable")
+	h.fake.failRead[ipC] = errors.New("node lost")
 	h.fake.mu.Unlock()
 	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) {
 		mv.Spec.Rollback = sqlv1alpha1.MoveRollbackSpec{Requested: true, AllowSourceRecovery: true}
 	})
-	mv := h.until("path chosen", 3, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Rollback != nil })
-	if mv.Status.Rollback.Path != PathAfterRecovery || mv.Status.Rollback.NewTierPrimary != "b" {
-		t.Fatalf("%+v", mv.Status.Rollback)
-	}
+	h.until("waiting for group deletion", 3, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+		return mv.Status.Rollback != nil && mv.Status.Rollback.Step == RStepWaitGroupDeleted
+	})
 	g := &sqlv1alpha1.SQLDatabaseGroup{ObjectMeta: metav1.ObjectMeta{Name: groupName, Namespace: h.ns}}
 	if err := k8sClient.Delete(context.Background(), g); err != nil {
 		t.Fatal(err)
 	}
+	h.until("rolled back with c dead", 20, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })
+}
+
+// Round 2, finding 3: the recorded RECOVER target must be read not writable before the source is
+// recovered.
+func TestR2RecoverTargetUnreadableBlocksTheWayBack(t *testing.T) {
+	h := newHarness(t, nil)
+	h.cutOver()
+	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) {
+		mv.Spec.Rollback = sqlv1alpha1.MoveRollbackSpec{Requested: true, AllowSourceRecovery: true}
+	})
+	h.until("waiting for group deletion", 3, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+		return mv.Status.Rollback != nil && mv.Status.Rollback.Step == RStepWaitGroupDeleted
+	})
+	g := &sqlv1alpha1.SQLDatabaseGroup{ObjectMeta: metav1.ObjectMeta{Name: groupName, Namespace: h.ns}}
+	if err := k8sClient.Delete(context.Background(), g); err != nil {
+		t.Fatal(err)
+	}
+	h.until("new copy taken back", 10, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Rollback.NewTierStoppedAt != nil })
+	h.fake.mu.Lock()
+	h.fake.failRead[ipB] = errors.New("unreachable")
+	h.fake.mu.Unlock()
 	for range 10 {
 		h.step()
 	}
 	for _, s := range sourceWrites(h.fake) {
-		if strings.HasPrefix(s, "RESTORE DATABASE") {
-			t.Fatalf("the source was recovered while member c could not be read: %v", sourceWrites(h.fake))
+		if s == "RESTORE DATABASE [OMS_SkoolKraft] WITH RECOVERY;" {
+			t.Fatal("the source was recovered while the RECOVER target could not be read")
 		}
 	}
 	h.fake.mu.Lock()
-	delete(h.fake.failRead, ipC)
+	delete(h.fake.failRead, ipB)
 	h.fake.mu.Unlock()
 	h.until("rolled back", 20, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })
 }
@@ -292,9 +313,10 @@ func TestG3FamilyCheckStaysOnDuringCutover(t *testing.T) {
 	}
 }
 
-// G5: sessions reappear after REMOVE: the tail waits at most tailDeadline, then the database is
-// added back, the cutover stops, and the time outside the group is reported.
-func TestG5TailNotTakenInTimeReaddsTheDatabase(t *testing.T) {
+// G5 (round 2, reversed): sessions reappear after REMOVE: the tail waits; after the alarm
+// threshold the cutover stops in SourceOutsideGroup. Nothing is added back automatically; the only
+// source statement is REMOVE.
+func TestG5TailNotTakenInTimeStopsWithoutReadd(t *testing.T) {
 	h := newHarness(t, nil)
 	h.fake.after = func(host, stmt string) {
 		if host == srcHost && strings.Contains(stmt, "REMOVE DATABASE") {
@@ -302,19 +324,24 @@ func TestG5TailNotTakenInTimeReaddsTheDatabase(t *testing.T) {
 		}
 	}
 	h.startCutover()
-	mv := h.until("re-added", 80, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.AbortedWindowStart != nil })
+	mv := h.until("stopped outside the group", 80, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return blockedReason(mv) == ReasonOutsideGroup })
 	w := sourceWrites(h.fake)
-	if len(w) != 2 || !strings.HasPrefix(w[0], "ALTER AVAILABILITY GROUP [OMS_AG] REMOVE") || !strings.HasPrefix(w[1], "ALTER AVAILABILITY GROUP [OMS_AG] ADD") {
+	if len(w) != 1 || !strings.HasPrefix(w[0], "ALTER AVAILABILITY GROUP [OMS_AG] REMOVE") {
 		t.Fatalf("source statements %v", w)
 	}
-	if d := h.fake.db(srcHost); d.state != stateONLINE || d.group != srcAG {
+	if d := h.fake.db(srcHost); d.state != stateONLINE || d.group != "" {
 		t.Fatalf("source %+v", d)
 	}
-	c := cond(mv, CondCutover)
-	if mv.Status.Cutover != nil || c == nil || c.Reason != "Aborted" || !strings.Contains(c.Message, "outside OMS_AG for") {
-		t.Fatalf("cutover %+v condition %+v", mv.Status.Cutover, c)
+	c := cond(mv, CondBlocked)
+	for _, want := range []string{"OUTSIDE its availability group", "NO standby", "restarted on the old tier", "DROP DATABASE", "log-backup slot"} {
+		if !strings.Contains(c.Message, want) {
+			t.Fatalf("the condition does not say %q: %s", want, c.Message)
+		}
 	}
-	// The same window does not start again.
+	if mv.Status.Cutover == nil || mv.Status.Cutover.HaltedAt == nil {
+		t.Fatalf("halt not recorded: %+v", mv.Status.Cutover)
+	}
+	// Sessions gone: still nothing is sent until a person asks again.
 	h.fake.mu.Lock()
 	h.fake.host(srcHost).dbs[tdb].sessions = 0
 	h.fake.after = nil
@@ -322,13 +349,17 @@ func TestG5TailNotTakenInTimeReaddsTheDatabase(t *testing.T) {
 	for range 3 {
 		h.step()
 	}
-	if h.get().Status.Cutover != nil {
-		t.Fatal("a cutover started again in the aborted window")
+	if len(sourceWrites(h.fake)) != 1 {
+		t.Fatalf("statements sent while stopped: %v", sourceWrites(h.fake))
 	}
+	// The retry annotation tries the tail again inside the window, with a fresh alarm clock.
+	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) { mv.Annotations = map[string]string{AnnotationRetry: "1"} })
+	h.until("tail taken", 10, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Cutover.StoppedAt != nil })
 }
 
-// G5: the window ends between REMOVE and the tail: the database is added back, no tail is taken.
-func TestG5WindowMustHoldAtEverySourceStatement(t *testing.T) {
+// G5 (round 2): the window ends between REMOVE and the tail: stopped, no tail, no ADD; the way
+// back by a person's rollback adds it back after checking and reporting the old group.
+func TestG5WindowOverAfterRemoveStopsThenRollbackReadds(t *testing.T) {
 	h := newHarness(t, nil)
 	h.fake.after = func(host, stmt string) {
 		if host == srcHost && strings.Contains(stmt, "REMOVE DATABASE") {
@@ -343,14 +374,50 @@ func TestG5WindowMustHoldAtEverySourceStatement(t *testing.T) {
 		mv.Spec.Cutover.WindowEnd = &metav1.Time{Time: h.clock().Add(-time.Second)}
 	})
 	h.fake.mu.Lock()
-	h.fake.host(srcHost).dbs[tdb].sessions = 0 // the tail could run now, but the window is over
+	h.fake.host(srcHost).dbs[tdb].sessions = 0
+	h.fake.after = nil
 	h.fake.mu.Unlock()
-	h.until("re-added", 5, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.AbortedWindowStart != nil })
+	h.until("stopped", 5, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return blockedReason(mv) == ReasonOutsideGroup })
 	for _, s := range sourceWrites(h.fake) {
-		if strings.HasPrefix(s, "BACKUP LOG") {
-			t.Fatalf("tail-log backup taken outside the window: %v", sourceWrites(h.fake))
+		if strings.HasPrefix(s, "BACKUP LOG") || strings.Contains(s, "ADD DATABASE") {
+			t.Fatalf("source statement after the window: %v", sourceWrites(h.fake))
 		}
 	}
+	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) {
+		mv.Spec.Rollback = sqlv1alpha1.MoveRollbackSpec{Requested: true, AllowSourceRecovery: true, Reason: "window over"}
+	})
+	mv := h.until("rolled back", 10, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })
+	if mv.Status.Rollback.Path != PathBeforeTail || !strings.Contains(mv.Status.Rollback.ReaddReport, "REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT=1") ||
+		!strings.Contains(mv.Status.Rollback.ReaddReport, "WARNING") {
+		t.Fatalf("rollback %+v", mv.Status.Rollback)
+	}
+	if c := cond(mv, CondRollback); c == nil || !strings.Contains(c.Message, "WITHOUT a standby") {
+		t.Fatalf("rollback condition %+v", c)
+	}
+	if d := h.fake.db(srcHost); d.group != srcAG {
+		t.Fatalf("not added back: %+v", d)
+	}
+}
+
+// Round 2, finding 1: the alarm runs while the tail statement is in flight.
+func TestR2AlarmRunsWhileTheTailIsInFlight(t *testing.T) {
+	h := newHarness(t, nil)
+	block := make(chan struct{})
+	h.fake.mu.Lock()
+	h.fake.blockTail = block
+	h.fake.mu.Unlock()
+	h.startCutover()
+	h.until("tail in flight", 60, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+		return mv.Status.Cutover != nil && mv.Status.Cutover.TailURL != ""
+	})
+	h.until("alarm while in flight", 40, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return blockedReason(mv) == ReasonOutsideGroup })
+	h.fake.mu.Lock()
+	h.fake.blockTail = nil
+	h.fake.mu.Unlock()
+	close(block)
+	h.until("tail taken after all", 10, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+		return mv.Status.Cutover != nil && mv.Status.Cutover.StoppedAt != nil
+	})
 }
 
 // G5: REMOVE is not sent while the marker is unset, even after the earlier steps passed with it.
@@ -425,6 +492,7 @@ func TestG7AllowlistParsing(t *testing.T) {
   historyHosts: [oms-ag-1.oms-ag.sql-ag.svc.cluster.local]
   credentialsSecret: {namespace: sqlop, name: sqlop-legacy-sa}
   certificateSHA256: ` + strings.Repeat("ab", 32) + `
+  production: true
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -434,11 +502,17 @@ func TestG7AllowlistParsing(t *testing.T) {
 		t.Fatalf("%+v pins %v", e, e.Pins())
 	}
 	for _, bad := range []string{
-		"sources: [{name: X, host: h, credentialsSecret: {namespace: a, name: b}}]",
-		"sources: [{name: x, credentialsSecret: {namespace: a, name: b}}]",
-		"sources: [{name: x, host: h}]",
-		"sources: [{name: x, host: h, credentialsSecret: {namespace: a, name: b}, certificateSHA256: zz}]",
-		"sources: [{name: x, host: h, credentialsSecret: {namespace: a, name: b}, unknown: 1}]",
+		"sources: [{name: X, host: h, credentialsSecret: {namespace: a, name: b}, production: false}]",
+		"sources: [{name: x, credentialsSecret: {namespace: a, name: b}, production: false}]",
+		"sources: [{name: x, host: h, production: false}]",
+		"sources: [{name: x, host: h, credentialsSecret: {namespace: a, name: b}, certificateSHA256: zz, production: false}]",
+		"sources: [{name: x, host: h, credentialsSecret: {namespace: a, name: b}, production: false, unknown: 1}]",
+		// production needs a pin; production must be stated
+		"sources: [{name: x, host: h, credentialsSecret: {namespace: a, name: b}, production: true}]",
+		"sources: [{name: x, host: h, credentialsSecret: {namespace: a, name: b}}]",
+		// one address, two pins
+		"sources: [{name: x, host: h, credentialsSecret: {namespace: a, name: b}, production: true, certificateSHA256: " + strings.Repeat("ab", 32) + "}," +
+			"{name: y, host: h, credentialsSecret: {namespace: a, name: b}, production: true, certificateSHA256: " + strings.Repeat("cd", 32) + "}]",
 	} {
 		if _, err := ParseSources([]byte(bad)); err == nil {
 			t.Errorf("accepted: %s", bad)

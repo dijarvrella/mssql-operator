@@ -209,7 +209,7 @@ func newHarness(t *testing.T, mutate func(*sqlv1alpha1.SQLDatabaseMove)) *harnes
 
 func (h *harness) newReconciler() *Reconciler {
 	return &Reconciler{Client: k8sClient, APIReader: k8sClient, SQL: h.fake, Runner: &Runner{}, Recorder: h.rec, Now: h.clock,
-		Sources: map[string]SourceEndpoint{"oms-ag": {Name: "oms-ag", Host: srcHost, Port: 1433,
+		Sources: map[string]SourceEndpoint{"oms-ag": {Name: "oms-ag", Host: srcHost, Port: 1433, Production: boolp(false),
 			CredentialsSecret: SecretRef{Namespace: h.ns, Name: "legacy-sa", UsernameKey: "username", PasswordKey: "password"}}}}
 }
 
@@ -886,3 +886,5 @@ func TestValidation(t *testing.T) {
 		t.Fatal("a cutover request without a window was accepted")
 	}
 }
+
+func boolp(b bool) *bool { return &b }

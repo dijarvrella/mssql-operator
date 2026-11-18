@@ -78,8 +78,49 @@ func TestG7CertificatePin(t *testing.T) {
 		t.Fatal("no certificate was accepted")
 	}
 	// The pin is attached to the address it was listed for only.
-	c := TDS{Pins: map[string]string{"10.0.0.1:1433": pin}}
+	c := TDS{Pins: NewPinSet(map[string]string{"10.0.0.1:1433": pin})}
 	if _, err := c.open(Target{Host: "10.0.0.1", Port: 1433, User: "u", Password: "p"}, "", time.Second); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// Round 2, finding 1: a long statement against an instance that accepts the connection and never
+// answers ends at the login bound, not at the statement's bound (an hour for the tail).
+func TestR2LongStatementLoginEndsAtTheLoginBound(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		var held []net.Conn
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				for _, h := range held {
+					_ = h.Close()
+				}
+				return
+			}
+			held = append(held, c)
+		}
+	}()
+	tg := Target{Host: "127.0.0.1", Port: ln.Addr().(*net.TCPAddr).Port, User: "sa", Password: "p"}
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() {
+		done <- (TDS{}).Exec(context.Background(), tg, "", "BACKUP LOG [x] TO DISK = N'/dev/null';", tailBound)
+	}()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("a silent server answered")
+		}
+		t.Logf("ended after %s: %v", time.Since(start).Round(time.Millisecond), err)
+		if time.Since(start) > loginTimeout+10*time.Second {
+			t.Fatalf("took %s, more than the login bound %s", time.Since(start), loginTimeout)
+		}
+	case <-time.After(loginTimeout + 15*time.Second):
+		t.Fatalf("a long statement to a silent server hung past the login bound %s", loginTimeout)
 	}
 }

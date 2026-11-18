@@ -108,11 +108,9 @@ func Controllers(mgr ctrl.Manager, opts Options) error {
 		mr = &move.Reconciler{}
 	}
 	if mr.Sources == nil {
-		sources, err := move.LoadSources(opts.MoveSourcesFile)
-		if err != nil {
-			return err
-		}
-		mr.Sources = sources
+		// Read (and re-read on change) by the move controller itself: a bad or missing file
+		// disables only the move controller's source access; the operator keeps running.
+		mr.SourcesFile = opts.MoveSourcesFile
 	}
 	if err := mr.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("SQLDatabaseMove controller: %w", err)

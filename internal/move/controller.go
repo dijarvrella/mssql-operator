@@ -52,9 +52,19 @@ type Reconciler struct {
 	Now       func() time.Time
 	// HistoryEvery overrides how often the source history is re-read (tests); 0 = one minute.
 	HistoryEvery time.Duration
-	// Sources is the operator's allowlist of source endpoints (--move-sources-file). Empty
-	// disables every source access: no move reads or writes any old-tier instance.
-	Sources map[string]SourceEndpoint
+	// Sources is a fixed allowlist of source endpoints (tests). Without it, SourcesFile is read and
+	// re-read on change (--move-sources-file); an empty, missing or invalid allowlist disables every
+	// source access: no move reads or writes any old-tier instance.
+	Sources     map[string]SourceEndpoint
+	SourcesFile string
+
+	tails tailResults
+
+	srcMu      sync.RWMutex
+	current    map[string]SourceEndpoint
+	sourcesErr string
+	sourcesSum string
+	pins       *PinSet
 
 	mu      sync.Mutex
 	history map[types.UID]cachedHistory
@@ -73,6 +83,7 @@ type cachedHistory struct {
 // +kubebuilder:rbac:groups=sqlop.digitaldisruptors.tech,resources=sqlinstancesets,verbs=get;list;watch
 // +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;list;create;update;delete
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;create;update
 
 // Secrets: the source credential Secret is read by name through the namespaced Role in
 // config/sql-namespace-rbac (no cluster-wide rule is added for it); the sa Secret of the instance
@@ -238,6 +249,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 		return ctrl.Result{}, err
 	}
+	if err := r.writeLedger(ctx, mv); err != nil {
+		return ctrl.Result{}, err
+	}
 	return res, nil
 }
 
@@ -251,7 +265,8 @@ func (r *Reconciler) persist(ctx context.Context, st *state) error {
 	}
 	st.mv.ResourceVersion = obj.ResourceVersion
 	st.orig = st.mv.DeepCopy()
-	return nil
+	// The operator's own record follows before any statement is sent.
+	return r.writeLedger(ctx, st.mv)
 }
 
 func (r *Reconciler) drive(ctx context.Context, st *state) (ctrl.Result, error) {
@@ -279,6 +294,12 @@ func (r *Reconciler) drive(ctx context.Context, st *state) (ctrl.Result, error) 
 	setCond(mv, CondValid, metav1.ConditionTrue, "SpecValid", "")
 	if mv.Status.Phase == PhaseFinalized {
 		return ctrl.Result{}, nil
+	}
+	if msg, err := r.checkLedger(ctx, mv); err != nil {
+		return ctrl.Result{}, err
+	} else if msg != "" {
+		setCond(mv, CondBlocked, metav1.ConditionTrue, "StatusMismatch", msg)
+		return ctrl.Result{RequeueAfter: time.Minute}, nil
 	}
 	if err := r.targets(ctx, st); err != nil {
 		return ctrl.Result{}, err
@@ -336,21 +357,40 @@ func (r *Reconciler) conflict(ctx context.Context, mv *sqlv1alpha1.SQLDatabaseMo
 	if err := r.List(ctx, list); err != nil {
 		return "", err
 	}
+	srcs, _ := r.sources()
 	sameSource := func(o *sqlv1alpha1.SQLDatabaseMove) bool {
+		a, b := o.Status.SourceIdentity, mv.Status.SourceIdentity
+		// The same database family, or the same group id, is the same source database whatever
+		// the name or entry it is reached through.
+		if a != nil && b != nil && (strings.EqualFold(a.FamilyGUID, b.FamilyGUID) || (a.GroupID != "" && strings.EqualFold(a.GroupID, b.GroupID) &&
+			strings.EqualFold(o.Spec.DatabaseName, mv.Spec.DatabaseName))) {
+			return true
+		}
 		if !strings.EqualFold(o.Spec.DatabaseName, mv.Spec.DatabaseName) {
 			return false
 		}
 		if o.Spec.Source.Endpoint == mv.Spec.Source.Endpoint {
 			return true
 		}
-		a, b := o.Status.SourceIdentity, mv.Status.SourceIdentity
 		if a != nil && b != nil && (strings.EqualFold(a.BrokerGUID, b.BrokerGUID) || strings.EqualFold(a.Server, b.Server) || a.Address == b.Address) {
 			return true
 		}
-		// The same address under two allowlist names.
-		ea, oka := r.Sources[o.Spec.Source.Endpoint]
-		eb, okb := r.Sources[mv.Spec.Source.Endpoint]
-		return oka && okb && strings.EqualFold(ea.Address(), eb.Address())
+		// The same instance under two allowlist names (any shared address).
+		ea, oka := srcs[o.Spec.Source.Endpoint]
+		eb, okb := srcs[mv.Spec.Source.Endpoint]
+		if oka && okb {
+			for _, x := range ea.Addresses() {
+				if slices.Contains(eb.Addresses(), x) {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	// A move whose cutover touched the source, or whose rollback started, has precedence over any
+	// other move of that source: nothing may stop its safety checks or its way back.
+	if moveActive(mv) {
+		return "", nil
 	}
 	for i := range list.Items {
 		o := &list.Items[i]
@@ -362,7 +402,7 @@ func (r *Reconciler) conflict(ctx context.Context, mv *sqlv1alpha1.SQLDatabaseMo
 			continue
 		}
 		older := o.CreationTimestamp.Before(&mv.CreationTimestamp) || (o.CreationTimestamp.Equal(&mv.CreationTimestamp) && o.Namespace+"/"+o.Name < mv.Namespace+"/"+mv.Name)
-		if older {
+		if older || moveActive(o) {
 			return fmt.Sprintf("SQLDatabaseMove %s/%s already moves database %s (source %s, group %s) and is not finalized; this move does nothing",
 				o.Namespace, o.Name, o.Spec.DatabaseName, o.Spec.Source.Endpoint, o.Spec.Group.Name), nil
 		}
@@ -406,11 +446,20 @@ func splitHostPort(hp string, def int) (string, int) {
 // Secret the allowlist entry names (by name, through the namespaced Role). The move object names
 // only the entry.
 func (r *Reconciler) sourceTarget(ctx context.Context, st *state) (bool, error) {
-	ep, ok := r.Sources[st.mv.Spec.Source.Endpoint]
+	srcs, bad := r.sources()
+	if bad != "" {
+		st.mv.Status.Phase = blockedUnlessActive(st.mv)
+		if c := apimeta.FindStatusCondition(st.mv.Status.Conditions, CondBlocked); c == nil || c.Reason != "SourceAllowlistInvalid" {
+			r.event(st.mv, corev1.EventTypeWarning, "SourceAllowlistInvalid", bad)
+		}
+		setCond(st.mv, CondBlocked, metav1.ConditionTrue, "SourceAllowlistInvalid", bad+"; the move controller has no source access until a valid file is in place (nothing is read from or sent to any old-tier instance)")
+		return false, nil
+	}
+	ep, ok := srcs[st.mv.Spec.Source.Endpoint]
 	if !ok {
 		st.mv.Status.Phase = blockedUnlessActive(st.mv)
 		why := "the operator's source allowlist (--move-sources-file) is empty: the move controller has no source access"
-		if len(r.Sources) > 0 {
+		if len(srcs) > 0 {
 			why = fmt.Sprintf("source endpoint %q is not in the operator's source allowlist (--move-sources-file)", st.mv.Spec.Source.Endpoint)
 		}
 		setCond(st.mv, CondBlocked, metav1.ConditionTrue, "SourceNotAllowed", why+"; nothing is read from or sent to any old-tier instance")
@@ -461,6 +510,10 @@ func (r *Reconciler) honourAnnotations(st *state) {
 		mv.Status.RetryToken = v
 		if c := mv.Status.Cutover; c != nil {
 			c.Attempts = 0
+			if c.HaltedAt != nil {
+				// A new try of the tail inside the window gets a fresh alarm clock.
+				c.HaltedAt, c.TailClockFrom = nil, mt(st.now)
+			}
 		}
 		if rb := mv.Status.Rollback; rb != nil {
 			rb.Attempts = 0
@@ -618,4 +671,14 @@ func deviceList(b *sqlv1alpha1.MoveBackupRef) string {
 		return "unknown"
 	}
 	return strings.Join(b.Devices, ", ")
+}
+
+// moveActive: the move's cutover sent (or is about to send) a statement to the source or a member's
+// recovery, or its rollback started.
+func moveActive(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+	if mv.Status.Rollback != nil {
+		return true
+	}
+	c := mv.Status.Cutover
+	return c != nil && (c.RemoveSentAt != nil || c.TailURL != "" || c.RecoverSentTo != "")
 }

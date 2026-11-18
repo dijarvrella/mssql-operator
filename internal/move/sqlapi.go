@@ -70,6 +70,17 @@ type TableCheck struct {
 	Rows  int64
 }
 
+// GroupInfo is an availability group as its primary reports it.
+type GroupInfo struct {
+	Required int
+	Replicas []ReplicaInfo
+}
+
+// ReplicaInfo is one replica of a group.
+type ReplicaInfo struct {
+	Server, SeedingMode, Role string
+}
+
 // FullTextCatalog is a catalog with one indexed column to probe ("" when it indexes nothing).
 type FullTextCatalog struct {
 	Catalog, Schema, Table, Column string
@@ -91,6 +102,12 @@ type SQL interface {
 	// tables (schema.table), or of the sample largest user tables when tables is empty.
 	TableChecks(ctx context.Context, t Target, db string, tables []string, sample int32) ([]TableCheck, error)
 	FullTextCatalogs(ctx context.Context, t Target, db string) ([]FullTextCatalog, error)
+	// ExecCapture runs a long batch whose first result set is metadata row counts, on the source
+	// (the tail-log backup with the counts read in the same batch).
+	ExecCapture(ctx context.Context, t Target, stmt string, timeout time.Duration) ([]TableCheck, error)
+	// GroupInfo reads an availability group on its primary: REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT
+	// and every replica's seeding mode and role.
+	GroupInfo(ctx context.Context, t Target, ag string) (*GroupInfo, error)
 	// Exec runs one statement in database db ("" = master) with the given timeout.
 	Exec(ctx context.Context, t Target, db, stmt string, timeout time.Duration) error
 	// LoginTest connects as t's login to db and reports db_owner membership.

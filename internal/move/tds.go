@@ -30,6 +30,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	mssql "github.com/microsoft/go-mssqldb"
@@ -51,15 +52,88 @@ const readTimeout = 20 * time.Second
 // an ordinary cap.
 type TDS struct {
 	// Pins maps host:port to the hex SHA-256 of the certificate the server must present (from the
-	// source allowlist). The TLS handshake, which precedes the login, fails on any other
-	// certificate, so no credential reaches an impostor.
-	Pins map[string]string
+	// source allowlist, swapped in when the allowlist is reloaded). The TLS handshake, which
+	// precedes the login, fails on any other certificate, so no credential reaches an impostor.
+	Pins *PinSet
 }
 
-// readCapMargin is added to each call's bound to form its per-read cap.
-const readCapMargin = 5 * time.Second
+// PinSet is the current address -> certificate pin map.
+type PinSet struct {
+	mu sync.RWMutex
+	m  map[string]string
+}
 
+// NewPinSet returns a pin set holding m.
+func NewPinSet(m map[string]string) *PinSet { p := &PinSet{}; p.Set(m); return p }
+
+// Set replaces the pins.
+func (p *PinSet) Set(m map[string]string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.m = m
+}
+
+// Get returns the pin of addr ("" = none).
+func (p *PinSet) Get(addr string) string {
+	if p == nil {
+		return ""
+	}
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.m[addr]
+}
+
+const (
+	// readCapMargin is added to each call's bound to form its per-read cap.
+	readCapMargin = 5 * time.Second
+	// loginTimeout bounds dialling, TLS and login of a long statement's connection; only after
+	// the login is proven complete does the connection get the statement's long deadline.
+	loginTimeout = 15 * time.Second
+)
+
+// deadlineDialer dials TCP and puts an absolute deadline on every connection it makes: the login
+// deadline first, extended by extend once the caller proved the login complete. Used for the long
+// statements, whose connection has no per-read cap (that would be hours long).
+type deadlineDialer struct {
+	login time.Duration
+	mu    sync.Mutex
+	conns []net.Conn
+}
+
+func (d *deadlineDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	c, err := (&net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}).DialContext(ctx, network, addr)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.SetDeadline(time.Now().Add(d.login)); err != nil {
+		_ = c.Close()
+		return nil, err
+	}
+	d.mu.Lock()
+	d.conns = append(d.conns, c)
+	d.mu.Unlock()
+	return c, nil
+}
+
+func (d *deadlineDialer) extend(until time.Time) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for _, c := range d.conns {
+		if err := c.SetDeadline(until); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// open returns a one-connection pool. bound > 0 sets the per-read cap bound+readCapMargin (which
+// also bounds the login); bound == 0 sets no per-read cap and requires dialer to bound the
+// connection instead.
 func (c TDS) open(t Target, database string, bound time.Duration) (*sql.DB, error) {
+	return c.openWith(t, database, bound, nil)
+}
+
+func (c TDS) openWith(t Target, database string, bound time.Duration, dialer *deadlineDialer) (*sql.DB, error) {
 	if database == "" {
 		database = "master"
 	}
@@ -69,7 +143,9 @@ func (c TDS) open(t Target, database string, bound time.Duration) (*sql.DB, erro
 	q.Set("database", database)
 	q.Set("encrypt", "true")
 	q.Set("TrustServerCertificate", "true")
-	q.Set("connection timeout", strconv.Itoa(int((bound+readCapMargin+time.Second-1)/time.Second)))
+	if bound > 0 {
+		q.Set("connection timeout", strconv.Itoa(int((bound+readCapMargin+time.Second-1)/time.Second)))
+	}
 	q.Set("dial timeout", "5")
 	q.Set("app name", "mssql-operator-move")
 	u.RawQuery = q.Encode()
@@ -77,7 +153,7 @@ func (c TDS) open(t Target, database string, bound time.Duration) (*sql.DB, erro
 	if err != nil {
 		return nil, err
 	}
-	if pin := c.Pins[addr]; pin != "" {
+	if pin := c.Pins.Get(addr); pin != "" {
 		tc := &tls.Config{MinVersion: tls.VersionTLS12}
 		if cfg.TLSConfig != nil {
 			tc = cfg.TLSConfig.Clone()
@@ -87,7 +163,11 @@ func (c TDS) open(t Target, database string, bound time.Duration) (*sql.DB, erro
 		tc.VerifyPeerCertificate = pinVerifier(addr, pin)
 		cfg.TLSConfig = tc
 	}
-	db := sql.OpenDB(mssql.NewConnectorConfig(cfg))
+	conn := mssql.NewConnectorConfig(cfg)
+	if dialer != nil {
+		conn.Dialer = dialer
+	}
+	db := sql.OpenDB(conn)
 	db.SetMaxOpenConns(1)
 	return db, nil
 }
@@ -554,37 +634,93 @@ func (c TDS) FullTextCatalogs(ctx context.Context, t Target, dbName string) ([]F
 // session every watchEvery); when the progress does not move for stallAfter the statement is
 // cancelled and reported as stalled, so a hung restore is not waited for until its bound.
 func (c TDS) Exec(ctx context.Context, t Target, dbName, stmt string, timeout time.Duration) error {
-	db, err := c.open(t, dbName, timeout)
-	if err != nil {
+	if timeout <= watchAbove {
+		db, err := c.open(t, dbName, timeout)
+		if err != nil {
+			return sanitize(err)
+		}
+		defer func() { _ = db.Close() }()
+		ctx, cancel := context.WithTimeout(ctx, timeout)
+		defer cancel()
+		_, err = db.ExecContext(ctx, stmt)
 		return sanitize(err)
+	}
+	_, err := c.long(ctx, t, dbName, stmt, timeout, false)
+	return err
+}
+
+// ExecCapture runs a long batch whose first result set is metadata row counts (schema, table,
+// rows), e.g. the tail-log backup with the counts read in the same batch.
+func (c TDS) ExecCapture(ctx context.Context, t Target, stmt string, timeout time.Duration) ([]TableCheck, error) {
+	return c.long(ctx, t, "", stmt, timeout, true)
+}
+
+// long runs a statement that may take minutes to hours: dial and login under loginTimeout on a
+// connection without a per-read cap, then the statement under an absolute deadline of its bound,
+// watched for progress from a second, normally capped connection.
+func (c TDS) long(ctx context.Context, t Target, dbName, stmt string, timeout time.Duration, capture bool) ([]TableCheck, error) {
+	d := &deadlineDialer{login: loginTimeout}
+	db, err := c.openWith(t, dbName, 0, d)
+	if err != nil {
+		return nil, sanitize(err)
 	}
 	defer func() { _ = db.Close() }()
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	if timeout <= watchAbove {
-		_, err = db.ExecContext(ctx, stmt)
-		return sanitize(err)
-	}
-	conn, err := db.Conn(ctx)
+	lctx, lcancel := context.WithTimeout(ctx, loginTimeout)
+	conn, err := db.Conn(lctx)
 	if err != nil {
-		return sanitize(err)
+		lcancel()
+		return nil, sanitize(err)
 	}
 	defer func() { _ = conn.Close() }()
 	var spid int
-	if err := conn.QueryRowContext(ctx, "SELECT @@SPID;").Scan(&spid); err != nil {
-		return sanitize(err)
+	err = conn.QueryRowContext(lctx, "SELECT @@SPID;").Scan(&spid)
+	lcancel()
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	if err := d.extend(time.Now().Add(timeout + readCapMargin)); err != nil {
+		return nil, sanitize(err)
 	}
 	stalled := make(chan string, 1)
 	done := make(chan struct{})
 	defer close(done)
 	go c.watch(t, spid, cancel, stalled, done)
-	_, err = conn.ExecContext(ctx, stmt)
+	var out []TableCheck
+	if capture {
+		out, err = runCapture(ctx, conn, stmt)
+	} else {
+		_, err = conn.ExecContext(ctx, stmt)
+	}
 	select {
 	case why := <-stalled:
-		return errors.New(why)
+		return nil, errors.New(why)
 	default:
 	}
-	return sanitize(err)
+	return out, sanitize(err)
+}
+
+func runCapture(ctx context.Context, conn *sql.Conn, stmt string) ([]TableCheck, error) {
+	rows, err := conn.QueryContext(ctx, stmt)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []TableCheck
+	for rows.Next() {
+		var sch, n string
+		var r int64
+		if err := rows.Scan(&sch, &n, &r); err != nil {
+			return nil, err
+		}
+		out = append(out, TableCheck{Table: sch + "." + n, Rows: r})
+	}
+	for rows.NextResultSet() {
+		for rows.Next() {
+		}
+	}
+	return out, rows.Err()
 }
 
 const (
@@ -650,4 +786,36 @@ func (c TDS) LoginTest(ctx context.Context, t Target, dbName string) (string, er
 		return "", fmt.Errorf("the login is not in db_owner of %s", dbName)
 	}
 	return fmt.Sprintf("connected as %s to %s, db_owner", t.User, dbName), nil
+}
+
+const groupInfoSQL = `SET NOCOUNT ON; SET LOCK_TIMEOUT 5000;
+SELECT CAST(ISNULL(ag.required_synchronized_secondaries_to_commit, 0) AS int), ar.replica_server_name, ISNULL(ar.seeding_mode_desc, N''), ISNULL(ars.role_desc, N'')
+FROM sys.availability_groups ag
+JOIN sys.availability_replicas ar ON ar.group_id = ag.group_id
+LEFT JOIN sys.dm_hadr_availability_replica_states ars ON ars.replica_id = ar.replica_id
+WHERE ag.name = @p1;`
+
+// GroupInfo implements SQL.
+func (c TDS) GroupInfo(ctx context.Context, t Target, ag string) (*GroupInfo, error) {
+	db, err := c.open(t, "", readTimeout)
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	rows, err := db.QueryContext(ctx, groupInfoSQL, ag)
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := &GroupInfo{}
+	for rows.Next() {
+		var ri ReplicaInfo
+		if err := rows.Scan(&out.Required, &ri.Server, &ri.SeedingMode, &ri.Role); err != nil {
+			return nil, sanitize(err)
+		}
+		out.Replicas = append(out.Replicas, ri)
+	}
+	return out, sanitize(rows.Err())
 }

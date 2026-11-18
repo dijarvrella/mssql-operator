@@ -73,6 +73,10 @@ const (
 // ReasonSourceIdentity: the source no longer is the pinned instance or database.
 const ReasonSourceIdentity = "SourceIdentityChanged"
 
+// ReasonOutsideGroup: the cutover stopped after REMOVE without a tail; the source is ONLINE outside
+// its availability group with no standby.
+const ReasonOutsideGroup = "SourceOutsideGroup"
+
 // Conditions.
 const (
 	CondValid           = "Valid"
