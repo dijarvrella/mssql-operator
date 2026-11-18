@@ -27,6 +27,51 @@
 # replica left suspended, the next move refused) or with a write outage after Done; both fail the
 # job and the summary names which one. It is not a required check (it stays red until SQLOP-6's fix
 # lands), and it is never skipped.
+#
+# Runners. Every job reads its runner from a repository variable and falls back to the GitHub-hosted
+# ubuntu-24.04: CI_DOCKER_RUNNER for build and sql (build needs the memory to link the test
+# binaries, sql needs Docker), CI_LIGHT_RUNNER for gate and unlabel. With both variables unset the
+# workflow behaves exactly as before. Whether Squiderp's ARC runner sets may be used (squiderp-docker:
+# runner 1 CPU / 6-8 Gi with a privileged Docker-in-Docker sidecar, DOCKER_HOST
+# unix:///var/run/docker.sock; squiderp-light: 250m / 0.5-1 Gi, no Docker) is the owner's decision:
+# they run in the production cluster.
+#
+# What each job needs from a runner, and whether squiderp-docker / squiderp-light provides it:
+# - gate, unlabel: bash, jq, gh, outbound HTTPS to api.github.com. No Docker, no sudo. light: yes
+#   (jq and gh are installed by a step when the runner image lacks them).
+# - build: Go (setup-go), make, git, ~2 GB of memory and ~3 GB of disk for the module and build
+#   caches, outbound HTTPS (proxy.golang.org, dl.k8s.io for envtest). No Docker. light: NO (memory),
+#   docker runner: yes.
+# - sql, every part: a Docker engine reachable from the job (the DinD sidecar's socket; the guard
+#   accepts unix:// endpoints), outbound HTTPS to mcr.microsoft.com, openssl, python3, awk, GNU df
+#   and free (installed by a step when missing). Memory: measured on the 16 GB GitHub runner, each
+#   instance with max server memory 640 MB stays at ~1-1.3 GB resident (container cap 2304 MB);
+#   estimated from that, not measured as a whole: one-instance parts ~4 GB, two-instance ~5.5 GB,
+#   three-instance ~6.5-8 GB with envtest and the test process. The job sizes itself as
+#   (memory - 2048) / 1536 instances: a 6 Gi pod fits 2 instances: three-replica cases then end INCOMPLETE and fail
+#   the job; 8 Gi fits 3. The memory the SQL containers may use is the DinD sidecar's, not the
+#   runner container's, and cannot be read from the job: set SQLOP_ITEST_DOCKER_MEMORY_MB
+#   (repository variable) to the sidecar's limit on a self-hosted runner. CPU: on the 2-CPU GitHub
+#   runner an instance sometimes failed to start (AppLoader LSA wait timeout) and is retried three
+#   times; one CPU has not been tried. Disk (Docker storage): the image (~1.6 GB unpacked, not
+#   measured here) plus per instance its databases: smoke < 1 GB; core, t03, planned-move,
+#   standard ~2-3 GB; resync, stale-primary (500 MB database on three replicas plus backups in the
+#   shared volume) ~6-8 GB; a 1 GB variant filled the GitHub runner's ~14 GB in run 44244193150.
+#   sudo: not used by any part of this file; no kernel module, no host iptables, no tc. The tests
+#   use docker kill/stop/start/pause/unpause, network connect/disconnect and exec, all inside the
+#   Docker engine, which a privileged DinD sidecar provides.
+# - Parts with "host": true in the catalogue need a kernel module on the node (br_netfilter) and
+#   host iptables rules (sudo) for pairwise cuts between members. They refuse to run on a
+#   self-hosted runner (runner.environment == 'self-hosted'): they never run on the cluster's nodes.
+#   No part of this file sets it.
+# - Docker-in-Docker specifics: the sidecar shares the pod's network namespace, so ports published
+#   on 127.0.0.1 (14333, 14334) and the containers' addresses on the bridge network are reachable
+#   from the job as on a GitHub runner. No bind mount of the workspace or of RUNNER_TEMP is used: the
+#   shared backup path is a named volume (sqlop-shared) inside the engine, --env-file is read by the
+#   docker client in the job, and the error logs are copied out with docker cp. Every sql job removes
+#   its containers, network and volume at the end (and any left over at the start), because a
+#   reused runner keeps the Docker state; the ARC runners are ephemeral (one job per pod, the
+#   sidecar's storage goes with the pod), which this file does not rely on.
 name: sql-integration
 
 on:
@@ -56,7 +101,7 @@ permissions:
 
 jobs:
   gate:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_LIGHT_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -64,6 +109,16 @@ jobs:
     outputs:
       matrix: ${{ steps.decide.outputs.matrix }}
     steps:
+      - name: Tools the runner image may lack (self-hosted)
+        if: ${{ runner.environment == 'self-hosted' }}
+        run: |
+          missing=""
+          for t in jq gh; do command -v "$t" >/dev/null || missing="$missing $t"; done
+          if [ -n "$missing" ]; then
+            echo "installing:$missing"
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends jq gh
+          fi
+
       - id: decide
         env:
           GH_TOKEN: ${{ github.token }}
@@ -77,21 +132,22 @@ jobs:
         run: |
           # The catalogue. set: pr = the labelled set; dispatch = observation studies that run only
           # when named in `parts`; smoke = the path-triggered job. timeout: measured duration plus a
-          # margin (minutes).
+          # margin (minutes). host: the part needs a kernel module and host iptables (never on a
+          # self-hosted runner).
           catalogue='[
-            {"part":"smoke","set":"smoke","edition":"EnterpriseDeveloper","instances":1,"tests":"TestSQLServer(SingleReplicaGroup|TenantLogin)","instanceset":"TestSQLServerConfigureMember","rg":false,"envtest":false,"longname":false,"timeout":10},
-            {"part":"core","set":"pr","edition":"EnterpriseDeveloper","instances":3,"tests":"TestSQLServer(SingleReplicaGroup|TenantLogin|Traps)","instanceset":"TestSQLServer","rg":true,"envtest":false,"longname":false,"timeout":18},
-            {"part":"planned-move-under-load-issue-20","set":"pr","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerOperatorBootstrapJoinMove$","instanceset":"","rg":false,"envtest":true,"longname":false,"timeout":12},
-            {"part":"t03-three","set":"pr","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerT03ThreeReplicas$","instanceset":"","rg":false,"envtest":false,"longname":false,"timeout":14},
-            {"part":"t03-two","set":"pr","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerT03TwoReplicas$","instanceset":"","rg":false,"envtest":false,"longname":false,"timeout":20},
-            {"part":"standard-pass","set":"pr","edition":"StandardDeveloper","instances":2,"tests":"TestSQLServer(SingleReplicaGroup|OperatorBootstrapJoinMove|TenantLogin)","instanceset":"TestSQLServer","rg":false,"envtest":true,"longname":false,"timeout":14},
-            {"part":"standard-observations","set":"dispatch","edition":"StandardDeveloper","instances":2,"tests":"TestSQLServer(T03TwoReplicas|T28BasicGroupStandard)","instanceset":"","rg":false,"envtest":false,"longname":true,"timeout":22},
-            {"part":"resync","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerResyncAfterMove$","instanceset":"","rg":false,"envtest":false,"longname":false,"timeout":25},
-            {"part":"remedy-rate-1","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerRemedyRate$/^wait-(0|1|2)s$","instanceset":"","rg":false,"envtest":false,"longname":false,"timeout":24},
-            {"part":"remedy-rate-2","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerRemedyRate$/^wait-(3|5|10)s$","instanceset":"","rg":false,"envtest":false,"longname":false,"timeout":24},
-            {"part":"remedy-race","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerRemedyRace$","instanceset":"","rg":false,"envtest":false,"longname":false,"timeout":25},
-            {"part":"stale-primary","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServer(StalePrimaryWait|LargeRejoin)$","instanceset":"","rg":false,"envtest":false,"longname":false,"timeout":20},
-            {"part":"failover-boundary","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerFailoverBoundary$","instanceset":"","rg":false,"envtest":false,"longname":false,"timeout":30}
+            {"part":"smoke","set":"smoke","edition":"EnterpriseDeveloper","instances":1,"tests":"TestSQLServer(SingleReplicaGroup|TenantLogin)","instanceset":"TestSQLServerConfigureMember","rg":false,"envtest":false,"host":false,"longname":false,"timeout":10},
+            {"part":"core","set":"pr","edition":"EnterpriseDeveloper","instances":3,"tests":"TestSQLServer(SingleReplicaGroup|TenantLogin|Traps)","instanceset":"TestSQLServer","rg":true,"envtest":false,"host":false,"longname":false,"timeout":18},
+            {"part":"planned-move-under-load-issue-20","set":"pr","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerOperatorBootstrapJoinMove$","instanceset":"","rg":false,"envtest":true,"host":false,"longname":false,"timeout":12},
+            {"part":"t03-three","set":"pr","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerT03ThreeReplicas$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"timeout":14},
+            {"part":"t03-two","set":"pr","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerT03TwoReplicas$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"timeout":20},
+            {"part":"standard-pass","set":"pr","edition":"StandardDeveloper","instances":2,"tests":"TestSQLServer(SingleReplicaGroup|OperatorBootstrapJoinMove|TenantLogin)","instanceset":"TestSQLServer","rg":false,"envtest":true,"host":false,"longname":false,"timeout":14},
+            {"part":"standard-observations","set":"dispatch","edition":"StandardDeveloper","instances":2,"tests":"TestSQLServer(T03TwoReplicas|T28BasicGroupStandard)","instanceset":"","rg":false,"envtest":false,"host":false,"longname":true,"timeout":22},
+            {"part":"resync","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerResyncAfterMove$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"timeout":25},
+            {"part":"remedy-rate-1","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerRemedyRate$/^wait-(0|1|2)s$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"timeout":24},
+            {"part":"remedy-rate-2","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerRemedyRate$/^wait-(3|5|10)s$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"timeout":24},
+            {"part":"remedy-race","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerRemedyRace$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"timeout":25},
+            {"part":"stale-primary","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServer(StalePrimaryWait|LargeRejoin)$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"timeout":20},
+            {"part":"failover-boundary","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerFailoverBoundary$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"timeout":30}
           ]'
           pick() { printf '%s' "$catalogue" | jq -c "$1"; }
           m='[]'
@@ -132,7 +188,7 @@ jobs:
   build:
     needs: gate
     if: ${{ needs.gate.outputs.matrix != '[]' && needs.gate.outputs.matrix != '' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_DOCKER_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -143,6 +199,16 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+
+      - name: Tools the runner image may lack (self-hosted)
+        if: ${{ runner.environment == 'self-hosted' }}
+        run: |
+          missing=""
+          for t in make; do command -v "$t" >/dev/null || missing="$missing $t"; done
+          if [ -n "$missing" ]; then
+            echo "installing:$missing"
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends make
+          fi
 
       - name: Cache tool binaries
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -171,7 +237,7 @@ jobs:
     needs: [gate, build]
     if: ${{ needs.gate.outputs.matrix != '[]' && needs.gate.outputs.matrix != '' }}
     name: sql (${{ matrix.edition }}, ${{ matrix.part }})
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_DOCKER_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: ${{ matrix.timeout }}
     # One group per branch and part: a pull request run and a manual run of the same branch replace
     # each other part by part; a label event the gate rejects starts no job and cancels nothing.
@@ -193,9 +259,28 @@ jobs:
       SQLOP_ITEST_CONTROL_NETWORK: bridge
       SQLOP_ITEST_MAX_SERVER_MEMORY_MB: '640'
       SQLOP_ITEST_REPETITIONS: ${{ inputs.repetitions || '' }}
+      # The Docker engine's memory on a self-hosted runner (the DinD sidecar's limit); empty = the
+      # job's own /proc/meminfo, right on a GitHub runner.
+      DOCKER_MEMORY_MB: ${{ vars.SQLOP_ITEST_DOCKER_MEMORY_MB || '' }}
       # SQL Server refuses to start below 2000 MB; the container cap is a little above that.
       CONTAINER_MEMORY_MB: '2304'
     steps:
+      - name: Parts that need the host refuse self-hosted runners
+        if: ${{ matrix.host && runner.environment == 'self-hosted' }}
+        run: |
+          echo "::error::part ${{ matrix.part }} needs a kernel module (br_netfilter) and host iptables rules; it runs only on GitHub-hosted runners, never on the cluster's nodes. Run it with CI_DOCKER_RUNNER unset."
+          exit 1
+
+      - name: Tools the runner image may lack (self-hosted)
+        if: ${{ runner.environment == 'self-hosted' }}
+        run: |
+          missing=""
+          for t in openssl python3 awk; do command -v "$t" >/dev/null || missing="$missing $t"; done
+          if [ -n "$missing" ]; then
+            echo "installing:$missing"
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends openssl python3 gawk
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -211,6 +296,12 @@ jobs:
           free -m
           df -h / | tail -1
           mem_mb=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
+          if [ -n "$DOCKER_MEMORY_MB" ]; then
+            mem_mb=$DOCKER_MEMORY_MB
+          elif [ "${{ runner.environment }}" = self-hosted ]; then
+            echo "::warning::self-hosted runner without SQLOP_ITEST_DOCKER_MEMORY_MB: /proc/meminfo shows the node's memory, not the Docker sidecar's limit"
+          fi
+          docker version --format 'docker client {{.Client.Version}}, engine {{.Server.Version}}'
           # Each instance with max server memory 640 MB stays around 1-1.3 GB resident; keep ~2 GB
           # for the OS, Docker, envtest and the test process.
           fit=$(( (mem_mb - 2048) / 1536 ))
@@ -233,6 +324,7 @@ jobs:
           fi
 
       - name: Let host iptables see bridged traffic (pairwise cuts between members)
+        if: ${{ matrix.host }}
         run: |
           sudo modprobe br_netfilter
           sudo sysctl -q -w net.bridge.bridge-nf-call-iptables=1
@@ -253,6 +345,10 @@ jobs:
 
       - name: Start the SQL Server containers
         run: |
+          # A reused runner keeps the Docker state of an earlier job: remove what it left.
+          docker ps -aq --filter name=sqlop-itest- | xargs -r docker rm -f >/dev/null
+          docker network rm "$SQLOP_ITEST_PEER_NETWORK" >/dev/null 2>&1 || true
+          docker volume rm sqlop-shared >/dev/null 2>&1 || true
           docker network create "$SQLOP_ITEST_PEER_NETWORK" >/dev/null
           # A volume mounted at the same path in every SQL container, so BACKUP TO DISK on one
           # instance and RESTORE FROM DISK on another work (database-move tests).
@@ -459,6 +555,14 @@ jobs:
           done
           rm -f "$RUNNER_TEMP/sa.env"
 
+      - name: Remove the containers, network and volume
+        if: ${{ always() }}
+        run: |
+          docker ps -aq --filter name=sqlop-itest- | xargs -r docker rm -f -v >/dev/null || true
+          docker network rm "$SQLOP_ITEST_PEER_NETWORK" >/dev/null 2>&1 || true
+          docker volume rm sqlop-shared >/dev/null 2>&1 || true
+          rm -f "$RUNNER_TEMP/sa.pw" "$RUNNER_TEMP/sa.env"
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ always() }}
         with:
@@ -471,7 +575,7 @@ jobs:
   unlabel:
     needs: [gate, sql]
     if: ${{ always() && github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name == 'sql-integration' }}
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CI_LIGHT_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
     permissions:
       pull-requests: write
