@@ -436,7 +436,7 @@ func (r *Reconciler) promote(ctx context.Context, st *state, t *sqlv1alpha1.Grou
 		// the fork point: what the promoted copy holds; a returned old primary holding log beyond
 		// it holds transactions the new primary does not have (review item 8)
 		st.g.Status.ForkLSN = toRow.LastHardened
-		st.formerPrimary(from) // the old primary's copy may hold log beyond this fork
+		st.historyEnd(from, toRow.LastHardened) // the old primary's own fork
 		t.Evidence += "; " + after
 		if err := next(StepPromote); err != nil {
 			return 0, err
@@ -458,6 +458,7 @@ func (r *Reconciler) enterResync(ctx context.Context, st *state, to string) (tim
 	st.observe(&t, to+" observed PRIMARY", r.now())
 	st.g.Status.Resync = nil // the ladder starts afresh for the new primary
 	st.g.Status.Primary, st.g.Status.PrimaryPod = to, instanceset.PodName(st.set, to)
+	st.historyStart(to)
 	if err := r.persistTransition(ctx, st, &t); err != nil {
 		return 0, err
 	}

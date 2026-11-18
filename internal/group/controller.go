@@ -94,6 +94,9 @@ const (
 	// CondStaleDecisionRefused: a discard-stale-writes annotation that did not quote the pending
 	// decision id was refused and removed.
 	CondStaleDecisionRefused = "StaleDecisionRefused"
+	// CondResumeRefused: a resume-rejoin annotation that did not quote a stopped rejoin's id was
+	// refused and removed.
+	CondResumeRefused = "ResumeRefused"
 )
 
 // reasonNotObserved: the recorded primary does not answer and still has the published IP.
@@ -165,6 +168,9 @@ type Reconciler struct {
 	// automatic action for it (0 = 3 in an hour).
 	FlapLimit  int
 	FlapWindow time.Duration
+
+	// crashAt (tests only) simulates a process stop at a named point: true = return there.
+	crashAt func(point string) bool
 
 	jobsMu sync.Mutex
 	jobs   *jobRunner
@@ -518,6 +524,8 @@ func (r *Reconciler) persistTransition(ctx context.Context, st *state, t *sqlv1a
 	next.Status.Primary, next.Status.PrimaryPod = st.g.Status.Primary, st.g.Status.PrimaryPod
 	next.Status.Resync = cloneRemedies(st.g.Status.Resync)
 	next.Status.ForkLSN = st.g.Status.ForkLSN
+	next.Status.StaleDecisionID, next.Status.StaleDecision = st.g.Status.StaleDecisionID, st.g.Status.StaleDecision
+	next.Status.PrimaryHistory = slices.Clone(st.g.Status.PrimaryHistory)
 	for _, c := range conds {
 		c.ObservedGeneration = st.g.Generation
 		apimeta.SetStatusCondition(&next.Status.Conditions, c)
@@ -530,6 +538,8 @@ func (r *Reconciler) persistTransition(ctx context.Context, st *state, t *sqlv1a
 		o.Status.Primary, o.Status.PrimaryPod = next.Status.Primary, next.Status.PrimaryPod
 		o.Status.Resync = cloneRemedies(next.Status.Resync)
 		o.Status.ForkLSN = next.Status.ForkLSN
+		o.Status.StaleDecisionID, o.Status.StaleDecision = next.Status.StaleDecisionID, next.Status.StaleDecision
+		o.Status.PrimaryHistory = slices.Clone(next.Status.PrimaryHistory)
 		for _, c := range conds {
 			c.ObservedGeneration = st.g.Generation
 			apimeta.SetStatusCondition(&o.Status.Conditions, c)
@@ -586,6 +596,15 @@ func (st *state) acceptPrimary(prims []string) string {
 	return ""
 }
 
+// checkAnnotations refuses and removes the person-set annotations that do not quote a decision
+// pending now (discard-stale-writes, resume-rejoin).
+func (r *Reconciler) checkAnnotations(ctx context.Context, st *state) error {
+	if _, err := r.checkDiscardAnnotation(ctx, st); err != nil {
+		return err
+	}
+	return r.checkResumeAnnotation(ctx, st)
+}
+
 // drive runs at most one changing step per reconcile.
 func (r *Reconciler) drive(ctx context.Context, st *state) (time.Duration, error) {
 	g := st.g
@@ -597,7 +616,7 @@ func (r *Reconciler) drive(ctx context.Context, st *state) (time.Duration, error
 	} else {
 		g.Status.Phase = PhaseBlocked
 	}
-	if _, err := r.checkDiscardAnnotation(ctx, st); err != nil {
+	if err := r.checkAnnotations(ctx, st); err != nil {
 		return 0, err
 	}
 	if t := g.Status.Transition; t != nil && t.Kind == KindDemoteStale {
@@ -815,6 +834,9 @@ func (r *Reconciler) bootstrap(ctx context.Context, st *state) (time.Duration, e
 	}
 	r.event(g, corev1.EventTypeNormal, "GroupCreated", fmt.Sprintf("%s created on %s around %s", st.ag, pp, g.Spec.DatabaseName))
 	g.Status.Primary, g.Status.PrimaryPod = pp, instanceset.PodName(st.set, pp)
+	// created by this version: the primary history covers the group's whole life
+	g.Status.PrimaryHistoryKnown = true
+	st.historyStart(pp)
 	return 2 * time.Second, r.persistTransition(ctx, st, nil)
 }
 
@@ -1267,6 +1289,7 @@ func (r *Reconciler) summarize(st *state) {
 	st.events = nil
 	standard := instanceset.Edition(st.set).IsStandard()
 	g := st.g
+	st.observePrimary()
 	reps, allSynced, notSynced := st.replicaStatuses()
 	g.Status.Replicas = reps
 	if snap := st.snaps[g.Status.Primary]; snap != nil && snap.Groups[st.ag] != nil {

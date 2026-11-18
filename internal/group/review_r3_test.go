@@ -22,6 +22,7 @@ package group
 import (
 	"context"
 	"net"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -34,29 +35,62 @@ import (
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 )
 
-// Item 2: msg 4326 by position. A member that was never primary: accepted when the file ends at or
-// before the copy. A former primary (its copy may have forked at the fork LSN): accepted by position
-// only up to the fork; beyond it, or with the fork unknown, never (only restore history).
+// Item 2 (round 3) and point 3 (follow-up 2): msg 4326 by position only for a member whose primary
+// history is known and that never was primary, or is at or below its OWN recorded fork.
 func TestAccept4326ByPosition(t *testing.T) {
 	for _, c := range []struct {
-		name          string
-		pos, last     string
-		formerPrimary bool
-		fork          string
-		want          bool
+		name              string
+		pos, last         string
+		known, wasPrimary bool
+		fork              string
+		want              bool
 	}{
-		{"never primary, file before the copy", "1000", "900", false, "", true},
-		{"never primary, file at the copy", "1000", "1000", false, "", true},
-		{"never primary, file beyond the copy", "1000", "1100", false, "", false},
-		{"old primary, file below the fork", "1100", "900", true, "1000", true},
-		{"old primary, file at the fork", "1100", "1000", true, "1000", true},
-		{"old primary, file beyond the fork (same range on another fork)", "1100", "1050", true, "1000", false},
-		{"old primary, fork unknown", "1100", "900", true, "", false},
-		{"position unknown", "", "900", false, "", false},
+		{"never primary, file before the copy", "1000", "900", true, false, "", true},
+		{"never primary, file at the copy", "1000", "1000", true, false, "", true},
+		{"never primary, file beyond the copy", "1000", "1100", true, false, "", false},
+		{"old primary, file below its fork", "1100", "900", true, true, "1000", true},
+		{"old primary, file at its fork", "1100", "1000", true, true, "1000", true},
+		{"old primary, file beyond its fork (same range on another fork)", "1100", "1050", true, true, "1000", false},
+		{"former primary, fork unknown (a manual failover)", "1100", "900", true, true, "", false},
+		{"history unknown (a group from before this version)", "1100", "900", false, false, "", false},
+		{"position unknown", "", "900", true, false, "", false},
 	} {
-		if got, _ := accept4326ByPosition(c.pos, c.last, c.formerPrimary, c.fork); got != c.want {
+		if got, _ := accept4326ByPosition(c.pos, c.last, c.known, c.wasPrimary, c.fork); got != c.want {
 			t.Errorf("%s: %v, want %v", c.name, got, c.want)
 		}
+	}
+}
+
+// Point 3: the primary history per member: a planned move records the old primary's own fork; a
+// change the operator did not make (a manual failover) records the previous primary with fork
+// unknown; a later promotion does not overwrite an earlier member's fork.
+func TestPrimaryHistoryPerMember(t *testing.T) {
+	st := unitState(t) // b is the primary
+	st.g.Status.PrimaryHistoryKnown = true
+	st.g.Status.Primary = "b"
+	st.historyStart("b")
+	// a planned move b -> c at fork 1000
+	st.historyEnd("b", "1000")
+	st.historyStart("c")
+	// a person fails over c -> a by hand: observed only
+	for _, m := range []string{"a", "b", "c"} {
+		st.snaps[m].Groups[st.ag].LocalRole = roleSECONDARY
+	}
+	st.snaps["a"].Groups[st.ag].LocalRole = rolePRIMARY
+	st.g.Status.Primary = "a"
+	st.observePrimary()
+	if known, was, fork := st.memberHistory("b"); !known || !was || fork != "1000" {
+		t.Fatalf("b keeps its own fork 1000: %v %v %q", known, was, fork)
+	}
+	if _, was, fork := st.memberHistory("c"); !was || fork != "" {
+		t.Fatalf("c, replaced by a manual failover, is a former primary with fork unknown: %v %q", was, fork)
+	}
+	if _, was, _ := st.memberHistory("a"); was {
+		t.Fatalf("a is the current primary, not a former one")
+	}
+	st.g.Status.PrimaryHistoryKnown = false
+	if known, _, _ := st.memberHistory("a"); known {
+		t.Fatalf("a group from before this version: history unknown")
 	}
 }
 
@@ -221,7 +255,21 @@ func TestSeedLeaseExpiryStopsTheRejoin(t *testing.T) {
 			t.Fatalf("nothing continues silently: %v", h.fake.all()[n:])
 		}
 	}
+	// the member name is not the key: refused and removed
 	h.annotate(AnnotationResumeRejoin, "a")
+	h.reconcile("g")
+	g = h.group("g")
+	if c := cond(g, CondResumeRefused); c == nil || c.Status != metav1.ConditionTrue {
+		t.Fatalf("resume-rejoin=<member> refused: %+v", c)
+	}
+	if _, still := g.Annotations[AnnotationResumeRejoin]; still {
+		t.Fatalf("the refused annotation is removed")
+	}
+	id := remedyOfA(g).StopID
+	if id == "" || !strings.Contains(remedyOfA(g).StoppedMessage, id) {
+		t.Fatalf("the stop publishes its id: %+v", remedyOfA(g))
+	}
+	h.annotate(AnnotationResumeRejoin, id)
 	h.reconcileN("g", 60)
 	if ri := h.primaryView(ipC, "a"); !synchronized(ri) {
 		t.Fatalf("resumed and SYNCHRONIZED: %+v %+v", ri, remedyOfA(h.group("g")))
@@ -287,5 +335,118 @@ func TestDiscardAnnotationSetInAdvanceIsRefused(t *testing.T) {
 	}
 	if _, still := g.Annotations[AnnotationDiscardStaleWrites]; still {
 		t.Fatalf("removed")
+	}
+}
+
+// Point 1: resume-rejoin set while nothing is stopped is refused, removed and never honoured later.
+func TestResumeAnnotationWithNothingStoppedIsRefused(t *testing.T) {
+	h := newHarness(t, "")
+	h.healthyThree()
+	h.annotate(AnnotationResumeRejoin, "0123456789abcdef")
+	h.reconcile("g")
+	g := h.group("g")
+	if c := cond(g, CondResumeRefused); c == nil || c.Status != metav1.ConditionTrue {
+		t.Fatalf("refused: %+v", c)
+	}
+	if _, still := g.Annotations[AnnotationResumeRejoin]; still {
+		t.Fatalf("removed")
+	}
+}
+
+// Point 1: resuming a CopyAheadOrDiverged stop re-runs the same RESTORE with the same check: with the
+// cause still there it stops again (a new id), it never skips the file.
+func TestResumeAfterCopyAheadReRunsTheCheck(t *testing.T) {
+	h := newHarness(t, "")
+	h.tick = 3 * time.Second
+	h.r.AllowAutomaticResync, h.r.AllowAutomaticRejoin = true, true
+	h.updateSet(func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.RejoinBackupDisk = testRejoinDisk })
+	h.healthyThree()
+	h.optInRejoin()
+	h.setPlannedMoves()
+	h.fake.setRoleIneffective[instanceset.PodName(h.set, "a")] = -1
+	h.fake.keptAhead[instanceset.PodName(h.set, "a")] = true
+	h.annotate(AnnotationMovePrimaryTo, "c")
+	h.reconcileN("g", 100)
+	rem := remedyOfA(h.group("g"))
+	if rem == nil || rem.Stopped != reasonCopyAheadOrDiverged || rem.StopID == "" {
+		t.Fatalf("setup: stopped CopyAheadOrDiverged: %+v", rem)
+	}
+	first, restores := rem.StopID, countOf(h.fake.kinds(ipA), kRestore)
+	h.annotate(AnnotationResumeRejoin, first)
+	h.reconcileN("g", 10)
+	rem = remedyOfA(h.group("g"))
+	if countOf(h.fake.kinds(ipA), kRestore) <= restores {
+		t.Fatalf("the same RESTORE is re-run: %v", h.fake.kinds(ipA))
+	}
+	if rem == nil || rem.Stopped != reasonCopyAheadOrDiverged || rem.StopID == first {
+		t.Fatalf("the cause is still there: stopped again under a new id: %+v", rem)
+	}
+	if slices.Contains(h.fake.kinds(ipC), kAdd) {
+		t.Fatalf("the file is never skipped: no ADD REPLICA: %v", h.fake.kinds(ipC))
+	}
+}
+
+// Point 2: the honoured stale decision is recorded (locked) before its SET ROLE; a crash on either
+// side of that write neither loses the decision nor calls it refused.
+func TestStaleDecisionSurvivesACrash(t *testing.T) {
+	for _, point := range []string{"beforeStaleDecisionSaved", "afterStaleDecisionSaved", "afterStaleSetRole"} {
+		t.Run(point, func(t *testing.T) {
+			h := newHarness(t, "")
+			h.tick = 3 * time.Second
+			h.r.AllowAutomaticResync = true
+			ag := h.healthyThree()
+			h.setPlannedMoves()
+			oldSeq := h.fake.byHost[ipB].ags[ag].seq
+			h.annotate(AnnotationMovePrimaryTo, "c")
+			h.reconcileN("g", 30)
+			b := h.fake.byHost[ipB].ags[ag]
+			b.role, b.seq, b.lsn = rolePRIMARY, oldSeq, b.lsn+50
+			h.reconcileN("g", 12)
+			id := h.group("g").Status.Transition.StaleDecisionID
+			if id == "" {
+				t.Fatalf("setup: the decision id is published")
+			}
+			crashed := false
+			h.r.crashAt = func(p string) bool {
+				if p == point && !crashed {
+					crashed = true
+					return true
+				}
+				return false
+			}
+			h.annotate(AnnotationDiscardStaleWrites, id)
+			h.reconcileN("g", 3)
+			if !crashed {
+				t.Fatalf("the crash point %s was not reached", point)
+			}
+			if point == "afterStaleDecisionSaved" {
+				// the process stopped after the write and before the statement; the annotation
+				// is gone too (removed by a person, or lost): the recorded decision still decides
+				g := h.group("g")
+				if g.Status.StaleDecisionID != id {
+					t.Fatalf("the decision is recorded before the SET ROLE: %+v", g.Status)
+				}
+				if _, ok := g.Annotations[AnnotationDiscardStaleWrites]; ok {
+					delete(g.Annotations, AnnotationDiscardStaleWrites)
+					if err := k8sClient.Update(context.Background(), g); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			h.reconcileN("g", 14)
+			g := h.group("g")
+			if g.Status.StaleDecisionID != id || !strings.Contains(g.Status.StaleDecision, id) {
+				t.Fatalf("the decision is recorded: %q %q", g.Status.StaleDecisionID, g.Status.StaleDecision)
+			}
+			if c := cond(g, CondStaleDecisionRefused); c != nil && c.Status == metav1.ConditionTrue {
+				t.Fatalf("an honoured decision is never called refused: %+v", c)
+			}
+			if _, still := g.Annotations[AnnotationDiscardStaleWrites]; still {
+				t.Fatalf("the annotation is removed after use")
+			}
+			if countOf(h.fake.kinds(ipB), kSetRole) < 2 {
+				t.Fatalf("the SET ROLE is sent: %v", h.fake.kinds(ipB))
+			}
+		})
 	}
 }

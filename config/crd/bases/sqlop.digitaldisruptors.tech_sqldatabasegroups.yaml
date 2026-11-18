@@ -319,8 +319,8 @@ spec:
                 type: string
               formerPrimaries:
                 description: |-
-                  FormerPrimaries are the members that were primary in the recorded history (the old primary of
-                  a move, a demoted stale primary): their copy may have forked at status.forkLSN.
+                  FormerPrimaries (PR #31; kept for compatibility, superseded by primaryHistory): members that
+                  were primary; read as "fork unknown" unless primaryHistory records their fork.
                 items:
                   type: string
                 type: array
@@ -401,6 +401,39 @@ spec:
                 description: Primary is the member recorded as primary (the generation
                   holder).
                 type: string
+              primaryHistory:
+                description: |-
+                  PrimaryHistory records, per member that was primary, the epoch and the position at which it
+                  stopped being primary (its fork; "" = unknown): filled at bootstrap / adoption, at a planned
+                  move's promotion, at a stale-primary demotion and from observation (a primary change or an epoch
+                  rise the operator did not make: fork unknown).
+                items:
+                  description: PrimaryRecord is one member's time as primary.
+                  properties:
+                    ended:
+                      description: 'Ended: it is no longer primary.'
+                      type: boolean
+                    epoch:
+                      description: Epoch (high 32 bits of sequence_number) while it
+                        was primary, when observed.
+                      type: string
+                    forkLSN:
+                      description: |-
+                        ForkLSN: the position at which it stopped being primary (the promoted copy's last_hardened_lsn
+                        before the operator's FORCE); "" = unknown.
+                      type: string
+                    member:
+                      type: string
+                  required:
+                  - member
+                  type: object
+                type: array
+              primaryHistoryKnown:
+                description: |-
+                  PrimaryHistoryKnown is true when primaryHistory covers the group's whole life (it was created or
+                  first adopted by this version). False (groups created before): every member may have been
+                  primary, fork unknown.
+                type: boolean
               primaryPod:
                 type: string
               replicas:
@@ -533,6 +566,11 @@ spec:
                     rungStartedAt:
                       format: date-time
                       type: string
+                    stopID:
+                      description: |-
+                        StopID is published with a stop: a hash of the member, the stop's reason, the rung, the
+                        positions shown and the time. Only resume-rejoin=<this id> resumes it.
+                      type: string
                     stopped:
                       description: |-
                         Stopped / StoppedMessage: the rejoin stopped for a person (e.g. CopyAheadOrDiverged,
@@ -575,6 +613,11 @@ spec:
                 description: |-
                   StaleDecision records the last honoured discard-stale-writes decision: the annotation value,
                   when it was honoured, and the positions.
+                type: string
+              staleDecisionID:
+                description: |-
+                  StaleDecisionID is the decision id of the last honoured discard-stale-writes decision, recorded
+                  (with staleDecision) in the locked status write before its SET ROLE is sent.
                 type: string
               transition:
                 description: GroupTransition records a role or membership change in

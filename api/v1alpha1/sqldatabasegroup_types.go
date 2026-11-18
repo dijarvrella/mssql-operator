@@ -319,6 +319,21 @@ type GroupTransition struct {
 	Observations []string `json:"observations,omitempty"`
 }
 
+// PrimaryRecord is one member's time as primary.
+type PrimaryRecord struct {
+	Member string `json:"member"`
+	// Epoch (high 32 bits of sequence_number) while it was primary, when observed.
+	// +optional
+	Epoch string `json:"epoch,omitempty"`
+	// Ended: it is no longer primary.
+	// +optional
+	Ended bool `json:"ended,omitempty"`
+	// ForkLSN: the position at which it stopped being primary (the promoted copy's last_hardened_lsn
+	// before the operator's FORCE); "" = unknown.
+	// +optional
+	ForkLSN string `json:"forkLSN,omitempty"`
+}
+
 // ReplicaCycles are the start times of the recent remedy cycles of one replica.
 type ReplicaCycles struct {
 	Member string        `json:"member"`
@@ -363,6 +378,10 @@ type ReplicaRemedy struct {
 	// LeaseSince: the seed Lease is held for this rejoin's log restore since then (bounded).
 	// +optional
 	LeaseSince *metav1.Time `json:"leaseSince,omitempty"`
+	// StopID is published with a stop: a hash of the member, the stop's reason, the rung, the
+	// positions shown and the time. Only resume-rejoin=<this id> resumes it.
+	// +optional
+	StopID string `json:"stopID,omitempty"`
 	// Stopped / StoppedMessage: the rejoin stopped for a person (e.g. CopyAheadOrDiverged,
 	// RestoreChainGap at a RESTORE); nothing more is sent until the replica is SYNCHRONIZED again.
 	// +optional
@@ -432,10 +451,25 @@ type SQLDatabaseGroupStatus struct {
 	// primary does not have.
 	// +optional
 	ForkLSN string `json:"forkLSN,omitempty"`
-	// FormerPrimaries are the members that were primary in the recorded history (the old primary of
-	// a move, a demoted stale primary): their copy may have forked at status.forkLSN.
+	// FormerPrimaries (PR #31; kept for compatibility, superseded by primaryHistory): members that
+	// were primary; read as "fork unknown" unless primaryHistory records their fork.
 	// +optional
 	FormerPrimaries []string `json:"formerPrimaries,omitempty"`
+	// PrimaryHistory records, per member that was primary, the epoch and the position at which it
+	// stopped being primary (its fork; "" = unknown): filled at bootstrap / adoption, at a planned
+	// move's promotion, at a stale-primary demotion and from observation (a primary change or an epoch
+	// rise the operator did not make: fork unknown).
+	// +optional
+	PrimaryHistory []PrimaryRecord `json:"primaryHistory,omitempty"`
+	// PrimaryHistoryKnown is true when primaryHistory covers the group's whole life (it was created or
+	// first adopted by this version). False (groups created before): every member may have been
+	// primary, fork unknown.
+	// +optional
+	PrimaryHistoryKnown bool `json:"primaryHistoryKnown,omitempty"`
+	// StaleDecisionID is the decision id of the last honoured discard-stale-writes decision, recorded
+	// (with staleDecision) in the locked status write before its SET ROLE is sent.
+	// +optional
+	StaleDecisionID string `json:"staleDecisionID,omitempty"`
 	// StaleDecision records the last honoured discard-stale-writes decision: the annotation value,
 	// when it was honoured, and the positions.
 	// +optional
