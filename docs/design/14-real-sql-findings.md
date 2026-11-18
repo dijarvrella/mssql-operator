@@ -1,6 +1,7 @@
 # 14. Real SQL Server findings (SQLOP-8)
 
-Status: 2026-11-18, results of runs 1-8; the plain-FAILOVER boundary matrix (14.6) is in run 9.
+Status: 2026-11-18. CONFIRMED below means seen in the named runs; IN PROGRESS means the harness
+case exists and its result is not complete yet.
 Item SQLOP-8, issue #15.
 
 Environment: workflow `.github/workflows/sql-integration.yml` on GitHub-hosted `ubuntu-24.04`
@@ -133,27 +134,44 @@ Exit condition used everywhere (the replica's own row lied in item 2): on the **
 | 2 | none | b's own `last_hardened_lsn` >= c's (equal in every run) | proven (runs 5, 7) |
 | 3 | on b: `FORCE_FAILOVER_ALLOW_DATA_LOSS` | b reports PRIMARY | proven (runs 5-8) |
 | 4 | on a: `SET (ROLE = SECONDARY)`, then unguarded `ALTER DATABASE [db] SET HADR RESUME` | b sees a CONNECTED / SYNCHRONIZED / not suspended; b accepts writes (1.3-5.5 s from step 1) | proven (RS, run 8) |
-| 5 | on c: `SET (ROLE = SECONDARY)`; wait 5 s; `ALTER DATABASE [db] SET HADR RESUME`; repeat up to 3 times | b sees c CONNECTED / SYNCHRONIZED / not suspended (5.6 s, first round) | proven once (RS6, run 8); repeated in run 9 |
-| 6 | if step 5 fails: rejoin c (14.4) | as step 5 | proven (RS7, runs 7-8) |
+| 5 | on c: `SET (ROLE = SECONDARY)`; wait 5 s; `ALTER DATABASE [db] SET HADR RESUME`; repeat up to 3 times with longer waits | b sees c CONNECTED / SYNCHRONIZED / not suspended (5.6 s and 5.4 s, first round) | proven (RS6, runs 8 and 9) |
+| 6 | if step 5 fails: rejoin c keeping its copy (14.4), else with a fresh seed | as step 5 | proven (RS7/RS8, run 9) |
 | 7 | publish b's address | — | operator, not SQL |
 
 **Unplanned failover, three replicas, Enterprise (primary a lost, b and c remain).**
 
 | Step | Statement | Verify | Status |
 |---|---|---|---|
-| 1 | none | a fenced or demoted (design P4); b and c see a DISCONNECTED (after the 10 s session timeout) | proven: DMVs at +1 s and +12 s (T03b/c, runs 5-8) |
-| 2 | none | target = higher own `last_hardened_lsn` of b and c (equal in every run) | proven (T03) |
-| 3 | on b: `FORCE_FAILOVER_ALLOW_DATA_LOSS` | b PRIMARY | proven |
-| 4 | on c: `SET (ROLE = SECONDARY)`; wait 5 s; `SET HADR RESUME`; repeat | b sees c SYNCHRONIZED, not suspended; b accepts writes (msg 988 until then) | proven in T03 (6 of 6 variants, runs 6-7, with RESUME + SET ROLE + RESUME loops) |
-| 5 | when a returns still PRIMARY: on a `OFFLINE`; wait until b sees a CONNECTED (16 s); `SET (ROLE = SECONDARY)`; then step-4 statements on a | b sees a SYNCHRONIZED | proven (runs 6-7); 41104 if SET ROLE is sent 2 s after OFFLINE (run 5) |
-| 5' | when a returns RESOLVING (restart): it became SECONDARY by itself; step-4 statements on a | as above | proven (T03b) |
-| 6 | if 4 or 5 fail: instance restart of the replica, then rejoin | as above | restart: run 9; rejoin proven (RS7) |
+| 1 | none | a fenced or demoted (design P4); b and c show the lost primary DISCONNECTED after the 10 s session timeout | CONFIRMED: DMVs at +1 s (still CONNECTED/SYNCHRONIZED) and +12 s (DISCONNECTED / NOT SYNCHRONIZING) for kill and network cut (T03b/c, runs 5-9) |
+| 2 | none | promote the secondary with the higher own `last_hardened_lsn`; when the primary is simply gone (killed or cut) the two secondaries reported **equal** values in every run (e.g. 48000003128800001 on both, run 9), so the comparison is meaningful | CONFIRMED (T03b/c, runs 5-9) |
+| 3 | on the target: `FORCE_FAILOVER_ALLOW_DATA_LOSS` | target PRIMARY (74-150 ms); its database is inaccessible (msg 983) for ~2-3 s while it recovers ("Recovery completed ... in 3 second(s)" in its error log, run 9) | CONFIRMED |
+| 4 | on the remaining secondary: `SET (ROLE = SECONDARY)`, wait 5 s, `SET HADR RESUME`; verify from the new primary; repeat with longer waits | new primary sees it SYNCHRONIZED, not suspended; then commits succeed (msg 988 "lacks a quorum" until then, REQUIRED 1) | CONFIRMED in T03 (all variants, runs 6-9) and RS6 (runs 8-9) |
+| 5a | returned old primary that was **restarted**: it comes back RESOLVING and with three replicas became SECONDARY of the new primary by itself; then step-4 statements on it | new primary sees it SYNCHRONIZED | CONFIRMED (T03b, runs 5-9; RESOLVING -> SECONDARY within 30 s) |
+| 5b | returned old primary that was only **isolated**: it is still PRIMARY (its own row even says SYNCHRONIZED/HEALTHY) and refuses `SET (ROLE = SECONDARY)` with 41104; send `OFFLINE`, wait until the new primary shows it CONNECTED (16 s was enough), `SET (ROLE = SECONDARY)`, then step-4 statements | new primary sees it SYNCHRONIZED; no re-seed was needed | CONFIRMED (runs 6, 7, 9); SET ROLE 2 s after OFFLINE gave 41104 (run 5) |
+| 6 | if 4 or 5 fail: rejoin keeping the copy (14.4), else fresh seed | as step 4 | CONFIRMED (RS7/RS8, run 9) |
+
+Measured time from the loss of the primary to the first acknowledged write on the new primary.
+The harness spends fixed time in probes (it waits 12 s for the session timeout, probes 10 s with
+no follow-up and 8 s after the operator's own follow-up before the corrected step), so the
+components are given separately (three replicas, runs 7-9, all three triggers alike):
+
+| Component | Killed (SIGKILL) | Network cut | Old primary reachable, demoted with OFFLINE |
+|---|---|---|---|
+| detection: secondaries see the primary DISCONNECTED | 10 s session timeout (seen at +12 s) | 10 s (seen at +12 s) | not needed (OFFLINE 0.1 s) |
+| FORCE_FAILOVER statement | 0.07-0.15 s | 0.07-0.15 s | 0.1 s |
+| promoted database recovering (983) | ~2-3 s | ~2-3 s | ~2-3 s |
+| ladder on the remaining secondary until the first write | 5-11 s | 5-11 s | 1-5 s (the old primary resyncs first) |
+| **total achievable, SQL only** | **~18-26 s** | **~18-26 s** | **~1-6 s** (RS, OFFLINE to first write 0.9-5.5 s) |
+
+The operator's own detection (3 failed probes), the fence wait (P4b, ~20 s) and its reconcile
+cadence come on top for the unplanned cases; a frozen primary (docker pause) is in the boundary
+matrix (14.6).
 
 **Two replicas.** Planned: steps 1, 3, 4 (no third replica). Unplanned: FORCE_FAILOVER, then
 `REMOVE REPLICA ON a` (30-60 s), writes resume at once; a is re-added and re-seeded later (proven,
 T03-2b/c runs 2-8).
 
-## 14.4 The third replica: remedies measured (RS, runs 7 and 8)
+## 14.4 The third replica: remedies measured (RS, runs 7-9)
 
 After a planned move in move.go's order the third replica is left `SUSPEND_FROM_PARTNER` on the
 new primary. One move per remedy, writer running, 5 MB database:
@@ -168,9 +186,30 @@ new primary. One move per remedy, writer running, 5 MB database:
 | `SET (ROLE = SECONDARY)`, wait 5 s, `SET HADR RESUME` | **SYNCHRONIZED after 5.6 s** (run 8) | 0 |
 | rejoin: REMOVE REPLICA, DROP AG + DROP DATABASE on the replica, ADD REPLICA, JOIN, automatic seeding | SYNCHRONIZED after 15.8-16.1 s | 0 |
 
-Run 9 adds the replica's error log around the promotion (why it is stuck) and a rejoin that keeps
-the left-behind copy (RESTORE LOG WITH NORECOVERY from a shared volume, manual seeding) to avoid a
-full re-seed of large databases.
+| rejoin keeping the copy: REMOVE REPLICA; DROP AVAILABILITY GROUP on the replica (its database stays RESTORING); BACKUP LOG on the primary to a shared path; RESTORE LOG ... WITH NORECOVERY on the replica; ADD REPLICA ... SEEDING_MODE = MANUAL; JOIN; `ALTER DATABASE [db] SET HADR AVAILABILITY GROUP = [ag]` | **SYNCHRONIZED after 20 s**, the RESTORE LOG onto the left-behind copy succeeded (run 9) | 0 |
+
+So for large databases (up to 67 GB) a stuck replica does not need a full re-seed: one log backup
+since its last hardened point restored WITH NORECOVERY reattaches its copy (proven on 5 MB; the
+time scales with the log, not the database). Rejoin sequence with its checks: (1) the primary
+sees the replica suspended or not synchronizing after the SET ROLE/wait/RESUME ladder; (2) REMOVE
+REPLICA on the primary, check the replica's row is gone; (3) DROP AVAILABILITY GROUP on the replica,
+check its database is RESTORING (if it is ONLINE the copy is not reusable: drop it and seed); (4)
+BACKUP LOG on the primary; (5) RESTORE LOG WITH NORECOVERY on the replica (failure means the chain
+does not fit: drop the copy and use automatic seeding); (6) ADD REPLICA with manual seeding, JOIN,
+SET HADR AVAILABILITY GROUP on the replica; (7) exit condition from the primary's view.
+
+**Why the replica gets stuck** (error logs, run 9). On the new primary b, right after promotion:
+"changing roles from RESOLVING to PRIMARY", then b connects to c and starts an operation for the
+database on c. On c, at the same moment: "Cannot join database 'OMS_ItestRS' to availability
+group 'AG_OMS_ItestRS'. The database has already joined the availability group." c's database
+stays attached to the previous epoch (its own row keeps the old `sequence_number` right after the
+promotion, run 7) and the new primary marks it SUSPEND_FROM_PARTNER. No recovery-fork or 35xxx error
+was logged in this window. A SET (ROLE = SECONDARY) followed, after a few seconds, by RESUME lets
+the replica re-handshake with the new primary; issued back to back it does not. This is a
+consequence of FORCE_FAILOVER_ALLOW_DATA_LOSS itself (Microsoft: all secondary databases are
+suspended after a forced failover); the non-forced FAILOVER is not an alternative (item 8, 14.6),
+and in run 9 a clean non-forced FAILOVER left the third replica NOT SYNCHRONIZING as well (RS-F1),
+after which the next FAILOVER was refused with msg 41142.
 
 ## 14.5 Microsoft on forced failover
 
