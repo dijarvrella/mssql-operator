@@ -338,10 +338,34 @@ func rejoin(k *sqltest.Case, p, prim *sqltest.Instance) {
 		}
 	}
 	_ = k.Run(p, "RESUME (operator, guarded) on the returned old primary", ResumeSQL(k.Database))
-	if prim != nil {
-		ok := resumeAll(k, prim, []*sqltest.Instance{p})
-		k.Number("returned old primary resumed (corrected RESUME)", "%v", ok)
+	if prim == nil {
+		return
 	}
+	ok := resumeAll(k, prim, []*sqltest.Instance{p})
+	k.Number("returned old primary resumed (corrected RESUME)", "%v", ok)
+	if ok || roleOf(k.Env, p, k.AG) == roleSECONDARY {
+		return
+	}
+	// Statements did not bring it back: restart the instance (what a pod delete would do) and
+	// observe whether it returns as a secondary and synchronizes without a re-seed.
+	k.Step("returned old primary still not a synchronizing secondary: before its restart", p, prim)
+	start := time.Now()
+	if err := p.Stop(); err != nil {
+		k.Note("stop: %v", err)
+	}
+	if err := p.Start(); err != nil {
+		k.Note("start: %v", err)
+	}
+	if err := p.WaitReady(3 * time.Minute); err != nil {
+		k.Note("not ready after the restart: %v", err)
+	}
+	roles := watchRole(k, p, 20*time.Second)
+	k.Number("returned old primary after an instance restart: role over 20 s", "%s", strings.Join(roles, " -> "))
+	ok = resumeAll(k, prim, []*sqltest.Instance{p})
+	d, synced2, last := sqltest.Poll(60*time.Second, synced(k.Env, prim, k.AG, p))
+	k.Number("returned old primary after an instance restart: SYNCHRONIZED without re-seed", "%v %s after the restart (resume %v; %s)", synced2, (time.Since(start) - 0).Round(time.Second), ok, last)
+	_ = d
+	k.Step("returned old primary after its restart", p, prim)
 }
 
 // twoReplicaUnblock runs the design 3.6 variants U1 and U2 on a two-replica group whose promoted
