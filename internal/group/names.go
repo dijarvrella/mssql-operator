@@ -47,6 +47,9 @@ func AGName(g *sqlv1alpha1.SQLDatabaseGroup) string {
 	if g.Status.AvailabilityGroupName != "" {
 		return g.Status.AvailabilityGroupName
 	}
+	if g.Status.BootstrapAvailabilityGroupName != "" {
+		return g.Status.BootstrapAvailabilityGroupName
+	}
 	return SpecAGName(g)
 }
 

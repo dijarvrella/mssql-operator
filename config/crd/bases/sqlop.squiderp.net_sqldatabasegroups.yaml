@@ -84,19 +84,12 @@ spec:
                   pair with the same SID and password hash on every member of the set, a user in db_owner of
                   this database only, and a Secret in the tenant namespace for the OMS pods.
                 properties:
-                  graceMinutes:
-                    default: 60
-                    description: |-
-                      GraceMinutes after a rotation switch before the old slot is disabled (and only once no session
-                      of it remains on any member).
-                    format: int32
-                    minimum: 1
-                    type: integer
                   hideOtherDatabases:
-                    default: true
+                    default: false
                     description: |-
                       HideOtherDatabases applies DENY VIEW ANY DATABASE so the login does not see other tenants'
-                      database names; the database it is connected to stays visible.
+                      database names. Off by default until the real-SQL test has shown what the tenant login sees of
+                      its own database and the OMS migrate and refresh paths have been checked under it.
                     type: boolean
                   name:
                     description: |-
@@ -201,6 +194,12 @@ spec:
                 description: |-
                   AvailabilityGroupName is recorded once the group is first observed with a PRIMARY (not when
                   CREATE is sent) and used from then on; the spec field can no longer change once it is set.
+                type: string
+              bootstrapAvailabilityGroupName:
+                description: |-
+                  BootstrapAvailabilityGroupName is the name CREATE AVAILABILITY GROUP was (or is about to be)
+                  sent with, recorded with the bootstrap transition before the statement; from then on the name
+                  is fixed even before the group is observed.
                 type: string
               conditions:
                 items:
@@ -433,10 +432,12 @@ spec:
         - spec
         type: object
         x-kubernetes-validations:
-        - message: spec.availabilityGroupName cannot change after the group was bootstrapped
-            (status.availabilityGroupName is set)
-          rule: '!has(oldSelf.status) || !has(oldSelf.status.availabilityGroupName)
-            || size(oldSelf.status.availabilityGroupName) == 0 || (has(self.spec.availabilityGroupName)
+        - message: spec.availabilityGroupName cannot change once CREATE AVAILABILITY
+            GROUP was attempted (status.bootstrapAvailabilityGroupName or status.availabilityGroupName
+            is set)
+          rule: '!has(oldSelf.status) || ((!has(oldSelf.status.availabilityGroupName)
+            || size(oldSelf.status.availabilityGroupName) == 0) && (!has(oldSelf.status.bootstrapAvailabilityGroupName)
+            || size(oldSelf.status.bootstrapAvailabilityGroupName) == 0)) || (has(self.spec.availabilityGroupName)
             == has(oldSelf.spec.availabilityGroupName) && (!has(self.spec.availabilityGroupName)
             || self.spec.availabilityGroupName == oldSelf.spec.availabilityGroupName))'
     served: true

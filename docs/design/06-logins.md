@@ -91,60 +91,86 @@ users in `db_owner`:
 
 **API.** `SQLDatabaseGroup.spec.login` (optional; without it nothing changes and the tenant keeps
 connecting as before): `name` (default below, immutable once set), `secret.namespace` and
-`secret.name` (default `oms-sql-login`), `hideOtherDatabases` (default true), `graceMinutes` (default
-60). Rotation: annotation `sqlop.squiderp.net/rotate-login=<any new value>`. Status `status.login`
-(name, active slot and login, Secret, switch time, per-member readiness, user check) and condition
-`LoginsReady`.
+`secret.name` (default `oms-sql-login`), `hideOtherDatabases` (default **false**, see below).
+Annotations: `sqlop.squiderp.net/rotate-login=<new value>` starts a rotation;
+`sqlop.squiderp.net/disable-previous-login=<that value>` confirms the old slot may be disabled. Status
+`status.login` (name, active slot and login, Secret, switch time, per-member readiness, user check);
+conditions `LoginsReady` and `PreviousLoginEnabled`.
 
-**Naming (the SQLOP-14 classification key).** Slot A = `oms_` + the database name in lower case
-without a leading `oms_`, every character outside `[a-z0-9]` mapped to `_`, runs collapsed
-(`OMS_SkoolKraft` -> `oms_skoolkraft`, `OMS_Shell-Headquarters` -> `oms_shell_headquarters`). Slot B =
-slot A + `__b`. The slug never contains `__`, so a Resource Governor classifier maps both slots of a
-tenant to one key by removing a trailing `__b` (`ORIGINAL_LOGIN()`), and nothing else needs a lookup
-table. The name is recorded in `status.login.name` and never changes; `spec.login.name` (if set)
-must match `^[a-z][a-z0-9]*(_[a-z0-9]+)*$` and is immutable.
+**Naming (the SQLOP-14 classification key).** Folding: the database name in lower case, a leading
+`oms_` removed, every character outside `[a-z0-9]` mapped to `_`, runs collapsed and trimmed, `oms_` in
+front. If that equals the lower-cased database name (the database is `OMS_` + letters, digits and
+single underscores), it is the name. Otherwise the folding lost information, and `__h` + the first 8
+hex characters of SHA-256 of the exact database name are appended. Slot B is the slot A name + `__b`.
+
+| Database | Slot A | Slot B |
+|---|---|---|
+| `OMS_SkoolKraft` (plain) | `oms_skoolkraft` | `oms_skoolkraft__b` |
+| `OMS_Shell-Headquarters` (hyphen) | `oms_shell_headquarters__h<8 hex>` | `..__h<8 hex>__b` |
+| `OMS_Shell_Headquarters` (the colliding pair's other half) | `oms_shell_headquarters` | `oms_shell_headquarters__b` |
+
+A plain name never contains `__`, so it can never equal a hashed one; two hashed names are equal only
+on a 32-bit hash collision; names differing only by case are one database on a case-insensitive
+server (and two groups for them are refused). As a backstop, a group whose login name (both slots
+derive from it) is already used by another group of the set gets no login, no user and no Secret
+(`LoginsReady=False`, reason `LoginConflict`); the bootstrapped, then older group wins. An explicit
+`spec.login.name` must match `^[a-z][a-z0-9]*(_[a-z0-9]+)*$` (no `__`). A classifier maps both slots
+of a tenant to one key by removing a trailing `__b` from `ORIGINAL_LOGIN()`. The name is recorded in
+`status.login.name` and never changes.
 
 **Same SID and the same password hash on every member.** The operator generates a 32-character
 password (letters, digits, `-_.!@#%^*+`: nothing that breaks the connection string or the JSON file
 the OMS entrypoint writes), a random 16-byte SID, and computes the SQL Server password hash itself
 (`0x0200` + 4-byte salt + SHA2-512 of the UTF-16LE password and the salt). Every member gets
-`CREATE LOGIN ... WITH PASSWORD = <hash> HASHED, SID = <sid>`: the plain password never reaches SQL
-Server in statement text, and the stored hash is byte-identical everywhere. The drift check compares
-SID, hash, enabled state and the `DENY VIEW ANY DATABASE` permission from the shared member snapshot
-(`sys.sql_logins`, `sys.server_permissions`; no per-group query) and runs `ALTER LOGIN` only for what
-differs. A login of the same name with another SID is never altered or dropped: the member is reported
-not ready and a person resolves it. Logins go on every member of the set (also members that hold no
-replica of the group), and a member is JOINed only after the last pass found its login in place, so a
-member rebuilt from an empty volume gets the login first. Before the tenant Secret is written or
-changed, SQL Server itself confirms the password against the computed hash (`PWDCOMPARE`, password
-sent as a parameter); a mismatch keeps the Secret unwritten.
+`CREATE LOGIN ... WITH PASSWORD = <hash> HASHED, SID = <sid>, DEFAULT_DATABASE = [master]`: the plain
+password never reaches SQL Server in statement text, and the stored hash is byte-identical everywhere.
+The drift check compares SID, hash, enabled state and the `DENY VIEW ANY DATABASE` permission from the
+shared member snapshot (`sys.sql_logins`, `sys.server_permissions`; no per-group query) and runs
+`ALTER LOGIN` only for what differs. A login of the same name with another SID is never altered or
+dropped: the member is reported not ready. Logins go on every member of the set (also members that
+hold no replica of the group), and a member is JOINed only after the last pass found its login in
+place, so a member rebuilt from an empty volume gets the login first. Before the tenant Secret is
+written or changed, SQL Server itself confirms the password against the computed hash (`PWDCOMPARE`,
+password sent as a parameter); a mismatch keeps the Secret unwritten.
 
 **Credentials store.** One operator-only Secret per group, `sqlop-login-<group>` in the group's
 namespace: SID, hash and password of slots A and B, the active slot, the last rotation token.
-Inconsistent content (hash not matching the password) is refused, never "repaired".
+Inconsistent content (hash not matching the password) is refused, never "repaired". If the Secret is
+missing while a login of either slot's name exists on any member (or a member cannot be read), no new
+SID is generated: `LoginsReady=False`, reason `CredentialsMissing`, with the runbook in 13.6.
 
-**The database user.** On the primary only (when it reports the database ONLINE and READ_WRITE; the
-user replicates), re-checked after a role change (sequence number), after a credential change and every
-5 minutes: a user with the login's SID is used as is (also under another name); an orphaned user of the
-login's name (its SID maps to no login, as after a RESTORE from the old tier) is re-mapped with `ALTER
-USER ... WITH LOGIN`, never dropped; a user of that name mapped to another existing login is a conflict
-for a person; otherwise `CREATE USER ... FOR LOGIN`. Membership: `db_owner` of this database only. No
-server role, no server permission besides the `DENY`.
+**The database user.** On the primary only, and only when in THIS reconcile the primary reports each
+slot's login with OUR SID and was found ready, the database is ONLINE and READ_WRITE there, and the
+database has neither `TRUSTWORTHY` nor cross-database ownership chaining (`DB_CHAINING`) on. Then: a
+user with the login's SID is used as is (also under another name); an orphaned user of the login's
+name (its SID maps to no login, as after a RESTORE from the old tier) is re-mapped with `ALTER USER ...
+WITH LOGIN`, never dropped; a user of that name mapped to another existing login is a conflict for a
+person; otherwise `CREATE USER ... FOR LOGIN`. The users are then read back, and `db_owner` is granted
+only to the user whose SID is ours (by that user's own name). Re-checked after a role change (sequence
+number), after a credential change and every 5 minutes.
 
-**DENY VIEW ANY DATABASE.** SQL Server documents that the database a caller is connected to is
-always visible in `sys.databases` [documented; the opt-in real test that checks it was written but not
-yet run, see the PR], so the app's own connection (the OMS connection string names its
-database) is unaffected; `master` and `tempdb` stay visible; other tenants' names disappear. What it
-does hide: the login's own database is not listed when the login is connected to another database
-(it has no access to any other anyway). The login does not own its database: ownership stays with sa,
-so a RESTOREd database keeps its owner, ownership chaining and dbo mapping as today. The opt-in real
-SQL test records `sys.databases` and `DB_ID()` as the tenant; `hideOtherDatabases: false` is the per
-tenant escape hatch if the migration verification (8.5) finds a dependency.
+**TRUSTWORTHY and ownership chaining.** Every database is owned by `sa`. With `TRUSTWORTHY ON`, a
+`db_owner` can impersonate the database owner at server level and become sysadmin; with cross-database
+ownership chaining on, objects owned by `dbo` can reach other databases owned by the same owner. The
+snapshot reads `is_trustworthy_on`, `is_db_chaining_on` and the owner of every database; while either
+is on, the operator creates and grants nothing and `LoginsReady` names the setting. It never changes
+the setting itself. **Stronger option for the owner to decide later:** make each tenant database owned
+by its own disabled, password-less SQL login (`ALTER AUTHORIZATION ON DATABASE::[db] TO [owner_x]`,
+`ALTER LOGIN [owner_x] DISABLE`), so even a mistaken `TRUSTWORTHY ON` cannot lead to sa; the owner
+SID lives in the database and in `master` of each instance, so it needs the same same-SID treatment as
+the tenant logins, and the RESTORE path must re-apply it.
+
+**DENY VIEW ANY DATABASE.** Default **off** (`hideOtherDatabases: false`) until the real-SQL test has
+shown what the tenant login sees of its own database (`sys.databases`, `DB_ID`) and the OMS migrate and
+refresh paths have been checked under it. SQL Server documents that the database a caller is connected
+to is always visible in `sys.databases`; the opt-in real test records it. With it on, other tenants'
+names disappear for the login; the login does not own its database (sa does), so a RESTOREd database
+keeps owner, ownership chaining and dbo mapping as today.
 
 **Tenant Secret: the keys the OMS pods read.** The OMS container entrypoint (`docker/entrypoint.sh`)
 uses `DB_CONNECTION` when it is set, and only otherwise builds a connection string as `sa` from
 `MSSQL_HOST`, `MSSQL_PORT`, `OMS_DB_NAME`, `MSSQL_SA_PASSWORD`. The chart gives the app pods the tenant
-env Secret through `envFrom`. The operator's Secret (default `oms-sql-login`) carries `DB_CONNECTION`
+env Secret through `envFrom`. The operator's Secret carries `DB_CONNECTION`
 (`Server=sql-<group>.<sql namespace>.svc.cluster.local,1433;Database=<db>;User Id=<login>;Password=<pw>;
 TrustServerCertificate=True;Encrypt=False;`, the shape the entrypoint builds today), `MSSQL_HOST`,
 `MSSQL_PORT`, `OMS_DB_NAME`, `MSSQL_USER`, `MSSQL_PASSWORD`; never an sa key. Switching a tenant over
@@ -153,38 +179,54 @@ component's `envFrom` (a later source wins for the same key); switching back is 
 jobs (migrate, refresh, backup) read `MSSQL_SA_PASSWORD` from the tenant env Secret by key and are
 unchanged. Annotations on the Secret carry the slot and the rotation time, never values.
 
+**Pairing with the tenant namespace.** `spec.login.secret.namespace` is free text, so a copy-paste
+mistake could send tenant A's password to tenant B. Two checks, neither needing a new cluster-wide
+right: (1) at most one group of a set writes into a given tenant namespace (the newer group gets
+`LoginConflict`); (2) before every write, the operator reads the tenant Role `mssql-operator-tenant-login`
+in that namespace (the Role grants `get` on itself by name): its annotation
+`sqlop.squiderp.net/login-for` must name `<group namespace>/<group>`, and it must grant `update` on the
+Secret name the group uses (a custom `secret.name` therefore needs the Role generated with that
+name). A person makes the pairing at onboarding in the tenant namespace; a wrong namespace in the
+group then finds no matching Role and nothing is written.
+
 **Rotation A/B.** On a new `rotate-login` value: the inactive slot gets a new password (same SID) in the
 credential Secret first; its login is created or altered and enabled on every member and its user
 mapped on the primary; only when every member is ready does the credential Secret's active slot move
-and the tenant Secret follow (one update). The old slot stays enabled for `graceMinutes` and as long
-as `sys.dm_exec_sessions` shows any session of it on any member (or a member cannot be read); then it
-is disabled on every member. The tenant pods pick up the new Secret on their next rollout; pooled
-connections stay valid (authentication happens at connect).
+and the tenant Secret follow (one update). The old slot then stays **enabled until a person confirms**
+that every pod reading the tenant Secret has restarted: `PreviousLoginEnabled=True` says since when and
+the exact annotation to set (`disable-previous-login=<the rotation's value>`; any other value is
+ignored). After the confirmation it is disabled on every member as soon as no member shows a session
+of it and every member can be read. No timer: the operator cannot see which pods use the Secret
+(it gets no right to list pods in tenant namespaces), and a workload that has not restarted would
+lose its next connection.
 
 **RBAC.** Writing a Secret in a tenant namespace cannot be limited to one name for `create` (RBAC
 `resourceNames` do not apply to create). Chosen: the operator's ClusterRole keeps only `get` and
 `create` on Secrets (as before SQLOP-7); per tenant namespace, at onboarding, a Role and RoleBinding
-(`config/tenant-rbac`) grant `create` and `get/update/patch` limited by `resourceNames` to the login
-Secret's name; no list, watch or delete. The credential Secrets in the SQL namespace are updated
-through a Role confined to that namespace (`config/sql-namespace-rbac`, update/patch only). Without
-the tenant RoleBinding the first creation still works (ClusterRole) but a rotation's update is
-Forbidden and `LoginsReady` names the Role to apply. A cluster-wide `secrets update` was rejected: it
-would let the operator rewrite every Secret in the cluster. Narrowing the existing cluster-wide
-`get`/`create` to namespaced Roles is the RBAC follow-up already recorded in 09.
+(`config/tenant-rbac`) grant `create`, `get/update/patch` limited by `resourceNames` to the login
+Secret's name, and `get` on the Role itself; no list, watch or delete. The credential Secrets in the
+SQL namespace are updated through a Role confined to that namespace and limited by `resourceNames` to
+`sqlop-login-<group>` (`config/sql-namespace-rbac`, one entry per group at onboarding). A cluster-wide
+`secrets update` was rejected: it would let the operator rewrite every Secret in the cluster. Narrowing
+the existing cluster-wide `get`/`create` to namespaced Roles is the RBAC follow-up recorded in 09.
 
 ### Divergences from the design (sections 6.1 to 6.4)
 
 - `DEFAULT_DATABASE = [master]` instead of the tenant database: the database does not exist yet on a
   member being rebuilt and is not ONLINE on secondaries; the connection string names the database.
+- `hideOtherDatabases` defaults to false (design: true) until the real-SQL test and the OMS migrate
+  and refresh paths have been checked.
+- The old slot is disabled only after a person confirms (design: after `graceMinutes` and no session).
 - The password is checked with the stored hash (computed by the operator) instead of a periodic
   `PWDCOMPARE` drift query; `PWDCOMPARE` runs once before each tenant Secret write.
 - One credential Secret per group with both slots instead of one per slot.
-- Login name pattern `oms_<slug>` / `oms_<slug>__b` (design: `oms_<slug>_b`): the double underscore
-  keeps the slot suffix unambiguous for SQLOP-14.
+- Login names `oms_<slug>[__h<8 hex>]` / `...__b` (design: `oms_<slug>_b`): collision-free by
+  construction and unambiguous for SQLOP-14.
 - `spec.login` is a single object (design: a list `logins[]` with `databaseRoles`); roles are fixed to
   `db_owner` (Q4). `serverLogins` (prometheus, sqlop_backup, personal logins) are not in this item.
 - Tenant Secret keys: `DB_CONNECTION` + `MSSQL_*` + `OMS_DB_NAME` (what the entrypoint reads), not
   `MSSQL_DATABASE`; the chart change is adding a second `envFrom` source, not a `sql.secretName` value.
+- The tenant namespace is paired through the tenant Role's annotation (design: a namespace label the
+  operator would need a cluster-wide right to read).
 - The hook jobs (migrate, refresh, backup) keep using sa; moving the migrate job to the tenant login
   is a chart change after the app runs on it.
-

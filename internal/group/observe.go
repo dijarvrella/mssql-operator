@@ -34,6 +34,9 @@ type DatabaseInfo struct {
 	Updateability string // READ_WRITE, READ_ONLY
 	InGroup       bool   // group_database_id IS NOT NULL
 	LogChain      bool   // last_log_backup_lsn IS NOT NULL (a full backup started the log chain)
+	Trustworthy   bool   // is_trustworthy_on
+	DBChaining    bool   // is_db_chaining_on (cross-database ownership chaining)
+	Owner         string // SUSER_SNAME(owner_sid)
 }
 
 // ReplicaInfo is one replica of a group as seen by a member (all replicas on the primary; on a

@@ -142,16 +142,11 @@ type GroupLoginSpec struct {
 	// Secret in the tenant namespace that receives DB_CONNECTION and the MSSQL_* keys.
 	Secret TenantSecretRef `json:"secret"`
 	// HideOtherDatabases applies DENY VIEW ANY DATABASE so the login does not see other tenants'
-	// database names; the database it is connected to stays visible.
-	// +kubebuilder:default=true
+	// database names. Off by default until the real-SQL test has shown what the tenant login sees of
+	// its own database and the OMS migrate and refresh paths have been checked under it.
+	// +kubebuilder:default=false
 	// +optional
 	HideOtherDatabases *bool `json:"hideOtherDatabases,omitempty"`
-	// GraceMinutes after a rotation switch before the old slot is disabled (and only once no session
-	// of it remains on any member).
-	// +kubebuilder:default=60
-	// +kubebuilder:validation:Minimum=1
-	// +optional
-	GraceMinutes int32 `json:"graceMinutes,omitempty"`
 }
 
 // LoginMemberStatus is one member's state of the tenant logins.
@@ -260,6 +255,11 @@ type SQLDatabaseGroupStatus struct {
 	// CREATE is sent) and used from then on; the spec field can no longer change once it is set.
 	// +optional
 	AvailabilityGroupName string `json:"availabilityGroupName,omitempty"`
+	// BootstrapAvailabilityGroupName is the name CREATE AVAILABILITY GROUP was (or is about to be)
+	// sent with, recorded with the bootstrap transition before the statement; from then on the name
+	// is fixed even before the group is observed.
+	// +optional
+	BootstrapAvailabilityGroupName string `json:"bootstrapAvailabilityGroupName,omitempty"`
 	// ServiceUID is the UID of the client Service this operator created; an EndpointSlice is written
 	// only for that Service.
 	// +optional
@@ -296,7 +296,7 @@ type SQLDatabaseGroupStatus struct {
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
 // +kubebuilder:resource:shortName=sqldg
-// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || !has(oldSelf.status.availabilityGroupName) || size(oldSelf.status.availabilityGroupName) == 0 || (has(self.spec.availabilityGroupName) == has(oldSelf.spec.availabilityGroupName) && (!has(self.spec.availabilityGroupName) || self.spec.availabilityGroupName == oldSelf.spec.availabilityGroupName))",message="spec.availabilityGroupName cannot change after the group was bootstrapped (status.availabilityGroupName is set)"
+// +kubebuilder:validation:XValidation:rule="!has(oldSelf.status) || ((!has(oldSelf.status.availabilityGroupName) || size(oldSelf.status.availabilityGroupName) == 0) && (!has(oldSelf.status.bootstrapAvailabilityGroupName) || size(oldSelf.status.bootstrapAvailabilityGroupName) == 0)) || (has(self.spec.availabilityGroupName) == has(oldSelf.spec.availabilityGroupName) && (!has(self.spec.availabilityGroupName) || self.spec.availabilityGroupName == oldSelf.spec.availabilityGroupName))",message="spec.availabilityGroupName cannot change once CREATE AVAILABILITY GROUP was attempted (status.bootstrapAvailabilityGroupName or status.availabilityGroupName is set)"
 // +kubebuilder:printcolumn:name="Database",type=string,JSONPath=`.spec.databaseName`
 // +kubebuilder:printcolumn:name="Primary",type=string,JSONPath=`.status.primary`
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`

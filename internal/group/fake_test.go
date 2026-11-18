@@ -308,7 +308,7 @@ func (c *fakeCluster) write(ag string, n int64) {
 	}
 }
 
-// addDBNamed puts a named database on a member.
-func (c *fakeCluster) addDBNamed(host, name, state string) {
-	c.byHost[host].dbs[name] = DatabaseInfo{Name: name, State: state, RecoveryModel: "FULL", Updateability: "READ_WRITE", LogChain: true}
+// addDBNamed puts a named ONLINE database on member b (the preferred primary of the tests).
+func (c *fakeCluster) addDBNamed(name string) {
+	c.byHost[ipB].dbs[name] = DatabaseInfo{Name: name, State: stateONLINE, RecoveryModel: "FULL", Updateability: "READ_WRITE", LogChain: true}
 }

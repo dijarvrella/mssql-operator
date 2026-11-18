@@ -18,10 +18,10 @@ limitations under the License.
 
 package group
 
-// Opt-in test of the tenant login T-SQL on one real SQL Server container (see
-// sqlserver_integration_test.go for the container command). It needs no endpoint:
+// Opt-in test of the tenant login T-SQL on ONE real SQL Server instance on 127.0.0.1. It reads only
+// the two variables every sqlserver-tagged test reads (no endpoint, no second instance):
 //
-//	SQLOP_TEST_SQL_PORT=14333 SQLOP_TEST_SQL_ENDPOINT_A=tcp://sqlop-a:5022 SQLOP_TEST_SQL_PASSWORD_FILE=... \
+//	SQLOP_TEST_SQL_PORT=14333 SQLOP_TEST_SQL_PASSWORD_FILE=<file holding the sa password> \
 //	  go test -tags sqlserver ./internal/group/ -run TestSQLServerTenantLogin -v
 //
 // It proves: CREATE LOGIN with our SID and our computed password HASHED (PWDCOMPARE accepts the
@@ -35,6 +35,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
@@ -48,8 +49,23 @@ func connectAs(t *testing.T, sa instanceset.Target, user, pw, database string) (
 	return open(instanceset.Target{Host: sa.Host, Port: sa.Port, User: user, Password: pw}, database)
 }
 
+// loginTarget is the sa target from SQLOP_TEST_SQL_PORT and SQLOP_TEST_SQL_PASSWORD_FILE only.
+func loginTarget(t *testing.T) itestMember {
+	t.Helper()
+	pwFile := os.Getenv("SQLOP_TEST_SQL_PASSWORD_FILE")
+	port, _ := strconv.Atoi(os.Getenv("SQLOP_TEST_SQL_PORT"))
+	if pwFile == "" || port == 0 {
+		t.Skip("SQLOP_TEST_SQL_PORT and SQLOP_TEST_SQL_PASSWORD_FILE not set")
+	}
+	raw, err := os.ReadFile(pwFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return itestMember{name: "a", target: instanceset.Target{Host: "127.0.0.1", Port: port, User: "sa", Password: strings.TrimSpace(string(raw))}}
+}
+
 func TestSQLServerTenantLogin(t *testing.T) {
-	a := itestMembers(t)[0]
+	a := loginTarget(t)
 	ctx := context.Background()
 	const own, other = "OMS_ItestTenant", "OMS_ItestOther"
 	base := logins.Slug(own)
@@ -100,6 +116,11 @@ func TestSQLServerTenantLogin(t *testing.T) {
 		t.Fatalf("second plan must be empty (compare before altering): %d statements", len(again))
 	}
 	t.Logf("login %s created with our SID and HASHED password; PWDCOMPARE=1; second plan empty", base)
+	if dbi := snap.Databases[own]; dbi.Trustworthy || dbi.DBChaining || dbi.Owner == "" {
+		t.Fatalf("snapshot of the new database: trustworthy %v chaining %v owner %q", dbi.Trustworthy, dbi.DBChaining, dbi.Owner)
+	} else {
+		t.Logf("database %s: TRUSTWORTHY off, DB_CHAINING off, owner %s", own, dbi.Owner)
+	}
 
 	// 2. The user in db_owner of its own database.
 	userStep := func(label string) {
@@ -113,7 +134,7 @@ func TestSQLServerTenantLogin(t *testing.T) {
 			n, _ := strconv.Atoi(r[2])
 			users = append(users, logins.UserRow{Name: r[0], SID: s, DBOwner: n == 1, LoginName: r[3]})
 		}
-		plan, err := logins.UserPlan(own, base, sid, users)
+		plan, err := logins.UserMapPlan(own, base, sid, users)
 		if err != nil {
 			t.Fatalf("%s: %v", label, err)
 		}
@@ -122,6 +143,23 @@ func TestSQLServerTenantLogin(t *testing.T) {
 				t.Fatalf("%s: %v", label, err)
 			}
 		}
+		rows, _ = p.Query(ctx, a.target, logins.UserQuerySQL(own, []string{base}, [][]byte{sid}))
+		users = users[:0]
+		for _, r := range rows {
+			s, _ := logins.ParseHex(r[1])
+			n, _ := strconv.Atoi(r[2])
+			users = append(users, logins.UserRow{Name: r[0], SID: s, DBOwner: n == 1, LoginName: r[3]})
+		}
+		role, err := logins.RolePlan(own, sid, users)
+		if err != nil {
+			t.Fatalf("%s: the user read back does not carry our SID: %v", label, err)
+		}
+		for _, s := range role {
+			if err := p.Exec(ctx, a.target, s); err != nil {
+				t.Fatalf("%s: %v", label, err)
+			}
+		}
+		plan = append(plan, role...)
 		t.Logf("%s: %d user statement(s) (%v)", label, len(plan), users)
 	}
 	userStep("first user pass")

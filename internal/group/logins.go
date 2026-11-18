@@ -17,19 +17,23 @@ limitations under the License.
 package group
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
@@ -45,8 +49,18 @@ const (
 	AnnotationLoginRotated = "sqlop.squiderp.net/login-rotated"
 	// LabelGroupNamespace marks a tenant Secret with the namespace of the group that writes it.
 	LabelGroupNamespace = "sqlop.squiderp.net/group-namespace"
+	// AnnotationDisablePreviousLogin, set by a person to the current rotation token, confirms that
+	// every pod reading the tenant Secret has restarted, so the previous slot may be disabled.
+	AnnotationDisablePreviousLogin = "sqlop.squiderp.net/disable-previous-login"
+	// AnnotationLoginFor is set on the tenant Role (config/tenant-rbac) to "<group namespace>/<group>":
+	// the pairing a person makes at onboarding; no Secret is written into a namespace without it.
+	AnnotationLoginFor = "sqlop.squiderp.net/login-for"
+	// TenantRoleName is the Role the operator reads in the tenant namespace to check the pairing.
+	TenantRoleName = "mssql-operator-tenant-login"
 	// CondLogins reports the tenant login.
 	CondLogins = "LoginsReady"
+	// CondPreviousLogin reports an inactive slot that is still enabled after a rotation.
+	CondPreviousLogin = "PreviousLoginEnabled"
 	// userRecheck is how often the database user is verified on the primary without a reason.
 	userRecheck = 5 * time.Minute
 )
@@ -83,6 +97,11 @@ func LoginBase(g *sqlv1alpha1.SQLDatabaseGroup) string {
 	}
 	return logins.Slug(g.Spec.DatabaseName)
 }
+
+// credsMissingError: the credential Secret is gone (or cannot be created safely yet).
+type credsMissingError struct{ msg string }
+
+func (e *credsMissingError) Error() string { return e.msg }
 
 type slotCred struct {
 	sid, hash []byte
@@ -123,10 +142,32 @@ func newSlot() (*slotCred, error) {
 
 // loadCreds reads the credential Secret or creates it with slot A. Values never leave this
 // function except into SQL statements (hash and SID) and the tenant Secret (password).
-func (r *Reconciler) loadCreds(ctx context.Context, g *sqlv1alpha1.SQLDatabaseGroup) (*creds, error) {
+func (r *Reconciler) loadCreds(ctx context.Context, g *sqlv1alpha1.SQLDatabaseGroup, base string, snaps map[string]*MemberSnapshot, missing []string) (*creds, error) {
 	s := &corev1.Secret{}
 	err := r.reader().Get(ctx, types.NamespacedName{Name: CredentialSecretName(g), Namespace: g.Namespace}, s)
 	if apierrors.IsNotFound(err) {
+		// New credentials only when no member holds a login of these names: a lost credential
+		// Secret must never silently produce a second SID next to logins that exist.
+		if len(missing) > 0 {
+			return nil, &credsMissingError{msg: fmt.Sprintf("members %s are not readable; the credential Secret %s is created only once every member shows no login %s",
+				strings.Join(missing, ", "), CredentialSecretName(g), base)}
+		}
+		var found []string
+		for m, sn := range snaps {
+			for _, n := range []string{base, logins.SlotName(base, logins.SlotB)} {
+				if _, ok := sn.Logins[strings.ToLower(n)]; ok {
+					found = append(found, m+":"+n)
+				}
+			}
+		}
+		if len(found) > 0 {
+			sort.Strings(found)
+			return nil, &credsMissingError{msg: fmt.Sprintf("the credential Secret %s/%s does not exist but logins of these names exist (%s); no new SID is generated. "+
+				"If this group's credential Secret was lost: Restore the Secret from the backup of the SQL namespace. If another principal owns the name: "+
+				"give this group another spec.login.name. If no tenant uses these logins: drop them on every member (DROP LOGIN) after re-pointing or "+
+				"dropping their database users; the operator then creates new ones (docs/design/13-deployment-notes.md 13.6)",
+				g.Namespace, CredentialSecretName(g), strings.Join(found, ", "))}
+		}
 		a, err := newSlot()
 		if err != nil {
 			return nil, err
@@ -221,10 +262,21 @@ func (r *Reconciler) reconcileLogins(ctx context.Context, st *state) error {
 		setCond(g, CondLogins, metav1.ConditionFalse, reason, msg)
 		return nil
 	}
-	c, err := r.loadCreds(ctx, g)
+	if msg, err := r.loginConflict(ctx, g, base); err != nil {
+		return err
+	} else if msg != "" {
+		// The newer group gets no login, no user and no Secret.
+		return notReady("LoginConflict", msg)
+	}
+	snaps, missing := r.loginSnaps(ctx, st)
+	c, err := r.loadCreds(ctx, g, base, snaps, missing)
 	if err != nil {
 		if apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err) {
 			return err
+		}
+		var cm *credsMissingError
+		if errors.As(err, &cm) {
+			return notReady("CredentialsMissing", err.Error())
 		}
 		return notReady("CredentialsUnavailable", err.Error())
 	}
@@ -237,9 +289,8 @@ func (r *Reconciler) reconcileLogins(ctx context.Context, st *state) error {
 	other := logins.Other(c.active)
 	if c.slots[other] != nil && ls.SwitchedAt == nil && c.token != "" && !preparing {
 		now := metav1.NewTime(r.now())
-		ls.SwitchedAt = &now // status lost: the grace starts again
+		ls.SwitchedAt = &now // status lost: "enabled since" restarts from now
 	}
-	snaps, missing := r.loginSnaps(ctx, st)
 	disableOther := r.disableOther(g, c, base, preparing, snaps, missing)
 	slots := []string{c.active}
 	if c.slots[other] != nil {
@@ -249,10 +300,11 @@ func (r *Reconciler) reconcileLogins(ctx context.Context, st *state) error {
 	if disableOther && otherDisabledAll && readyAll {
 		ls.PreviousSlotDisabled = true
 	}
+	r.previousSlotCondition(g, c, base)
 
 	// The database user, on the primary only (it replicates); re-checked after a role change, after
 	// a login change, and every userRecheck.
-	userOK, userMsg, err := r.ensureUsers(ctx, st, base, c, slots)
+	userOK, userMsg, err := r.ensureUsers(ctx, st, base, c, slots, snaps)
 	if err != nil {
 		return err
 	}
@@ -292,6 +344,35 @@ func (r *Reconciler) reconcileLogins(ctx context.Context, st *state) error {
 	return nil
 }
 
+// loginConflict refuses a login name or a tenant namespace that another group of the same set
+// already uses (both slots derive from the base, and explicit names cannot contain "__", so equal
+// bases are the only way two groups share a login). The bootstrapped, then older, then
+// alphabetically first group wins; the other gets no login, no user and no Secret.
+func (r *Reconciler) loginConflict(ctx context.Context, g *sqlv1alpha1.SQLDatabaseGroup, base string) (string, error) {
+	list := &sqlv1alpha1.SQLDatabaseGroupList{}
+	if err := r.reader().List(ctx, list, client.InNamespace(g.Namespace)); err != nil {
+		return "", err
+	}
+	var msgs []string
+	for i := range list.Items {
+		o := &list.Items[i]
+		if o.Name == g.Name || o.Spec.InstanceSet != g.Spec.InstanceSet || o.Spec.Login == nil || !groupBefore(o, g) {
+			continue
+		}
+		if strings.EqualFold(LoginBase(o), base) {
+			msgs = append(msgs, fmt.Sprintf("SQLDatabaseGroup %s already uses login %s", o.Name, base))
+		}
+		if o.Spec.Login.Secret.Namespace == g.Spec.Login.Secret.Namespace {
+			msgs = append(msgs, fmt.Sprintf("SQLDatabaseGroup %s already writes its login Secret into namespace %s (one group per tenant namespace)", o.Name, o.Spec.Login.Secret.Namespace))
+		}
+	}
+	if len(msgs) == 0 {
+		return "", nil
+	}
+	sort.Strings(msgs)
+	return strings.Join(msgs, "; ") + "; this group gets no login, no database user and no Secret until that is resolved", nil
+}
+
 // prepareRotation starts a requested rotation: the other slot gets a new password (its SID is
 // kept, or created), saved before it is used anywhere.
 func (r *Reconciler) prepareRotation(ctx context.Context, g *sqlv1alpha1.SQLDatabaseGroup, c *creds, base, want string) error {
@@ -315,23 +396,20 @@ func (r *Reconciler) prepareRotation(ctx context.Context, g *sqlv1alpha1.SQLData
 	return nil
 }
 
-// disableOther decides whether the inactive slot is to be disabled: not while it is prepared, not
-// during the grace period after a switch, not while any member has a session of it or cannot be
-// read; once disabled everywhere it stays disabled.
+// disableOther decides whether the inactive slot is to be disabled. Never on a timer: only when a
+// person confirms (annotation AnnotationDisablePreviousLogin set to the rotation's token, after
+// every pod reading the tenant Secret has restarted), and then only while every member is readable
+// and none shows a session of it. Once disabled everywhere it stays disabled.
 func (r *Reconciler) disableOther(g *sqlv1alpha1.SQLDatabaseGroup, c *creds, base string, preparing bool, snaps map[string]*MemberSnapshot, missing []string) bool {
 	ls := g.Status.Login
 	other := logins.Other(c.active)
-	if c.slots[other] == nil || preparing || ls.SwitchedAt == nil {
+	if c.slots[other] == nil || preparing {
 		return false
 	}
 	if ls.PreviousSlotDisabled {
 		return true
 	}
-	grace := time.Duration(g.Spec.Login.GraceMinutes) * time.Minute
-	if grace <= 0 {
-		grace = time.Hour
-	}
-	if r.now().Sub(ls.SwitchedAt.Time) < grace || len(missing) > 0 {
+	if c.token == "" || g.Annotations[AnnotationDisablePreviousLogin] != c.token || len(missing) > 0 {
 		return false
 	}
 	for _, s := range snaps {
@@ -342,13 +420,31 @@ func (r *Reconciler) disableOther(g *sqlv1alpha1.SQLDatabaseGroup, c *creds, bas
 	return true
 }
 
+// previousSlotCondition reports an inactive slot that is still enabled and what a person does.
+func (r *Reconciler) previousSlotCondition(g *sqlv1alpha1.SQLDatabaseGroup, c *creds, base string) {
+	ls := g.Status.Login
+	other := logins.Other(c.active)
+	if c.slots[other] == nil || ls.PreviousSlotDisabled || c.preparing != "" {
+		setCond(g, CondPreviousLogin, metav1.ConditionFalse, "None", "")
+		return
+	}
+	since := "the switch"
+	if ls.SwitchedAt != nil {
+		since = ls.SwitchedAt.UTC().Format(time.RFC3339)
+	}
+	setCond(g, CondPreviousLogin, metav1.ConditionTrue, "AwaitingConfirmation", fmt.Sprintf(
+		"login %s (slot %s) is still enabled since %s. Once every pod that reads Secret %s has restarted after that time, "+
+			"set annotation %s=%s on this group; it is then disabled on every member as soon as no session of it remains",
+		logins.SlotName(base, other), other, since, ls.Secret, AnnotationDisablePreviousLogin, c.token))
+}
+
 // applyLogins brings every slot's login to the desired state on every readable member, comparing
 // before altering. It records per-member readiness and reports whether every member is ready and
 // whether the inactive slot is observed disabled everywhere.
 func (r *Reconciler) applyLogins(ctx context.Context, st *state, c *creds, base string, slots []string, disableOther bool,
 	snaps map[string]*MemberSnapshot, missing []string) (bool, bool) {
 	g := st.g
-	hide := g.Spec.Login.HideOtherDatabases == nil || *g.Spec.Login.HideOtherDatabases
+	hide := g.Spec.Login.HideOtherDatabases != nil && *g.Spec.Login.HideOtherDatabases
 	other := logins.Other(c.active)
 	members := make([]sqlv1alpha1.LoginMemberStatus, 0, len(st.set.Spec.Members))
 	readyAll, otherDisabledAll := len(missing) == 0, len(missing) == 0
@@ -395,12 +491,16 @@ func (r *Reconciler) applyLogins(ctx context.Context, st *state, c *creds, base 
 }
 
 // ensureUsers maps each slot's login to a user in db_owner of the group database, on the primary
-// only, when the database is ONLINE and READ_WRITE there.
-func (r *Reconciler) ensureUsers(ctx context.Context, st *state, base string, c *creds, slots []string) (bool, string, error) {
+// only. Nothing is created, re-mapped or granted unless, in THIS reconcile, the primary was found
+// ready by applyLogins and reports each slot's login with OUR SID, the database is ONLINE and
+// READ_WRITE there, and neither TRUSTWORTHY nor cross-database ownership chaining is on (with either,
+// a db_owner can reach other databases). The role is granted only to the user whose SID, read back
+// after mapping, is ours.
+func (r *Reconciler) ensureUsers(ctx context.Context, st *state, base string, c *creds, slots []string, snaps map[string]*MemberSnapshot) (bool, string, error) {
 	g := st.g
 	ls := g.Status.Login
 	prim := g.Status.Primary
-	snap := st.snaps[prim]
+	snap := snaps[prim]
 	if prim == "" || snap == nil || snap.Groups[st.ag] == nil || snap.Groups[st.ag].LocalRole != rolePRIMARY {
 		return ls.UserCheckedAt != nil, "", nil
 	}
@@ -408,12 +508,10 @@ func (r *Reconciler) ensureUsers(ctx context.Context, st *state, base string, c 
 	if !ok || db.State != stateONLINE || db.Updateability != "READ_WRITE" {
 		return ls.UserCheckedAt != nil, "", nil
 	}
-	seq := snap.Groups[st.ag].Sequence
-	for _, slot := range slots {
-		if _, ok := snap.Logins[strings.ToLower(logins.SlotName(base, slot))]; !ok {
-			return false, "", nil // the login is created first (this pass); the user next pass
-		}
+	if msg, wait := userPreconditions(st, base, c, slots, snap, db); msg != "" || wait {
+		return false, msg, nil
 	}
+	seq := snap.Groups[st.ag].Sequence
 	fresh := ls.UserCheckedAt != nil && ls.UserCheckedSequence == seq && r.now().Sub(ls.UserCheckedAt.Time) < userRecheck && c.preparing == ""
 	if fresh {
 		return true, "", nil
@@ -427,21 +525,29 @@ func (r *Reconciler) ensureUsers(ctx context.Context, st *state, base string, c 
 		names = append(names, logins.SlotName(base, slot))
 		sids = append(sids, c.slots[slot].sid)
 	}
-	rows, err := r.Query.Query(ctx, st.targets[prim], logins.UserQuerySQL(g.Spec.DatabaseName, names, sids))
-	if err != nil {
-		return false, "reading the database users on " + prim + " failed: " + err.Error(), nil
-	}
-	var users []logins.UserRow
-	for _, row := range rows {
-		if len(row) < 4 {
-			continue
+	read := func() ([]logins.UserRow, string) {
+		rows, err := r.Query.Query(ctx, st.targets[prim], logins.UserQuerySQL(g.Spec.DatabaseName, names, sids))
+		if err != nil {
+			return nil, "reading the database users on " + prim + " failed: " + err.Error()
 		}
-		sid, _ := logins.ParseHex(row[1])
-		owner, _ := strconv.Atoi(row[2])
-		users = append(users, logins.UserRow{Name: row[0], SID: sid, DBOwner: owner == 1, LoginName: row[3]})
+		out := make([]logins.UserRow, 0, len(rows))
+		for _, row := range rows {
+			if len(row) < 4 {
+				continue
+			}
+			sid, _ := logins.ParseHex(row[1])
+			owner, _ := strconv.Atoi(row[2])
+			out = append(out, logins.UserRow{Name: row[0], SID: sid, DBOwner: owner == 1, LoginName: row[3]})
+		}
+		return out, ""
 	}
+	users, msg := read()
+	if msg != "" {
+		return false, msg, nil
+	}
+	mapped := false
 	for _, slot := range slots {
-		stmts, err := logins.UserPlan(g.Spec.DatabaseName, logins.SlotName(base, slot), c.slots[slot].sid, users)
+		stmts, err := logins.UserMapPlan(g.Spec.DatabaseName, logins.SlotName(base, slot), c.slots[slot].sid, users)
 		if err != nil {
 			return false, err.Error(), nil
 		}
@@ -449,11 +555,94 @@ func (r *Reconciler) ensureUsers(ctx context.Context, st *state, base string, c 
 			if err := r.exec(ctx, st, prim, s); err != nil {
 				return false, "database user statement on " + prim + " failed: " + err.Error(), nil
 			}
+			mapped = true
+		}
+	}
+	if mapped {
+		if users, msg = read(); msg != "" {
+			return false, msg, nil
+		}
+	}
+	for _, slot := range slots {
+		stmts, err := logins.RolePlan(g.Spec.DatabaseName, c.slots[slot].sid, users)
+		if err != nil {
+			return false, err.Error(), nil
+		}
+		for _, s := range stmts {
+			if err := r.exec(ctx, st, prim, s); err != nil {
+				return false, "granting db_owner on " + prim + " failed: " + err.Error(), nil
+			}
 		}
 	}
 	now := metav1.NewTime(r.now())
 	ls.UserCheckedAt, ls.UserCheckedSequence = &now, seq
 	return true, "", nil
+}
+
+// userPreconditions returns a message (or wait=true) when no user may be created or granted now:
+// TRUSTWORTHY or DB_CHAINING on, the primary not found ready this pass, or a slot's login on the
+// primary missing (created this pass: wait) or not carrying our SID.
+func userPreconditions(st *state, base string, c *creds, slots []string, snap *MemberSnapshot, db DatabaseInfo) (string, bool) {
+	g := st.g
+	ls := g.Status.Login
+	prim := g.Status.Primary
+	if db.Trustworthy || db.DBChaining {
+		var on []string
+		if db.Trustworthy {
+			on = append(on, "TRUSTWORTHY")
+		}
+		if db.DBChaining {
+			on = append(on, "DB_CHAINING")
+		}
+		return fmt.Sprintf("database %s has %s ON (owner %s): a db_owner could reach other databases, so no tenant user is created or granted. "+
+			"The operator never changes it; a person decides (ALTER DATABASE %s SET %s OFF)", g.Spec.DatabaseName, strings.Join(on, " and "), db.Owner,
+			g.Spec.DatabaseName, strings.Join(on, " OFF, ")), false
+	}
+	primReady := false
+	for _, ms := range ls.Members {
+		if ms.Member == prim && ms.Ready {
+			primReady = true
+		}
+	}
+	if !primReady {
+		return "the login on the primary " + prim + " is not in place; no user is created", false
+	}
+	for _, slot := range slots {
+		o, ok := snap.Logins[strings.ToLower(logins.SlotName(base, slot))]
+		if !ok {
+			return "", true // the login is created this pass; the user next pass
+		}
+		if !bytes.Equal(o.SID, c.slots[slot].sid) {
+			return fmt.Sprintf("login %s on %s does not carry this group's SID; no user is created", logins.SlotName(base, slot), prim), false
+		}
+	}
+	return "", false
+}
+
+// checkPairing reads the tenant Role (config/tenant-rbac) in the target namespace: it must carry
+// annotation AnnotationLoginFor = "<group namespace>/<group>" and grant update on this Secret
+// name. A person makes this pairing at onboarding; a copy-paste mistake in spec.login.secret.namespace
+// then finds no matching Role and nothing is written. Only the namespaced Role grants the read.
+func (r *Reconciler) checkPairing(ctx context.Context, g *sqlv1alpha1.SQLDatabaseGroup) string {
+	ns, name := g.Spec.Login.Secret.Namespace, tenantSecretName(g)
+	role := &rbacv1.Role{}
+	err := r.reader().Get(ctx, types.NamespacedName{Name: TenantRoleName, Namespace: ns}, role)
+	switch {
+	case apierrors.IsNotFound(err), apierrors.IsForbidden(err):
+		return fmt.Sprintf("namespace %s is not paired with this group: apply config/tenant-rbac there (Role %s with annotation %s=%s/%s)",
+			ns, TenantRoleName, AnnotationLoginFor, g.Namespace, g.Name)
+	case err != nil:
+		return "reading Role " + ns + "/" + TenantRoleName + " failed: " + err.Error()
+	}
+	if want := g.Namespace + "/" + g.Name; role.Annotations[AnnotationLoginFor] != want {
+		return fmt.Sprintf("Role %s/%s pairs the namespace with %q, not with %s; nothing is written there", ns, TenantRoleName, role.Annotations[AnnotationLoginFor], want)
+	}
+	for _, rule := range role.Rules {
+		if slices.Contains(rule.Resources, "secrets") && slices.Contains(rule.Verbs, "update") && slices.Contains(rule.ResourceNames, name) {
+			return ""
+		}
+	}
+	return fmt.Sprintf("Role %s/%s does not grant update on Secret %s (spec.login.secret.name): regenerate it from config/tenant-rbac with that name", ns, TenantRoleName, name)
 }
 
 func tenantSecretName(g *sqlv1alpha1.SQLDatabaseGroup) string {
@@ -467,6 +656,9 @@ func tenantSecretName(g *sqlv1alpha1.SQLDatabaseGroup) string {
 // It returns a message (not an error) when the Secret cannot be written for a reason a person fixes.
 func (r *Reconciler) ensureTenantSecret(ctx context.Context, st *state, base string, c *creds) (string, error) {
 	g := st.g
+	if msg := r.checkPairing(ctx, g); msg != "" {
+		return msg, nil
+	}
 	ns, name := g.Spec.Login.Secret.Namespace, tenantSecretName(g)
 	sc := c.slots[c.active]
 	user := logins.SlotName(base, c.active)

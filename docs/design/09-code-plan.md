@@ -267,7 +267,8 @@ Carried forward to SQLOP-6 from the SQLOP-5 review (round 3):
 - An edit of `spec.availabilityGroupName` between a successful CREATE and the first observation
   switches the controller to a name that does not exist and orphans the group (fails safe, cannot be
   undone): store the intended name in the bootstrap transition before CREATE, or refuse name edits
-  while bootstrapping.
+  while bootstrapping. **Fixed in SQLOP-7:** `status.bootstrapAvailabilityGroupName` is written with
+  the bootstrap transition before CREATE and the CRD refuses name edits from then on.
 - The 2 h seeding cap is not tied to progress (no last-activity column in
   `sys.dm_hadr_automatic_seeding`; physical seeding stats could provide it).
 - The pre-promotion comparison should include every readable secondary, not only those SYNCHRONIZED

@@ -1,9 +1,9 @@
 # Applied once in the namespace that holds the SQLInstanceSet and SQLDatabaseGroups (the samples use
 # "sqlop"), NOT part of the default installer. The operator keeps each group's login credentials there
 # (Secret sqlop-login-<group>: SID, password hash and password of slots A and B) and updates them on
-# rotation. Names vary per group, so update/patch cannot be limited by resourceNames; the grant is
-# confined to this namespace, which holds only the SQL tier's own Secrets. Creating and reading by
-# name comes from the operator's ClusterRole; there is no list, watch or delete.
+# rotation. update/patch are limited by name: add sqlop-login-<group> to resourceNames for every group
+# that sets spec.login (onboarding step). Creating and reading by name come from the operator's
+# ClusterRole; there is no list, watch or delete.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -14,6 +14,7 @@ metadata:
 rules:
 - apiGroups: [""]
   resources: [secrets]
+  resourceNames: [sqlop-login-GROUP]
   verbs: [update, patch]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

@@ -26,19 +26,39 @@ import (
 
 func TestSlug(t *testing.T) {
 	for in, want := range map[string]string{
-		"OMS_SkoolKraft":            "oms_skoolkraft",
-		"OMS_Shell-Headquarters":    "oms_shell_headquarters",
-		"OMS_1800wheelchair":        "oms_1800wheelchair",
-		"OMS_A--B__c":               "oms_a_b_c",
-		"ECPuller_K8s_Production-2": "oms_ecpuller_k8s_production_2",
-		"OMS_":                      "oms_db",
+		"OMS_SkoolKraft":         "oms_skoolkraft",
+		"OMS_Shell_Headquarters": "oms_shell_headquarters",
+		"OMS_1800wheelchair":     "oms_1800wheelchair",
+		"OMS_X":                  "oms_x",
 	} {
 		if got := Slug(in); got != want {
 			t.Errorf("Slug(%q) = %q, want %q", in, got, want)
 		}
-		if strings.Contains(Slug(in), "__") {
-			t.Errorf("Slug(%q) contains __: the slot B suffix would be ambiguous", in)
+	}
+	// Names that fold to the same text get a hash of the exact name, and never equal a plain name.
+	pairs := [][2]string{
+		{"OMS_Shell-Headquarters", "OMS_Shell_Headquarters"},
+		{"OMS_X", "X"},
+		{"ECPuller_K8s_Production-2", "ECPuller_K8s_Production_2"},
+		{"OMS_A.B", "OMS_A-B"},
+		{"OMS_A__B", "OMS_A_B"},
+	}
+	for _, p := range pairs {
+		a, b := Slug(p[0]), Slug(p[1])
+		if a == b {
+			t.Errorf("%s and %s collide: %s", p[0], p[1], a)
 		}
+		for _, n := range []string{a, b} {
+			if strings.HasSuffix(n, SlotBSuffix) || len(n) > 100 {
+				t.Errorf("%s: ends in the slot B suffix or too long", n)
+			}
+			if strings.Contains(n, "__") && !strings.Contains(n, "__h") {
+				t.Errorf("%s: __ only in the hash suffix", n)
+			}
+		}
+	}
+	if got := Slug("OMS_Shell-Headquarters"); !strings.HasPrefix(got, "oms_shell_headquarters__h") || len(got) != len("oms_shell_headquarters__h")+8 || got != Slug("OMS_Shell-Headquarters") {
+		t.Errorf("hashed form: %s", got)
 	}
 	if SlotName("oms_x", SlotB) != "oms_x__b" || SlotName("oms_x", SlotA) != "oms_x" || Other(SlotA) != SlotB {
 		t.Fatalf("slot names")
@@ -108,35 +128,36 @@ func TestPlanCreatesOnceAndComparesBeforeAltering(t *testing.T) {
 	}
 }
 
-func TestUserPlan(t *testing.T) {
+func TestUserMapAndRolePlan(t *testing.T) {
 	sid := []byte{1, 2, 3}
-	// No user: create and add to db_owner.
-	s, err := UserPlan("OMS_X", "oms_x", sid, nil)
-	if err != nil || len(s) != 2 || !strings.Contains(s[0], "USE [OMS_X]; CREATE USER [oms_x] FOR LOGIN [oms_x];") || !strings.Contains(s[1], "ALTER ROLE [db_owner] ADD MEMBER [oms_x]") {
+	// No user: create, no role yet.
+	s, err := UserMapPlan("OMS_X", "oms_x", sid, nil)
+	if err != nil || len(s) != 1 || s[0] != "USE [OMS_X]; CREATE USER [oms_x] FOR LOGIN [oms_x];" {
 		t.Fatalf("create: %v %v", s, err)
 	}
 	// Orphaned user of the same name (RESTORE from another instance): re-mapped, never dropped.
-	s, err = UserPlan("OMS_X", "oms_x", sid, []UserRow{{Name: "oms_x", SID: []byte{9}, DBOwner: true}})
+	s, err = UserMapPlan("OMS_X", "oms_x", sid, []UserRow{{Name: "oms_x", SID: []byte{9}, DBOwner: true}})
 	if err != nil || len(s) != 1 || !strings.Contains(s[0], "ALTER USER [oms_x] WITH LOGIN = [oms_x];") {
 		t.Fatalf("orphan re-map: %v %v", s, err)
 	}
-	for _, st := range s {
-		if strings.Contains(st, "DROP") {
-			t.Fatalf("never drop a user")
-		}
-	}
-	// Already mapped and in db_owner: nothing.
-	if s, _ := UserPlan("OMS_X", "oms_x", sid, []UserRow{{Name: "oms_x", SID: sid, DBOwner: true, LoginName: "oms_x"}}); len(s) != 0 {
-		t.Fatalf("steady state: %v", s)
-	}
-	// Mapped under another name: kept, role added.
-	s, _ = UserPlan("OMS_X", "oms_x", sid, []UserRow{{Name: "legacy", SID: sid, LoginName: "oms_x"}})
-	if len(s) != 1 || !strings.Contains(s[0], "ADD MEMBER [legacy]") {
-		t.Fatalf("other name: %v", s)
+	// Already mapped by SID (any name): nothing.
+	if s, _ := UserMapPlan("OMS_X", "oms_x", sid, []UserRow{{Name: "legacy", SID: sid}}); len(s) != 0 {
+		t.Fatalf("mapped: %v", s)
 	}
 	// A user of that name belonging to another login: conflict.
-	if _, err := UserPlan("OMS_X", "oms_x", sid, []UserRow{{Name: "oms_x", SID: []byte{7}, LoginName: "someone"}}); err == nil {
+	if _, err := UserMapPlan("OMS_X", "oms_x", sid, []UserRow{{Name: "oms_x", SID: []byte{7}, LoginName: "someone"}}); err == nil {
 		t.Fatalf("conflict expected")
+	}
+	// The role goes only to the user whose SID is ours, by its own name.
+	s, err = RolePlan("OMS_X", sid, []UserRow{{Name: "oms_x", SID: []byte{7}}, {Name: "legacy", SID: sid}})
+	if err != nil || len(s) != 1 || !strings.Contains(s[0], "ADD MEMBER [legacy]") {
+		t.Fatalf("role by SID: %v %v", s, err)
+	}
+	if s, _ := RolePlan("OMS_X", sid, []UserRow{{Name: "oms_x", SID: sid, DBOwner: true}}); len(s) != 0 {
+		t.Fatalf("already db_owner: %v", s)
+	}
+	if _, err := RolePlan("OMS_X", sid, []UserRow{{Name: "oms_x", SID: []byte{7}}}); err == nil {
+		t.Fatalf("no user with our SID: no role, error expected")
 	}
 }
 

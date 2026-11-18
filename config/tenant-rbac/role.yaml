@@ -1,11 +1,17 @@
-# Applied once per tenant namespace at onboarding (SQLOP-7, docs/design/06-logins.md 6.3), NOT part of
-# the default installer. It lets the operator write exactly one Secret there: the tenant's SQL login
-# Secret (spec.login.secret.name of the tenant's SQLDatabaseGroup, default oms-sql-login).
+# Applied once per tenant namespace at onboarding (SQLOP-7, docs/design/06-logins.md 6.5), NOT part of
+# the default installer. It pairs the namespace with ONE SQLDatabaseGroup and lets the operator write
+# exactly one Secret there: the tenant's SQL login Secret.
+#
+# Replace before applying:
+#   TENANT_NAMESPACE  the tenant namespace (spec.login.secret.namespace of the group)
+#   SQL_NAMESPACE/GROUP  annotation value: namespace and name of the SQLDatabaseGroup. The operator
+#                     writes nothing into this namespace unless this annotation names its group.
+#   oms-sql-login     spec.login.secret.name if the group sets another name (both occurrences of
+#                     the name below must match it; the operator checks that update is granted on it)
 #
 # RBAC cannot restrict "create" to a name (resourceNames do not apply to create), so create is
-# granted on Secrets in this namespace; get/update/patch are limited to the one name. No list,
-# watch or delete: the operator reads the Secret by name and never deletes it.
-# Change the namespace (and the name if the group sets another one) per tenant.
+# granted on Secrets in this namespace; get/update/patch are limited to the one name. The operator
+# also reads this Role itself (get, by name) to check the pairing. No list, watch or delete.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -13,6 +19,8 @@ metadata:
   namespace: TENANT_NAMESPACE
   labels:
     app.kubernetes.io/name: mssql-operator
+  annotations:
+    sqlop.squiderp.net/login-for: SQL_NAMESPACE/GROUP
 rules:
 - apiGroups: [""]
   resources: [secrets]
@@ -21,3 +29,7 @@ rules:
   resources: [secrets]
   resourceNames: [oms-sql-login]
   verbs: [get, update, patch]
+- apiGroups: [rbac.authorization.k8s.io]
+  resources: [roles]
+  resourceNames: [mssql-operator-tenant-login]
+  verbs: [get]

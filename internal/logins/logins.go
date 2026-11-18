@@ -23,6 +23,7 @@ package logins
 import (
 	"bytes"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/binary"
 	"encoding/hex"
@@ -39,14 +40,21 @@ const (
 	SlotB = "B"
 )
 
-// SlotBSuffix is appended to the base login name for slot B. Slug never produces "__", so the
-// suffix is unambiguous: a classifier (SQLOP-14 Resource Governor) maps both slots of a tenant to one
-// key by removing a trailing "__b".
+// SlotBSuffix is appended to the base login name for slot B. A base name ends either in a letter
+// or digit (plain) or in "__h" + 8 hex (hashed), never in "__b", so a classifier (SQLOP-14 Resource
+// Governor) maps both slots of a tenant to one key by removing a trailing "__b".
 const SlotBSuffix = "__b"
 
-// Slug returns the stable base login name for a database: "oms_" + the lower-cased database name
-// without a leading "oms_", every character outside [a-z0-9] replaced by '_', runs of '_' collapsed
-// and trimmed. OMS_SkoolKraft -> oms_skoolkraft, OMS_Shell-Headquarters -> oms_shell_headquarters.
+// Slug returns the stable base login name for a database. Folding: lower case, a leading "oms_"
+// removed, every character outside [a-z0-9] mapped to '_', runs collapsed and trimmed, "oms_" put
+// in front. When the result is exactly the lower-cased database name (the database is "OMS_" plus
+// letters, digits and single underscores), that is the name: OMS_SkoolKraft -> oms_skoolkraft.
+// Otherwise folding lost information ('-', '.', doubled '_', no OMS_ prefix), so "__h" plus the
+// first 8 hex characters of SHA-256 of the exact database name are appended:
+// OMS_Shell-Headquarters -> oms_shell_headquarters__h<8 hex>. A plain name never contains "__", so
+// a plain name and a hashed name can never be equal; two hashed names collide only on a 32-bit
+// hash collision, which the group conflict check refuses. Names differing only by case are one
+// database on a case-insensitive server and are already refused as two groups.
 func Slug(database string) string {
 	s := strings.ToLower(database)
 	s = strings.TrimPrefix(s, "oms_")
@@ -63,11 +71,15 @@ func Slug(database string) string {
 			under = true
 		}
 	}
-	out := strings.TrimRight(b.String(), "_")
-	if out == "" {
-		out = "db"
+	out := "oms_" + strings.TrimRight(b.String(), "_")
+	if out == "oms_" {
+		out = "oms_db"
 	}
-	return "oms_" + out
+	if out != strings.ToLower(database) {
+		sum := sha256.Sum256([]byte(database))
+		out += "__h" + hex.EncodeToString(sum[:])[:8]
+	}
+	return out
 }
 
 // SlotName is the login name of a slot.
@@ -248,45 +260,46 @@ func UserQuerySQL(database string, names []string, sids [][]byte) string {
 		"WHERE u.type = 'S' AND (%[2]s);", quoteName(database), strings.Join(conds, " OR "))
 }
 
-// UserPlan returns the statements (run in database, on the primary only) that give the slot's
-// login a user in db_owner. An orphaned user of the same name (its SID maps to no login, as after a
-// RESTORE from another instance) is re-mapped with ALTER USER ... WITH LOGIN, never dropped. A user of
-// the same name mapped to ANOTHER login is a conflict that a person resolves.
-func UserPlan(database, login string, sid []byte, rows []UserRow) ([]string, error) {
+// UserMapPlan returns the statements (run in database, on the primary only, and only after the
+// caller has seen the slot's login with OUR SID on the primary in the same reconcile) that give the
+// login a user: none when a user with our SID exists (under any name); ALTER USER ... WITH LOGIN for
+// an orphaned user of the login's name (its SID maps to no login, as after a RESTORE from another
+// instance), never DROP; CREATE USER ... FOR LOGIN otherwise. A user of that name mapped to ANOTHER
+// login is a conflict that a person resolves. No role is granted here: see RolePlan.
+func UserMapPlan(database, login string, sid []byte, rows []UserRow) ([]string, error) {
 	use := "USE " + quoteName(database) + "; "
-	var byName, bySID *UserRow
+	var byName *UserRow
 	for i := range rows {
 		r := &rows[i]
+		if bytes.Equal(r.SID, sid) {
+			return nil, nil
+		}
 		if strings.EqualFold(r.Name, login) {
 			byName = r
 		}
-		if bytes.Equal(r.SID, sid) {
-			bySID = r
-		}
 	}
-	var out []string
-	user := login
 	switch {
-	case bySID != nil:
-		user = bySID.Name // already mapped (possibly under another name): keep it
 	case byName != nil && byName.LoginName == "":
-		out = append(out, use+fmt.Sprintf("ALTER USER %s WITH LOGIN = %s;", quoteName(byName.Name), quoteName(login)))
-		user = byName.Name
+		return []string{use + fmt.Sprintf("ALTER USER %s WITH LOGIN = %s;", quoteName(byName.Name), quoteName(login))}, nil
 	case byName != nil:
 		return nil, fmt.Errorf("database user %s in %s is mapped to login %s, not to %s; a person resolves it", byName.Name, database, byName.LoginName, login)
-	default:
-		out = append(out, use+fmt.Sprintf("CREATE USER %s FOR LOGIN %s;", quoteName(login), quoteName(login)))
 	}
-	owner := false
-	if bySID != nil {
-		owner = bySID.DBOwner
-	} else if byName != nil {
-		owner = byName.DBOwner
+	return []string{use + fmt.Sprintf("CREATE USER %s FOR LOGIN %s;", quoteName(login), quoteName(login))}, nil
+}
+
+// RolePlan grants db_owner to the user whose SID is ours, read back AFTER UserMapPlan ran: the role
+// is never granted by name to a user whose SID was not verified. An error when no such user exists.
+func RolePlan(database string, sid []byte, rows []UserRow) ([]string, error) {
+	for _, r := range rows {
+		if !bytes.Equal(r.SID, sid) {
+			continue
+		}
+		if r.DBOwner {
+			return nil, nil
+		}
+		return []string{"USE " + quoteName(database) + "; " + fmt.Sprintf("ALTER ROLE [db_owner] ADD MEMBER %s;", quoteName(r.Name))}, nil
 	}
-	if !owner {
-		out = append(out, use+fmt.Sprintf("ALTER ROLE [db_owner] ADD MEMBER %s;", quoteName(user)))
-	}
-	return out, nil
+	return nil, fmt.Errorf("no user with the login's SID in %s after mapping; db_owner is not granted", database)
 }
 
 // ConnectionString is what the OMS container entrypoint expects in DB_CONNECTION (same shape as

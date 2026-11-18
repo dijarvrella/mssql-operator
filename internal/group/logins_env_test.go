@@ -28,6 +28,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -74,6 +75,30 @@ func (h *harness) loginGroup(mutate func(*sqlv1alpha1.SQLDatabaseGroup)) {
 			mutate(g)
 		}
 	})
+	h.pairTenant(h.tenantNS(), h.ns+"/g", "oms-sql-login")
+}
+
+// pairTenant applies the tenant Role of config/tenant-rbac (annotation and Secret name as given).
+func (h *harness) pairTenant(ns, loginFor, secretName string) {
+	h.t.Helper()
+	role := &rbacv1.Role{
+		ObjectMeta: metav1.ObjectMeta{Name: TenantRoleName, Namespace: ns, Annotations: map[string]string{AnnotationLoginFor: loginFor}},
+		Rules: []rbacv1.PolicyRule{
+			{APIGroups: []string{""}, Resources: []string{"secrets"}, Verbs: []string{"create"}},
+			{APIGroups: []string{""}, Resources: []string{"secrets"}, ResourceNames: []string{secretName}, Verbs: []string{"get", "update", "patch"}},
+		},
+	}
+	existing := &rbacv1.Role{}
+	if err := k8sClient.Get(context.Background(), types.NamespacedName{Name: TenantRoleName, Namespace: ns}, existing); err == nil {
+		existing.Annotations, existing.Rules = role.Annotations, role.Rules
+		if err := k8sClient.Update(context.Background(), existing); err != nil {
+			h.t.Fatal(err)
+		}
+		return
+	}
+	if err := k8sClient.Create(context.Background(), role); err != nil {
+		h.t.Fatal(err)
+	}
 }
 
 func (h *harness) tenantSecret() *corev1.Secret {
@@ -136,8 +161,8 @@ func TestEnvLoginsCreatedEverywhereWithSameSIDAndHash(t *testing.T) {
 	if !bytes.Equal(la.SID, lb.SID) || !bytes.Equal(lb.SID, lc.SID) || !bytes.Equal(la.Hash, lb.Hash) || !bytes.Equal(lb.Hash, lc.Hash) {
 		t.Fatalf("same SID and same hash on every member expected")
 	}
-	if !la.DenyViewDB || la.Disabled {
-		t.Fatalf("DENY VIEW ANY DATABASE and enabled expected: %+v", la)
+	if la.DenyViewDB || la.Disabled {
+		t.Fatalf("enabled, and no DENY VIEW ANY DATABASE by default (hideOtherDatabases defaults to false): %+v", la)
 	}
 	cs := h.credSecret()
 	if !logins.Verify(string(cs.Data["A_PASSWORD"]), la.Hash) {
@@ -234,23 +259,39 @@ func TestEnvLoginSIDConflict(t *testing.T) {
 	h.reconcileN("g", 10)
 	g := h.group("g")
 	c := cond(g, CondLogins)
-	if c == nil || c.Status != metav1.ConditionFalse {
-		t.Fatalf("LoginsReady False expected: %+v", c)
+	if c == nil || c.Reason != "CredentialsMissing" || !strings.Contains(c.Message, "c:"+loginName) || !strings.Contains(c.Message, "another principal") {
+		t.Fatalf("no credentials are created while a login of that name exists: %+v", c)
 	}
+	if h.count(ipC, kLogin) != 0 || h.count(ipA, kLogin) != 0 || slices.Contains(h.fake.kinds(ipC), kJoin) {
+		t.Fatalf("nothing sent: a=%v c=%v", h.fake.kinds(ipA), h.fake.kinds(ipC))
+	}
+	if err := k8sClient.Get(context.Background(), types.NamespacedName{Name: "oms-sql-login", Namespace: h.tenantNS()}, &corev1.Secret{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("no tenant Secret: %v", err)
+	}
+}
+
+// A login of our name with another SID appearing on one member later (credentials exist): that
+// member is not ready, its login is never altered, it is not joined.
+func TestEnvLoginSIDConflictLater(t *testing.T) {
+	h := newHarness(t, "")
+	h.loginGroup(func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Spec.Placement.Members = []string{"a", "b"} })
+	h.reconcileN("g", 10)
+	h.fake.mu.Lock()
+	h.fake.byHost[ipC].logins[loginName] = &logins.Observed{Name: loginName, SID: []byte{9, 9}, Hash: []byte{1}}
+	h.fake.mu.Unlock()
+	n := h.count(ipC, kLogin)
+	h.reconcileN("g", 3)
 	var msg string
-	for _, m := range g.Status.Login.Members {
+	for _, m := range h.group("g").Status.Login.Members {
 		if m.Member == "c" {
 			msg = m.Message
 		}
 	}
-	if !strings.Contains(msg, "another SID") {
-		t.Fatalf("member c message: %q", msg)
+	if !strings.Contains(msg, "another SID") || h.count(ipC, kLogin) != n {
+		t.Fatalf("member c: %q; statements %d -> %d", msg, n, h.count(ipC, kLogin))
 	}
-	if h.count(ipC, kLogin) != 0 || slices.Contains(h.fake.kinds(ipC), kJoin) {
-		t.Fatalf("nothing sent to c: %v", h.fake.kinds(ipC))
-	}
-	if err := k8sClient.Get(context.Background(), types.NamespacedName{Name: "oms-sql-login", Namespace: h.tenantNS()}, &corev1.Secret{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("no tenant Secret while a member conflicts: %v", err)
+	if c := cond(h.group("g"), CondLogins); c.Status != metav1.ConditionFalse {
+		t.Fatalf("not ready while a member conflicts: %+v", c)
 	}
 }
 
@@ -312,7 +353,7 @@ func TestEnvLoginDriftCorrected(t *testing.T) {
 // enabled during the grace period and while a session of it exists, then is disabled everywhere.
 func TestEnvLoginRotation(t *testing.T) {
 	h := newHarness(t, "")
-	h.loginGroup(func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Spec.Login.GraceMinutes = 10 })
+	h.loginGroup(nil)
 	h.reconcileN("g", 10)
 	h.annotate(AnnotationRotateLogin, "2026-11-18T10:00")
 	h.reconcileN("g", 6)
@@ -324,7 +365,7 @@ func TestEnvLoginRotation(t *testing.T) {
 	for _, host := range []string{ipA, ipB, ipC} {
 		lb, la := h.fake.loginOn(host, b), h.fake.loginOn(host, loginName)
 		if lb == nil || lb.Disabled || la == nil || la.Disabled {
-			t.Fatalf("both slots enabled during the grace period on %s", host)
+			t.Fatalf("both slots enabled after the switch on %s", host)
 		}
 	}
 	if u := h.fake.users[db][b]; u == nil || !u.owner {
@@ -338,11 +379,27 @@ func TestEnvLoginRotation(t *testing.T) {
 	if ts.Annotations[AnnotationLoginRotated] == "" || ts.Annotations[AnnotationLoginSlot] != "B" {
 		t.Fatalf("rotation annotations expected: %v", ts.Annotations)
 	}
-	// Grace over, but a session of A remains on c: A stays enabled.
+	// No timer: days later, no session anywhere, A is still enabled until a person confirms.
+	h.now = h.now.Add(72 * time.Hour)
+	h.reconcileN("g", 3)
+	if l := h.fake.loginOn(ipA, loginName); l.Disabled {
+		t.Fatalf("slot A must stay enabled until a person confirms")
+	}
+	c := cond(h.group("g"), CondPreviousLogin)
+	if c == nil || c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, AnnotationDisablePreviousLogin+"=2026-11-18T10:00") || !strings.Contains(c.Message, "since") {
+		t.Fatalf("PreviousLoginEnabled with the confirmation step expected: %+v", c)
+	}
+	// A confirmation with another token is ignored.
+	h.annotate(AnnotationDisablePreviousLogin, "old-token")
+	h.reconcileN("g", 2)
+	if l := h.fake.loginOn(ipA, loginName); l.Disabled {
+		t.Fatalf("a stale confirmation must not disable")
+	}
+	// The right confirmation, but a session of A remains on c: still enabled.
 	h.fake.mu.Lock()
 	h.fake.byHost[ipC].sessions[loginName] = 3
 	h.fake.mu.Unlock()
-	h.now = h.now.Add(20 * time.Minute)
+	h.annotate(AnnotationDisablePreviousLogin, "2026-11-18T10:00")
 	h.reconcileN("g", 2)
 	if l := h.fake.loginOn(ipA, loginName); l.Disabled {
 		t.Fatalf("slot A must stay enabled while a session of it exists")
@@ -356,8 +413,8 @@ func TestEnvLoginRotation(t *testing.T) {
 			t.Fatalf("slot A disabled everywhere expected (%s)", host)
 		}
 	}
-	if !h.group("g").Status.Login.PreviousSlotDisabled {
-		t.Fatalf("PreviousSlotDisabled expected")
+	if g := h.group("g"); !g.Status.Login.PreviousSlotDisabled || cond(g, CondPreviousLogin).Status != metav1.ConditionFalse {
+		t.Fatalf("PreviousSlotDisabled and the condition cleared expected")
 	}
 	// Second rotation: A gets a new password and becomes active again; same SID.
 	sidA := h.fake.loginOn(ipA, loginName).SID

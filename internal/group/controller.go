@@ -408,12 +408,17 @@ func (r *Reconciler) bump(ctx context.Context, st *state, t sqlv1alpha1.GroupTra
 	t.StepStartedAt = &now
 	next.Status.Generation = t.Generation
 	next.Status.Transition = t.DeepCopy()
+	if t.Kind == KindBootstrap {
+		// The name CREATE will use is fixed before the statement runs (CEL refuses edits from here).
+		next.Status.BootstrapAvailabilityGroupName = st.ag
+	}
 	if err := r.Status().Patch(ctx, next, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
 		return err
 	}
 	for _, o := range []*sqlv1alpha1.SQLDatabaseGroup{st.orig, st.g} {
 		o.Status.Generation = t.Generation
 		o.Status.Transition = t.DeepCopy()
+		o.Status.BootstrapAvailabilityGroupName = next.Status.BootstrapAvailabilityGroupName
 		o.ResourceVersion = next.ResourceVersion
 	}
 	return nil
@@ -935,6 +940,19 @@ func (r *Reconciler) ensureService(ctx context.Context, st *state) (bool, error)
 	return true, nil
 }
 
+// groupBefore orders groups for conflicts: a bootstrapped group wins over one that is not, then the
+// older object, then the name.
+func groupBefore(a, b *sqlv1alpha1.SQLDatabaseGroup) bool {
+	ab, bb := a.Status.AvailabilityGroupName != "", b.Status.AvailabilityGroupName != ""
+	if ab != bb {
+		return ab
+	}
+	if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
+		return a.CreationTimestamp.Before(&b.CreationTimestamp)
+	}
+	return a.Name < b.Name
+}
+
 // conflict returns a message when another group of the same instance set claims the same database
 // or the same availability group name (names compared case-insensitively, as SQL Server does) and
 // wins: a bootstrapped group wins over one that is not, then the older object, then the name.
@@ -943,20 +961,10 @@ func (r *Reconciler) conflict(ctx context.Context, g *sqlv1alpha1.SQLDatabaseGro
 	if err := r.reader().List(ctx, list, client.InNamespace(g.Namespace)); err != nil {
 		return "", err
 	}
-	before := func(a, b *sqlv1alpha1.SQLDatabaseGroup) bool {
-		ab, bb := a.Status.AvailabilityGroupName != "", b.Status.AvailabilityGroupName != ""
-		if ab != bb {
-			return ab
-		}
-		if !a.CreationTimestamp.Equal(&b.CreationTimestamp) {
-			return a.CreationTimestamp.Before(&b.CreationTimestamp)
-		}
-		return a.Name < b.Name
-	}
 	var msgs []string
 	for i := range list.Items {
 		o := &list.Items[i]
-		if o.Name == g.Name || o.Spec.InstanceSet != g.Spec.InstanceSet || !before(o, g) {
+		if o.Name == g.Name || o.Spec.InstanceSet != g.Spec.InstanceSet || !groupBefore(o, g) {
 			continue
 		}
 		if strings.EqualFold(o.Spec.DatabaseName, g.Spec.DatabaseName) {

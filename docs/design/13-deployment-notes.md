@@ -106,13 +106,33 @@ safety net only; it stays in the code because a volume created from another clas
 the old operator's PVCs during migration, would otherwise keep `Delete`. Recommendation: create the
 dedicated class before the first tier is built (cluster change, owner decision), keep the patch.
 
-## 13.6 Tenant logins (SQLOP-7) onboarding
+## 13.6 Tenant logins (SQLOP-7) onboarding and runbook
 
-Before setting `spec.login` on a group: apply `config/sql-namespace-rbac` once in the SQL namespace and
-`config/tenant-rbac` in the tenant namespace (set the namespace, and the Secret name if not
-`oms-sql-login`). Wait for `LoginsReady=True` on the group, then switch the tenant by adding the Secret
-as a second `envFrom` source of the app components (after the tenant env Secret); roll back by removing
-it. Never apply these with pruning either.
+Onboarding a tenant to its own login:
+1. In the SQL namespace: add `sqlop-login-<group>` to the `resourceNames` of `config/sql-namespace-rbac`
+   and apply it.
+2. In the tenant namespace: apply `config/tenant-rbac` with the namespace set, the annotation
+   `sqlop.squiderp.net/login-for: <sql namespace>/<group>`, and the Secret name the group uses.
+3. Set `spec.login` on the group; wait for `LoginsReady=True`.
+4. Switch the tenant: add the Secret as a second `envFrom` source of the app components (after the
+   tenant env Secret). Roll back by removing it. Never apply any of this with pruning.
+
+Rotation: annotate the group `sqlop.squiderp.net/rotate-login=<new value>`; wait for the tenant Secret
+to change (`LoginsReady` names the new login); roll the tenant's workloads; when every pod reading the
+Secret has restarted, annotate `sqlop.squiderp.net/disable-previous-login=<the same value>` (the
+`PreviousLoginEnabled` condition shows the exact annotation).
+
+Credential Secret lost (`LoginsReady` reason `CredentialsMissing`): restore `sqlop-login-<group>` from
+the backup of the SQL namespace; the logins then match again and nothing else changes. Only if the
+Secret cannot be restored: switch the tenant back to its previous connection (remove the `envFrom`
+entry), drop the logins `oms_<..>` and `oms_<..>__b` on every member (`DROP LOGIN`; the database users
+stay and are re-mapped by SID later), then the operator generates new credentials, re-maps the
+orphaned users and writes a new tenant Secret. If the message shows a login of that name that is not
+this tenant's, give the group another `spec.login.name` instead.
+
+`LoginsReady` naming `TRUSTWORTHY` or `DB_CHAINING`: the database was restored with the setting on.
+Decide whether anything depends on it; if not, `ALTER DATABASE [db] SET TRUSTWORTHY OFF` (or
+`SET DB_CHAINING OFF`) on the primary. The operator never changes it.
 
 ## 13.7 Tests on this side of the line
 

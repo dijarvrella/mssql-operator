@@ -413,7 +413,16 @@ func TestSecretRightsAreNarrow(t *testing.T) {
 		if r.Kind != kindRole {
 			t.Fatalf("tenant grant must be a namespaced Role, got %s", r.Kind)
 		}
+		if r.Annotations["sqlop.squiderp.net/login-for"] == "" {
+			t.Errorf("the tenant Role must carry the pairing annotation")
+		}
 		for _, rule := range r.Rules {
+			if slices.Contains(rule.Resources, "roles") {
+				if !slices.Equal(rule.Verbs, []string{"get"}) || !slices.Equal(rule.ResourceNames, []string{"mssql-operator-tenant-login"}) {
+					t.Errorf("the only RBAC read is get on the tenant Role itself: %+v", rule)
+				}
+				continue
+			}
 			for _, v := range rule.Verbs {
 				switch v {
 				case "create":
@@ -437,6 +446,9 @@ func TestSecretRightsAreNarrow(t *testing.T) {
 		r := &rbacv1.Role{}
 		_ = yaml.Unmarshal(b, r)
 		for _, rule := range r.Rules {
+			if len(rule.ResourceNames) == 0 {
+				t.Errorf("credential Role must name the credential Secrets: %+v", rule)
+			}
 			for _, v := range rule.Verbs {
 				if v != "update" && v != "patch" {
 					t.Errorf("credential Role grants %s", v)

@@ -414,14 +414,14 @@ func TestReviewAGNameFixedAfterBootstrap(t *testing.T) {
 		t.Fatalf("a set name is immutable")
 	}
 	h.newGroup("h", "b", func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Spec.DatabaseName = "OMS_Other" })
-	h.fake.addDBNamed(ipB, "OMS_Other", stateONLINE)
+	h.fake.addDBNamed("OMS_Other")
 	h.reconcileN("h", 3)
 	g := h.group("h")
 	if g.Status.AvailabilityGroupName != "AG_OMS_Other" {
 		t.Fatalf("recorded name expected: %q", g.Status.AvailabilityGroupName)
 	}
 	g.Spec.AvailabilityGroupName = "AG_Something"
-	if err := k8sClient.Update(context.Background(), g); err == nil || !strings.Contains(err.Error(), "bootstrapped") {
+	if err := k8sClient.Update(context.Background(), g); err == nil || !strings.Contains(err.Error(), "CREATE AVAILABILITY GROUP was attempted") {
 		t.Fatalf("empty -> value after bootstrap must be refused: %v", err)
 	}
 }
@@ -486,7 +486,7 @@ func TestReviewSeedingBoundHoldsWith85Groups(t *testing.T) {
 	for i := range 85 {
 		name := fmt.Sprintf("t%02d", i)
 		dbName := fmt.Sprintf("OMS_T%02d", i)
-		h.fake.addDBNamed(ipB, dbName, stateONLINE)
+		h.fake.addDBNamed(dbName)
 		h.newGroup(name, "b", func(g *sqlv1alpha1.SQLDatabaseGroup) {
 			g.Spec.DatabaseName = dbName
 			g.Spec.Placement.Members = []string{"a", "b"}
@@ -563,7 +563,7 @@ func TestReviewCoordinatorMaxParallelRoleChanges(t *testing.T) {
 	}
 	for _, n := range []string{"g1", "g2", "g3"} {
 		dbName := "OMS_" + n
-		h.fake.addDBNamed(ipB, dbName, stateONLINE)
+		h.fake.addDBNamed(dbName)
 		h.newGroup(n, "b", func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Spec.DatabaseName = dbName })
 		h.reconcileN(n, 8)
 	}
