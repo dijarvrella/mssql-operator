@@ -40,11 +40,19 @@ const tdsTimeout = 30 * time.Second
 // certificate); the connection is still encrypted. Pinning the member's certificate is SQLOP-6.
 type TDSClient struct{}
 
-// tdsDSN is the instance set's connection string. It sets no "connection timeout": go-mssqldb
-// applies that to every read on the connection, so it failed any statement running longer than its
-// value ("i/o timeout"; SQLOP-8 real-SQL run). Every call is bounded by its context instead;
-// "dial timeout" bounds the TCP connect.
-func tdsDSN(t Target) string {
+// Every call is bounded twice: by its context, and by a per-read cap on the connection
+// ("connection timeout", which go-mssqldb applies to EVERY read, not only to the login). The cap is
+// what ends a call to an instance that accepts the connection and then never answers (frozen,
+// SIGSTOP): the context alone does not end the login phase (SQLOP-8 regression test). With a cap
+// of 5 s every statement silent for longer than 5 s failed with an i/o timeout on real SQL Server
+// (SQLOP-8 run 44219312407), so the cap is now the call's own context bound plus a margin.
+const (
+	probeTimeout  = 8 * time.Second
+	readCapMargin = 5 * time.Second
+)
+
+// tdsDSN is the instance set's connection string with the given per-read cap.
+func tdsDSN(t Target, readCap time.Duration) string {
 	u := &url.URL{
 		Scheme: "sqlserver",
 		User:   url.UserPassword(t.User, t.Password),
@@ -54,14 +62,15 @@ func tdsDSN(t Target) string {
 	q.Set("database", "master")
 	q.Set("encrypt", "true")
 	q.Set("TrustServerCertificate", "true")
+	q.Set("connection timeout", strconv.Itoa(int(readCap/time.Second)))
 	q.Set("dial timeout", "3")
 	q.Set("app name", "mssql-operator")
 	u.RawQuery = q.Encode()
 	return u.String()
 }
 
-func (TDSClient) open(t Target) (*sql.DB, error) {
-	db, err := sql.Open("sqlserver", tdsDSN(t))
+func (TDSClient) open(t Target, bound time.Duration) (*sql.DB, error) {
+	db, err := sql.Open("sqlserver", tdsDSN(t, bound+readCapMargin))
 	if err != nil {
 		return nil, err
 	}
@@ -84,12 +93,12 @@ func sanitize(err error) error {
 
 // Probe returns edition, version and the number of local primary replicas.
 func (c TDSClient) Probe(ctx context.Context, t Target) (InstanceInfo, error) {
-	db, err := c.open(t)
+	db, err := c.open(t, probeTimeout)
 	if err != nil {
 		return InstanceInfo{}, sanitize(err)
 	}
 	defer func() { _ = db.Close() }()
-	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
 	var info InstanceInfo
 	row := db.QueryRowContext(ctx, `SET NOCOUNT ON;
@@ -105,7 +114,7 @@ SELECT CAST(SERVERPROPERTY('Edition') AS nvarchar(128)),
 
 // Exec runs one batch.
 func (c TDSClient) Exec(ctx context.Context, t Target, batch string) error {
-	db, err := c.open(t)
+	db, err := c.open(t, tdsTimeout)
 	if err != nil {
 		return sanitize(err)
 	}
@@ -120,7 +129,7 @@ func (c TDSClient) Exec(ctx context.Context, t Target, batch string) error {
 
 // Certificate reads a certificate from master.
 func (c TDSClient) Certificate(ctx context.Context, t Target, name string) (*CertificateInfo, error) {
-	db, err := c.open(t)
+	db, err := c.open(t, tdsTimeout)
 	if err != nil {
 		return nil, sanitize(err)
 	}
@@ -140,7 +149,7 @@ func (c TDSClient) Certificate(ctx context.Context, t Target, name string) (*Cer
 
 // MirroringEndpoints lists the database mirroring endpoints with port, state and certificate.
 func (c TDSClient) MirroringEndpoints(ctx context.Context, t Target) ([]EndpointInfo, error) {
-	db, err := c.open(t)
+	db, err := c.open(t, tdsTimeout)
 	if err != nil {
 		return nil, sanitize(err)
 	}
@@ -171,7 +180,7 @@ LEFT JOIN sys.certificates c ON c.certificate_id = e.certificate_id`)
 
 // Configurations returns value_in_use for the named sp_configure options.
 func (c TDSClient) Configurations(ctx context.Context, t Target, names []string) (map[string]int64, error) {
-	db, err := c.open(t)
+	db, err := c.open(t, tdsTimeout)
 	if err != nil {
 		return nil, sanitize(err)
 	}
@@ -205,7 +214,7 @@ func (c TDSClient) Configurations(ctx context.Context, t Target, names []string)
 
 // CredentialExists reports whether the named server credential exists.
 func (c TDSClient) CredentialExists(ctx context.Context, t Target, name string) (bool, error) {
-	db, err := c.open(t)
+	db, err := c.open(t, tdsTimeout)
 	if err != nil {
 		return false, sanitize(err)
 	}

@@ -99,41 +99,54 @@ func poolKey(t instanceset.Target) string {
 	return fmt.Sprintf("%s:%d/%x", t.Host, t.Port, sum[:8])
 }
 
-// poolDSN is the connection string of the group pool. It sets no "connection timeout":
-// go-mssqldb applies that to every read on the connection, so it failed any statement running
-// longer than its value ("i/o timeout"; JOIN takes 8-13 s on real SQL Server, SQLOP-8). Every call
-// is bounded by its context instead; "dial timeout" bounds the TCP connect.
-func poolDSN(t instanceset.Target) string {
+// Every call is bounded twice: by its context, and by a per-read cap on the connection
+// ("connection timeout", which go-mssqldb applies to EVERY read, not only to the login). The cap is
+// what ends a call to an instance that accepts the connection and then never answers (frozen,
+// SIGSTOP): the context alone does not end the login phase (SQLOP-8 regression test). With a cap
+// of 5 s every statement silent for longer than 5 s failed with an i/o timeout on real SQL Server
+// (JOIN takes 8-13 s; SQLOP-8 run 44219312407), so each cap is now the call's own context bound
+// plus a margin.
+const (
+	execTimeout     = 60 * time.Second
+	snapshotTimeout = 10 * time.Second
+	queryTimeout    = 30 * time.Second
+	readCapMargin   = 5 * time.Second
+)
+
+// poolDSN is the connection string of the group pool with the given per-read cap.
+func poolDSN(t instanceset.Target, readCap time.Duration) string {
 	u := &url.URL{Scheme: "sqlserver", User: url.UserPassword(t.User, t.Password), Host: net.JoinHostPort(t.Host, strconv.Itoa(t.Port))}
 	q := url.Values{}
 	q.Set("database", "master")
 	q.Set("encrypt", "true")
 	q.Set("TrustServerCertificate", "true")
+	q.Set("connection timeout", strconv.Itoa(int(readCap/time.Second)))
 	q.Set("dial timeout", "3")
 	q.Set("app name", "mssql-operator-groups")
 	u.RawQuery = q.Encode()
 	return u.String()
 }
 
-func (p *Pool) db(t instanceset.Target) (*sql.DB, error) {
+func (p *Pool) db(t instanceset.Target, bound time.Duration) (*sql.DB, error) {
+	readCap := bound + readCapMargin
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.dbs == nil {
 		p.dbs = map[string]*sql.DB{}
 	}
-	k := poolKey(t)
+	k := poolKey(t) + "/" + readCap.String()
 	if db, ok := p.dbs[k]; ok {
 		return db, nil
 	}
 	// A new key for the same address (rotated password, new pod on a reused IP): close the old pool.
 	prefix := fmt.Sprintf("%s:%d/", t.Host, t.Port)
 	for old, db := range p.dbs {
-		if strings.HasPrefix(old, prefix) {
+		if strings.HasPrefix(old, prefix) && !strings.HasPrefix(old, poolKey(t)+"/") {
 			_ = db.Close()
 			delete(p.dbs, old)
 		}
 	}
-	db, err := sql.Open("sqlserver", poolDSN(t))
+	db, err := sql.Open("sqlserver", poolDSN(t, readCap))
 	if err != nil {
 		return nil, err
 	}
@@ -157,11 +170,11 @@ func sanitize(err error) error {
 
 // Exec runs one batch.
 func (p *Pool) Exec(ctx context.Context, t instanceset.Target, batch string) error {
-	db, err := p.db(t)
+	db, err := p.db(t, execTimeout)
 	if err != nil {
 		return sanitize(err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, execTimeout)
 	defer cancel()
 	_, err = db.ExecContext(ctx, batch)
 	return sanitize(err)
@@ -169,11 +182,11 @@ func (p *Pool) Exec(ctx context.Context, t instanceset.Target, batch string) err
 
 // Snapshot runs SnapshotSQL.
 func (p *Pool) Snapshot(ctx context.Context, t instanceset.Target) (*MemberSnapshot, error) {
-	db, err := p.db(t)
+	db, err := p.db(t, snapshotTimeout)
 	if err != nil {
 		return nil, sanitize(err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, snapshotTimeout)
 	defer cancel()
 	rows, err := db.QueryContext(ctx, SnapshotSQL)
 	if err != nil {
@@ -274,11 +287,11 @@ func readLogins(rows *sql.Rows, snap *MemberSnapshot) error {
 
 // Query runs a batch and returns every row of its first result set as strings.
 func (p *Pool) Query(ctx context.Context, t instanceset.Target, batch string, args ...any) ([][]string, error) {
-	db, err := p.db(t)
+	db, err := p.db(t, queryTimeout)
 	if err != nil {
 		return nil, sanitize(err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
 	defer cancel()
 	rows, err := db.QueryContext(ctx, batch, args...)
 	if err != nil {
