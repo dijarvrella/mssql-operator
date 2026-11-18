@@ -290,7 +290,18 @@ func cond(mv *sqlv1alpha1.SQLDatabaseMove, typ string) *metav1.Condition {
 
 func sourceWrites(f *fakeSQL) []string { return f.execs(srcHost) }
 
-func ready(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseReadyForCutover }
+// ready: ReadyForCutover with every member at the source's newest log backup and nothing running.
+func ready(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+	if mv.Status.Phase != PhaseReadyForCutover {
+		return false
+	}
+	for _, ms := range mv.Status.Members {
+		if ms.PendingBackups != 0 || ms.Running != "" {
+			return false
+		}
+	}
+	return true
+}
 
 // requestCutover sets the person's instruction (window around now).
 func (h *harness) requestCutover(allow bool) {
@@ -551,7 +562,7 @@ func TestChainBreakStopsPreSeed(t *testing.T) {
 
 func TestStaleCopyIsNeverRestoredOver(t *testing.T) {
 	h := newHarness(t, nil)
-	h.fake.host(ipC).dbs[tdb] = &fakeDB{state: stateONLINE, created: h.clock().Add(-24 * time.Hour), family: "old"}
+	h.fake.host(ipC).dbs[tdb] = &fakeDB{state: stateRESTORING, created: h.clock().Add(-24 * time.Hour), family: "old"}
 	mv := h.until("blocked", 10, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseBlocked })
 	if !strings.Contains(cond(mv, CondBlocked).Message, "StaleCopy") {
 		t.Fatalf("%+v", cond(mv, CondBlocked))

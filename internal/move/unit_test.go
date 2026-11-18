@@ -117,7 +117,7 @@ func TestOutOfOrderLogsAreSortedByLSN(t *testing.T) {
 
 func TestBackupOutsidePrefixOrOtherFamilyBreaks(t *testing.T) {
 	h := chain()
-	h.Logs[0].Devices = []string{"/var/opt/mssql/backup/manual.trn"}
+	h.Logs[1].Devices = []string{"/var/opt/mssql/backup/manual.trn"}
 	_, err := Pending(h, nil, "fam", []string{pfx})
 	if err == nil || !strings.Contains(err.Error(), "not under the backup prefix") {
 		t.Fatalf("want prefix break, got %v", err)
@@ -155,7 +155,7 @@ func TestStatements(t *testing.T) {
 			t.Errorf("full restore %q lacks %q", full, want)
 		}
 	}
-	if strings.Contains(full, "REPLACE") || strings.Contains(full, "RECOVERY,") {
+	if strings.Contains(full, "REPLACE") || strings.Contains(strings.ReplaceAll(full, "NORECOVERY", ""), "RECOVERY") {
 		t.Errorf("no REPLACE, no RECOVERY: %s", full)
 	}
 	if _, err := MoveClauses("x", []FileInfo{{LogicalName: "fs", Type: "S"}}, "/d", "/l"); err == nil {

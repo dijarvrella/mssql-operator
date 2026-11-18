@@ -311,7 +311,14 @@ func (r *Reconciler) stepCatchUp(ctx context.Context, st *state) error {
 		return nil
 	}
 	r.recordHistory(st)
-	last := st.hist.LastLog()
+	// The read starts above the slowest member: when every member already has the newest log
+	// backup it returns none, and the target is the newest one recorded earlier.
+	target := ""
+	if l := st.hist.LastLog(); l != nil {
+		target = l.LastLSN
+	} else if sl := st.mv.Status.SourceLastLogBackup; sl != nil {
+		target = sl.LastLSN
+	}
 	for _, m := range st.members {
 		if err := r.advance(ctx, st, m, true); err != nil {
 			return err
@@ -321,11 +328,11 @@ func (r *Reconciler) stepCatchUp(ctx context.Context, st *state) error {
 		r.cutoverBlocked(st, "MemberBlocked", blocked)
 		return nil
 	}
-	if last == nil {
+	if target == "" {
 		r.cutoverBlocked(st, "NoLogBackup", "the source's history shows no log backup after the full; take one on the source before the cutover")
 		return nil
 	}
-	if ok, behind := r.atLSN(st, last.LastLSN); !ok {
+	if ok, behind := r.atLSN(st, target); !ok {
 		setCond(st.mv, CondCutover, metav1.ConditionTrue, "CatchingUp", "applying the last log backups: "+strings.Join(behind, ", "))
 		st.want(5 * time.Second)
 		return nil
