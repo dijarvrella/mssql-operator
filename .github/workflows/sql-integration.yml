@@ -1,14 +1,19 @@
 # Real SQL Server integration tests (SQLOP-8, issue #15).
 #
-# Starts SQL Server 2025 containers on the runner (three Enterprise Developer instances, or two when
-# three do not fit the runner's memory; two Standard Developer instances in the second job) and runs
-# the opt-in tests behind the build tag `sqlserver` in internal/instanceset and internal/group:
-# the instance-set SQL between real instances, the operator's own group controller (bootstrap,
-# seeding joins, planned moves = T01) against an envtest API server, and observations of SQL Server
-# behaviour the design depends on (T03, traps, T28). Results go to the job summary and an artifact.
+# Starts SQL Server 2025 containers on the runner and runs the opt-in tests behind the build tag
+# `sqlserver`: the instance-set SQL between real instances, the operator's own group controller
+# (bootstrap, seeding joins, planned moves = T01) against an envtest API server, the tenant-login
+# and Resource Governor tests, and observations of SQL Server behaviour the design depends on (T03,
+# traps, T28, remedies, FAILOVER boundary). Results go to the job summary and an artifact.
 #
-# Runs on demand, nightly, and on pull requests that carry the label `sql-integration` or touch the
-# SQL code (see the gate job); ordinary pull requests only run the two-second gate.
+# When it runs (runner minutes are metered on this private repository):
+# - full matrix (about 90 runner-minutes, ~25 min wall): workflow_dispatch; a pull request that
+#   carries the label `sql-integration`; the nightly schedule, but only when main changed since the
+#   last successful nightly;
+# - smoke (one instance, the tests that verify operator code against SQL: ConfigureMember, the
+#   single-replica group, tenant logins; ~6 min): a pull request that touches the SQL code paths
+#   listed in the gate;
+# - nothing else: every other pull request only runs the gate (seconds).
 name: sql-integration
 
 on:
@@ -26,100 +31,82 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: sql-integration-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
-
 jobs:
   gate:
-    if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
       pull-requests: read
+      actions: read
     outputs:
-      run: ${{ steps.decide.outputs.run }}
+      matrix: ${{ steps.decide.outputs.matrix }}
     steps:
       - id: decide
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          SHA: ${{ github.sha }}
           PR: ${{ github.event.pull_request.number }}
           ACTION: ${{ github.event.action }}
           ADDED_LABEL: ${{ github.event.label.name }}
           HAS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'sql-integration') }}
         run: |
-          run=false
-          if [ "$ACTION" = labeled ] && [ "$ADDED_LABEL" != sql-integration ]; then
-            echo "another label was added; nothing to do"
-          elif [ "$HAS_LABEL" = true ]; then
-            run=true; echo "label sql-integration present"
-          else
-            files=$(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[].filename')
-            if printf '%s\n' "$files" | grep -E -q \
-                '^internal/.*/sql[^/]*\.go$|^internal/.*/tds\.go$|^internal/sqltest/|^internal/group/move\.go$|^internal/group/observe\.go$|^\.github/workflows/sql-integration\.yml$'; then
-              run=true; echo "the pull request touches the SQL code"
-            else
-              echo "no SQL code touched and no sql-integration label"
-            fi
-          fi
-          echo "run=$run" >> "$GITHUB_OUTPUT"
+          full='[
+            {"edition":"EnterpriseDeveloper","instances":3,"part":"core","tests":"TestSQLServer(SingleReplica|OperatorBootstrap|TenantLogin|Traps)","instanceset":"TestSQLServer","rg":true,"envtest":true},
+            {"edition":"EnterpriseDeveloper","instances":3,"part":"t03-three","tests":"TestSQLServerT03ThreeReplicas","instanceset":"","rg":false,"envtest":false},
+            {"edition":"EnterpriseDeveloper","instances":3,"part":"t03-two","tests":"TestSQLServerT03TwoReplicas","instanceset":"","rg":false,"envtest":false},
+            {"edition":"EnterpriseDeveloper","instances":3,"part":"resync","tests":"TestSQLServerResyncAfterMove","instanceset":"","rg":false,"envtest":false},
+            {"edition":"EnterpriseDeveloper","instances":3,"part":"remedy-rate-1","tests":"TestSQLServerRemedyRate/wait-(0|1|2)s","instanceset":"","rg":false,"envtest":false},
+            {"edition":"EnterpriseDeveloper","instances":3,"part":"remedy-rate-2","tests":"TestSQLServerRemedyRate/wait-(3|5|10)s","instanceset":"","rg":false,"envtest":false},
+            {"edition":"EnterpriseDeveloper","instances":3,"part":"stale-primary","tests":"TestSQLServer(StalePrimaryWait|LargeRejoin)","instanceset":"","rg":false,"envtest":false},
+            {"edition":"EnterpriseDeveloper","instances":3,"part":"failover-boundary","tests":"TestSQLServerFailoverBoundary","instanceset":"","rg":false,"envtest":false},
+            {"edition":"StandardDeveloper","instances":2,"part":"all","tests":"TestSQLServer","instanceset":"TestSQLServer","rg":false,"envtest":true}
+          ]'
+          smoke='[{"edition":"EnterpriseDeveloper","instances":1,"part":"smoke","tests":"TestSQLServer(SingleReplicaGroup|TenantLogin)","instanceset":"TestSQLServerConfigureMember","rg":false,"envtest":false}]'
+          choice=none
+          case "$EVENT" in
+            workflow_dispatch) choice=full ;;
+            schedule)
+              last=$(gh api "repos/$REPO/actions/workflows/sql-integration.yml/runs?event=schedule&status=success&per_page=1" --jq '.workflow_runs[0].head_sha // ""')
+              if [ "$last" = "$SHA" ]; then echo "main unchanged since the last successful nightly ($SHA)"; else choice=full; fi ;;
+            pull_request)
+              if [ "$ACTION" = labeled ] && [ "$ADDED_LABEL" != sql-integration ]; then
+                echo "another label was added; nothing to do"
+              elif [ "$HAS_LABEL" = true ]; then
+                choice=full
+              else
+                files=$(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[].filename')
+                if printf '%s\n' "$files" | grep -E -q \
+                    '^internal/.*/sql[^/]*\.go$|^internal/.*/tds\.go$|^internal/group/(ladder|stale|move|controller|observe|sql)\.go$|^internal/(rg|logins|move|sqltest)/|^\.github/workflows/sql-integration\.yml$'; then
+                  choice=smoke
+                fi
+              fi ;;
+          esac
+          echo "decision: $choice"
+          case "$choice" in
+            full) m="$full" ;;
+            smoke) m="$smoke" ;;
+            *) m='[]' ;;
+          esac
+          echo "matrix=$(printf '%s' "$m" | tr -d '\n' | tr -s ' ')" >> "$GITHUB_OUTPUT"
 
   sql:
     needs: gate
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.gate.outputs.run == 'true') }}
+    if: ${{ needs.gate.outputs.matrix != '[]' && needs.gate.outputs.matrix != '' }}
     name: sql (${{ matrix.edition }}, ${{ matrix.part }})
     runs-on: ubuntu-24.04
     timeout-minutes: 35
-    # Standard mode is a secondary mode with a known refusal (REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT,
-    # msg 41199, docs/design/14-real-sql-findings.md): its job reports but does not fail the workflow.
-    continue-on-error: ${{ matrix.edition == 'StandardDeveloper' }}
+    # Per job, so a new push to the same pull request replaces only the same part, and a label event
+    # that the gate rejects cancels nothing.
+    concurrency:
+      group: sql-integration-${{ github.event.pull_request.number || github.ref }}-${{ matrix.part }}
+      cancel-in-progress: true
     strategy:
       fail-fast: false
       matrix:
-        # The Enterprise cases are split over four runners so a full run stays near 20 minutes:
-        # "core" (instance set, single replica, operator-driven T01, tenant logins, traps, Resource
-        # Governor), the two T03 sets (promotion after loss of the primary, three and two replicas)
-        # "resync" (what brings the third replica back after a move) and "failover-boundary" (where a
-        # plain FAILOVER stops demoting the old primary).
-        include:
-          - edition: EnterpriseDeveloper
-            instances: 3
-            part: core
-            tests: 'TestSQLServer(SingleReplica|OperatorBootstrap|TenantLogin|Traps)'
-            instanceset: true
-            rg: true
-          - edition: EnterpriseDeveloper
-            instances: 3
-            part: t03-three
-            tests: 'TestSQLServerT03ThreeReplicas'
-            instanceset: false
-            rg: false
-          - edition: EnterpriseDeveloper
-            instances: 3
-            part: t03-two
-            tests: 'TestSQLServerT03TwoReplicas'
-            instanceset: false
-            rg: false
-          - edition: EnterpriseDeveloper
-            instances: 3
-            part: resync
-            tests: 'TestSQLServerResyncAfterMove'
-            instanceset: false
-            rg: false
-          - edition: EnterpriseDeveloper
-            instances: 3
-            part: failover-boundary
-            tests: 'TestSQLServerFailoverBoundary'
-            instanceset: false
-            rg: false
-          - edition: StandardDeveloper
-            instances: 2
-            part: all
-            tests: 'TestSQLServer'
-            instanceset: true
-            rg: false
+        include: ${{ fromJSON(needs.gate.outputs.matrix) }}
     env:
       IMAGE: mcr.microsoft.com/mssql/server:2025-latest
       SQLOP_ITEST_EDITION: ${{ matrix.edition }}
@@ -146,8 +133,8 @@ jobs:
           fit=$(( (mem_mb - 2048) / 1536 ))
           want=${{ matrix.instances }}
           n=$(( fit < want ? fit : want ))
-          if [ "$n" -lt 2 ]; then
-            echo "::error::the runner has ${mem_mb} MB; not even two SQL Server instances fit"; exit 1
+          if [ "$n" -lt 1 ] || { [ "$want" -ge 2 ] && [ "$n" -lt 2 ]; }; then
+            echo "::error::the runner has ${mem_mb} MB; not enough for $want SQL Server instances"; exit 1
           fi
           if [ "$n" -lt "$want" ]; then
             echo "::warning::the runner has ${mem_mb} MB: only $n of $want SQL Server instances fit; three-replica cases are skipped and reported INCOMPLETE"
@@ -170,6 +157,7 @@ jobs:
           key: tools-${{ runner.os }}-${{ hashFiles('Makefile', '.custom-gcl.yml', 'go.mod') }}
 
       - name: Envtest binaries
+        if: ${{ matrix.envtest }}
         run: |
           assets=$(make -s setup-envtest | tail -1)
           test -x "$assets/kube-apiserver" || { echo "::error::envtest binaries missing: $assets"; exit 1; }
@@ -271,23 +259,38 @@ jobs:
           docker stats --no-stream
 
       - name: Instance-set SQL between real instances
-        if: ${{ success() && matrix.instanceset }}
+        if: ${{ success() && matrix.instanceset != '' }}
         working-directory: internal/instanceset
         run: |
           set -o pipefail
-          "$RUNNER_TEMP/itest-instanceset" -test.v -test.timeout 10m -test.run 'TestSQLServer' 2>&1 | tee "$RUNNER_TEMP/report/instanceset.log"
+          "$RUNNER_TEMP/itest-instanceset" -test.v -test.timeout 10m -test.run '${{ matrix.instanceset }}' 2>&1 | tee "$RUNNER_TEMP/report/instanceset.log"
 
-      # Known failure, SQLOP-14 #10: TestSQLServerClassificationAndCap and
+      # Expected failure bound to SQLOP-14 #10: TestSQLServerClassificationAndCap and
       # TestSQLServerSlowClassifierRescue fail with "connection failed" from LoginProbe against
-      # 127.0.0.1:14333 (also when run first; cause open). The step reports but does not fail the
-      # job until the owner resolves it; its log is in the artifact.
-      - name: Resource Governor on a real instance (known failure, SQLOP-14 #10)
+      # 127.0.0.1:14333 (also when run first; cause open). The step passes only on exactly that
+      # failure (XFAIL); it fails when they pass (XPASS: remove this marker) or fail differently.
+      - name: Resource Governor on a real instance (XFAIL SQLOP-14 #10)
         if: ${{ success() && matrix.rg }}
-        continue-on-error: true
         working-directory: internal/rg
         run: |
-          set -o pipefail
-          "$RUNNER_TEMP/itest-rg" -test.v -test.timeout 10m -test.run 'TestSQLServer' 2>&1 | tee "$RUNNER_TEMP/report/rg.log"
+          log="$RUNNER_TEMP/report/rg.log"
+          status=0
+          "$RUNNER_TEMP/itest-rg" -test.v -test.timeout 10m -test.run 'TestSQLServer' > "$log" 2>&1 || status=$?
+          cat "$log"
+          failed=$(grep -E '^--- FAIL: ' "$log" | awk '{print $3}' | sort | tr '\n' ' ')
+          conn=$(grep -cE 'sqlserver_integration_test.go:[0-9]+: connection failed$' "$log" || true)
+          if [ "$status" -eq 0 ]; then
+            echo "::error::XPASS: the Resource Governor tests pass; remove the SQLOP-14 #10 expected failure"
+            echo "| Resource Governor tests (SQLOP-14) | XPASS | the known failure #10 did not occur; remove the marker | |" >> "$RUNNER_TEMP/report/results.md"
+            exit 1
+          fi
+          if [ "$failed" = "TestSQLServerClassificationAndCap TestSQLServerSlowClassifierRescue " ] && [ "$conn" -eq 2 ]; then
+            echo "XFAIL (SQLOP-14 #10): exactly the two known tests failed with \"connection failed\""
+            echo "| Resource Governor tests (SQLOP-14) | XFAIL | known defect, SQLOP-14 #10: ClassificationAndCap and SlowClassifierRescue fail with connection failed from LoginProbe | |" >> "$RUNNER_TEMP/report/results.md"
+            exit 0
+          fi
+          echo "::error::the Resource Governor tests failed differently from the known failure #10: failed [$failed], connection-failed lines $conn"
+          exit 1
 
       - name: Groups, planned moves and observations
         if: ${{ !cancelled() }}
@@ -328,7 +331,7 @@ jobs:
             echo
             echo "Runner: $(nproc) CPUs, ${MEM_MB:-?} MB. Image: \`${IMAGE_DIGEST:-$IMAGE}\`. Commit: \`$GITHUB_SHA\`."
             echo
-            echo "PASS/FAIL judge the operator's own code; XFAIL is a known operator defect tracked in the named issue (does not fail the job; XPASS, the defect no longer occurring, does); OBSERVATION records SQL Server behaviour and never fails the job; INCOMPLETE could not run to the end. The Resource Governor step (SQLOP-14 #10) and the Standard job (finding 14.1 item 5) report without failing the workflow."
+            echo "PASS/FAIL judge the operator's own code; XFAIL is a known operator defect with its exact signature, tracked in the named issue (XPASS, the defect no longer occurring, and any other failure fail the job); OBSERVATION records SQL Server behaviour and does not fail the job; INCOMPLETE could not run to the end and fails the job."
             echo
             echo "| case | result | summary | key numbers |"
             echo "|---|---|---|---|"
@@ -340,6 +343,20 @@ jobs:
             echo
             echo "</details>"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Incomplete cases make the job red
+        if: ${{ !cancelled() }}
+        run: |
+          r="$RUNNER_TEMP/report/results.jsonl"
+          n=$(grep -c '"result":"INCOMPLETE"' "$r" 2>/dev/null || true)
+          x=$(grep -c '"result":"XFAIL"' "$r" 2>/dev/null || true)
+          echo "incomplete cases: ${n:-0}; expected failures: ${x:-0}"
+          echo "Incomplete cases: ${n:-0}. Expected failures (XFAIL): ${x:-0}." >> "$GITHUB_STEP_SUMMARY"
+          if [ "${n:-0}" -gt 0 ]; then
+            grep '"result":"INCOMPLETE"' "$r" | sed 's/.*"case":"\([^"]*\)".*"summary":"\([^"]*\)".*/\1: \2/' | head -20
+            echo "::error::${n} case(s) ended INCOMPLETE; a run with incomplete cases is not green"
+            exit 1
+          fi
 
       - name: Collect container logs
         if: ${{ always() }}
@@ -356,5 +373,5 @@ jobs:
         with:
           name: sql-integration-${{ matrix.edition }}-${{ matrix.part }}
           path: ${{ runner.temp }}/report
-          retention-days: 14
+          retention-days: 90
           if-no-files-found: ignore
