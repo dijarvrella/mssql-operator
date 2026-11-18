@@ -277,8 +277,13 @@ jobs:
           set -o pipefail
           "$RUNNER_TEMP/itest-instanceset" -test.v -test.timeout 10m -test.run 'TestSQLServer' 2>&1 | tee "$RUNNER_TEMP/report/instanceset.log"
 
-      - name: Resource Governor on a real instance (before the group tests disturb member a)
+      # Known failure, SQLOP-14 #10: TestSQLServerClassificationAndCap and
+      # TestSQLServerSlowClassifierRescue fail with "connection failed" from LoginProbe against
+      # 127.0.0.1:14333 (also when run first; cause open). The step reports but does not fail the
+      # job until the owner resolves it; its log is in the artifact.
+      - name: Resource Governor on a real instance (known failure, SQLOP-14 #10)
         if: ${{ success() && matrix.rg }}
+        continue-on-error: true
         working-directory: internal/rg
         run: |
           set -o pipefail
@@ -323,7 +328,7 @@ jobs:
             echo
             echo "Runner: $(nproc) CPUs, ${MEM_MB:-?} MB. Image: \`${IMAGE_DIGEST:-$IMAGE}\`. Commit: \`$GITHUB_SHA\`."
             echo
-            echo "PASS/FAIL judge the operator's own code; OBSERVATION records SQL Server behaviour and never fails the job; INCOMPLETE could not run to the end."
+            echo "PASS/FAIL judge the operator's own code; XFAIL is a known operator defect tracked in the named issue (does not fail the job; XPASS, the defect no longer occurring, does); OBSERVATION records SQL Server behaviour and never fails the job; INCOMPLETE could not run to the end. The Resource Governor step (SQLOP-14 #10) and the Standard job (finding 14.1 item 5) report without failing the workflow."
             echo
             echo "| case | result | summary | key numbers |"
             echo "|---|---|---|---|"

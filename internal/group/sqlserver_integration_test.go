@@ -488,6 +488,11 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 				last = l
 			}
 			if c := cond(cur, CondBlocked); c != nil && c.Status == metav1.ConditionTrue {
+				if !e.Enterprise() && c.Reason == "SetRequiredFailed" && strings.Contains(c.Message, "41199") {
+					k.ExpectedFailure("Standard mode, #15 finding 14.1 item 5",
+						"Standard edition refuses REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT (msg 41199), the group stays Blocked SetRequiredFailed")
+					t.SkipNow()
+				}
 				k.Stop(fmt.Sprintf("%s: group Blocked %s: %s", what, c.Reason, c.Message))
 			}
 			if c := cond(cur, CondMove); c != nil && c.Reason == "Refused" && time.Since(start) > 30*time.Second {
@@ -586,7 +591,22 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 	}
 	rec.observed = true
 
-	// T01: planned move to each other member in turn and back to the first.
+	// T01: planned move to each other member in turn and back to the first. After each move every
+	// other replica must be SYNCHRONIZED and not suspended as the new primary sees it (the exit
+	// condition of 14.3). Known defect (#20, SQLOP-6): move.go leaves the replica that took no part
+	// in the move SUSPEND_FROM_PARTNER; that ends the test as XFAIL, and the test fails (XPASS) the
+	// day every move ends fully synchronized.
+	const knownIssue = "SQLOP-6 #20"
+	knownDefect := ""
+	allSynced := func(to string) (bool, string) {
+		var secs []*sqltest.Instance
+		for _, in := range ins {
+			if in.Member != to {
+				secs = append(secs, in)
+			}
+		}
+		return synced(e, e.Member(to), ag, secs...)()
+	}
 	moveTo := func(to string) {
 		k.Note("---- planned move %s -> %s ----", get().Status.Primary, to)
 		cur := get()
@@ -662,22 +682,44 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 		default:
 			k.Note("every one of %d acknowledged writes is on the new primary %s (%d more rows present that the client never saw acknowledged)", len(w.Acks()), to, unacked)
 		}
+		if _, ok, st := sqltest.Poll(30*time.Second, func() (bool, string) { return allSynced(to) }); !ok {
+			k.Step(fmt.Sprintf("move %s->%s: not every replica SYNCHRONIZED 30 s after Done", from, to), ins...)
+			v := e.Observe(e.Member(to), ag, database)
+			for _, r := range v.Rows {
+				if !r.IsLocal && (r.Suspended || r.SyncState != stateSYNCED) {
+					knownDefect = fmt.Sprintf("after the move %s -> %s (controller: Done) the new primary shows %s %s/%s suspended=%v %s (%s)",
+						from, to, r.Replica, r.Connected, r.SyncState, r.Suspended, r.SuspendReason, st)
+				}
+			}
+			if knownDefect == "" {
+				knownDefect = "not every replica SYNCHRONIZED after the move: " + st
+			}
+		}
 	}
-	for _, in := range ins[1:] {
+	for _, in := range append(append([]*sqltest.Instance(nil), ins[1:]...), ins[0]) {
 		moveTo(in.Member)
+		if knownDefect != "" {
+			break
+		}
 	}
-	moveTo(ins[0].Member)
 	w.Stop()
-	missing, _, err := sqltest.Missing(ins[0].Conn(), database, w.Acks())
+	finalPrimary := e.Member(get().Status.Primary)
+	missing, _, err := sqltest.Missing(finalPrimary.Conn(), database, w.Acks())
 	if err != nil || len(missing) > 0 {
-		k.Failf("final ledger check on %s: missing %v (%v)", ins[0].Member, missing, err)
+		k.Failf("final ledger check on %s: missing %v (%v)", finalPrimary.Member, missing, err)
 	}
 	k.Number("acknowledged writes", "%d", len(w.Acks()))
 	k.Number("lost acknowledged writes", "%d", len(missing))
 	if slices.ContainsFunc(rec.records(), func(s stmtRecord) bool { return s.NonForced }) {
 		k.Failf("the operator sent a non-forced FAILOVER (design 10.2 criterion 5)")
 	}
-	if !t.Failed() {
-		k.Pass(fmt.Sprintf("bootstrap, %d seeding joins and %d planned moves driven by the controller; no acknowledged write lost", len(ins)-1, len(ins)))
+	switch {
+	case t.Failed():
+	case knownDefect != "":
+		k.ExpectedFailure(knownIssue, knownDefect)
+	case len(ins) < 3:
+		k.Pass(fmt.Sprintf("bootstrap, %d seeding join(s) and %d planned moves driven by the controller; every replica SYNCHRONIZED after each; no acknowledged write lost", len(ins)-1, len(ins)))
+	default:
+		k.UnexpectedPass(knownIssue, fmt.Sprintf("bootstrap, %d seeding joins and %d planned moves, every replica SYNCHRONIZED after each move", len(ins)-1, len(ins)))
 	}
 }

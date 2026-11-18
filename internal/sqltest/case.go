@@ -156,6 +156,23 @@ func (c *Case) Failf(format string, args ...any) {
 	c.T.Error(msg)
 }
 
+// ExpectedFailure ends an operator-code case whose failure is known and tracked (issue): XFAIL,
+// the test passes.
+func (c *Case) ExpectedFailure(issue, summary string) {
+	c.T.Helper()
+	c.finish(ExpectedFail, "known defect, "+issue+": "+summary)
+	c.T.Logf("XFAIL (%s): %s", issue, summary)
+}
+
+// UnexpectedPass ends an operator-code case whose known failure did not happen: XPASS, the test
+// fails so the expected-failure marker is removed.
+func (c *Case) UnexpectedPass(issue, summary string) {
+	c.T.Helper()
+	msg := "the known defect of " + issue + " did not occur (" + summary + "); remove the expected-failure marker"
+	c.finish(ExpectedFailPassed, msg)
+	c.T.Error(msg)
+}
+
 // Observed ends an observation case.
 func (c *Case) Observed(summary string) { c.T.Helper(); c.finish(Observation, summary) }
 
