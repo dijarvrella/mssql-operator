@@ -147,7 +147,7 @@ func TestDefaultInstallationHasNoLegacyPieces(t *testing.T) {
 		}
 	}
 	slices.Sort(crds)
-	if !slices.Equal(crds, []string{"sqldatabasegroups.sqlop.digitaldisruptors.tech", "sqlinstancesets.sqlop.digitaldisruptors.tech"}) {
+	if !slices.Equal(crds, []string{"sqldatabasegroups." + sqlv1alpha1.GroupVersion.Group, "sqldatabasemoves." + sqlv1alpha1.GroupVersion.Group, "sqlinstancesets." + sqlv1alpha1.GroupVersion.Group}) {
 		t.Errorf("default installer CRDs: %v", crds)
 	}
 	for _, r := range roles {
@@ -354,6 +354,10 @@ func TestDefaultManagerHasNoClusterWidePodWatch(t *testing.T) {
 			t.Fatalf("expected the label-scoped %s watch to be present", coll)
 		}
 	}
+	// No controller (the move included) lists or watches Secrets: they are read by name.
+	if unf, fil := rec.collectionReads("/secrets", "", true); len(unf)+len(fil) != 0 {
+		t.Fatalf("Secret list/watch requests: %v %v", unf, fil)
+	}
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
 	for _, q := range rec.reqs {
@@ -454,6 +458,56 @@ func TestSecretRightsAreNarrow(t *testing.T) {
 					t.Errorf("credential Role grants %s", v)
 				}
 			}
+		}
+	}
+}
+
+// SQLOP-9: the move controller adds no Secret right to the ClusterRole (get and create stay the
+// only verbs, checked above); the source credential is read through a namespaced Role that names
+// the Secret and grants get only.
+func TestMoveSourceSecretRoleIsNarrow(t *testing.T) {
+	docs := readDocs(t, filepath.Join("..", "..", "config", "sql-namespace-rbac", "move-source-role.yaml"))
+	roles := 0
+	for _, b := range docs {
+		var d doc
+		_ = yaml.Unmarshal(b, &d)
+		if d.Kind == "ClusterRole" || d.Kind == "ClusterRoleBinding" {
+			t.Fatalf("the source credential must not be granted cluster-wide: %s", d.Kind)
+		}
+		if d.Kind != kindRole {
+			continue
+		}
+		roles++
+		r := &rbacv1.Role{}
+		_ = yaml.Unmarshal(b, r)
+		if r.Namespace == "" {
+			t.Errorf("Role without namespace")
+		}
+		for _, rule := range r.Rules {
+			if !slices.Equal(rule.Resources, []string{"secrets"}) || len(rule.ResourceNames) == 0 || !slices.Equal(rule.Verbs, []string{"get"}) {
+				t.Errorf("source credential rule must be get on named Secrets only: %+v", rule)
+			}
+		}
+	}
+	if roles != 1 {
+		t.Fatalf("want one Role, got %d", roles)
+	}
+	// The move's generated rules: no delete anywhere, create only on groups (and Leases), never on
+	// moves themselves; Secrets untouched.
+	role := &rbacv1.ClusterRole{}
+	raw, err := os.ReadFile(filepath.Join("..", "..", "config", "rbac", "role.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := yaml.Unmarshal(raw, role); err != nil {
+		t.Fatal(err)
+	}
+	for _, rule := range role.Rules {
+		if slices.Contains(rule.Resources, "sqldatabasemoves") && (slices.Contains(rule.Verbs, "create") || slices.Contains(rule.Verbs, "delete")) {
+			t.Errorf("the operator must not create or delete moves: %+v", rule)
+		}
+		if slices.Contains(rule.Resources, "sqldatabasegroups") && slices.Contains(rule.Verbs, "delete") {
+			t.Errorf("the operator must not delete groups: %+v", rule)
 		}
 	}
 }

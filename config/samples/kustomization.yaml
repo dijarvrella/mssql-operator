@@ -4,4 +4,5 @@ resources:
 - sql_v1alpha1_sqlserveravailabilitygroup.yaml
 - sqlop_v1alpha1_sqlinstanceset.yaml
 - sqlop_v1alpha1_sqldatabasegroup.yaml
+- sqlop_v1alpha1_sqldatabasemove.yaml
 # +kubebuilder:scaffold:manifestskustomizesamples

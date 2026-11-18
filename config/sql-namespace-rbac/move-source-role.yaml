@@ -1,0 +1,33 @@
+# Applied once in the SQL namespace (the samples use "sqlop") when a database is moved from the old
+# tier (SQLDatabaseMove, SQLOP-9). The move reads the login for the source (spec.source.
+# credentialsSecretRef) by name only: get on the named Secrets, no list or watch, nothing else.
+# Add each Secret a move names to resourceNames (onboarding step of a wave); one Secret normally
+# serves every move of the wave. Values never appear in status, events or logs.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: mssql-operator-move-source
+  namespace: sqlop
+  labels:
+    app.kubernetes.io/name: mssql-operator
+rules:
+- apiGroups: [""]
+  resources: [secrets]
+  resourceNames: [sqlop-legacy-sa]
+  verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: mssql-operator-move-source
+  namespace: sqlop
+  labels:
+    app.kubernetes.io/name: mssql-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: mssql-operator-move-source
+subjects:
+- kind: ServiceAccount
+  name: mssql-operator-controller-manager
+  namespace: sqlop-system

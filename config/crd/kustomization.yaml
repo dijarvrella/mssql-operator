@@ -4,6 +4,7 @@
 resources:
 - bases/sqlop.digitaldisruptors.tech_sqlinstancesets.yaml
 - bases/sqlop.digitaldisruptors.tech_sqldatabasegroups.yaml
+- bases/sqlop.digitaldisruptors.tech_sqldatabasemoves.yaml
 # The two kinds inherited from v0.46 (sqlserverinstances, sqlserveravailabilitygroups) are generated
 # into bases/ for the legacy controllers' tests but are not installed by default (config/legacy).
 # +kubebuilder:scaffold:crdkustomizeresource

@@ -28,8 +28,8 @@ import (
 	"github.com/dijarvrella/mssql-operator/internal/controller"
 	"github.com/dijarvrella/mssql-operator/internal/group"
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
-	"github.com/dijarvrella/mssql-operator/internal/rg"
 	"github.com/dijarvrella/mssql-operator/internal/move"
+	"github.com/dijarvrella/mssql-operator/internal/rg"
 	webhookv1alpha1 "github.com/dijarvrella/mssql-operator/internal/webhook/v1alpha1"
 )
 

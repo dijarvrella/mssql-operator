@@ -1,0 +1,29 @@
+# One tenant moved from OMS_AG into its own group (docs/design/08-migration.md, runbook 8.11).
+# Pre-seed starts with preSeed: true; the cutover only when a person sets cutover.requested inside
+# the window, allowSourceTailLogBackup, and (once the tenant is scaled to zero) cutover.tenantStopped.
+apiVersion: sqlop.digitaldisruptors.tech/v1alpha1
+kind: SQLDatabaseMove
+metadata:
+  name: move-oms-skoolkraft
+  namespace: sqlop
+spec:
+  instanceSet: production
+  databaseName: OMS_SkoolKraft
+  source:
+    host: oms-ag-listener.sql-ag.svc.cluster.local
+    availabilityGroup: OMS_AG
+    credentialsSecretRef:
+      name: sqlop-legacy-sa
+  backup:
+    urlPrefix: s3://s3.us-east-va.io.cloud.ovh.us/squiderp-oms-attachments/_sqlbackup/OMS_SkoolKraft/
+  group:
+    name: oms-skoolkraft
+    preferredPrimary: b
+    login:
+      secret:
+        namespace: tenant-skoolkraft
+  preSeed: true
+  cutover:
+    requested: false
+    tenantStopped: false
+  allowSourceTailLogBackup: false
