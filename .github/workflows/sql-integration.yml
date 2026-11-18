@@ -63,8 +63,8 @@ jobs:
             {"edition":"EnterpriseDeveloper","instances":3,"part":"t03-three","tests":"TestSQLServerT03ThreeReplicas","instanceset":"","rg":false,"envtest":false},
             {"edition":"EnterpriseDeveloper","instances":3,"part":"t03-two","tests":"TestSQLServerT03TwoReplicas","instanceset":"","rg":false,"envtest":false},
             {"edition":"EnterpriseDeveloper","instances":3,"part":"resync","tests":"TestSQLServerResyncAfterMove","instanceset":"","rg":false,"envtest":false},
-            {"edition":"EnterpriseDeveloper","instances":3,"part":"remedy-rate-1","tests":"TestSQLServerRemedyRate/wait-(0|1|2)s","instanceset":"","rg":false,"envtest":false},
-            {"edition":"EnterpriseDeveloper","instances":3,"part":"remedy-rate-2","tests":"TestSQLServerRemedyRate/wait-(3|5|10)s","instanceset":"","rg":false,"envtest":false},
+            {"edition":"EnterpriseDeveloper","instances":3,"part":"remedy-rate-1","tests":"^TestSQLServerRemedyRate$/^wait-(0|1|2)s$","instanceset":"","rg":false,"envtest":false},
+            {"edition":"EnterpriseDeveloper","instances":3,"part":"remedy-rate-2","tests":"^TestSQLServerRemedyRate$/^wait-(3|5|10)s$","instanceset":"","rg":false,"envtest":false},
             {"edition":"EnterpriseDeveloper","instances":3,"part":"stale-primary","tests":"TestSQLServer(StalePrimaryWait|LargeRejoin)","instanceset":"","rg":false,"envtest":false},
             {"edition":"EnterpriseDeveloper","instances":3,"part":"failover-boundary","tests":"TestSQLServerFailoverBoundary","instanceset":"","rg":false,"envtest":false},
             {"edition":"StandardDeveloper","instances":2,"part":"all","tests":"TestSQLServer","instanceset":"TestSQLServer","rg":false,"envtest":true}
