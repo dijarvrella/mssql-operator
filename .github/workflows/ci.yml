@@ -56,7 +56,9 @@ jobs:
 
       # Every cache restore is bounded (2 minutes, and the download itself gives up after 2) and is
       # the only step with continue-on-error: a stalled or failed restore is a cache miss, whatever
-      # it may have half-extracted is removed, and the job builds without the cache.
+      # it may have half-extracted is removed, and the job builds without the cache. The stalled-
+      # restore path itself has never been exercised: the only run since (44308599067) had a cold
+      # Go cache (a 1-second miss) and a tool-cache hit.
       - name: Restore the Go module and build cache
         id: gocache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -193,7 +195,16 @@ jobs:
                   f.write("### Ten slowest unit tests\n\n```\n" + "\n".join(lines) + "\n```\n")
           PY
           set -o pipefail
-          make test GO_TEST_ARGS="-timeout 20m -json" 2>&1 | python3 -u "$RUNNER_TEMP/gotest-summary.py"
+          start=$SECONDS
+          status=0
+          make test GO_TEST_ARGS="-timeout 20m -json" 2>&1 | python3 -u "$RUNNER_TEMP/gotest-summary.py" || status=$?
+          # The suite's duration next to the go test limit, so a creeping suite is visible (a cold
+          # check job ran it for 13m54s in run 44308599067; the cheaper 85-group test is SQLOP-6's).
+          took=$((SECONDS - start))
+          line="Unit tests took $((took / 60))m$((took % 60))s; the go test limit is 20m per package (the step includes building the test binaries)."
+          echo "$line"
+          printf '\n%s\n' "$line" >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
 
       # The real-SQL tests (internal/group, instanceset, rg) build only with the tag sqlserver and run
       # in sql-integration.yml; vet them here so a broken test file fails the ordinary CI.

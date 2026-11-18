@@ -225,7 +225,9 @@ jobs:
 
       # Every cache restore is bounded (2 minutes, and the download itself gives up after 2) and is
       # the only step with continue-on-error: a stalled or failed restore is a cache miss, whatever
-      # it may have half-extracted is removed, and the job builds without the cache.
+      # it may have half-extracted is removed, and the job builds without the cache. The stalled-
+      # restore path itself has never been exercised: the only run since (44308599067) had a cold
+      # Go cache (a 1-second miss) and a tool-cache hit.
       - name: Restore the Go module and build cache
         id: gocache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
