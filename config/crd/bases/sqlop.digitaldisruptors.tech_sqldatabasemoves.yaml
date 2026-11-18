@@ -803,12 +803,21 @@ spec:
                         own restores on this member.
                       format: int64
                       type: integer
+                    restoreDigest:
+                      type: string
                     restoreStartedAt:
                       description: |-
                         RestoreStartedAt is the member's own clock (UTC) when the move checked that no database of the
                         name existed and started the full restore. A copy created after it is the move's own.
                       format: date-time
                       type: string
+                    restoresConfirmed:
+                      description: |-
+                        RestoresConfirmed and RestoreDigest describe every restore of the current chain this move
+                        sent and saw succeed, in order (a digest of type, first and last LSN of each): the member's
+                        restore history since chainStartedAt must match it exactly for the "never recovered" proof.
+                      format: int32
+                      type: integer
                     running:
                       description: Running describes the restore in progress ("" =
                         none).
@@ -816,6 +825,32 @@ spec:
                     runningSince:
                       format: date-time
                       type: string
+                    sending:
+                      description: Sending is the backup the restore in flight restores
+                        (set before it is sent).
+                      properties:
+                        bytes:
+                          format: int64
+                          type: integer
+                        devices:
+                          items:
+                            type: string
+                          type: array
+                        finished:
+                          description: Finished is the backup's finish time (UTC,
+                            from the source).
+                          format: date-time
+                          type: string
+                        firstLSN:
+                          type: string
+                        lastLSN:
+                          type: string
+                        type:
+                          description: 'Type: D (full), I (differential), L (log).'
+                          type: string
+                      required:
+                      - type
+                      type: object
                     state:
                       description: 'State: Pending, Restoring, Following, AtTail,
                         Recovered, Blocked.'

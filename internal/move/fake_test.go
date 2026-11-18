@@ -90,12 +90,16 @@ type fakeHost struct {
 	restores []fakeRestore
 	free     int64
 	files    []FileInfo
+	ags      map[string]bool // availability groups made by hand on the host
 }
 
 type fakeRestore struct {
 	at time.Time
 	db string
 	b  BackupSet
+	// recovery: a RESTORE DATABASE ... WITH RECOVERY without a backup set. Whether msdb records
+	// one is unverified (T-MIG); the fake records it as a row without a backup set.
+	recovery bool
 }
 
 func newFakeSQL(now func() time.Time) *fakeSQL {
@@ -274,7 +278,7 @@ func (f *fakeSQL) TargetDatabase(_ context.Context, t Target, db, family string,
 	var best *BackupSet
 	for i := range x.restores {
 		rr := &x.restores[i]
-		if rr.db != db || rr.at.Before(since) || (family != "" && rr.b.FamilyGUID != family) {
+		if rr.db != db || rr.recovery || rr.at.Before(since) || (family != "" && rr.b.FamilyGUID != family) {
 			continue
 		}
 		if best == nil || lsnInt(rr.b.LastLSN) >= lsnInt(best.LastLSN) {
@@ -283,6 +287,37 @@ func (f *fakeSQL) TargetDatabase(_ context.Context, t Target, db, family string,
 	}
 	if best != nil {
 		out.Applied = &Applied{UUID: best.UUID, Type: best.Type, FirstLSN: best.FirstLSN, LastLSN: best.LastLSN, Devices: best.Devices}
+	}
+	return out, nil
+}
+
+func (f *fakeSQL) RestoreAudit(_ context.Context, t Target, db, ag string, since time.Time) (*RestoreAudit, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.readErr(t); err != nil {
+		return nil, err
+	}
+	x := f.host(t.Host)
+	out := &RestoreAudit{AGExists: x.ags[ag]}
+	for _, d := range x.dbs {
+		if d.group == ag {
+			out.AGExists = true
+		}
+	}
+	for _, rr := range x.restores {
+		if rr.db != db || rr.at.Before(since) {
+			continue
+		}
+		if rr.recovery {
+			out.Restores = append(out.Restores, AuditRestore{Recovery: true, NoBackupSet: true})
+			continue
+		}
+		out.Restores = append(out.Restores, AuditRestore{Type: rr.b.Type, FirstLSN: rr.b.FirstLSN, LastLSN: rr.b.LastLSN, Family: rr.b.FamilyGUID})
+	}
+	for _, b := range x.history {
+		if !b.Finished.Before(since) {
+			out.BackupsTaken++
+		}
 	}
 	return out, nil
 }
@@ -523,6 +558,7 @@ func (f *fakeSQL) Exec(_ context.Context, t Target, dbName, stmt string, _ time.
 		}
 		last := d.applied[len(d.applied)-1]
 		d.state, d.recovery, d.lsn, d.logStart = stateONLINE, last.LastLSN, lsnInt(last.LastLSN), lsnInt(last.LastLSN)
+		x.restores = append(x.restores, fakeRestore{at: now, db: db, recovery: true})
 	case reRestoreDB.MatchString(stmt):
 		m := reRestoreDB.FindStringSubmatch(stmt)
 		db, dev := m[1], m[2]

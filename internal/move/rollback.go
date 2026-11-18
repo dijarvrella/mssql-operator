@@ -237,6 +237,106 @@ func lostAssertion(m string) string {
 // RESOLVING, SECONDARY, in a group, a renamed copy, a copy that vanished, member unreadable) blocks,
 // with a condition that lists what was seen per member.
 
+// foldRestore adds one restore (backup type, first and last LSN) to a member's restore digest.
+func foldRestore(digest, typ, first, last string) string {
+	sum := sha256.Sum256([]byte(digest + "|" + typ + "|" + first + "|" + last))
+	return hex.EncodeToString(sum[:16])
+}
+
+// neverRecovered is the "never recovered" proof (round 6). A RECOVER was recorded, but:
+//
+//	(a) the recorded target's copy is RESTORING, in no group, and its restore history since its
+//	    chain started is exactly the restores this move sent and saw succeed (count and digest of
+//	    type and LSNs, also in the operator's record), none WITH RECOVERY, none without a backup
+//	    set, and no backup of the database was taken there since (a recovered copy becomes
+//	    RESTORING again only by a restore or by BACKUP LOG ... WITH NORECOVERY);
+//	(b) the move never recorded creating the group and no member has an availability group of
+//	    the move's name or reports the database in a group;
+//	(c) each other member's copy meets (a) for its own restores.
+//
+// Then no copy was ever ONLINE, so none holds log the source does not have. A deviation on a
+// member leaves that member to the strict rule; a deviation on the target leaves every member to
+// it. UNVERIFIED ON REAL SQL SERVER (T-MIG): whether msdb records a RESTORE DATABASE ... WITH
+// RECOVERY that reads no backup set, and what distinguishes a copy that was recovered and
+// restored again. It returns the members proven and, per member, why not.
+func (r *Reconciler) neverRecovered(ctx context.Context, st *state) (map[string]bool, map[string]string) {
+	mv := st.mv
+	ok, why := map[string]bool{}, map[string]string{}
+	c := mv.Status.Cutover
+	if !recoverRecorded(mv) || c.GroupCreated {
+		return ok, why
+	}
+	rec, err := r.recordFor(ctx, st)
+	if err != nil {
+		return ok, why
+	}
+	ag := mv.Spec.Group.AvailabilityGroupName
+	if ag == "" {
+		ag = group.DefaultAGName(mv.Spec.DatabaseName)
+	}
+	for _, m := range recordedMembers(st) {
+		if w := r.restoresMatch(ctx, st, rec, m, ag); w != "" {
+			why[m] = w
+		} else {
+			ok[m] = true
+		}
+	}
+	if t := c.RecoverSentTo; !ok[t] {
+		for _, m := range recordedMembers(st) {
+			if ok[m] {
+				delete(ok, m)
+				why[m] = "the RECOVER target " + t + " deviates (" + why[t] + ")"
+			}
+		}
+	}
+	return ok, why
+}
+
+// restoresMatch checks one member for the "never recovered" proof ("" = it holds).
+func (r *Reconciler) restoresMatch(ctx context.Context, st *state, rec *ledgerRecord, m, ag string) string {
+	mv := st.mv
+	ms := memberStatus(mv, m)
+	t, ok := st.targets[m]
+	switch {
+	case !ok:
+		return "no pod IP"
+	case ms.ChainStartedAt == nil || ms.RestoresConfirmed == 0:
+		return "this move recorded no restore on it"
+	case ms.Sending != nil || ms.Running != "":
+		return "a restore of this move is not confirmed"
+	case !slices.Contains(rec.Restores, restoreRecOf(ms)):
+		return "its restores are not in the operator's record"
+	}
+	cur, err := r.SQL.MemberState(ctx, t, mv.Spec.DatabaseName, mv.Status.SourceFamilyGUID)
+	if err != nil {
+		return "cannot be read: " + err.Error()
+	}
+	if !cur.Exists || cur.State != stateRESTORING || cur.Group != "" || len(cur.OtherCopies) > 0 {
+		return "its copy is not RESTORING outside any group"
+	}
+	a, err := r.SQL.RestoreAudit(ctx, t, mv.Spec.DatabaseName, ag, ms.ChainStartedAt.Time)
+	if err != nil {
+		return "its restore history cannot be read: " + err.Error()
+	}
+	if a.AGExists {
+		return "an availability group named " + ag + " exists on it"
+	}
+	if a.BackupsTaken > 0 {
+		return fmt.Sprintf("%d backups of the database were taken on it since its chain started", a.BackupsTaken)
+	}
+	digest := ""
+	for _, x := range a.Restores {
+		if x.Recovery || x.NoBackupSet || !strings.EqualFold(x.Family, mv.Status.SourceFamilyGUID) {
+			return "its restore history shows a restore WITH RECOVERY, without a backup set, or of another family"
+		}
+		digest = foldRestore(digest, x.Type, x.FirstLSN, x.LastLSN)
+	}
+	if int32(len(a.Restores)) != ms.RestoresConfirmed || digest != ms.RestoreDigest {
+		return fmt.Sprintf("its restore history (%d restores) does not match the %d restores this move sent", len(a.Restores), ms.RestoresConfirmed)
+	}
+	return ""
+}
+
 // memberStateID identifies one observation of a member (quoted by a lost-member statement).
 func memberStateID(m string, ms *MemberState) string {
 	sum := sha256.Sum256([]byte(strings.Join([]string{m, fmt.Sprint(ms.Exists), ms.State, ms.Group, ms.Role, ms.RestoredLSN, ms.BackedUpLSN, ms.RedoLSN,
@@ -271,6 +371,9 @@ type proofInput struct {
 	// stateOnly: the shipped bound is not known yet (the path is being chosen); only states are
 	// judged, positions are checked again before the recovery.
 	stateOnly bool
+	// neverRecovered: members proven by the "never recovered" rule this pass, and why the others are not.
+	neverRecovered    map[string]bool
+	notNeverRecovered map[string]string
 }
 
 // wayBackMember returns the kept per-member record of the way back, created on first use.
@@ -297,6 +400,7 @@ func sawCopy(mv *sqlv1alpha1.SQLDatabaseMove, m string) {
 // writable copy.
 func (r *Reconciler) proveMembers(ctx context.Context, st *state, in proofInput) (obs []sqlv1alpha1.MoveMemberObservation, blocking []string) {
 	mv := st.mv
+	in.neverRecovered, in.notNeverRecovered = r.neverRecovered(ctx, st)
 	for _, m := range recordedMembers(st) {
 		o := sqlv1alpha1.MoveMemberObservation{Member: m}
 		t, ok := st.targets[m]
@@ -366,9 +470,14 @@ func (r *Reconciler) proveReadable(ctx context.Context, st *state, m string, ms 
 			"a person confirms the copy is gone by declaring it lost quoting this observation's stateID"
 	case restoringOutside && in.tailMember == m && pos != "" && group.CompareLSN(pos, in.tailLSN) == 0:
 		o.Proof = "RESTORING at the new-tier tail " + in.tailLSN + " taken from it"
+	case restoringOutside && in.neverRecovered[m]:
+		o.Proof = "never recovered: restore history matches the move's own restores (no copy was ever ONLINE)"
 	case restoringOutside:
 		proof, why := r.hardenedProof(ctx, st, m, pos, in)
 		o.Proof = proof
+		if n := in.notNeverRecovered[m]; proof == "" && n != "" {
+			why += "; not \"never recovered\": " + n
+		}
 		return why
 	}
 	return ""

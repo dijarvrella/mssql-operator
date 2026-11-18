@@ -355,7 +355,7 @@ func (r *Reconciler) startNext(ctx context.Context, st *state, m string, ms *sql
 		// A newer full after progress is not restored again; logs continue the chain.
 		return nil
 	}
-	ms.Running, ms.RunningSince = desc, mt(st.now)
+	ms.Running, ms.RunningSince, ms.Sending = desc, mt(st.now), ref(&next)
 	r.start(st, key, desc, next.Bytes, t, stmt)
 	st.want(10 * time.Second)
 	return nil
@@ -416,8 +416,9 @@ func (r *Reconciler) collectJob(ctx context.Context, st *state, m string, ms *sq
 	}
 	if _, ok := r.Runner.Get(key); !ok && ms.Running != "" {
 		// Recorded by an earlier operator process: that statement ended with the process (its
-		// connection closed). What it achieved is read from the member below.
-		ms.Running, ms.RunningSince = "", nil
+		// connection closed). What it achieved is read from the member below; it is not confirmed
+		// (if it completed, the restore history no longer matches the move's own restores).
+		ms.Running, ms.RunningSince, ms.Sending = "", nil, nil
 		if err := r.releaseSlots(ctx, mv, m); err != nil {
 			return false, err
 		}
@@ -435,8 +436,14 @@ func (r *Reconciler) collectJob(ctx context.Context, st *state, m string, ms *sq
 			}
 			r.event(mv, corev1.EventTypeWarning, "RestoreFailed", m+": "+ms.Message)
 			r.forgetHistory(mv)
+			ms.Sending = nil
 		} else {
 			ms.Failures, ms.Message = 0, ""
+			if ms.Sending != nil {
+				ms.RestoresConfirmed++
+				ms.RestoreDigest = foldRestore(ms.RestoreDigest, ms.Sending.Type, ms.Sending.FirstLSN, ms.Sending.LastLSN)
+				ms.Sending = nil
+			}
 			if d := job.Finished.Sub(job.Started); d >= time.Second && job.Bytes > 0 {
 				ms.RestoreBytesPerSecond = int64(float64(job.Bytes) / d.Seconds())
 			}
@@ -516,6 +523,7 @@ func (r *Reconciler) startFull(ctx context.Context, st *state, m string, ms *sql
 	}
 	ms.ChainStartedAt = mt(clock)
 	ms.LastApplied = nil
+	ms.RestoresConfirmed, ms.RestoreDigest, ms.Sending = 0, "", ref(full)
 	desc := "full " + strings.Join(full.Devices, ",")
 	ms.State, ms.Running, ms.RunningSince, ms.Message = MemberRestoring, desc, mt(st.now), ""
 	// On record before the statement is sent.

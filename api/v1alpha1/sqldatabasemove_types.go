@@ -329,6 +329,16 @@ type MoveMemberStatus struct {
 	// Failures counts consecutive failed restores (reset by success).
 	// +optional
 	Failures int32 `json:"failures,omitempty"`
+	// Sending is the backup the restore in flight restores (set before it is sent).
+	// +optional
+	Sending *MoveBackupRef `json:"sending,omitempty"`
+	// RestoresConfirmed and RestoreDigest describe every restore of the current chain this move
+	// sent and saw succeed, in order (a digest of type, first and last LSN of each): the member's
+	// restore history since chainStartedAt must match it exactly for the "never recovered" proof.
+	// +optional
+	RestoresConfirmed int32 `json:"restoresConfirmed,omitempty"`
+	// +optional
+	RestoreDigest string `json:"restoreDigest,omitempty"`
 	// +optional
 	Message string `json:"message,omitempty"`
 }

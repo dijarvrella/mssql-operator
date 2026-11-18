@@ -344,6 +344,48 @@ WHERE rh.destination_database_name = @p1 AND @p2 <> N'' AND bs.family_guid = TRY
   AND rh.restore_date >= DATEADD(minute, -@off, CONVERT(datetime2, @p3, 126)) AND rh.restore_type IN ('D', 'I', 'L') AND bs.last_lsn IS NOT NULL
 ORDER BY bs.last_lsn DESC, rh.restore_history_id DESC;`
 
+const restoreAuditSQL = `SET NOCOUNT ON; SET LOCK_TIMEOUT 5000;
+DECLARE @off int = DATEDIFF(minute, GETDATE(), GETUTCDATE());
+DECLARE @since datetime2 = DATEADD(minute, -@off, CONVERT(datetime2, @p3, 126));
+SELECT ISNULL(bs.type, N''), ISNULL(CAST(bs.first_lsn AS nvarchar(40)), N''), ISNULL(CAST(bs.last_lsn AS nvarchar(40)), N''),
+  ISNULL(CONVERT(nvarchar(36), bs.family_guid), N''), CAST(ISNULL(rh.recovery, 0) AS bit), CAST(CASE WHEN bs.backup_set_id IS NULL THEN 1 ELSE 0 END AS bit)
+FROM msdb.dbo.restorehistory rh LEFT JOIN msdb.dbo.backupset bs ON bs.backup_set_id = rh.backup_set_id
+WHERE rh.destination_database_name = @p1 AND rh.restore_date >= @since
+ORDER BY rh.restore_date, rh.restore_history_id;
+SELECT (SELECT COUNT(*) FROM msdb.dbo.backupset b WHERE b.database_name = @p1 AND b.server_name = @@SERVERNAME AND b.backup_start_date >= @since),
+  CAST(CASE WHEN EXISTS (SELECT 1 FROM sys.availability_groups ag WHERE ag.name = @p2) THEN 1 ELSE 0 END AS bit);`
+
+// RestoreAudit implements SQL.
+func (c TDS) RestoreAudit(ctx context.Context, t Target, dbName, ag string, since time.Time) (*RestoreAudit, error) {
+	db, err := c.open(t, "", readTimeout)
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	rows, err := db.QueryContext(ctx, restoreAuditSQL, dbName, ag, since.UTC().Format("2006-01-02T15:04:05"))
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	defer func() { _ = rows.Close() }()
+	out := &RestoreAudit{}
+	for rows.Next() {
+		var a AuditRestore
+		if err := rows.Scan(&a.Type, &a.FirstLSN, &a.LastLSN, &a.Family, &a.Recovery, &a.NoBackupSet); err != nil {
+			return nil, sanitize(err)
+		}
+		out.Restores = append(out.Restores, a)
+	}
+	if !rows.NextResultSet() || !rows.Next() {
+		return nil, errors.New("restore audit: no second result")
+	}
+	if err := rows.Scan(&out.BackupsTaken, &out.AGExists); err != nil {
+		return nil, sanitize(err)
+	}
+	return out, sanitize(rows.Err())
+}
+
 // TargetDatabase implements SQL.
 func (c TDS) TargetDatabase(ctx context.Context, t Target, dbName, family string, since time.Time) (*TargetDB, error) {
 	db, err := c.open(t, "", readTimeout)

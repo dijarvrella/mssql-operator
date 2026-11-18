@@ -16,7 +16,7 @@ limitations under the License.
 
 package move
 
-// Regression tests for the fifth review round of PR #25. No envtest: a fake client and the fake
+// Regression tests for the fifth and sixth review rounds of PR #25. No envtest: a fake client and the fake
 // SQL side, with the clock in the test's hands.
 
 import (
@@ -37,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
+	"github.com/dijarvrella/mssql-operator/internal/group"
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 )
 
@@ -361,5 +362,102 @@ func TestR5PositionComparisonSaysWhatIsCompared(t *testing.T) {
 	msg := err.Error()
 	if !strings.Contains(msg, "different kinds of readings") || !strings.Contains(msg, "log_end_lsn") || strings.Contains(msg, "the newest data is not on the writable copy") {
 		t.Fatalf("message %q", msg)
+	}
+}
+
+// Round 6: the "never recovered" proof falls back to the strict rule on a deviation: for the member
+// that deviates, or for every member when the deviation is on the RECOVER target.
+func TestR6NeverRecoveredFallsBack(t *testing.T) {
+	hostOf := map[string]string{"a": ipA, "b": ipB, "c": ipC}
+	setup := func(t *testing.T) (*harness, string) {
+		h := newHarness(t, nil)
+		h.until("ready", 40, ready)
+		h.fake.setFail("WITH RECOVERY", &SQLError{Number: 50000, Message: "injected"})
+		h.requestCutover(true)
+		h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) { mv.Spec.Cutover.TenantStopped = true })
+		mv := h.until("stuck at recover", 60, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+			return mv.Status.Cutover != nil && mv.Status.Cutover.Step == StepRecover && mv.Status.Cutover.Attempts >= maxAttempts
+		})
+		h.fake.setFail("WITH RECOVERY", nil)
+		return h, mv.Status.Cutover.RecoverSentTo
+	}
+	rollback := func(h *harness) *sqlv1alpha1.SQLDatabaseMove {
+		h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) {
+			mv.Spec.Rollback = sqlv1alpha1.MoveRollbackSpec{Requested: true, AllowSourceRecovery: true}
+		})
+		for range 4 {
+			h.step()
+		}
+		return h.get()
+	}
+	extraRestore := func(h *harness, host string, recovery bool) {
+		h.fake.mu.Lock()
+		defer h.fake.mu.Unlock()
+		x := h.fake.host(host)
+		if recovery {
+			x.restores = append(x.restores, fakeRestore{at: h.fake.now(), db: tdb, recovery: true})
+		}
+		last := x.restores[len(x.restores)-1].b
+		x.restores = append(x.restores, fakeRestore{at: h.fake.now(), db: tdb, b: last})
+	}
+	proven := func(mv *sqlv1alpha1.SQLDatabaseMove) map[string]bool {
+		out := map[string]bool{}
+		for _, o := range mv.Status.WayBackObservations {
+			out[o.Member] = strings.HasPrefix(o.Proof, "never recovered")
+		}
+		return out
+	}
+	t.Run("target recovered and restored again", func(t *testing.T) {
+		h, target := setup(t)
+		extraRestore(h, hostOf[target], true)
+		mv := rollback(h)
+		if mv.Status.Rollback != nil || len(mv.Status.WayBackObservations) != 3 {
+			t.Fatalf("the way back went on: %+v", mv.Status.Rollback)
+		}
+		for m, ok := range proven(mv) {
+			if ok {
+				t.Fatalf("%s proven although the RECOVER target deviates", m)
+			}
+		}
+		if c := cond(mv, CondBlocked); !strings.Contains(c.Message, "the RECOVER target "+target+" deviates") {
+			t.Fatalf("%+v", c)
+		}
+		noSourceRecovery(t, h, "the source was recovered after the target deviated")
+	})
+	for _, tc := range []struct {
+		name, member string
+		deviate      func(h *harness, host string)
+		want         string
+	}{
+		{"hand-made group on one member", "c", func(h *harness, host string) {
+			h.fake.mu.Lock()
+			h.fake.host(host).ags = map[string]bool{group.DefaultAGName(tdb): true}
+			h.fake.mu.Unlock()
+		}, "an availability group named"},
+		{"extra restore on one member", "a", func(h *harness, host string) { extraRestore(h, host, false) }, "does not match the"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h, target := setup(t)
+			if tc.member == target {
+				t.Fatalf("test member %s is the RECOVER target", tc.member)
+			}
+			tc.deviate(h, hostOf[tc.member])
+			mv := rollback(h)
+			p := proven(mv)
+			if mv.Status.Rollback != nil || p[tc.member] || !strings.Contains(cond(mv, CondBlocked).Message, tc.want) {
+				t.Fatalf("proofs %v rollback %+v condition %+v", p, mv.Status.Rollback, cond(mv, CondBlocked))
+			}
+			for m, ok := range p {
+				if m != tc.member && !ok {
+					t.Fatalf("%s lost its proof because of %s", m, tc.member)
+				}
+			}
+			// The deviating member goes to the strict rule: a statement quoting its state.
+			id := stateIDs(mv)[tc.member]
+			h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) {
+				mv.Spec.Rollback.LostMembers = []sqlv1alpha1.MoveLostMember{{Member: tc.member, By: "wave owner", Reason: "checked by hand, holds nothing newer", StateID: id}}
+			})
+			h.until("rolled back", 20, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })
+		})
 	}
 }

@@ -772,19 +772,8 @@ func TestRollbackAfterTailNeedsItsSwitch(t *testing.T) {
 	h.fake.setFail("WITH RECOVERY", nil)
 	n := len(sourceWrites(h.fake))
 	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) { mv.Spec.Rollback.Requested = true })
-	// Round 5: RESTORING copies outside any group without the move's own hardened reading are not
-	// proven by their positions; a person declares them, quoting each observation.
-	h.until("way back blocked on unproven copies", 5, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
-		c := cond(mv, CondBlocked)
-		return c != nil && c.Reason == "RollbackUndecided" && strings.Contains(c.Message, "not proven by the position its instance reports")
-	})
-	ids := stateIDs(h.get())
-	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) {
-		for _, m := range []string{"a", "b", "c"} {
-			mv.Spec.Rollback.LostMembers = append(mv.Spec.Rollback.LostMembers, sqlv1alpha1.MoveLostMember{Member: m, By: "wave owner",
-				Reason: "restored copy checked by hand, never in a group", StateID: ids[m]})
-		}
-	})
+	// Round 6: no group was ever made and every copy's restore history is exactly the move's own
+	// restores: "never recovered" proves them, no statement needed.
 	mv := h.until("waiting for the source switch", 5, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
 		c := cond(mv, CondBlocked)
 		return c != nil && c.Reason == "SourceRecoveryNotAllowed"
@@ -793,6 +782,11 @@ func TestRollbackAfterTailNeedsItsSwitch(t *testing.T) {
 	// writable and ships back what was backed up (nothing), then recovers the source.
 	if mv.Status.Rollback.Path != PathAfterRecovery || mv.Status.Rollback.NewTierPrimary != "" || len(sourceWrites(h.fake)) != n {
 		t.Fatalf("path %s, source statements %v", mv.Status.Rollback.Path, sourceWrites(h.fake)[n:])
+	}
+	for _, o := range mv.Status.WayBackObservations {
+		if !strings.HasPrefix(o.Proof, "never recovered") {
+			t.Fatalf("%s not proven by the never-recovered rule: %+v", o.Member, o)
+		}
 	}
 	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) { mv.Spec.Rollback.AllowSourceRecovery = true })
 	h.until("rolled back", 10, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })

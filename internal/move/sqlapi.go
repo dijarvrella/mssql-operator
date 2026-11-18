@@ -105,6 +105,24 @@ type MemberState struct {
 // Position is the highest position the instance reported ("" = none known).
 func (m *MemberState) Position() string { return maxLSN(m.RestoredLSN, m.BackedUpLSN, m.RedoLSN) }
 
+// RestoreAudit is what a member's own msdb and catalog show of a copy since a time (read only).
+type RestoreAudit struct {
+	// Restores are the msdb restore history rows of the database since the time, in order.
+	Restores []AuditRestore
+	// BackupsTaken counts backups of the database taken on the instance since the time (a
+	// BACKUP LOG ... WITH NORECOVERY makes a recovered copy RESTORING again).
+	BackupsTaken int
+	// AGExists: an availability group of the given name exists on the instance.
+	AGExists bool
+}
+
+// AuditRestore is one restore history row.
+type AuditRestore struct {
+	Type, FirstLSN, LastLSN, Family string
+	// Recovery: the restore ran WITH RECOVERY; NoBackupSet: the row reads no backup set.
+	Recovery, NoBackupSet bool
+}
+
 // GroupInfo is an availability group as its primary reports it.
 type GroupInfo struct {
 	Required int
@@ -131,6 +149,9 @@ type SQL interface {
 	SourceDatabase(ctx context.Context, t Target, db string) (*SourceDB, error)
 	// TargetDatabase reports the database and the newest restore of family since the given time.
 	TargetDatabase(ctx context.Context, t Target, db, family string, since time.Time) (*TargetDB, error)
+	// RestoreAudit reads the restore history of db since the time, the backups of it taken there
+	// since then, and whether an availability group named ag exists.
+	RestoreAudit(ctx context.Context, t Target, db, ag string, since time.Time) (*RestoreAudit, error)
 	FileList(ctx context.Context, t Target, devices []string, disk bool) ([]FileInfo, error)
 	Space(ctx context.Context, t Target) (*Space, error)
 	// TableChecks reads metadata row counts (sys.dm_db_partition_stats, no scan) of the given

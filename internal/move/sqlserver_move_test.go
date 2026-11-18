@@ -580,6 +580,17 @@ func (e *itEnv) moveInGroup(t *testing.T) {
 		}
 	}
 	checkRows(t, "the new primary", e.target(e.preferred), database, acked)
+	// OBSERVATION T-MIG-6 (design 8.13, unverified): does msdb record the RESTORE DATABASE ... WITH
+	// RECOVERY that recovered the target (no backup set read), and how does it appear?
+	if ms := memberStatus(m.get(), e.preferred); ms.ChainStartedAt != nil {
+		a, err := (TDS{}).RestoreAudit(context.Background(), e.target(e.preferred), database, "", ms.ChainStartedAt.Time)
+		if err != nil {
+			t.Logf("OBSERVATION T-MIG-6: restore history of %s not readable: %v", e.preferred, err)
+		} else {
+			t.Logf("OBSERVATION T-MIG-6: %s after its recovery: %d restores recorded by the move (digest %s); msdb rows since its chain started: %+v; backups taken there: %d",
+				e.preferred, ms.RestoresConfirmed, ms.RestoreDigest, a.Restores, a.BackupsTaken)
+		}
+	}
 
 	m.update(func(mv *sqlv1alpha1.SQLDatabaseMove) {
 		mv.Spec.Rollback = sqlv1alpha1.MoveRollbackSpec{Requested: true, AllowSourceRecovery: true, Reason: "itest: way back before start"}

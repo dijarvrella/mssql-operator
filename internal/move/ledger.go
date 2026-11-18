@@ -76,6 +76,24 @@ type ledgerRecord struct {
 	// Lost are the lost-member statements for unreadable members that the way back honoured, with
 	// the member's last readable observation.
 	Lost []lostRec `json:"lost,omitempty"`
+	// Restores are, per member, the restores of the current chain this move sent and saw succeed
+	// (count and digest), the basis of the "never recovered" proof.
+	Restores []restoreRec `json:"restores,omitempty"`
+}
+
+type restoreRec struct {
+	Member string `json:"member"`
+	Chain  string `json:"chain"`
+	Count  int32  `json:"count"`
+	Digest string `json:"digest"`
+}
+
+func restoreRecOf(ms *sqlv1alpha1.MoveMemberStatus) restoreRec {
+	chain := ""
+	if ms.ChainStartedAt != nil {
+		chain = ms.ChainStartedAt.UTC().Format(time.RFC3339)
+	}
+	return restoreRec{Member: ms.Member, Chain: chain, Count: ms.RestoresConfirmed, Digest: ms.RestoreDigest}
 }
 
 type lostRec struct {
@@ -110,6 +128,11 @@ func recordOf(mv *sqlv1alpha1.SQLDatabaseMove) ledgerRecord {
 		rec.Hardened, rec.Removal = rb.HardenedReadings, rb.NewGroupRemoval
 	}
 	rec.CopySeen = mv.Status.MembersSeenWithCopy
+	for i := range mv.Status.Members {
+		if mv.Status.Members[i].ChainStartedAt != nil {
+			rec.Restores = append(rec.Restores, restoreRecOf(&mv.Status.Members[i]))
+		}
+	}
 	for _, w := range mv.Status.WayBackMembers {
 		if d := w.Declaration; d != nil && d.HonouredAt != nil {
 			rec.Lost = append(rec.Lost, lostRec{Member: w.Member, Declaration: *d})
@@ -259,6 +282,13 @@ func wayBackDiff(rec *ledgerRecord, now ledgerRecord) []string {
 	if rec.Removal != nil && now.Removal != nil && now.Removal.SentAt.Equal(&rec.Removal.SentAt) && !slices.EqualFunc(rec.Hardened, now.Hardened, sameReading) {
 		d = append(d, "status.rollback.hardenedReadings")
 	}
+	for _, r := range rec.Restores {
+		for _, n := range now.Restores {
+			if n.Member == r.Member && n.Chain == r.Chain && (n.Count < r.Count || (n.Count == r.Count && n.Digest != r.Digest)) {
+				d = append(d, "status.members["+r.Member+"].restoreDigest")
+			}
+		}
+	}
 	for _, l := range rec.Lost {
 		if l.Declaration.LapsedAt == nil {
 			continue
@@ -348,6 +378,15 @@ func (r *Reconciler) writeLedger(ctx context.Context, mv *sqlv1alpha1.SQLDatabas
 		}
 		if !found {
 			merged.Lost = append(merged.Lost, n)
+		}
+	}
+	for _, n := range now.Restores {
+		i := slices.IndexFunc(merged.Restores, func(x restoreRec) bool { return x.Member == n.Member })
+		switch {
+		case i < 0:
+			merged.Restores = append(merged.Restores, n)
+		case n.Chain > merged.Restores[i].Chain || (n.Chain == merged.Restores[i].Chain && n.Count >= merged.Restores[i].Count):
+			merged.Restores[i] = n
 		}
 	}
 	if merged.Entry == "" && entry != "" && now.PreferredPrimary != "" {

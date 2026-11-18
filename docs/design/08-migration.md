@@ -457,7 +457,11 @@ or its primary).
     for an unreadable member is honoured only after a minimum unreadable period and with its pod not running, and
     lapses when the member answers again; the position comparison with a writable copy says what is compared.
 
-**The way back's proof (rounds 4 and 5).** Once a RECOVER was recorded, each member is, as its own instance reports
+15. Review round 6: a new proven case, "never recovered", for the most likely real way back (the cutover's RECOVER
+    failed before any group existed): proven only by the members' restore history matching, exactly, the
+    restores the move recorded sending (table below).
+
+**The way back's proof (rounds 4 to 6).** Once a RECOVER was recorded, each member is, as its own instance reports
 it (`status.wayBackObservations`):
 
 | Member state | What the way back does |
@@ -467,6 +471,7 @@ it (`status.wayBackObservations`):
 | another database on the member has the source's backup family (a renamed copy), with or without a copy by name | blocks as a renamed copy; brought to a provable state or declared lost quoting its `stateID` |
 | the member this rollback took the new-tier tail from WITH NORECOVERY, RESTORING at that tail | proven |
 | RESTORING, in no group, and this move itself recorded its hardened position while it was a SECONDARY in the new group, immediately before the move's own REMOVE on the primary; that REMOVE recorded done; reading and REMOVE in the operator's record; the reading and the position the instance reports now not beyond the position the source holds after shipping; that position includes the new-tier tail taken from the same primary after the REMOVE | proven [unverified on real SQL Server, see below] |
+| "never recovered" (round 6): a RECOVER was recorded but the move never recorded creating the group; the RECOVER target's copy is RESTORING in no group and its msdb restore history since its chain started is exactly the restores this move sent and saw succeed (count and a digest of type, first and last LSN of each, kept in status and the operator's record), none WITH RECOVERY or without a backup set, no backup of the database taken there since, no availability group of the move's name on it; the member's own copy meets the same for its restores | proven: no copy was ever ONLINE, so none holds log the source does not have [unverified on real SQL Server, see below]. A deviation on a member (an unknown restore, a recovery, a group, a backup taken there, a history that cannot be read) puts that member back to the strict rule; a deviation on the RECOVER target puts every member back |
 | RESTORING, in no group, without such a recording (taken out of its group by a person, `SET HADR OFF` or a REMOVE the move did not send; or position unknown or beyond) | blocks: readable and declarable, not proven; a person declares it lost quoting its `stateID` |
 | ONLINE and PRIMARY, or ONLINE in no group (writable), exactly one such member | the tail is taken from it (`BACKUP LOG ... WITH NORECOVERY`), after checking that no other member reports a higher position; a member reporting higher blocks, and the condition says that the readings are of different kinds (the writable copy's position comes only from its own backups and restores, `redo_start_lsn` is NULL while ONLINE, so it under-reports) and what a person can check (`sys.dm_db_log_stats(...).log_end_lsn` on the writable copy against the others) |
 | two or more writable | blocks: a person looks first |
@@ -488,6 +493,14 @@ after that REMOVE and shipped; the reading is recorded so the proof does not res
 afterwards. A failover to the member and back in the seconds between the reading and the REMOVE is not excluded by
 the reading itself; the REMOVE only succeeds on the replica that is primary then, and the tail taken from it covers
 what the secondaries hardened.
+
+[unverified on real SQL Server: "never recovered"] The questions T-MIG must answer, recorded by `TestSQLServerMove`
+(in-group case, log line `OBSERVATION T-MIG-6`, read on the recovered target): does msdb record a
+`RESTORE DATABASE ... WITH RECOVERY` that reads no backup set (a `restorehistory` row with `recovery = 1` and no
+backup set, or no row at all), and what distinguishes a copy that was recovered and restored again (the extra
+restore rows; a `BACKUP LOG ... WITH NORECOVERY` taken there). If the recovery leaves no row, a copy recovered and
+made RESTORING again is still caught by the extra restore or the backup it needs; a copy recovered and left ONLINE
+is not RESTORING and is not proven by this rule.
 
 [unverified on real SQL Server: proof by the move's own reading] The question T-MIG must answer, recorded by
 `TestSQLServerMove` (in-group case, log line `OBSERVATION T-MIG-5`): for a secondary of the new group, what
