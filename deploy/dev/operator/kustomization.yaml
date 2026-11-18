@@ -21,3 +21,23 @@ patches:
   target:
     kind: Deployment
     name: mssql-operator-controller-manager
+# Cluster-scoped objects get the prefix sqlop-dev- so they never collide with a real install of the
+# operator (config/default names them mssql-operator-*). Teardown removes cluster-scoped objects only
+# with this prefix AND the kit label. The CRDs cannot be renamed (their name is plural.group).
+- target: {kind: ClusterRole, name: mssql-operator-manager-role}
+  patch: |-
+    - {op: replace, path: /metadata/name, value: sqlop-dev-mssql-operator-manager-role}
+- target: {kind: ClusterRole, name: mssql-operator-metrics-auth-role}
+  patch: |-
+    - {op: replace, path: /metadata/name, value: sqlop-dev-mssql-operator-metrics-auth-role}
+- target: {kind: ClusterRole, name: mssql-operator-metrics-reader}
+  patch: |-
+    - {op: replace, path: /metadata/name, value: sqlop-dev-mssql-operator-metrics-reader}
+- target: {kind: ClusterRoleBinding, name: mssql-operator-manager-rolebinding}
+  patch: |-
+    - {op: replace, path: /metadata/name, value: sqlop-dev-mssql-operator-manager-rolebinding}
+    - {op: replace, path: /roleRef/name, value: sqlop-dev-mssql-operator-manager-role}
+- target: {kind: ClusterRoleBinding, name: mssql-operator-metrics-auth-rolebinding}
+  patch: |-
+    - {op: replace, path: /metadata/name, value: sqlop-dev-mssql-operator-metrics-auth-rolebinding}
+    - {op: replace, path: /roleRef/name, value: sqlop-dev-mssql-operator-metrics-auth-role}

@@ -22,12 +22,14 @@ if ! [[ "$req_gb" =~ ^[0-9]+$ ]] || [ "${fs_gb:-0}" -gt $(( req_gb * 2 + 2 )) ];
   result_skip "the data volume is not a dedicated filesystem (PVC ${req_gb}, filesystem ${fs_gb}G): filling it would fill the node"
 fi
 t0=$(now)
-on_exit "fill 'rm -f /var/opt/mssql/kit-fill' >/dev/null 2>&1 || true"
+on_exit "fill 'rm -f /var/opt/mssql/kit-fill' >/dev/null 2>&1 && state_del fill.$pa"
+state_put "fill.$pa" "$(k -n "$NS_SQL" get pod "$pa" -o jsonpath='{.metadata.uid}')"
 fill 'avail=$(df -k --output=avail /var/opt/mssql | tail -1); keep=8192; n=$(( (avail - keep) / 1024 ));
   [ "$n" -gt 0 ] && fallocate -l ${n}M /var/opt/mssql/kit-fill || dd if=/dev/zero of=/var/opt/mssql/kit-fill bs=1M count=$n status=none; df -h /var/opt/mssql' > "$RES_DIR/fill.txt" 2>&1 || true
 note "filled: $(tail -1 "$RES_DIR/fill.txt")"
 sleep "${FULL_SECONDS:-120}"
 fill 'rm -f /var/opt/mssql/kit-fill'
+state_del "fill.$pa"
 note "file removed"
 crit_converges "$CONVERGE_SECONDS"
 evaluate "$t0" "$(now)" "" ""

@@ -9,11 +9,13 @@ source "$(dirname "$0")/../lib/test.sh"
 test_init T02 "drain a member node: PDB holds, nothing interrupted" "$@"
 require_load; require_converged; steady
 m=$(member_with_most_primaries); node=$(member_node "$m"); uid=$(k -n "$NS_SQL" get pod "$(member_pod "$m")" -o jsonpath='{.metadata.uid}')
+[ "$(k get node "$node" -o jsonpath='{.spec.unschedulable}')" = true ] && result_skip "node $node is already cordoned by someone else; the kit leaves it alone"
 t0=$(now)
-on_exit "k uncordon $node >/dev/null"
+state_put "cordon.$node" "$(now)"   # drain cordons the node: record it as the kit cordon
+on_exit "kit_uncordon $node"
 out=$(k drain "$node" --pod-selector="$L_ROLE=sql" --ignore-daemonsets --delete-emptydir-data --timeout=90s 2>&1 || true)
 printf '%s\n' "$out" > "$RES_DIR/drain.txt"
-k uncordon "$node" >/dev/null
+kit_uncordon "$node"
 uid2=$(k -n "$NS_SQL" get pod "$(member_pod "$m")" -o jsonpath='{.metadata.uid}' 2>/dev/null || true)
 if [ "$uid" = "$uid2" ]; then crit "PDB refuses evicting the SQL pod" PASS "$(grep -m1 -i 'disruption budget' <<<"$out" || echo 'drain timed out without eviction')"
 else crit "PDB refuses evicting the SQL pod" FAIL "the pod was replaced"; fi

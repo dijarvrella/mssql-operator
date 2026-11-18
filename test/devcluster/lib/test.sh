@@ -35,7 +35,7 @@ require_load() {
   local np
   for np in "$NS_SQL/kit-watch" "$NS_LOAD/kit-load" "$NS_TA/kit-load" "$NS_TB/kit-load"; do
     [ "$(k -n "${np%/*}" get pod "${np#*/}" -o jsonpath='{.status.phase}' 2>/dev/null)" = Running ] ||
-      result_skip "$np is not running: start it with test/devcluster/load.sh --context $CONTEXT start"
+      result_skip "$np is not running: start it with test/devcluster/load.sh --kubeconfig $KUBECONFIG_FILE --context $CONTEXT start"
   done
 }
 
@@ -47,9 +47,9 @@ require_converged() {
 
 steady() { log "steady state ${1:-$STEADY_SECONDS}s"; sleep "${1:-$STEADY_SECONDS}"; }
 
-# evaluate FROM TO AFFECTED LIMIT: criteria 1-3 for the window.
+# evaluate FROM TO AFFECTED LIMIT [EXPECT_BLIND]: criteria 1-3 for the window.
 evaluate() {
-  crit_no_two_primaries "$1" "$2"
+  crit_no_two_primaries "$1" "$2" "${5:-}"
   crit_no_lost_writes "$1" "$2"
   if [ -n "$4" ]; then crit_outage "$3" "$4"; fi
 }
@@ -82,12 +82,14 @@ spec:
   nodeName: $node
   hostPID: true
   restartPolicy: Never
+  # minutes, not hours: a helper left behind by a killed test disappears on its own
+  activeDeadlineSeconds: 900
   tolerations: [{operator: Exists}]
   terminationGracePeriodSeconds: 1
   containers:
   - name: netcut
     image: $NETSHOOT_IMAGE
-    command: [sleep, "86400"]
+    command: [sleep, "900"]
     securityContext: {privileged: true}
     resources: {requests: {cpu: 10m, memory: 16Mi}, limits: {memory: 128Mi}}
 EOF
@@ -121,13 +123,18 @@ netcut_add() {
   local r
   for r in "$@"; do script+=" iptables -A $r;"; done
   script+=' iptables -S KITIN; iptables -S KITOUT'
+  state_put "cut.$pod" "$(k -n "$ns" get pod "$pod" -o jsonpath='{.metadata.uid}')"
   netns_exec "$ns" "$pod" "$pat" "$script" >> "$RES_DIR/netcut.log" 2>&1
   note "network cut on $ns/$pod: $*"
 }
 
 netcut_clear() { # netcut_clear NS POD PATTERN
-  netns_exec "$1" "$2" "$3" 'iptables -F KITIN 2>/dev/null; iptables -F KITOUT 2>/dev/null; true' >> "$RES_DIR/netcut.log" 2>&1 || true
-  note "network cut on $1/$2 removed"
+  if netns_exec "$1" "$2" "$3" 'iptables -F KITIN 2>/dev/null; iptables -F KITOUT 2>/dev/null; true' >> "$RES_DIR/netcut.log" 2>&1; then
+    state_del "cut.$2"
+    note "network cut on $1/$2 removed"
+  else
+    note "network cut on $1/$2 NOT confirmed removed: run test/devcluster/cleanup.sh"
+  fi
 }
 
 # ---- node access (kind only) ----------------------------------------------------------------------
