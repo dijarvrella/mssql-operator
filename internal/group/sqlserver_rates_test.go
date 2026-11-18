@@ -203,8 +203,8 @@ func TestSQLServerStalePrimaryWait(t *testing.T) {
 	}
 }
 
-// LR (OBSERVATION): the copy-preserving rejoin of 14.4 on a larger database (1 GB of data; the
-// runner's disk allows about that with three instances), to see whether its time follows the log
+// LR (OBSERVATION): the copy-preserving rejoin of 14.4 on a larger database (500 MB of data: a
+// 1 GB attempt filled the runner's disk in run 44244193150), to see whether its time follows the log
 // rather than the database size. Also times automatic seeding of the same database for comparison.
 func TestSQLServerLargeRejoin(t *testing.T) {
 	e := sqltest.Load(t)
@@ -219,10 +219,10 @@ func TestSQLServerLargeRejoin(t *testing.T) {
 	configureEndpoints(t, e.Instances)
 	const database = "OMS_ItestLR"
 	ag := DefaultAGName(database)
-	k := e.NewCase(t, "LR copy-preserving rejoin of a 1 GB database after a planned move", ag, database, true)
+	k := e.NewCase(t, "LR copy-preserving rejoin of a 500 MB database after a planned move", ag, database, true)
 	start := time.Now()
-	setupGroup(k, ins, 1000, 1)
-	k.Number("create 1 GB + bootstrap + two automatic-seeding joins", "%s", time.Since(start).Round(time.Second))
+	setupGroup(k, ins, 500, 1)
+	k.Number("create 500 MB + bootstrap + two automatic-seeding joins", "%s", time.Since(start).Round(time.Second))
 	var sizeMB int
 	_ = sqltest.QueryRow(t.Context(), ins[0].Conn(), database, "SELECT CAST(SUM(size) * 8 / 1024 AS int) FROM sys.database_files WHERE type = 0", &sizeMB)
 	k.Number("data file size (MB)", "%d", sizeMB)
@@ -254,8 +254,8 @@ func TestSQLServerLargeRejoin(t *testing.T) {
 	}
 	_ = k.Run(c, "SET HADR AVAILABILITY GROUP on c", JoinRestoredDatabaseSQL(ag, database))
 	d, ok, st := sqltest.Poll(5*time.Minute, func() (bool, string) { return primaryRowOK(e, b, ag, database, "c"), "" })
-	k.Number("copy-preserving rejoin of the 1 GB database", "restore %s; SYNCHRONIZED %v after %s (%s)", sqltest.Describe(errR), ok, time.Since(rejoinAt).Round(time.Second), st)
+	k.Number("copy-preserving rejoin of the 500 MB database", "restore %s; SYNCHRONIZED %v after %s (%s)", sqltest.Describe(errR), ok, time.Since(rejoinAt).Round(time.Second), st)
 	_ = d
 	k.Step("end", ins...)
-	k.Observed(fmt.Sprintf("1 GB (%d MB data): copy-preserving rejoin SYNCHRONIZED %v after %s", sizeMB, ok, time.Since(rejoinAt).Round(time.Second)))
+	k.Observed(fmt.Sprintf("500 MB (%d MB data): copy-preserving rejoin SYNCHRONIZED %v after %s", sizeMB, ok, time.Since(rejoinAt).Round(time.Second)))
 }

@@ -347,13 +347,20 @@ jobs:
       - name: Incomplete cases make the job red
         if: ${{ !cancelled() }}
         run: |
-          r="$RUNNER_TEMP/report/results.jsonl"
-          n=$(grep -c '"result":"INCOMPLETE"' "$r" 2>/dev/null || true)
-          x=$(grep -c '"result":"XFAIL"' "$r" 2>/dev/null || true)
+          df -h / | tail -1
+          # Count from the evidence log as well: a full disk truncated results.jsonl in run
+          # 44244193150 and hid an INCOMPLETE case.
+          r="$RUNNER_TEMP/report/evidence.jsonl"
+          n=$(grep '"kind":"result"' "$r" 2>/dev/null | grep -c '"result":"INCOMPLETE"' || true)
+          x=$(grep '"kind":"result"' "$r" 2>/dev/null | grep -c '"result":"XFAIL"' || true)
+          avail=$(df --output=avail -m / | tail -1)
+          if [ "$avail" -lt 500 ]; then
+            echo "::error::the runner's disk is nearly full (${avail} MB free); results may be truncated"; exit 1
+          fi
           echo "incomplete cases: ${n:-0}; expected failures: ${x:-0}"
           echo "Incomplete cases: ${n:-0}. Expected failures (XFAIL): ${x:-0}." >> "$GITHUB_STEP_SUMMARY"
           if [ "${n:-0}" -gt 0 ]; then
-            grep '"result":"INCOMPLETE"' "$r" | sed 's/.*"case":"\([^"]*\)".*"summary":"\([^"]*\)".*/\1: \2/' | head -20
+            grep '"kind":"result"' "$r" | grep '"result":"INCOMPLETE"' | sed 's/.*"case":"\([^"]*\)".*"summary":"\([^"]*\)".*/\1: \2/' | head -20
             echo "::error::${n} case(s) ended INCOMPLETE; a run with incomplete cases is not green"
             exit 1
           fi
