@@ -156,35 +156,15 @@ jobs:
       - name: Start the SQL Server containers
         run: |
           docker network create "$SQLOP_ITEST_PEER_NETWORK" >/dev/null
-          # Wait for one container; on an early exit print its log (without the image's find noise)
-          # and start it once more.
-          wait_ready() {
-            for attempt in 1 2; do
-              for i in $(seq 1 90); do
-                if docker logs "$1" 2>&1 | grep -q 'SQL Server is now ready for client connections'; then
-                  echo "$1 ready after ~$((i * 2)) s (attempt $attempt)"; return 0
-                fi
-                if [ "$(docker inspect -f '{{.State.Running}}' "$1")" != true ]; then
-                  echo "::warning::$1 exited during start (attempt $attempt): $(docker inspect -f 'exit {{.State.ExitCode}} oom {{.State.OOMKilled}} {{.State.Error}}' "$1")"
-                  docker logs "$1" 2>&1 | grep -v 'Permission denied' | tail -40
-                  docker start "$1" >/dev/null || true
-                  break
-                fi
-                sleep 2
-              done
-            done
-            echo "::error::$1 did not become ready"; return 1
-          }
-          spec=""
-          for m in $(echo a b c | cut -d' ' -f1-"$N_INSTANCES"); do
-            # Container name = host name = @@SERVERNAME = the pod name the operator derives
-            # (sqlop-<set>-<member>-0); the alias is the endpoint URL host the operator writes.
-            name="sqlop-$SQLOP_ITEST_SET-$m-0"
+          # Container name = host name = @@SERVERNAME = the pod name the operator derives
+          # (sqlop-<set>-<member>-0); the alias is the endpoint URL host the operator writes.
+          # Member a is also published on 127.0.0.1:14333 for the single-instance tests that read
+          # SQLOP_TEST_SQL_PORT (tenant logins).
+          run_member() {
+            name="sqlop-$SQLOP_ITEST_SET-$1-0"
             alias="$name.sqlop-$SQLOP_ITEST_SET-hadr.$SQLOP_ITEST_NAMESPACE.svc.cluster.local"
-            # Member a is also published on 127.0.0.1:14333 for the single-instance tests that
-            # read SQLOP_TEST_SQL_PORT (tenant logins).
             publish=""
-            [ "$m" = a ] && publish="-p 127.0.0.1:14333:1433"
+            [ "$1" = a ] && publish="-p 127.0.0.1:14333:1433"
             # shellcheck disable=SC2086
             docker run -d --name "$name" --hostname "$name" $publish \
               --network "$SQLOP_ITEST_PEER_NETWORK" --network-alias "$alias" \
@@ -193,9 +173,34 @@ jobs:
               -e MSSQL_MEMORY_LIMIT_MB=2048 -e MSSQL_AGENT_ENABLED=false \
               "$IMAGE" >/dev/null
             docker network connect "$SQLOP_ITEST_CONTROL_NETWORK" "$name"
-            wait_ready "$name"
+          }
+          # On the 2-CPU runner a starting instance sometimes dies with "[AppLoader] Failed to load
+          # LSA: 0xc0070102" (a wait timeout); a fresh container after a pause starts normally.
+          start_member() {
+            name="sqlop-$SQLOP_ITEST_SET-$1-0"
+            for attempt in 1 2 3; do
+              run_member "$1"
+              for i in $(seq 1 90); do
+                if docker logs "$name" 2>&1 | grep -q 'SQL Server is now ready for client connections'; then
+                  echo "$name ready after ~$((i * 2)) s (attempt $attempt)"; return 0
+                fi
+                [ "$(docker inspect -f '{{.State.Running}}' "$name")" = true ] || break
+                sleep 2
+              done
+              echo "::warning::$name did not start (attempt $attempt): $(docker inspect -f 'exit {{.State.ExitCode}} oom {{.State.OOMKilled}}' "$name")"
+              docker logs "$name" 2>&1 | grep -v 'Permission denied' | grep -E 'ERROR|error|Error|Reason|Message' | head -5
+              docker rm -f "$name" >/dev/null
+              sleep 15
+            done
+            echo "::error::$name did not become ready"; return 1
+          }
+          spec=""
+          for m in $(echo a b c | cut -d' ' -f1-"$N_INSTANCES"); do
+            start_member "$m"
+            name="sqlop-$SQLOP_ITEST_SET-$m-0"
             docker logs "$name" 2>&1 | grep -E 'new edition is|Microsoft SQL Server 20' | head -2 || true
             spec="${spec:+$spec,}$m=$name"
+            sleep 5
           done
           echo "SQLOP_ITEST_INSTANCES=$spec" >> "$GITHUB_ENV"
           echo "SQLOP_TEST_SQL_PORT=14333" >> "$GITHUB_ENV"
