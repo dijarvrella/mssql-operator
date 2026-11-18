@@ -36,6 +36,11 @@ const (
 	Fail        = "FAIL"
 	Observation = "OBSERVATION"
 	Incomplete  = "INCOMPLETE"
+	// ExpectedFail is a failure of the operator's code that is known and tracked in an issue; it
+	// does not fail the job. ExpectedFailPassed means the known failure did NOT happen: the job
+	// fails so the marker is removed when the fix lands.
+	ExpectedFail       = "XFAIL"
+	ExpectedFailPassed = "XPASS"
 )
 
 // Report writes the evidence: "SQLOP-EVIDENCE {json}" log lines, evidence.jsonl, results.jsonl
