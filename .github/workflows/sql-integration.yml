@@ -1,0 +1,261 @@
+# Real SQL Server integration tests (SQLOP-8, issue #15).
+#
+# Starts SQL Server 2025 containers on the runner (three Enterprise Developer instances, or two when
+# three do not fit the runner's memory; two Standard Developer instances in the second job) and runs
+# the opt-in tests behind the build tag `sqlserver` in internal/instanceset and internal/group:
+# the instance-set SQL between real instances, the operator's own group controller (bootstrap,
+# seeding joins, planned moves = T01) against an envtest API server, and observations of SQL Server
+# behaviour the design depends on (T03, traps, T28). Results go to the job summary and an artifact.
+#
+# Runs on demand, nightly, and on pull requests that carry the label `sql-integration` or touch the
+# SQL code (see the gate job); ordinary pull requests only run the two-second gate.
+name: sql-integration
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 2 * * *'
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sql-integration-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      run: ${{ steps.decide.outputs.run }}
+    steps:
+      - id: decide
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          ACTION: ${{ github.event.action }}
+          ADDED_LABEL: ${{ github.event.label.name }}
+          HAS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'sql-integration') }}
+        run: |
+          run=false
+          if [ "$ACTION" = labeled ] && [ "$ADDED_LABEL" != sql-integration ]; then
+            echo "another label was added; nothing to do"
+          elif [ "$HAS_LABEL" = true ]; then
+            run=true; echo "label sql-integration present"
+          else
+            files=$(gh api --paginate "repos/$REPO/pulls/$PR/files" --jq '.[].filename')
+            if printf '%s\n' "$files" | grep -E -q \
+                '^internal/.*/sql[^/]*\.go$|^internal/.*/tds\.go$|^internal/sqltest/|^internal/group/move\.go$|^internal/group/observe\.go$|^\.github/workflows/sql-integration\.yml$'; then
+              run=true; echo "the pull request touches the SQL code"
+            else
+              echo "no SQL code touched and no sql-integration label"
+            fi
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+  sql:
+    needs: gate
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.gate.outputs.run == 'true') }}
+    name: sql (${{ matrix.edition }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - edition: EnterpriseDeveloper
+            instances: 3
+          - edition: StandardDeveloper
+            instances: 2
+    env:
+      IMAGE: mcr.microsoft.com/mssql/server:2025-latest
+      SQLOP_ITEST_EDITION: ${{ matrix.edition }}
+      SQLOP_ITEST_NAMESPACE: sqlop
+      SQLOP_ITEST_SET: itest
+      SQLOP_ITEST_PEER_NETWORK: sqlop-peer
+      SQLOP_ITEST_CONTROL_NETWORK: bridge
+      SQLOP_ITEST_MAX_SERVER_MEMORY_MB: '640'
+      # SQL Server refuses to start below 2000 MB; the container cap is a little above that.
+      CONTAINER_MEMORY_MB: '2304'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Runner resources and instance count
+        run: |
+          echo "nproc: $(nproc)"
+          free -m
+          df -h / | tail -1
+          mem_mb=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
+          # Each instance with max server memory 640 MB stays around 1-1.3 GB resident; keep ~2 GB
+          # for the OS, Docker, envtest and the test process.
+          fit=$(( (mem_mb - 2048) / 1536 ))
+          want=${{ matrix.instances }}
+          n=$(( fit < want ? fit : want ))
+          if [ "$n" -lt 2 ]; then
+            echo "::error::the runner has ${mem_mb} MB; not even two SQL Server instances fit"; exit 1
+          fi
+          if [ "$n" -lt "$want" ]; then
+            echo "::warning::the runner has ${mem_mb} MB: only $n of $want SQL Server instances fit; three-replica cases are skipped and reported INCOMPLETE"
+          fi
+          echo "runner memory ${mem_mb} MB, $(nproc) CPUs: starting $n instances ($want wanted)"
+          echo "MEM_MB=$mem_mb" >> "$GITHUB_ENV"
+          echo "N_INSTANCES=$n" >> "$GITHUB_ENV"
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Cache tool binaries
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: bin
+          key: tools-${{ runner.os }}-${{ hashFiles('Makefile', '.custom-gcl.yml', 'go.mod') }}
+
+      - name: Envtest binaries
+        run: |
+          assets=$(make -s setup-envtest | tail -1)
+          test -x "$assets/kube-apiserver" || { echo "::error::envtest binaries missing: $assets"; exit 1; }
+          echo "KUBEBUILDER_ASSETS=$assets" >> "$GITHUB_ENV"
+
+      - name: Vet and build the test binaries (before SQL Server takes the memory)
+        run: |
+          go vet -tags sqlserver ./internal/sqltest/ ./internal/instanceset/ ./internal/group/
+          go test -c -tags sqlserver -o "$RUNNER_TEMP/itest-instanceset" ./internal/instanceset
+          go test -c -tags sqlserver -o "$RUNNER_TEMP/itest-group" ./internal/group
+
+      - name: Pull the SQL Server image
+        run: |
+          docker pull -q "$IMAGE"
+          echo "IMAGE_DIGEST=$(docker image inspect -f '{{index .RepoDigests 0}}' "$IMAGE")" >> "$GITHUB_ENV"
+
+      - name: Generate the sa password (never printed)
+        run: |
+          umask 077
+          pw="Aa1-$(openssl rand -hex 20)"
+          echo "::add-mask::$pw"
+          printf '%s' "$pw" > "$RUNNER_TEMP/sa.pw"
+          printf 'MSSQL_SA_PASSWORD=%s\n' "$pw" > "$RUNNER_TEMP/sa.env"
+          echo "SQLOP_ITEST_PASSWORD_FILE=$RUNNER_TEMP/sa.pw" >> "$GITHUB_ENV"
+
+      - name: Start the SQL Server containers
+        run: |
+          docker network create "$SQLOP_ITEST_PEER_NETWORK" >/dev/null
+          spec=""
+          for m in $(echo a b c | cut -d' ' -f1-"$N_INSTANCES"); do
+            # Container name = host name = @@SERVERNAME = the pod name the operator derives
+            # (sqlop-<set>-<member>-0); the alias is the endpoint URL host the operator writes.
+            name="sqlop-$SQLOP_ITEST_SET-$m-0"
+            alias="$name.sqlop-$SQLOP_ITEST_SET-hadr.$SQLOP_ITEST_NAMESPACE.svc.cluster.local"
+            docker run -d --name "$name" --hostname "$name" \
+              --network "$SQLOP_ITEST_PEER_NETWORK" --network-alias "$alias" \
+              --memory "${CONTAINER_MEMORY_MB}m" --env-file "$RUNNER_TEMP/sa.env" \
+              -e ACCEPT_EULA=Y -e MSSQL_PID="$SQLOP_ITEST_EDITION" -e MSSQL_ENABLE_HADR=1 \
+              -e MSSQL_MEMORY_LIMIT_MB=2048 -e MSSQL_AGENT_ENABLED=false \
+              "$IMAGE" >/dev/null
+            docker network connect "$SQLOP_ITEST_CONTROL_NETWORK" "$name"
+            spec="${spec:+$spec,}$m=$name"
+          done
+          echo "SQLOP_ITEST_INSTANCES=$spec" >> "$GITHUB_ENV"
+          echo "instances: $spec"
+          for c in $(echo "$spec" | tr ',' '\n' | cut -d= -f2); do
+            for i in $(seq 1 90); do
+              if docker logs "$c" 2>&1 | grep -q 'SQL Server is now ready for client connections'; then
+                echo "$c ready after ~$((i * 2)) s"; break
+              fi
+              if [ "$(docker inspect -f '{{.State.Running}}' "$c")" != true ]; then
+                echo "::error::$c exited"; docker logs "$c" 2>&1 | tail -40; exit 1
+              fi
+              sleep 2
+            done
+            docker logs "$c" 2>&1 | grep -E 'Microsoft SQL Server 20|edition|Edition' | head -3 || true
+          done
+          docker stats --no-stream
+          mkdir -p "$RUNNER_TEMP/report"
+          echo "SQLOP_ITEST_REPORT_DIR=$RUNNER_TEMP/report" >> "$GITHUB_ENV"
+
+      - name: Instance-set SQL between real instances
+        working-directory: internal/instanceset
+        run: |
+          set -o pipefail
+          "$RUNNER_TEMP/itest-instanceset" -test.v -test.timeout 10m -test.run 'TestSQLServer' 2>&1 | tee "$RUNNER_TEMP/report/instanceset.log"
+
+      - name: Groups, planned moves and observations
+        if: ${{ !cancelled() }}
+        working-directory: internal/group
+        run: |
+          set -o pipefail
+          "$RUNNER_TEMP/itest-group" -test.v -test.timeout 28m -test.run 'TestSQLServer' 2>&1 | tee "$RUNNER_TEMP/report/group.log"
+
+      - name: Long host name (OBSERVATION, Standard job only)
+        if: ${{ !cancelled() && matrix.edition == 'StandardDeveloper' }}
+        run: |
+          # Does @@SERVERNAME keep a host name longer than 15 characters? The operator uses the pod
+          # name (sqlop-<set>-<member>-0) as the replica name.
+          name="sqlop-production-a-0"
+          docker run -d --name "$name" --hostname "$name" --memory "${CONTAINER_MEMORY_MB}m" --env-file "$RUNNER_TEMP/sa.env" \
+            -e ACCEPT_EULA=Y -e MSSQL_PID="$SQLOP_ITEST_EDITION" -e MSSQL_ENABLE_HADR=1 -e MSSQL_MEMORY_LIMIT_MB=2048 "$IMAGE" >/dev/null
+          for i in $(seq 1 90); do
+            docker logs "$name" 2>&1 | grep -q 'SQL Server is now ready for client connections' && break
+            sleep 2
+          done
+          sqlcmd=$(docker exec "$name" sh -c 'ls /opt/mssql-tools18/bin/sqlcmd /opt/mssql-tools/bin/sqlcmd 2>/dev/null | head -1')
+          if [ -z "$sqlcmd" ]; then
+            out="sqlcmd not found in the image"
+          else
+            out=$(docker exec -e SQLCMDPASSWORD="$(cat "$RUNNER_TEMP/sa.pw")" "$name" "$sqlcmd" -S localhost -U sa -C -h -1 -W \
+              -Q "SET NOCOUNT ON; SELECT CONCAT(N'@@SERVERNAME=', @@SERVERNAME, N' MachineName=', CAST(SERVERPROPERTY('MachineName') AS nvarchar(128)), N' ServerName=', CAST(SERVERPROPERTY('ServerName') AS nvarchar(128)))" 2>&1 | tr -d '\r' | head -3)
+          fi
+          echo "host name $name (${#name} characters): $out"
+          echo "| L1 host name longer than 15 characters ($name) | OBSERVATION | $out | |" >> "$RUNNER_TEMP/report/results.md"
+          docker rm -f "$name" >/dev/null
+
+      - name: Job summary
+        if: ${{ always() }}
+        run: |
+          r="$RUNNER_TEMP/report"
+          {
+            echo "## SQL Server integration: ${SQLOP_ITEST_EDITION:-?}, ${N_INSTANCES:-?} instances"
+            echo
+            echo "Runner: $(nproc) CPUs, ${MEM_MB:-?} MB. Image: \`${IMAGE_DIGEST:-$IMAGE}\`. Commit: \`$GITHUB_SHA\`."
+            echo
+            echo "PASS/FAIL judge the operator's own code; OBSERVATION records SQL Server behaviour and never fails the job; INCOMPLETE could not run to the end."
+            echo
+            echo "| case | result | summary | key numbers |"
+            echo "|---|---|---|---|"
+            cat "$r/results.md" 2>/dev/null || echo "| (no results) | | | |"
+            echo
+            echo "<details><summary>Evidence per case (statements, DMV tables per step)</summary>"
+            echo
+            head -c 850000 "$r/summary.md" 2>/dev/null || true
+            echo
+            echo "</details>"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Collect container logs
+        if: ${{ always() }}
+        run: |
+          docker stats --no-stream || true
+          for c in $(docker ps -a --format '{{.Names}}' | grep '^sqlop-'); do
+            docker logs "$c" > "$RUNNER_TEMP/report/$c.docker.log" 2>&1 || true
+            docker cp "$c:/var/opt/mssql/log/errorlog" "$RUNNER_TEMP/report/$c.errorlog" 2>/dev/null || true
+          done
+          rm -f "$RUNNER_TEMP/sa.env"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ always() }}
+        with:
+          name: sql-integration-${{ matrix.edition }}
+          path: ${{ runner.temp }}/report
+          retention-days: 14
+          if-no-files-found: ignore
