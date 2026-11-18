@@ -102,7 +102,7 @@ common options:
   --allow-privileged    allow privileged fault-injection pods (network cuts)
   --allow-exec-fill     allow filling a SQL data volume through exec (disk pressure)
   --node-access MODE    none | kind (stop/start kind node containers with docker)
-  --yes                 act (teardown); without it teardown is a dry run
+  --yes                 act (tests/restore.sh); teardown needs --yes-delete --confirm-context <ctx>
 EOF
 }
 

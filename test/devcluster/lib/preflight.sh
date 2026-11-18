@@ -39,6 +39,16 @@ preflight() {
   if printf '%s\n' "$nslist" | grep -qx 'sql-on-k8s-operator-system'; then
     preflight_refuse "namespace sql-on-k8s-operator-system exists (production operator)"
   fi
+  # Any custom resource type of the production operator (v0.46, sql.mssql.microsoft.com) or of this
+  # operator's group before the rename means: not a kit cluster.
+  local crds old
+  crds=$(kubectl --context "$ctx" --request-timeout=20s get crd -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}') ||
+    preflight_refuse "cannot list CRDs of '$ctx'"
+  for old in sql.mssql.microsoft.com "${OLD_API_GROUP:-sqlop.squiderp.net}"; do
+    if printf '%s\n' "$crds" | grep -q "\.$(printf '%s' "$old" | sed 's/\./\\./g')\$"; then
+      preflight_refuse "the cluster has resource types of the API group $old (the production operator's or the pre-rename group)"
+    fi
+  done
   local tenants
   tenants=$(printf '%s\n' "$nslist" | grep -c '^tenant-' || true)
   if [ "$tenants" -gt "$PREFLIGHT_TENANT_NS_MAX" ]; then

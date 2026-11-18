@@ -190,6 +190,11 @@ dev-manifest: dev-render ## Write $(DEV_OUT)/$(DEV_VARIANT).yaml with DEV_OPERAT
 .PHONY: dev-kit-lint
 dev-kit-lint: ## shellcheck the kit scripts and vet sqlkit.
 	cd test/devcluster && shellcheck -S warning -x -P .:lib *.sh lib/*.sh tests/*.sh
+	@# The kit never switches or relies on the current context (docs/dev-cluster-testing.md).
+	@! grep -n -E 'use-context|current-context' test/devcluster/*.sh test/devcluster/lib/*.sh test/devcluster/tests/*.sh || \
+		{ echo "the kit must not use or change the current context"; exit 1; }
+	@! grep -n -E '(^|[^_a-zA-Z])kubectl ' test/devcluster/*.sh test/devcluster/tests/*.sh | grep -v -- '--context' || \
+		{ echo "scripts call kubectl only with --context (through k() or the preflight)"; exit 1; }
 	go vet ./test/devcluster/...
 
 ##@ Deployment

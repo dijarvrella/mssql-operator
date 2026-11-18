@@ -2,6 +2,24 @@
 
 Status: kit ready; nothing installed on any real cluster. Date: 2026-11-18.
 
+## Safety rules (enforced by the scripts)
+
+- Every script takes the cluster as `--context <name>` and refuses to start without it; nothing
+  reads or changes the current context (`make dev-kit-lint` fails on any `use-context`,
+  `current-context`, or `kubectl` call without `--context` in the scripts).
+- Before anything else every script runs the preflight (`test/devcluster/lib/preflight.sh`), which
+  refuses (exit 90):
+  - a context whose name contains `oms-prod` or `prod-us-east`;
+  - a context whose API server address is on `test/devcluster/deny-servers.sha256` (the production
+    server is listed, stored as hashes of its URL and host);
+  - a cluster with the namespace `sql-ag` or `sql-on-k8s-operator-system`, more than three
+    `tenant-*` namespaces, or any resource type of the production operator's API group
+    (`sql.mssql.microsoft.com`) or of this operator's pre-rename group.
+- `teardown.sh` is a dry run unless given `--yes-delete --confirm-context <the same context name>`.
+- Fault injection is off by default and each kind has its own switch: `--allow-privileged`
+  (privileged pods for network cuts), `--allow-exec-fill` (fill a SQL data volume), `--node-access
+  kind` (stop kind node containers). Without them those tests are SKIPPED.
+
 ## In plain words
 
 **What the kit does.** It installs this operator and a small SQL tier (three SQL Server pods, one per
@@ -103,9 +121,9 @@ margins are right for production (238 GiB pods) and impossible for a dev node of
 SQL Server needs at least 2000 MB of memory (memory.memorylimitmb >= 2048) and runs comfortably for
 these tests with a 1-1.5 GiB buffer pool. The kit's proposal for 4 vCPU / 8 GB nodes
 (`deploy/dev/small-members`): 2 CPU / 3 GiB Guaranteed, memorylimitmb 2048, max server memory 1536,
-leaving ~1.8 CPU and ~2.7 GiB of the node for DaemonSets and the kubelet. It needs the validation to
-scale the two margins with the size (for example headroom `min(4096, 25 % of the limit)` and margin
-`min(8192, 25 % of memorylimitmb)`). Until then the operator marks that set `Invalid`.
+leaving ~1.8 CPU and ~2.7 GiB of the node for DaemonSets and the kubelet. It needs the dev-only switch proposed in design/15-dev-cluster-findings.md (D6: operator flag
+`--allow-small-members`, default off, plus `spec.memory.smallMember`). Until then the operator marks
+that set `Invalid`.
 
 ## Install sequence
 
@@ -130,10 +148,7 @@ the decisions above.
    `make dev-manifest DEV_VARIANT=planned-moves DEV_OPERATOR_IMAGE=...`, only after the base run
    passed, design 13.3), then `run-tests.sh --context <ctx> --only "T01 LG01 T03b T21"`.
 
-Every script refuses (exit 90) when: no `--context` is given; the context name contains `oms-prod`;
-the context's API server is in `test/devcluster/deny-servers.sha256` (stored as hashes, the
-production server is listed); the cluster has a `sql-ag` or `sql-on-k8s-operator-system` namespace or
-more than three `tenant-*` namespaces.
+Every script refuses as described in "Safety rules" at the top.
 
 ## Test sequence and durations
 
@@ -184,8 +199,9 @@ convergence within 15 minutes.
 
 ## Teardown
 
-`test/devcluster/teardown.sh --context <ctx>` prints what it would do; add `--yes` to do it, and
-`--unlabel-nodes` to also remove the member labels and the taint. It deletes the groups and the set
+`test/devcluster/teardown.sh --context <ctx>` prints what it would do; add `--yes-delete
+--confirm-context <ctx>` (the same name typed again) to do it, and `--unlabel-nodes` to also remove
+the member labels and the taint. It deletes the groups and the set
 with the confirmation annotation (the operator releases the finalizers: nothing in SQL Server is
 touched), scales the operator to 0, sets the member volumes back to `Delete`, deletes the kit
 namespaces (claims and volumes go with them), then the kit's ClusterRoles, ClusterRoleBindings and
@@ -194,8 +210,10 @@ kit namespaces are touched. A dedicated node pool is removed by the owner in the
 
 ## The kit on kind (GitHub Actions)
 
-`.github/workflows/devcluster-kind.yml` runs on demand, nightly, and on pull requests labelled
-`devcluster-kind`. What it measured on the GitHub-hosted runner (2 CPUs, 7.9 GB, run 44234972492):
+`.github/workflows/devcluster-kind.yml` runs on demand (workflow_dispatch, input `only`) and when the
+label `devcluster-kind` is added to a pull request (only that event: remove and re-add the label to run
+again; no nightly run until the owner sets an Actions budget). Billed minutes are in the workflow
+header (full run 90 min measured, 120-150 min with every test; one test about 20-25 min). What it measured on the GitHub-hosted runner (2 CPUs, 7.9 GB, run 44234972492):
 
 - kind control plane + three workers + a local registry: ~1.1 GB idle. With the three SQL Server
   members under the kit's load, the runner used ~4.2 GB of 7.9 GB at peak: each worker (SQL member
@@ -218,6 +236,11 @@ kit namespaces are touched. A dedicated node pool is removed by the owner in the
 Run https://github.com/dijarvrella/mssql-operator/actions/runs/44243759499 (commit a3278a1). The kit
 fixes made after it (restore order and member choice, cleanup traps, D7/D9 listed as known) have
 NOT run on kind: GitHub Actions refused new jobs in this repository from 06:15Z on 2026-11-18.
+
+**All kind results below predate the read-timeout fix on main eb3f8eb (D3):** the operator image was
+built from main before it. Must be re-run with eb3f8eb or later: T03 and everything that was skipped
+after it (T06, T20, T21, RG01, T03b, T01, LG01). The passing tests (T00, NP01, T02, T08, T13) should be
+re-run with it as well, since JOIN and seeding timings change.
 
 | Test | Verdict | What happened |
 |---|---|---|
@@ -251,8 +274,9 @@ real-SQL harness, not by this kit.
 
 ## Hooks the operator needs (listed, not added in SQLOP-15)
 
-- Sizing: scale the memory headroom (4096 MB) and the max-server-memory margin (8192 MB) with the
-  member size so a dev member of 3 GiB is valid (see "Sizing").
+- Sizing: a dev-only `--allow-small-members` operator flag (default off, visible as a condition on
+  every set that uses it) so a 3 GiB member is valid on dev only; proposal in
+  design/15-dev-cluster-findings.md, D6.
 - `SQLOP_FAULT_AT=<step>` fault points (design T08) so a leader kill can be placed at each step.
 - A SQL statement audit log (design 10.2 criterion 5: "never sends non-forced FAILOVER").
 - A signal for unplanned failover being available (the kit looks for a `FenceAgent` condition on the
@@ -262,32 +286,24 @@ real-SQL harness, not by this kit.
 
 ## Defects found when the operator first ran on Kubernetes
 
-From the kind runs of this pull request (operator image built from the commit, SQL Server
-2025-CU11, three members). Evidence is in each run's artifact `devcluster-kind-report`
-(`results/cluster/sqlop.yaml`, `events.txt`, `operator.log`). The kit does not change controller
-code; each defect is listed in `test/devcluster/known-failures.tsv` where a test hits it.
+Written up with measurements, sample sizes, what was not determined and proposed fixes in
+[design/15-dev-cluster-findings.md](design/15-dev-cluster-findings.md):
 
-| Id | Severity | Defect | Evidence | Minimal reproduction |
-|---|---|---|---|---|
-| D1 | Medium | A database name longer than 61 characters is accepted (CRD pattern allows 101) but SQL Server refuses the defaulted availability group name: "Attempting to create an availability group with cluster_type set to NONE or EXTERNAL, with a name that is longer than 64 characters, is not supported" (msg 19544). The group stays Blocked `CreateFailed` and retries every minute forever. Fix: limit `databaseName` so that `AG_` + name <= 64, or shorten/hash the defaulted name, and limit `spec.availabilityGroupName` to 64. | kind run 44231575483: event `CreateFailed` on kit-delta-... (101-character name) | test N01: seed a database with a 101-character name on member a, apply a group for it |
-| D2 | Medium | The group phase stays `Blocked` after the Blocked condition is cleared: `drive` sets `Blocked=False` for a non-sticky reason but leaves `status.phase` as loaded, and the status step then returns early on `phase == Blocked`, so `Ready` stays False ("see condition Blocked") and the phase never becomes Healthy although the primary serves, REQUIRED is 1 and every replica is SYNCHRONIZED. Any transient block (here `JoinFailed`) leaves the group like that. | kind run 44231575483: five of six groups `phase: Blocked`, condition Blocked False since 03:49, replicas all SYNCHRONIZED, endpoint set (`sqlop.yaml`) | install the kit; any JOIN that fails once (D3) |
-| D3 | High (known, SQLOP-8) | JOIN fails with "connection failed": the operator's SQL client has `connection timeout 5`, which go-mssqldb applies to every read, so a JOIN of 8-13 s fails; the group retries after a minute. `sanitize` turns every non-SQL error into "connection failed", which hides the cause (here an i/o timeout). Fix in a separate PR; the kit counts it as known. | events `JoinFailed ... JOIN on a failed: connection failed` (7 groups) | any group bootstrap on a real SQL Server |
-| D4 | Low | The operator logs nothing about what it does: no reconcile decisions, no statements, no step changes; only Events and status. A first run cannot be followed from the log, and the design's criterion 5 (SQL audit log) cannot be checked. | `operator.log` of the run: 31 lines, all start-up | any run |
-| D5 | Low | The SQL pods meet PodSecurity "baseline" only: no `runAsNonRoot`, `seccompProfile`, `allowPrivilegeEscalation: false`, capabilities not dropped. The operator logs the API server's "would violate PodSecurity restricted" warning on every StatefulSet write. The kit's SQL namespace enforces baseline. | `operator.log` (would violate PodSecurity "restricted:latest") | apply the set in a namespace with `enforce: restricted`: the pods are refused |
-| D7 | High (design) | When a synchronous secondary is lost (pod killed, link cut), every database whose primary had a replica there stops committing for about SESSION_TIMEOUT (10 s) until SQL Server marks the replica disconnected, even though REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT = 1 is still met by the third replica. Design 4.1 and T03 ("groups with a secondary there see no write error") assume no interruption. Measured 10.3-10.8 s on every such database in T03, T11, T11b. Options: a lower `failover.sessionTimeoutSeconds` (more false disconnects under load), accept and document a 10 s pause, or have the operator react faster. Owner/design decision. | kind run 44243759499: T11b `other databases not interrupted`: kit-alpha 10.47 s, kit-bravo-shop 10.45 s, kit-charlie 10.33 s, kit-delta 10.41 s (a <-> b cut only); T03 kit-charlie/delta/echo/foxtrot 10.3-10.5 s | T11b |
-| D8 | Medium (needs investigation) | After the manual recovery the operator's Blocked message prescribes (13.4: FORCE_FAILOVER_ALLOW_DATA_LOSS on one member, SET ROLE = SECONDARY and SET HADR RESUME on the others), one secondary stayed `NOT SYNCHRONIZING` with lastHardenedLSN 0 for 15 minutes, so the group never became protected again and the operator did not report or repair it beyond the phase. In that run the kit promoted c where the operator's message named b (both at the same LSN 48000002803200001) and ran RESUME once right after the promotion; the kit now follows the member the message names and repeats RESUME for 60 s. Whether a single RESUME immediately after the forced failover is too early is not established. | T03 `groups-final.yaml`: kit-alpha primary c, b `NOT SYNCHRONIZING`, a SYNCHRONIZED | T03 (pre-SQLOP-6) |
-| D9 | Medium | After a 60 s cut of member a's HADR links (T11), writes to the databases whose primary is on a resumed only 80-90 s after the links came back (outage 140 s and 150 s for a 61 s cut). | T11 `check.json`: kit-bravo-shop 140.0 s, kit-alpha 150.0 s; cut 05:44:12-05:45:13 | T11 |
-| D6 | Medium (testability) | The smallest member the validation accepts is Guaranteed 13 GiB (see "Sizing"); no 8 GB node can host one. | `internal/instanceset/validate.go`, CRD rule on `memory` | apply `deploy/dev/small-members` |
+| Id | Severity | In one line |
+|---|---|---|
+| D1 | Medium | database names over 61 characters are accepted but SQL Server refuses the availability group name (msg 19544) |
+| D2 | Medium | the group phase stays Blocked after the Blocked condition clears |
+| D3 | fixed on main eb3f8eb | JOIN failed after 5 s (per-read timeout in the operator's SQL client) |
+| D4 | Low | the operator logs none of its decisions or statements |
+| D5 | Low | SQL pods meet PodSecurity baseline, not restricted |
+| D6 | Medium (testability) | the smallest accepted member is 2 CPU / 13 GiB; proposal: `--allow-small-members` |
+| D7 | High (design) | commits stall ~10 s (session timeout) when a synchronous secondary disappears |
+| D8 | Medium | after the documented manual recovery a secondary stayed NOT SYNCHRONIZING |
+| D9 | Medium | writes resumed 50-90 s after a cut HADR link came back |
 
-Known before the kind run, from the first real SQL Server runs (SQLOP-8, PR #17), and what the kit
-does with them:
+Known before the kind runs, from the first real SQL Server runs (SQLOP-8), and what the kit does
+with them: a planned move reported Done while the third replica was NOT SYNCHRONIZING (T01 and LG01
+check every replica after each move); ~6 s client outage in a three-replica move (T01 keeps the
+design's 15 s limit; T03P records promotion-to-first-write); msg 988 until a secondary is
+synchronized (counted in the client-seen outage).
 
-- A planned move reports Done while the third replica is left NOT SYNCHRONIZING: T01 and LG01 check
-  after every move that every replica is SYNCHRONIZED and connected from the primary's view.
-- A client saw about 6 s of outage through the per-database address in a three-replica move: T01's
-  limit stays the design's 15 s; T03P records the time from promotion to the first acknowledged write.
-- With REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT = 1 a new primary refuses writes (msg 988) until a
-  secondary is synchronized: counted in the client-seen outage.
-- JOIN takes 8-13 s, and the operator's SQL client had a 5 s read timeout that failed any longer
-  statement (fix in a separate PR): groups stuck with a JoinFailed reason on the kind run are that
-  known defect, not a new one.

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Remove everything the kit created, and only that, including the SQL data volumes.
-#   test/devcluster/teardown.sh --context <ctx>            dry run: prints what would be removed
-#   test/devcluster/teardown.sh --context <ctx> --yes      removes it
+#   test/devcluster/teardown.sh --context <ctx>                                  dry run (default)
+#   test/devcluster/teardown.sh --context <ctx> --yes-delete --confirm-context <ctx>   removes it
+#     (the context name typed a second time must match --context exactly)
 #   add --unlabel-nodes to also remove the member labels and the dev taint from the nodes
 #
 # Order matters:
@@ -15,13 +16,24 @@
 set -euo pipefail
 # shellcheck source=lib/common.sh
 source "$(dirname "$0")/lib/common.sh"
-UNLABEL=0
+UNLABEL=0 YES_DELETE=0 CONFIRM_CONTEXT=""
 kit_init "$@"
-for a in "${KIT_ARGS[@]+"${KIT_ARGS[@]}"}"; do
-  case "$a" in --unlabel-nodes) UNLABEL=1 ;; *) die "unknown option $a" ;; esac
+[ "$ASSUME_YES" = 0 ] || die "teardown does not take --yes: use --yes-delete --confirm-context <the same context>"
+set -- "${KIT_ARGS[@]+"${KIT_ARGS[@]}"}"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --unlabel-nodes) UNLABEL=1; shift ;;
+    --yes-delete) YES_DELETE=1; shift ;;
+    --confirm-context) CONFIRM_CONTEXT="${2:-}"; shift 2 ;;
+    *) die "unknown option $1" ;;
+  esac
 done
+if [ "$YES_DELETE" = 1 ]; then
+  [ "$CONFIRM_CONTEXT" = "$CONTEXT" ] || die "--yes-delete needs --confirm-context with the same context name as --context ('$CONTEXT')"
+  ASSUME_YES=1
+fi
 act() { if [ "$ASSUME_YES" = 1 ]; then log "RUN: $*"; "$@"; else log "WOULD: $*"; fi; }
-[ "$ASSUME_YES" = 1 ] || log "DRY RUN (add --yes to act)"
+[ "$ASSUME_YES" = 1 ] || log "DRY RUN (add --yes-delete --confirm-context $CONTEXT to act)"
 
 has_crd() { k get crd "$1" >/dev/null 2>&1; }
 
