@@ -72,11 +72,11 @@ func TestReviewerDisconnectedSecondaryRemedyLoop(t *testing.T) {
 func TestDisconnectedSecondaryAcross85Groups(t *testing.T) {
 	h := newHarness(t, "")
 	const n = 85
-	// Setup only (it proves nothing): every group seeds at once and the bootstrap passes run on 8
-	// workers, reconciling only the groups not Healthy yet. With the bound of 5 and one reconcile at
-	// a time over all 85 groups every round, the setup took most of the test's 293 s on the
-	// one-CPU runner. The proof below runs with the bound of 5, one reconcile at a time.
-	h.updateSet(func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Seeding.MaxConcurrentPerInstance = n })
+	// Setup only (it proves nothing): the bootstrap passes run on 8 workers and reconcile only the
+	// groups not Healthy yet (5 seeding slots per member, the CRD's maximum, so the groups join in
+	// waves). Reconciling all 85 one at a time every round took most of the test's 293 s on the
+	// one-CPU runner. The proof below runs one reconcile at a time, as the operator does.
+	h.updateSet(func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Seeding.MaxConcurrentPerInstance = 5 })
 	began := time.Now()
 	names := make([]string, 0, n)
 	for i := range n {
@@ -89,7 +89,7 @@ func TestDisconnectedSecondaryAcross85Groups(t *testing.T) {
 	pending := slices.Clone(names)
 	rounds := 0
 	for ; len(pending) > 0; rounds++ {
-		if rounds > 60 {
+		if rounds > 80 {
 			t.Fatalf("setup: not Healthy after %d rounds: %v", rounds, h.phases(pending))
 		}
 		h.reconcileAll(pending, 8)
@@ -103,7 +103,6 @@ func TestDisconnectedSecondaryAcross85Groups(t *testing.T) {
 		pending = still
 	}
 	h.reconcileAll(names, 8) // one settle round for all: whatever a Healthy group still finishes, it finishes here
-	h.updateSet(func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Seeding.MaxConcurrentPerInstance = 5 })
 	t.Logf("setup: %d groups Healthy in %d rounds, %s", n, rounds, time.Since(began).Round(time.Millisecond))
 	began = time.Now()
 	defer func() {
