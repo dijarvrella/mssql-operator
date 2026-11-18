@@ -141,9 +141,9 @@ func (r *Reconciler) rollback(ctx context.Context, st *state) error {
 		case RStepWaitGroupDeleted:
 			err = r.rWaitGroupDeleted(ctx, st)
 		case RStepWaitTenantStopped:
-			err = r.rWaitTenantStopped(ctx, st)
+			r.rWaitTenantStopped(ctx, st)
 		case RStepRemoveFromNewGroup:
-			err = r.rRemoveFromNewGroup(ctx, st)
+			r.rRemoveFromNewGroup(ctx, st)
 		case RStepNewTierTail:
 			err = r.rNewTierTail(ctx, st)
 		case RStepShipBack:
@@ -151,7 +151,7 @@ func (r *Reconciler) rollback(ctx context.Context, st *state) error {
 		case RStepRecoverSource:
 			err = r.rRecoverSource(ctx, st)
 		case RStepReaddSourceGroup:
-			err = r.rReadd(ctx, st)
+			r.rReadd(ctx, st)
 		case RStepDone:
 			mv.Status.Phase = PhaseRolledBack
 			if rb.CompletedAt == nil {
@@ -243,64 +243,62 @@ func (r *Reconciler) newTarget(st *state) (Target, bool) {
 	return t, ok
 }
 
-func (r *Reconciler) rWaitTenantStopped(ctx context.Context, st *state) error {
+func (r *Reconciler) rWaitTenantStopped(ctx context.Context, st *state) {
 	mv := st.mv
 	if !mv.Spec.Cutover.TenantStopped {
 		r.rbBlocked(st, "WaitingForTenantStop", "set spec.cutover.tenantStopped once every tenant workload is scaled to zero; the move does not stop the tenant")
-		return nil
+		return
 	}
 	t, ok := r.newTarget(st)
 	if !ok {
 		r.rbBlocked(st, "MemberUnreachable", mv.Status.Rollback.NewTierPrimary+" has no pod IP")
-		return nil
+		return
 	}
 	ndb, err := r.SQL.SourceDatabase(ctx, t, mv.Spec.DatabaseName)
 	if err != nil {
 		r.rbBlocked(st, "MemberUnreachable", err.Error())
-		return nil
+		return
 	}
 	if ndb.Sessions > 0 {
 		r.rbBlocked(st, "TenantSessions", fmt.Sprintf("%d sessions use %s on %s; the move kills no session", ndb.Sessions, mv.Spec.DatabaseName, mv.Status.Rollback.NewTierPrimary))
-		return nil
+		return
 	}
 	r.setRStep(st, RStepRemoveFromNewGroup)
-	return nil
 }
 
-func (r *Reconciler) rRemoveFromNewGroup(ctx context.Context, st *state) error {
+func (r *Reconciler) rRemoveFromNewGroup(ctx context.Context, st *state) {
 	mv := st.mv
 	t, ok := r.newTarget(st)
 	if !ok {
 		r.rbBlocked(st, "MemberUnreachable", mv.Status.Rollback.NewTierPrimary+" has no pod IP")
-		return nil
+		return
 	}
 	ndb, err := r.SQL.SourceDatabase(ctx, t, mv.Spec.DatabaseName)
 	if err != nil {
 		r.rbBlocked(st, "MemberUnreachable", err.Error())
-		return nil
+		return
 	}
 	if ndb.Group == "" {
 		r.setRStep(st, RStepNewTierTail)
-		return nil
+		return
 	}
-	if ndb.GroupRole != "PRIMARY" {
+	if ndb.GroupRole != rolePRIMARY {
 		r.rbBlocked(st, "NotPrimary", fmt.Sprintf("%s is %s in %s, not PRIMARY; the database must be removed on the primary (move the primary there by hand or set rollback on the member that is)", mv.Status.Rollback.NewTierPrimary, ndb.GroupRole, ndb.Group))
-		return nil
+		return
 	}
 	if ndb.Sessions > 0 {
 		r.rbBlocked(st, "TenantSessions", fmt.Sprintf("%d sessions use the new copy", ndb.Sessions))
-		return nil
+		return
 	}
 	if mv.Status.Rollback.Attempts >= maxAttempts {
 		r.rbExhausted(st, "REMOVE DATABASE on the new primary")
-		return nil
+		return
 	}
 	if err := r.SQL.Exec(ctx, t, "", RemoveFromGroupSQL(ndb.Group, mv.Spec.DatabaseName), statementTimeout); err != nil {
 		r.rbFailed(st, fmt.Sprintf("ALTER AVAILABILITY GROUP %s REMOVE DATABASE on %s", ndb.Group, mv.Status.Rollback.NewTierPrimary), err)
-		return nil
+		return
 	}
 	r.setRStep(st, RStepNewTierTail)
-	return nil
 }
 
 func (r *Reconciler) rNewTierTail(ctx context.Context, st *state) error {
@@ -494,55 +492,54 @@ func (r *Reconciler) rRecoverSource(ctx context.Context, st *state) error {
 	return nil
 }
 
-func (r *Reconciler) rReadd(ctx context.Context, st *state) error {
+func (r *Reconciler) rReadd(ctx context.Context, st *state) {
 	mv := st.mv
 	rb := mv.Status.Rollback
 	ag := mv.Spec.Source.AvailabilityGroup
 	if ag == "" || mv.Status.Cutover == nil || mv.Status.Cutover.RemovedFromSourceGroupAt == nil {
 		// The move never removed the database from a group: nothing to add back.
 		r.setRStep(st, RStepDone)
-		return nil
+		return
 	}
 	sdb, err := r.readSource(ctx, st)
 	if err != nil {
 		r.rbBlocked(st, "SourceUnreachable", err.Error())
-		return nil
+		return
 	}
 	if strings.EqualFold(sdb.Group, ag) {
 		if rb.ReaddedToSourceGroupAt == nil {
 			rb.ReaddedToSourceGroupAt = mt(st.now)
 		}
 		r.setRStep(st, RStepDone)
-		return nil
+		return
 	}
 	if sdb.Group != "" {
 		r.rbBlocked(st, "SourceInOtherGroup", "the source database is in "+sdb.Group)
-		return nil
+		return
 	}
 	if !sdb.Exists || sdb.State != stateONLINE {
 		r.rbBlocked(st, "SourceNotOnline", fmt.Sprintf("the source copy is %q", sdb.State))
-		return nil
+		return
 	}
 	if !mv.Spec.Rollback.AllowSourceRecovery {
 		r.rbBlocked(st, "SourceRecoveryNotAllowed", fmt.Sprintf("set spec.rollback.allowSourceRecovery to let the move run ALTER AVAILABILITY GROUP %s ADD DATABASE %s on the source", quoteName(ag), quoteName(mv.Spec.DatabaseName)))
-		return nil
+		return
 	}
 	if rb.Attempts >= maxAttempts {
 		r.rbExhausted(st, "ADD DATABASE on the source")
-		return nil
+		return
 	}
 	if err := r.sourceRecoveryWrite(ctx, st, AddToGroupSQL(ag, mv.Spec.DatabaseName)); err != nil {
 		r.rbFailed(st, fmt.Sprintf("ALTER AVAILABILITY GROUP %s ADD DATABASE on %s", ag, sdb.Server), err)
-		return nil
+		return
 	}
 	rb.ReaddedToSourceGroupAt = mt(st.now)
 	r.event(mv, corev1.EventTypeNormal, "ReaddedToSourceGroup", fmt.Sprintf("%s added back to %s on %s; its old secondary must rejoin (see status.cleanup after finalize)", mv.Spec.DatabaseName, ag, sdb.Server))
 	r.setRStep(st, RStepDone)
-	return nil
 }
 
 // writable: ONLINE and either in no availability group or its primary (a joined secondary is not
 // writable whatever sys.databases shows for it).
 func writable(d *SourceDB) bool {
-	return d.Exists && d.State == stateONLINE && (d.Group == "" || d.GroupRole == "PRIMARY")
+	return d.Exists && d.State == stateONLINE && (d.Group == "" || d.GroupRole == rolePRIMARY)
 }

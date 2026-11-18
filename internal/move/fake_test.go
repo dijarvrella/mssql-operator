@@ -142,7 +142,6 @@ func (f *fakeSQL) takeBackupLocked(h, db, typ, device string, finished time.Time
 	return b
 }
 
-
 func (f *fakeSQL) record(t Target, db, stmt string) error {
 	f.calls = append(f.calls, fakeCall{Host: t.Host, DB: db, Stmt: stmt})
 	for k, err := range f.fail {
@@ -322,11 +321,11 @@ func (f *fakeSQL) Exec(_ context.Context, t Target, dbName, stmt string, _ time.
 	case reRecover.MatchString(stmt):
 		db := reRecover.FindStringSubmatch(stmt)[1]
 		d := x.dbs[db]
-		if d == nil || d.state != "RESTORING" {
+		if d == nil || d.state != stateRESTORING {
 			return &SQLError{Number: 3148, Message: "not restoring"}
 		}
 		last := d.applied[len(d.applied)-1]
-		d.state, d.recovery, d.lsn, d.logStart = "ONLINE", last.LastLSN, lsnInt(last.LastLSN), lsnInt(last.LastLSN)
+		d.state, d.recovery, d.lsn, d.logStart = stateONLINE, last.LastLSN, lsnInt(last.LastLSN), lsnInt(last.LastLSN)
 	case reRestoreDB.MatchString(stmt):
 		m := reRestoreDB.FindStringSubmatch(stmt)
 		db, dev := m[1], m[2]
@@ -339,14 +338,14 @@ func (f *fakeSQL) Exec(_ context.Context, t Target, dbName, stmt string, _ time.
 			if d != nil && !strings.Contains(stmt, "REPLACE") {
 				return &SQLError{Number: 1834, Numbers: []int32{1834, 3013}, Message: "database exists"}
 			}
-			nd := &fakeDB{state: "RESTORING", created: now, family: b.FamilyGUID, rows: b.rows}
+			nd := &fakeDB{state: stateRESTORING, created: now, family: b.FamilyGUID, rows: b.rows}
 			if d != nil {
 				nd.created = d.created
 			}
 			x.dbs[db] = nd
 			d = nd
 		} else {
-			if d == nil || d.state != "RESTORING" {
+			if d == nil || d.state != stateRESTORING {
 				return &SQLError{Number: 3117, Message: "cannot restore differential"}
 			}
 			d.rows = b.rows
@@ -361,7 +360,7 @@ func (f *fakeSQL) Exec(_ context.Context, t Target, dbName, stmt string, _ time.
 			return &SQLError{Number: 3201, Message: "cannot open " + dev}
 		}
 		d := x.dbs[db]
-		if d == nil || d.state != "RESTORING" {
+		if d == nil || d.state != stateRESTORING {
 			return &SQLError{Number: 3117, Message: "not restoring"}
 		}
 		pos := lsnInt(d.applied[len(d.applied)-1].LastLSN)
@@ -378,11 +377,11 @@ func (f *fakeSQL) Exec(_ context.Context, t Target, dbName, stmt string, _ time.
 		m := reTail.FindStringSubmatch(stmt)
 		db, dev := m[1], m[2]
 		d := x.dbs[db]
-		if d == nil || d.state != "ONLINE" || d.group != "" || d.sessions > 0 {
+		if d == nil || d.state != stateONLINE || d.group != "" || d.sessions > 0 {
 			return &SQLError{Number: 3101, Message: "exclusive access could not be obtained"}
 		}
 		b := f.takeBackupLocked(t.Host, db, TypeLog, dev, now)
-		d.state = "RESTORING"
+		d.state = stateRESTORING
 		d.applied = append(d.applied, fakeBackup{BackupSet: b, rows: d.rows})
 	case reRemove.MatchString(stmt):
 		m := reRemove.FindStringSubmatch(stmt)
@@ -394,10 +393,10 @@ func (f *fakeSQL) Exec(_ context.Context, t Target, dbName, stmt string, _ time.
 	case reAdd.MatchString(stmt):
 		m := reAdd.FindStringSubmatch(stmt)
 		d := x.dbs[m[2]]
-		if d == nil || d.state != "ONLINE" {
+		if d == nil || d.state != stateONLINE {
 			return &SQLError{Number: 1408, Message: "not online"}
 		}
-		d.group, d.role = m[1], "PRIMARY"
+		d.group, d.role = m[1], rolePRIMARY
 	}
 	return nil
 }

@@ -350,9 +350,9 @@ func TestSQLServerMove(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "itest-move", Namespace: ns},
 		Spec: sqlv1alpha1.SQLDatabaseMoveSpec{
 			InstanceSet: setName, DatabaseName: database,
-			Source: sqlv1alpha1.MoveSource{Host: old.t.Host, Port: int32(old.t.Port), CredentialsSecretRef: sqlv1alpha1.MoveCredentialsRef{Name: "legacy-sa"}},
-			Backup: sqlv1alpha1.MoveBackupSpec{URLPrefix: prefix},
-			Group:  sqlv1alpha1.MoveGroupSpec{Name: "itest-move", Members: placement, PreferredPrimary: preferred},
+			Source:  sqlv1alpha1.MoveSource{Host: old.t.Host, Port: int32(old.t.Port), CredentialsSecretRef: sqlv1alpha1.MoveCredentialsRef{Name: "legacy-sa"}},
+			Backup:  sqlv1alpha1.MoveBackupSpec{URLPrefix: prefix},
+			Group:   sqlv1alpha1.MoveGroupSpec{Name: "itest-move", Members: placement, PreferredPrimary: preferred},
 			PreSeed: true, MinFreeGiB: 1,
 		},
 	}

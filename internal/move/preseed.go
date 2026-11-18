@@ -33,6 +33,9 @@ import (
 const stateRESTORING = "RESTORING"
 const stateONLINE = "ONLINE"
 
+// rolePRIMARY is the role_desc of a primary replica.
+const rolePRIMARY = "PRIMARY"
+
 // readSource reads the source database on the source primary and records its identity. A change
 // of the database family (re-created or restored on the source) is a chain break.
 func (r *Reconciler) readSource(ctx context.Context, st *state) (*SourceDB, error) {
@@ -185,35 +188,8 @@ func (r *Reconciler) advance(ctx context.Context, st *state, m string, apply boo
 		st.want(30 * time.Second)
 		return nil
 	}
-	if job, ok := r.Runner.Get(key); ok && job.Running() {
-		ms.Running, ms.RunningSince = job.Desc, mt(job.Started)
-		if strings.HasPrefix(job.Desc, "full") || strings.HasPrefix(job.Desc, "differential") {
-			if err := r.renewSlot(ctx, st, m); err != nil {
-				return err
-			}
-		}
-		st.want(15 * time.Second)
-		return nil
-	}
-	if job, ok := r.Runner.Take(key); ok {
-		ms.Running, ms.RunningSince = "", nil
-		if err := r.releaseSlots(ctx, mv, m); err != nil {
-			return err
-		}
-		if job.Err != nil {
-			ms.Failures++
-			ms.Message = fmt.Sprintf("%s failed: %v", job.Desc, job.Err)
-			if HasErrorNumber(job.Err, 3257) {
-				ms.Message += " (not enough disk space)"
-			}
-			r.event(mv, corev1.EventTypeWarning, "RestoreFailed", m+": "+ms.Message)
-			r.forgetHistory(mv)
-		} else {
-			ms.Failures, ms.Message = 0, ""
-			if d := job.Finished.Sub(job.Started); d >= time.Second && job.Bytes > 0 {
-				ms.RestoreBytesPerSecond = int64(float64(job.Bytes) / d.Seconds())
-			}
-		}
+	if busy, err := r.collectJob(ctx, st, m, ms, key); err != nil || busy {
+		return err
 	}
 	since := time.Time{}
 	if ms.ChainStartedAt != nil {
@@ -282,17 +258,21 @@ func (r *Reconciler) advance(ctx context.Context, st *state, m string, apply boo
 		}
 		return nil
 	}
+	return r.startNext(ctx, st, m, ms, t, tdb, pending, apply)
+}
+
+// startNext sends the next differential or log restore of the member.
+func (r *Reconciler) startNext(ctx context.Context, st *state, m string, ms *sqlv1alpha1.MoveMemberStatus, t Target, tdb *TargetDB, pending []BackupSet, apply bool) error {
+	mv := st.mv
+	key := memberKey(mv, m)
 	if ms.Failures >= maxMemberFailures {
 		ms.State = MemberBlocked
 		ms.Message = fmt.Sprintf("%d restores failed in a row (last: %s); set annotation %s to a new value to try again", ms.Failures, ms.Message, AnnotationRetry)
 		return nil
 	}
-	if tdb.Applied.Type == TypeLog {
+	ms.State = MemberRestoring
+	if tdb.Applied.Type == TypeLog || len(pending) == 0 {
 		ms.State = MemberFollowing
-	} else if len(pending) == 0 {
-		ms.State = MemberFollowing
-	} else {
-		ms.State = MemberRestoring
 	}
 	if len(pending) == 0 || !apply {
 		return nil
@@ -363,6 +343,43 @@ func (r *Reconciler) lag(st *state, ms *sqlv1alpha1.MoveMemberStatus, pending []
 	case last != nil && st.hist.Full != nil:
 		ms.LagSeconds = max(0, int64(last.Finished.Sub(st.hist.Full.Finished).Seconds()))
 	}
+}
+
+// collectJob reports a restore still running on the member (renewing its slot) or takes the
+// outcome of a finished one. busy=true: nothing else to do for the member this pass.
+func (r *Reconciler) collectJob(ctx context.Context, st *state, m string, ms *sqlv1alpha1.MoveMemberStatus, key string) (bool, error) {
+	mv := st.mv
+	if job, ok := r.Runner.Get(key); ok && job.Running() {
+		ms.Running, ms.RunningSince = job.Desc, mt(job.Started)
+		if strings.HasPrefix(job.Desc, "full") || strings.HasPrefix(job.Desc, "differential") {
+			if err := r.renewSlot(ctx, st, m); err != nil {
+				return true, err
+			}
+		}
+		st.want(15 * time.Second)
+		return true, nil
+	}
+	if job, ok := r.Runner.Take(key); ok {
+		ms.Running, ms.RunningSince = "", nil
+		if err := r.releaseSlots(ctx, mv, m); err != nil {
+			return false, err
+		}
+		if job.Err != nil {
+			ms.Failures++
+			ms.Message = fmt.Sprintf("%s failed: %v", job.Desc, job.Err)
+			if HasErrorNumber(job.Err, 3257) {
+				ms.Message += " (not enough disk space)"
+			}
+			r.event(mv, corev1.EventTypeWarning, "RestoreFailed", m+": "+ms.Message)
+			r.forgetHistory(mv)
+		} else {
+			ms.Failures, ms.Message = 0, ""
+			if d := job.Finished.Sub(job.Started); d >= time.Second && job.Bytes > 0 {
+				ms.RestoreBytesPerSecond = int64(float64(job.Bytes) / d.Seconds())
+			}
+		}
+	}
+	return false, nil
 }
 
 // startFull restores the newest full on a member: file list, disk budget, slot, then the statement.

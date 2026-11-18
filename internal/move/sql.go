@@ -19,7 +19,7 @@ limitations under the License.
 // instruction, create the SQLDatabaseGroup around the recovered copy, and go back if needed.
 //
 // Statement builders live here; every identifier is bracket-quoted and every string literal is an
-// N'' literal with quotes doubled. Nothing here carries a secret.
+// N” literal with quotes doubled. Nothing here carries a secret.
 package move
 
 import (

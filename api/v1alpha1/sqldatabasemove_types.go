@@ -210,7 +210,7 @@ type SQLDatabaseMoveSpec struct {
 	InstanceSet string `json:"instanceSet"`
 	// DatabaseName on the source; the new copies have the same name.
 	// +kubebuilder:validation:Pattern=`^[A-Za-z0-9_][A-Za-z0-9_.-]{0,100}$`
-	DatabaseName string `json:"databaseName"`
+	DatabaseName string         `json:"databaseName"`
 	Source       MoveSource     `json:"source"`
 	Backup       MoveBackupSpec `json:"backup"`
 	Group        MoveGroupSpec  `json:"group"`

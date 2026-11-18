@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -99,15 +100,7 @@ type SQLError struct {
 
 // Has reports whether the error carries the number.
 func (e *SQLError) Has(n int32) bool {
-	if e.Number == n {
-		return true
-	}
-	for _, x := range e.Numbers {
-		if x == n {
-			return true
-		}
-	}
-	return false
+	return e.Number == n || slices.Contains(e.Numbers, n)
 }
 
 func (e *SQLError) Error() string { return fmt.Sprintf("sql error %d: %s", e.Number, e.Message) }

@@ -168,7 +168,7 @@ func newHarness(t *testing.T, mutate func(*sqlv1alpha1.SQLDatabaseMove)) *harnes
 	must(k8sClient.Status().Update(ctx, set))
 
 	h.fake = newFakeSQL(h.clock)
-	h.fake.host(srcHost).dbs[tdb] = &fakeDB{state: stateONLINE, group: srcAG, role: "PRIMARY", family: "fam-1", rows: 100, created: h.now.Add(-1000 * time.Hour)}
+	h.fake.host(srcHost).dbs[tdb] = &fakeDB{state: stateONLINE, group: srcAG, role: rolePRIMARY, family: "fam-1", rows: 100, created: h.now.Add(-1000 * time.Hour)}
 	h.fake.takeBackup(srcHost, tdb, TypeFull, diskPfx+"full_1.bak", h.now.Add(-48*time.Hour))
 	h.write(10)
 	h.fake.takeBackup(srcHost, tdb, TypeLog, diskPfx+"log_1.trn", h.now.Add(-47*time.Hour))
@@ -275,7 +275,7 @@ func (h *harness) invariant() {
 	var w []string
 	for _, host := range []string{srcHost, ipA, ipB, ipC} {
 		d := h.fake.host(host).dbs[tdb]
-		if d != nil && d.state == stateONLINE && (d.group == "" || d.role == "PRIMARY") {
+		if d != nil && d.state == stateONLINE && (d.group == "" || d.role == rolePRIMARY) {
 			w = append(w, host)
 		}
 	}
@@ -288,13 +288,7 @@ func cond(mv *sqlv1alpha1.SQLDatabaseMove, typ string) *metav1.Condition {
 	return apimeta.FindStatusCondition(mv.Status.Conditions, typ)
 }
 
-func sourceWrites(f *fakeSQL) []string {
-	var out []string
-	for _, s := range f.execs(srcHost) {
-		out = append(out, s)
-	}
-	return out
-}
+func sourceWrites(f *fakeSQL) []string { return f.execs(srcHost) }
 
 func ready(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseReadyForCutover }
 
@@ -320,7 +314,7 @@ func (h *harness) groupHealthy() {
 	}
 	ag := group.SpecAGName(g)
 	h.fake.mu.Lock()
-	for host, role := range map[string]string{ipA: "SECONDARY", ipB: "PRIMARY", ipC: "SECONDARY"} {
+	for host, role := range map[string]string{ipA: "SECONDARY", ipB: rolePRIMARY, ipC: "SECONDARY"} {
 		if d := h.fake.host(host).dbs[tdb]; d != nil {
 			d.group, d.role = ag, role
 		}
@@ -329,7 +323,7 @@ func (h *harness) groupHealthy() {
 	g.Status.Phase, g.Status.Primary, g.Status.EndpointTarget = group.PhaseHealthy, "b", ipB
 	g.Status.Replicas = []sqlv1alpha1.GroupReplicaStatus{
 		{Member: "a", Joined: true, SynchronizationState: "SYNCHRONIZED"},
-		{Member: "b", Joined: true, Role: "PRIMARY"},
+		{Member: "b", Joined: true, Role: rolePRIMARY},
 		{Member: "c", Joined: true, SynchronizationState: "SYNCHRONIZED"},
 	}
 	for _, c := range []string{group.CondReady, group.CondProtected, group.CondLogins} {
@@ -509,10 +503,13 @@ func TestCutoverHappyPath(t *testing.T) {
 func (h *harness) noSecrets() {
 	h.t.Helper()
 	b, _ := json.Marshal(h.get())
-	all := string(b) + h.rec.all()
+	var sb strings.Builder
+	sb.Write(b)
+	sb.WriteString(h.rec.all())
 	for _, c := range h.fake.calls {
-		all += c.Stmt
+		sb.WriteString(c.Stmt)
 	}
+	all := sb.String()
 	for _, pw := range []string{srcPW, saPW, tenantPW} {
 		if strings.Contains(all, pw) {
 			h.t.Fatalf("a password leaked into status, events or statements")

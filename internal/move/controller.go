@@ -248,19 +248,22 @@ func (r *Reconciler) drive(ctx context.Context, st *state) (ctrl.Result, error) 
 	set := &sqlv1alpha1.SQLInstanceSet{}
 	if err := r.reader().Get(ctx, types.NamespacedName{Name: mv.Spec.InstanceSet, Namespace: mv.Namespace}, set); err != nil {
 		if apierrors.IsNotFound(err) {
-			return r.invalid(st, fmt.Sprintf("SQLInstanceSet %s not found", mv.Spec.InstanceSet))
+			r.invalid(st, fmt.Sprintf("SQLInstanceSet %s not found", mv.Spec.InstanceSet))
+			return ctrl.Result{RequeueAfter: time.Minute}, nil
 		}
 		return ctrl.Result{}, err
 	}
 	st.set = set
 	st.members = Members(mv, set)
 	if problems := Validate(mv, set); len(problems) > 0 {
-		return r.invalid(st, strings.Join(problems, "; "))
+		r.invalid(st, strings.Join(problems, "; "))
+		return ctrl.Result{RequeueAfter: time.Minute}, nil
 	}
 	if msg, err := r.conflict(ctx, mv); err != nil {
 		return ctrl.Result{}, err
 	} else if msg != "" {
-		return r.invalid(st, msg)
+		r.invalid(st, msg)
+		return ctrl.Result{RequeueAfter: time.Minute}, nil
 	}
 	setCond(mv, CondValid, metav1.ConditionTrue, "SpecValid", "")
 	if mv.Status.Phase == PhaseFinalized {
@@ -304,14 +307,13 @@ func (r *Reconciler) drive(ctx context.Context, st *state) (ctrl.Result, error) 
 	return ctrl.Result{RequeueAfter: st.requeue}, nil
 }
 
-func (r *Reconciler) invalid(st *state, msg string) (ctrl.Result, error) {
+func (r *Reconciler) invalid(st *state, msg string) {
 	// A move in the middle of a cutover or rollback keeps its phase; only the condition says why
 	// nothing happens.
 	if st.mv.Status.Cutover == nil && st.mv.Status.Rollback == nil {
 		st.mv.Status.Phase = PhaseInvalid
 	}
 	setCond(st.mv, CondValid, metav1.ConditionFalse, "SpecInvalid", msg)
-	return ctrl.Result{RequeueAfter: time.Minute}, nil
 }
 
 // conflict refuses a second move of the same database into the same instance set, or into the

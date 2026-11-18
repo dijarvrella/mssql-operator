@@ -222,11 +222,11 @@ func (r *Reconciler) cutover(ctx context.Context, st *state) error {
 		var err error
 		switch c.Step {
 		case StepWaitTenantStopped:
-			err = r.stepWaitTenantStopped(ctx, st)
+			r.stepWaitTenantStopped(ctx, st)
 		case StepCatchUp:
 			err = r.stepCatchUp(ctx, st)
 		case StepCapture:
-			err = r.stepCapture(ctx, st)
+			r.stepCapture(ctx, st)
 		case StepRemoveFromSourceGroup:
 			err = r.stepRemoveFromSourceGroup(ctx, st)
 		case StepTailLogBackup:
@@ -234,7 +234,7 @@ func (r *Reconciler) cutover(ctx context.Context, st *state) error {
 		case StepApplyTail:
 			err = r.stepApplyTail(ctx, st)
 		case StepRecover:
-			err = r.stepRecover(ctx, st)
+			r.stepRecover(ctx, st)
 		case StepGroup:
 			err = r.stepGroup(ctx, st)
 		case StepFullText:
@@ -262,32 +262,31 @@ func (r *Reconciler) cutover(ctx context.Context, st *state) error {
 	return nil
 }
 
-func (r *Reconciler) stepWaitTenantStopped(ctx context.Context, st *state) error {
+func (r *Reconciler) stepWaitTenantStopped(ctx context.Context, st *state) {
 	mv := st.mv
 	if !mv.Spec.Cutover.TenantStopped {
 		r.cutoverBlocked(st, "WaitingForTenantStop", "waiting for spec.cutover.tenantStopped: the move does not stop the tenant; scale every tenant workload to zero, then set the marker")
 		setCond(mv, CondBlocked, metav1.ConditionFalse, "Waiting", "")
 		st.want(15 * time.Second)
-		return nil
+		return
 	}
 	sdb, err := r.readSource(ctx, st)
 	if err != nil {
 		r.cutoverBlocked(st, "SourceUnreachable", err.Error())
-		return nil
+		return
 	}
 	if msg := sourceUsable(st, sdb); msg != "" {
 		r.cutoverBlocked(st, "SourceNotReady", msg)
-		return nil
+		return
 	}
 	if sdb.Sessions > 0 {
 		r.cutoverBlocked(st, "TenantSessions", fmt.Sprintf("%d sessions still use %s on %s although the tenant is marked stopped; the move kills no session. Find them in sys.dm_exec_sessions and stop their clients",
 			sdb.Sessions, mv.Spec.DatabaseName, sdb.Server))
 		st.want(10 * time.Second)
-		return nil
+		return
 	}
 	mv.Status.Cutover.TenantStoppedAt = mt(st.now)
 	r.setStep(st, StepCatchUp)
-	return nil
 }
 
 // sourceUsable checks the source copy before the tail: ONLINE, and primary of the named group.
@@ -300,7 +299,7 @@ func sourceUsable(st *state, sdb *SourceDB) string {
 	if sdb.Group != "" && !strings.EqualFold(sdb.Group, ag) {
 		return fmt.Sprintf("the source database is in availability group %s, not %q (spec.source.availabilityGroup)", sdb.Group, ag)
 	}
-	if sdb.Group != "" && sdb.GroupRole != "PRIMARY" {
+	if sdb.Group != "" && sdb.GroupRole != rolePRIMARY {
 		return fmt.Sprintf("%s is %s in %s, not PRIMARY: spec.source.host must reach the primary", sdb.Server, sdb.GroupRole, sdb.Group)
 	}
 	return ""
@@ -348,16 +347,16 @@ func (r *Reconciler) blockedMembers(st *state) string {
 	return strings.Join(out, "; ")
 }
 
-func (r *Reconciler) stepCapture(ctx context.Context, st *state) error {
+func (r *Reconciler) stepCapture(ctx context.Context, st *state) {
 	mv := st.mv
 	sdb, err := r.readSource(ctx, st)
 	if err != nil {
 		r.cutoverBlocked(st, "SourceUnreachable", err.Error())
-		return nil
+		return
 	}
 	if sdb.Sessions > 0 {
 		r.cutoverBlocked(st, "TenantSessions", fmt.Sprintf("%d sessions use %s on the source again; waiting for zero", sdb.Sessions, mv.Spec.DatabaseName))
-		return nil
+		return
 	}
 	v := mv.Spec.Verification
 	sample, maxRows := v.SampleTables, v.ChecksumMaxRows
@@ -367,7 +366,7 @@ func (r *Reconciler) stepCapture(ctx context.Context, st *state) error {
 	checks, err := r.SQL.TableChecks(ctx, st.source, mv.Spec.DatabaseName, v.Tables, sample, maxRows)
 	if err != nil {
 		r.failed(st, "reading the verification counts on the source", err)
-		return nil
+		return
 	}
 	vs := &sqlv1alpha1.MoveVerificationStatus{CapturedAt: mt(st.now)}
 	for _, tc := range checks {
@@ -375,7 +374,6 @@ func (r *Reconciler) stepCapture(ctx context.Context, st *state) error {
 	}
 	mv.Status.Verification = vs
 	r.setStep(st, StepRemoveFromSourceGroup)
-	return nil
 }
 
 // sourceWrite is the only path for statements that change the source during the cutover. It
@@ -553,20 +551,20 @@ func (r *Reconciler) stepApplyTail(ctx context.Context, st *state) error {
 	return nil
 }
 
-func (r *Reconciler) stepRecover(ctx context.Context, st *state) error {
+func (r *Reconciler) stepRecover(ctx context.Context, st *state) {
 	mv := st.mv
 	c := mv.Status.Cutover
 	pp := mv.Spec.Group.PreferredPrimary
 	key := memberKey(mv, pp)
 	if job, ok := r.Runner.Get(key); ok && job.Running() {
 		st.want(3 * time.Second)
-		return nil
+		return
 	}
 	job, finished := r.Runner.Take(key)
 	t, ok := st.targets[pp]
 	if !ok {
 		r.cutoverBlocked(st, "MemberUnreachable", "the preferred primary "+pp+" has no pod IP")
-		return nil
+		return
 	}
 	since := time.Time{}
 	if ms := memberStatus(mv, pp); ms.ChainStartedAt != nil {
@@ -575,7 +573,7 @@ func (r *Reconciler) stepRecover(ctx context.Context, st *state) error {
 	tdb, err := r.SQL.TargetDatabase(ctx, t, mv.Spec.DatabaseName, mv.Status.SourceFamilyGUID, since)
 	if err != nil {
 		r.cutoverBlocked(st, "MemberUnreachable", pp+": "+err.Error())
-		return nil
+		return
 	}
 	if tdb.Exists && tdb.State == stateONLINE {
 		if c.RecoveredAt == nil {
@@ -584,25 +582,24 @@ func (r *Reconciler) stepRecover(ctx context.Context, st *state) error {
 		memberStatus(mv, pp).State = MemberRecovered
 		r.event(mv, corev1.EventTypeNormal, "Recovered", fmt.Sprintf("%s recovered on %s; it is the only writable copy", mv.Spec.DatabaseName, pp))
 		r.setStep(st, StepGroup)
-		return nil
+		return
 	}
 	if !tdb.Exists || tdb.State != stateRESTORING || tdb.Applied == nil || group.CompareLSN(tdb.Applied.LastLSN, c.Tail.LastLSN) != 0 {
 		r.cutoverBlocked(st, "NotAtTail", fmt.Sprintf("%s's copy is %q and not at the tail LSN %s; it is not recovered", pp, tdb.State, c.Tail.LastLSN))
-		return nil
+		return
 	}
 	if finished && job.Err != nil {
 		r.failed(st, "RESTORE DATABASE WITH RECOVERY on "+pp, job.Err)
 		if !st.mayTry() {
-			return nil
+			return
 		}
 	}
 	if !st.mayTry() {
 		r.exhausted(st, "RESTORE DATABASE WITH RECOVERY on "+pp)
-		return nil
+		return
 	}
 	r.start(st, key, "recovery", 0, t, RecoverSQL(mv.Spec.DatabaseName))
 	st.want(3 * time.Second)
-	return nil
 }
 
 func (r *Reconciler) groupSpec(st *state) *sqlv1alpha1.SQLDatabaseGroup {
