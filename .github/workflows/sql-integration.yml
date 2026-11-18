@@ -44,7 +44,7 @@
 #   docker runner: yes.
 # - sql, every part: a Docker engine reachable from the job (the DinD sidecar's socket; the guard
 #   accepts unix:// endpoints), outbound HTTPS to mcr.microsoft.com, openssl, python3, awk, GNU df
-#   and free (installed by a step when missing). Memory: measured on the 16 GB GitHub runner, each
+#   and free (installed by a step when missing; build: make, gcc, libc6-dev, git as in ci.yml). Memory: measured on the 16 GB GitHub runner, each
 #   instance with max server memory 640 MB stays at ~1-1.3 GB resident (container cap 2304 MB);
 #   estimated from that, not measured as a whole: one-instance parts ~4 GB, two-instance ~5.5 GB,
 #   three-instance ~6.5-8 GB with envtest and the test process. The job sizes itself as
@@ -113,11 +113,15 @@ jobs:
         if: ${{ runner.environment == 'self-hosted' }}
         run: |
           missing=""
-          for t in jq gh; do command -v "$t" >/dev/null || missing="$missing $t"; done
-          if [ -n "$missing" ]; then
-            echo "installing:$missing"
-            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends jq gh
-          fi
+          command -v jq >/dev/null || missing="$missing jq"
+          command -v gh >/dev/null || missing="$missing gh"
+          [ -n "$missing" ] || { echo "nothing to install"; exit 0; }
+          echo "installing:$missing"
+          for i in 1 2 3; do
+            sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends$missing && break
+            [ "$i" = 3 ] && { echo "::error::apt-get failed three times"; exit 1; }
+            sleep $((i * 10))
+          done
 
       - id: decide
         env:
@@ -204,11 +208,18 @@ jobs:
         if: ${{ runner.environment == 'self-hosted' }}
         run: |
           missing=""
-          for t in make; do command -v "$t" >/dev/null || missing="$missing $t"; done
-          if [ -n "$missing" ]; then
-            echo "installing:$missing"
-            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends make
-          fi
+          command -v make >/dev/null || missing="$missing make"
+          command -v gcc >/dev/null || missing="$missing gcc"
+          command -v git >/dev/null || missing="$missing git"
+          # gcc without its recommends has no C library headers (cgo: "stdlib.h: No such file").
+          [ -f /usr/include/stdlib.h ] || missing="$missing libc6-dev"
+          [ -n "$missing" ] || { echo "nothing to install"; exit 0; }
+          echo "installing:$missing"
+          for i in 1 2 3; do
+            sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends$missing && break
+            [ "$i" = 3 ] && { echo "::error::apt-get failed three times"; exit 1; }
+            sleep $((i * 10))
+          done
 
       - name: Cache tool binaries
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -275,11 +286,16 @@ jobs:
         if: ${{ runner.environment == 'self-hosted' }}
         run: |
           missing=""
-          for t in openssl python3 awk; do command -v "$t" >/dev/null || missing="$missing $t"; done
-          if [ -n "$missing" ]; then
-            echo "installing:$missing"
-            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends openssl python3 gawk
-          fi
+          command -v openssl >/dev/null || missing="$missing openssl"
+          command -v python3 >/dev/null || missing="$missing python3"
+          command -v awk >/dev/null || missing="$missing gawk"
+          [ -n "$missing" ] || { echo "nothing to install"; exit 0; }
+          echo "installing:$missing"
+          for i in 1 2 3; do
+            sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends$missing && break
+            [ "$i" = 3 ] && { echo "::error::apt-get failed three times"; exit 1; }
+            sleep $((i * 10))
+          done
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -331,7 +347,10 @@ jobs:
 
       - name: Pull the SQL Server image
         run: |
+          start=$SECONDS
           docker pull -q "$IMAGE"
+          echo "image pull: $((SECONDS - start)) s"
+          echo "PULL_SECONDS=$((SECONDS - start))" >> "$GITHUB_ENV"
           echo "IMAGE_DIGEST=$(docker image inspect -f '{{index .RepoDigests 0}}' "$IMAGE")" >> "$GITHUB_ENV"
 
       - name: Generate the sa password (never printed)
@@ -382,7 +401,8 @@ jobs:
               run_member "$1"
               for i in $(seq 1 90); do
                 if docker logs "$name" 2>&1 | grep -q 'SQL Server is now ready for client connections'; then
-                  echo "$name ready after ~$((i * 2)) s (attempt $attempt)"; return 0
+                  echo "$name ready after ~$((i * 2)) s (attempt $attempt)"
+                  echo "$name ready after ~$((i * 2)) s, attempt $attempt" >> "$RUNNER_TEMP/report/starts.txt"; return 0
                 fi
                 [ "$(docker inspect -f '{{.State.Running}}' "$name")" = true ] || break
                 sleep 2
@@ -420,6 +440,15 @@ jobs:
             echo "SQLOP_TEST_SQL_PORT_OLD=14334" >> "$GITHUB_ENV"
           fi
           docker stats --no-stream
+          # Memory footprint for the rest of the job: every 5 s the containers' usage and the memory
+          # the node still has available (on a self-hosted runner /proc/meminfo is the node's).
+          nohup bash -c 'while :; do
+              t=$(date +%s)
+              docker stats --no-stream --format "{{.Name}} {{.MemUsage}}" | sed "s/^/$t /"
+              awk -v t="$t" "/MemAvailable/ {print t, \"node-available\", int(\$2/1024) \"MiB\"}" /proc/meminfo
+              sleep 5
+            done' > "$RUNNER_TEMP/report/memory.log" 2>&1 &
+          echo "MEMLOG_PID=$!" >> "$GITHUB_ENV"
 
       - name: Instance-set SQL between real instances
         if: ${{ success() && matrix.instanceset != '' }}
@@ -501,6 +530,48 @@ jobs:
           echo "host name $name (${#name} characters): $out"
           echo "| L1 host name longer than 15 characters ($name) | OBSERVATION | $out | |" >> "$RUNNER_TEMP/report/results.md"
           docker rm -f "$name" >/dev/null
+
+      - name: Memory footprint (peak of the 5-second samples)
+        if: ${{ always() }}
+        run: |
+          [ -n "${MEMLOG_PID:-}" ] && kill "$MEMLOG_PID" 2>/dev/null || true
+          docker stats --no-stream || true
+          log="$RUNNER_TEMP/report/memory.log"
+          [ -f "$log" ] || { echo "no memory samples"; exit 0; }
+          out=$(python3 - "$log" <<'PY'
+          import re, sys, collections
+          unit = {"B": 1/2**20, "KiB": 1/1024, "kB": 1/1024, "MiB": 1, "MB": 1, "GiB": 1024, "GB": 1024}
+          def mib(v):
+              m = re.match(r"([0-9.]+)\s*([A-Za-z]+)", v)
+              return float(m.group(1)) * unit.get(m.group(2), 1) if m else 0.0
+          peak = collections.defaultdict(float); total = collections.defaultdict(float); avail = []
+          for line in open(sys.argv[1]):
+              f = line.split()
+              if len(f) < 3 or not f[0].isdigit():
+                  continue
+              if f[1] == "node-available":
+                  avail.append(mib(f[2])); continue
+              v = mib(f[2]); peak[f[1]] = max(peak[f[1]], v); total[f[0]] += v
+          for n, v in sorted(peak.items()):
+              print(f"peak {n}: {v:.0f} MiB")
+          if total:
+              print(f"peak sum of all containers in one sample: {max(total.values()):.0f} MiB")
+          if avail:
+              print(f"lowest node MemAvailable: {min(avail):.0f} MiB")
+          PY
+          )
+          echo "$out"
+          starts=$(cat "$RUNNER_TEMP/report/starts.txt" 2>/dev/null || true)
+          {
+            echo "### Runner footprint"
+            echo
+            echo "Runner: \`${RUNNER_NAME}\` (${{ runner.environment }}), $(nproc) CPUs visible. Image pull: ${PULL_SECONDS:-?} s."
+            echo
+            echo '```'
+            echo "$starts"
+            echo "$out"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Job summary
         if: ${{ always() }}
