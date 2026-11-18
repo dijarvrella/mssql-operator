@@ -126,6 +126,14 @@ func TestR4AlarmDoesNotDependOnCredentialOrAllowlist(t *testing.T) {
 // stop; the same entry goes on.
 func TestR4ChangedEntryAfterRestartIsAStop(t *testing.T) {
 	for _, changed := range []bool{true, false} {
+		// A subtest each: one move per source database exists cluster-wide, and each harness's move
+		// is removed when its (sub)test ends.
+		t.Run(map[bool]string{true: "changed", false: "same"}[changed], func(t *testing.T) { checkEntryAfterRestart(t, changed) })
+	}
+}
+
+func checkEntryAfterRestart(t *testing.T, changed bool) {
+	{
 		h := newHarness(t, nil)
 		h.fake.after = func(host, stmt string) {
 			if host == srcHost && strings.Contains(stmt, "REMOVE DATABASE") {
