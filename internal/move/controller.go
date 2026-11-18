@@ -50,6 +50,8 @@ type Reconciler struct {
 	Runner    *Runner
 	Recorder  events.EventRecorder
 	Now       func() time.Time
+	// HistoryEvery overrides how often the source history is re-read (tests); 0 = one minute.
+	HistoryEvery time.Duration
 
 	mu      sync.Mutex
 	history map[types.UID]cachedHistory
@@ -454,7 +456,11 @@ func (r *Reconciler) readHistory(ctx context.Context, st *state, force bool) err
 	}
 	c, ok := r.history[mv.UID]
 	r.mu.Unlock()
-	if ok && !force && st.now.Sub(c.at) < historyEvery {
+	every := historyEvery
+	if r.HistoryEvery > 0 {
+		every = r.HistoryEvery
+	}
+	if ok && !force && st.now.Sub(c.at) < every {
 		st.hist, st.histOK = c.h, c.complete
 		return nil
 	}
