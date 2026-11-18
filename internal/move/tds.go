@@ -501,7 +501,11 @@ func (c TDS) FullTextCatalogs(ctx context.Context, t Target, dbName string) ([]F
 	return out, sanitize(rows.Err())
 }
 
-// Exec implements SQL.
+// Exec implements SQL. The statement runs on its own connection, bounded only by timeout (no
+// per-read cap: a RESTORE or BACKUP sends nothing back for minutes). A statement allowed more than
+// watchAbove is watched from a second connection (sys.dm_exec_requests.percent_complete of its
+// session every watchEvery); when the progress does not move for stallAfter the statement is
+// cancelled and reported as stalled, so a hung restore is not waited for until its bound.
 func (c TDS) Exec(ctx context.Context, t Target, dbName, stmt string, timeout time.Duration) error {
 	db, err := c.open(t, dbName)
 	if err != nil {
@@ -510,8 +514,72 @@ func (c TDS) Exec(ctx context.Context, t Target, dbName, stmt string, timeout ti
 	defer func() { _ = db.Close() }()
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	_, err = db.ExecContext(ctx, stmt)
+	if timeout <= watchAbove {
+		_, err = db.ExecContext(ctx, stmt)
+		return sanitize(err)
+	}
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return sanitize(err)
+	}
+	defer func() { _ = conn.Close() }()
+	var spid int
+	if err := conn.QueryRowContext(ctx, "SELECT @@SPID;").Scan(&spid); err != nil {
+		return sanitize(err)
+	}
+	stalled := make(chan string, 1)
+	done := make(chan struct{})
+	defer close(done)
+	go c.watch(t, spid, cancel, stalled, done)
+	_, err = conn.ExecContext(ctx, stmt)
+	select {
+	case why := <-stalled:
+		return errors.New(why)
+	default:
+	}
 	return sanitize(err)
+}
+
+const (
+	watchAbove = 5 * time.Minute
+	watchEvery = 30 * time.Second
+	stallAfter = 15 * time.Minute
+)
+
+// watch cancels the statement of session spid when its percent_complete has not moved for
+// stallAfter. Watch reads that fail are ignored (the statement's own bound still holds).
+func (c TDS) watch(t Target, spid int, cancel context.CancelFunc, stalled chan<- string, done <-chan struct{}) {
+	mon, err := c.open(t, "")
+	if err != nil {
+		return
+	}
+	defer func() { _ = mon.Close() }()
+	last, since := -1.0, time.Now()
+	tick := time.NewTicker(watchEvery)
+	defer tick.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-tick.C:
+		}
+		rctx, rcancel := context.WithTimeout(context.Background(), 10*time.Second)
+		var pct float64
+		err := mon.QueryRowContext(rctx, "SELECT CAST(percent_complete AS float) FROM sys.dm_exec_requests WHERE session_id = @p1;", spid).Scan(&pct)
+		rcancel()
+		if err != nil {
+			continue
+		}
+		if pct != last {
+			last, since = pct, time.Now()
+			continue
+		}
+		if time.Since(since) > stallAfter {
+			stalled <- fmt.Sprintf("stalled: no progress for %s at %.1f%% (session %d); cancelled", stallAfter, pct, spid)
+			cancel()
+			return
+		}
+	}
 }
 
 // LoginTest implements SQL.

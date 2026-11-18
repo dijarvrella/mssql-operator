@@ -517,7 +517,7 @@ func (r *Reconciler) stepTail(ctx context.Context, st *state) error {
 		if !allowed {
 			return fmt.Errorf("refused: spec.allowSourceTailLogBackup is false")
 		}
-		return r.SQL.Exec(ctx, src, "", stmt, restoreTimeout)
+		return r.SQL.Exec(ctx, src, "", stmt, tailBound)
 	})
 	r.event(mv, corev1.EventTypeNormal, "TailLogBackupStarted", "BACKUP LOG WITH NORECOVERY to "+c.TailURL)
 	st.want(3 * time.Second)

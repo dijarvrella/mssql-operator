@@ -311,7 +311,10 @@ func (r *Reconciler) startNext(ctx context.Context, st *state, m string, ms *sql
 
 func (r *Reconciler) start(st *state, key, desc string, bytes int64, t Target, stmt string) {
 	db := ""
-	timeout := restoreTimeout
+	timeout := longBound(bytes)
+	if bytes == 0 {
+		timeout = tailBound
+	}
 	r.Runner.Start(key, desc, bytes, st.now, func(ctx context.Context) error {
 		return r.SQL.Exec(ctx, t, db, stmt, timeout)
 	})

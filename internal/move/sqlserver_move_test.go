@@ -26,7 +26,7 @@ package move
 //     (Enterprise only), KUBEBUILDER_ASSETS;
 //   - the old tier: SQLOP_ITEST_OLD_TIER_CONTAINER and SQLOP_TEST_SQL_PORT_OLD (workflow input
 //     old_tier); without it member c plays the old tier and a, b are the targets;
-//   - SQLOP_ITEST_SHARED_BACKUP_DIR: a directory mounted at that same path in every SQL container
+//   - SQLOP_ITEST_SHARED_PATH: a directory mounted at that same path in every SQL container
 //     (one Docker volume, writable by the mssql user, uid 10001). There is no S3 store in CI, so
 //     the backups go TO DISK there; the controller's code path is the same as with URL (the device
 //     clause is the only difference).
@@ -217,12 +217,12 @@ func configureEndpoints(t *testing.T, set string, ins []itInstance) {
 }
 
 func TestSQLServerMove(t *testing.T) {
-	spec, pwFile, dir := os.Getenv("SQLOP_ITEST_INSTANCES"), os.Getenv("SQLOP_ITEST_PASSWORD_FILE"), os.Getenv("SQLOP_ITEST_SHARED_BACKUP_DIR")
+	spec, pwFile, dir := os.Getenv("SQLOP_ITEST_INSTANCES"), os.Getenv("SQLOP_ITEST_PASSWORD_FILE"), os.Getenv("SQLOP_ITEST_SHARED_PATH")
 	switch {
 	case spec == "" || pwFile == "":
 		t.Skip("SQLOP_ITEST_INSTANCES / SQLOP_ITEST_PASSWORD_FILE not set (sql-integration workflow only)")
 	case dir == "":
-		t.Skip("SQLOP_ITEST_SHARED_BACKUP_DIR not set: the move test needs a backup directory shared by every SQL container")
+		t.Skip("SQLOP_ITEST_SHARED_PATH not set: the move test needs a backup directory shared by every SQL container")
 	case k8sClient == nil:
 		t.Skip("KUBEBUILDER_ASSETS not set")
 	case strings.HasPrefix(envOr("SQLOP_ITEST_EDITION", "EnterpriseDeveloper"), "Standard"):

@@ -441,7 +441,7 @@ func (r *Reconciler) rShipBack(ctx context.Context, st *state) {
 		if !allowed {
 			return errors.New("refused: spec.rollback.allowSourceRecovery is false")
 		}
-		return r.SQL.Exec(ctx, src, "", stmt, restoreTimeout)
+		return r.SQL.Exec(ctx, src, "", stmt, longBound(next.Bytes))
 	})
 	st.want(3 * time.Second)
 }
@@ -485,7 +485,7 @@ func (r *Reconciler) rRecoverSource(ctx context.Context, st *state) {
 		if !allowed {
 			return errors.New("refused: spec.rollback.allowSourceRecovery is false")
 		}
-		return r.SQL.Exec(ctx, src, "", stmt, restoreTimeout)
+		return r.SQL.Exec(ctx, src, "", stmt, tailBound)
 	})
 	st.want(3 * time.Second)
 }

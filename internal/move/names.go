@@ -127,8 +127,19 @@ const (
 	restoreSlotDuration = 2 * time.Minute
 	// maxJobsPerMember bounds the restore statements running at once on one member over all moves.
 	maxJobsPerMember = 4
-	// restoreTimeout bounds one RESTORE (the largest database, 67 GB, restores in minutes).
-	restoreTimeout = 6 * time.Hour
+	// longFloor and floorRate size the bound of a RESTORE or BACKUP: longFloor plus the backup's
+	// size at floorRate (a 67 GB full: about 3.9 h; measured seeding ran at 220 MB/s). A stalled
+	// statement is cancelled much earlier by the progress watch (tds.go).
+	longFloor = 15 * time.Minute
+	floorRate = 5 << 20 // bytes per second
+	maxBound  = 12 * time.Hour
+	// tailBound bounds a tail-log backup and a recovery (at most one log interval of log).
+	tailBound = time.Hour
 	// statementTimeout bounds the short statements (REMOVE DATABASE, ADD DATABASE, rebuild).
 	statementTimeout = 2 * time.Minute
 )
+
+// longBound is the time allowed for restoring or backing up bytes.
+func longBound(bytes int64) time.Duration {
+	return min(maxBound, longFloor+time.Duration(bytes/floorRate)*time.Second)
+}
