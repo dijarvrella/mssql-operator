@@ -494,11 +494,10 @@ jobs:
           set -o pipefail
           "$RUNNER_TEMP/itest/itest-instanceset" -test.v -test.timeout 10m -test.run '${{ matrix.instanceset }}' 2>&1 | tee "$RUNNER_TEMP/report/instanceset.log"
 
-      # Expected failure bound to SQLOP-14 #10: TestSQLServerClassificationAndCap and
-      # TestSQLServerSlowClassifierRescue fail with "connection failed" from LoginProbe against
-      # 127.0.0.1:14333 (also when run first; cause open). The step passes only on exactly that
-      # failure (XFAIL); it fails when they pass (XPASS: remove this marker) or fail differently.
-      - name: Resource Governor on a real instance (XFAIL SQLOP-14 #10)
+      # The Resource Governor tests are pass/fail: the expected failure of SQLOP-14 #10 ("connection
+      # failed", later "observe: the pools result set is missing" in run 44284994153) was removed
+      # when the client fix landed on main (57af14b, PR #34).
+      - name: Resource Governor on a real instance
         if: ${{ success() && matrix.rg }}
         working-directory: internal/rg
         run: |
@@ -507,18 +506,12 @@ jobs:
           "$RUNNER_TEMP/itest/itest-rg" -test.v -test.timeout 10m -test.run 'TestSQLServer' > "$log" 2>&1 || status=$?
           cat "$log"
           failed=$(grep -E '^--- FAIL: ' "$log" | awk '{print $3}' | sort | tr '\n' ' ')
-          conn=$(grep -cE 'sqlserver_integration_test.go:[0-9]+: connection failed$' "$log" || true)
           if [ "$status" -eq 0 ]; then
-            echo "::error::XPASS: the Resource Governor tests pass; remove the SQLOP-14 #10 expected failure"
-            echo "| Resource Governor tests (SQLOP-14) | XPASS | the known failure #10 did not occur; remove the marker | |" >> "$RUNNER_TEMP/report/results.md"
-            exit 1
-          fi
-          if [ "$failed" = "TestSQLServerClassificationAndCap TestSQLServerSlowClassifierRescue " ] && [ "$conn" -eq 2 ]; then
-            echo "XFAIL (SQLOP-14 #10): exactly the two known tests failed with \"connection failed\""
-            echo "| Resource Governor tests (SQLOP-14) | XFAIL | known defect, SQLOP-14 #10: ClassificationAndCap and SlowClassifierRescue fail with connection failed from LoginProbe | |" >> "$RUNNER_TEMP/report/results.md"
+            echo "| Resource Governor tests (SQLOP-14) | PASS | every TestSQLServer test of internal/rg passed | |" >> "$RUNNER_TEMP/report/results.md"
             exit 0
           fi
-          echo "::error::the Resource Governor tests failed differently from the known failure #10: failed [$failed], connection-failed lines $conn"
+          echo "| Resource Governor tests (SQLOP-14) | FAIL | failed: ${failed:-see rg.log} | |" >> "$RUNNER_TEMP/report/results.md"
+          echo "::error::the Resource Governor tests failed: ${failed:-see rg.log}"
           exit 1
 
       - name: Groups, planned moves and observations
