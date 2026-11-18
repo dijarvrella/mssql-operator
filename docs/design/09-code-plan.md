@@ -372,6 +372,12 @@ CronJobs with the seed/backup Leases, exporter targets, alerts on group conditio
 Acceptance: wave 0 rehearsal on the scratch cluster with a copy of a real tenant backup chain (restored from
 S3, read-only credentials): cutover, verify, write, rollback with no lost row (T-MIG), then cutover again.
 
+**As built (SQLOP-9, PR "SQLOP-9 Database move controller").** `internal/move` and
+`api/v1alpha1/sqldatabasemove_types.go`: pre-seed from the source's msdb history (not an S3 listing),
+cutover steps with a switch per source statement, the group created around the recovered copy, the way
+back with log shipping at rollback time. Details, the statement table, the state table, the divergences
+and the runbook: 08-migration.md 8.10-8.14. The platform-repo checklist of this item is not part of it.
+
 ## 9.10 Order and rough size
 
 | Item | Depends on | Size [estimate] |
