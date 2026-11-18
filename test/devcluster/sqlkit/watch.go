@@ -70,13 +70,11 @@ func runWatch(args []string) error {
 		host, port := addr, 1433
 		if h, p, ok := strings.Cut(addr, ":"); ok {
 			host = h
-			fmt.Sscanf(p, "%d", &port)
+			_, _ = fmt.Sscanf(p, "%d", &port)
 		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			watchMember(ctx, w, name, host, port, *user, password, dbs, *interval, *probeTimeout)
-		}()
+		})
 	}
 	wg.Wait()
 	return nil
@@ -117,7 +115,7 @@ func watchMember(ctx context.Context, w *jsonLines, name, host string, port int,
 				}
 			}
 			err = rows.Err()
-			rows.Close()
+			_ = rows.Close()
 		}
 		cancel()
 		if err != nil {
@@ -170,7 +168,8 @@ func runAnalyze(args []string) error {
 	in := fs.String("in", "/watch/watch.jsonl", "")
 	fromS := fs.String("from", "", "")
 	toS := fs.String("to", "", "")
-	window := fs.Duration("window", time.Second, "two successful probes on different members closer than this are a violation")
+	window := fs.Duration("window", time.Second,
+		"two successful probes on different members closer than this are a violation")
 	out := fs.String("out", "-", "")
 	_ = fs.Parse(args)
 	from, err := parseTimeFlag(*fromS)
@@ -185,7 +184,7 @@ func runAnalyze(args []string) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	type succ struct {
 		m  string
 		at time.Time
@@ -244,7 +243,10 @@ func runAnalyze(args []string) error {
 				}
 			}
 			if i > 0 && list[i].m != list[i-1].m {
-				changes = append(changes, PrimaryChange{d, list[i-1].m, list[i].m, list[i].at, list[i].at.Sub(list[i-1].at).Seconds()})
+				changes = append(changes, PrimaryChange{
+					Database: d, From: list[i-1].m, To: list[i].m, At: list[i].at,
+					GapSeconds: list[i].at.Sub(list[i-1].at).Seconds(),
+				})
 			}
 		}
 	}

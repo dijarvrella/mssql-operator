@@ -43,7 +43,7 @@ func runSeed(args []string) error {
 	if err != nil {
 		return err
 	}
-	defer master.Close()
+	defer func() { _ = master.Close() }()
 	if err := waitPing(ctx, master); err != nil {
 		return fmt.Errorf("member %s does not answer: %w", *host, err)
 	}
@@ -77,9 +77,12 @@ func runSeed(args []string) error {
 	return nil
 }
 
+// stepFiller names the filler step in results.
+const stepFiller = "filler"
+
 func waitPing(ctx context.Context, db *sql.DB) error {
 	var last error
-	for i := 0; i < 60; i++ {
+	for range 60 {
 		c, cancel := context.WithTimeout(ctx, 5*time.Second)
 		last = db.PingContext(c)
 		cancel()
@@ -122,17 +125,19 @@ func seedOne(ctx context.Context, master *sql.DB, host string, port int, user, p
 	if err != nil {
 		return "open", 0, err
 	}
-	defer db.Close()
+	defer func() { _ = db.Close() }()
 	schema := []string{
 		`IF OBJECT_ID(N'dbo.kit_ledger') IS NULL CREATE TABLE dbo.kit_ledger (
 			id bigint NOT NULL, writer nvarchar(64) NOT NULL, client_sent datetime2(3) NOT NULL,
 			written_at datetime2(3) NOT NULL CONSTRAINT df_kit_ledger_written DEFAULT SYSUTCDATETIME());`,
 		// Not unique on purpose: a duplicate must be detectable, not prevented.
-		`IF NOT EXISTS (SELECT 1 FROM sys.indexes WHERE name = N'cx_kit_ledger_id' AND object_id = OBJECT_ID(N'dbo.kit_ledger'))
+		`IF NOT EXISTS (SELECT 1 FROM sys.indexes
+			WHERE name = N'cx_kit_ledger_id' AND object_id = OBJECT_ID(N'dbo.kit_ledger'))
 			CREATE CLUSTERED INDEX cx_kit_ledger_id ON dbo.kit_ledger (id);`,
 		`IF OBJECT_ID(N'dbo.kit_probe') IS NULL CREATE TABLE dbo.kit_probe (id int NOT NULL PRIMARY KEY, v bigint NOT NULL);`,
 		`IF NOT EXISTS (SELECT 1 FROM dbo.kit_probe WHERE id = 1) INSERT dbo.kit_probe (id, v) VALUES (1, 0);`,
-		`IF OBJECT_ID(N'dbo.kit_filler') IS NULL CREATE TABLE dbo.kit_filler (id bigint IDENTITY(1,1) PRIMARY KEY, pad char(4000) NOT NULL);`,
+		`IF OBJECT_ID(N'dbo.kit_filler') IS NULL
+			CREATE TABLE dbo.kit_filler (id bigint IDENTITY(1,1) PRIMARY KEY, pad char(4000) NOT NULL);`,
 	}
 	for _, s := range schema {
 		if _, err := db.ExecContext(ctx, s); err != nil {
@@ -150,11 +155,12 @@ func seedOne(ctx context.Context, master *sql.DB, host string, port int, user, p
 	cur := base
 	for cur < float64(sizeMB) {
 		if failAfterMB > 0 && cur-base >= float64(failAfterMB) {
-			return "filler", cur, fmt.Errorf("stopped on purpose after %d MB (--fail-after-mb)", failAfterMB)
+			return stepFiller, cur, fmt.Errorf("stopped on purpose after %d MB (--fail-after-mb)", failAfterMB)
 		}
 		// 1000 rows of one page each, about 8 MB per batch.
-		if _, err := db.ExecContext(ctx, `INSERT dbo.kit_filler (pad) SELECT TOP (1000) REPLICATE('x', 4000) FROM sys.all_columns;`); err != nil {
-			return "filler", cur, err
+		const batch = `INSERT dbo.kit_filler (pad) SELECT TOP (1000) REPLICATE('x', 4000) FROM sys.all_columns;`
+		if _, err := db.ExecContext(ctx, batch); err != nil {
+			return stepFiller, cur, err
 		}
 		cur = size()
 		if mbPerSec > 0 {
@@ -162,7 +168,7 @@ func seedOne(ctx context.Context, master *sql.DB, host string, port int, user, p
 			if d := want - time.Since(start); d > 0 {
 				select {
 				case <-ctx.Done():
-					return "filler", cur, ctx.Err()
+					return stepFiller, cur, ctx.Err()
 				case <-time.After(d):
 				}
 			}
@@ -172,7 +178,8 @@ func seedOne(ctx context.Context, master *sql.DB, host string, port int, user, p
 		return "recovery", cur, err
 	}
 	var chain sql.NullString
-	if err := master.QueryRowContext(ctx, `SELECT CAST(last_log_backup_lsn AS nvarchar(40)) FROM sys.database_recovery_status
+	if err := master.QueryRowContext(ctx, `SELECT CAST(last_log_backup_lsn AS nvarchar(40))
+		FROM sys.database_recovery_status
 		WHERE database_id = DB_ID(@p1)`, name).Scan(&chain); err != nil {
 		return "backup", cur, err
 	}
@@ -181,7 +188,8 @@ func seedOne(ctx context.Context, master *sql.DB, host string, port int, user, p
 		// has no backup store: the backup goes to the null device. It is NOT a usable backup.
 		var berr error
 		for _, dev := range []string{"NUL", "/dev/null"} {
-			if _, berr = master.ExecContext(ctx, "BACKUP DATABASE "+quoteName(name)+" TO DISK = "+quoteString(dev)+";"); berr == nil {
+			stmt := "BACKUP DATABASE " + quoteName(name) + " TO DISK = " + quoteString(dev) + ";"
+			if _, berr = master.ExecContext(ctx, stmt); berr == nil {
 				break
 			}
 		}

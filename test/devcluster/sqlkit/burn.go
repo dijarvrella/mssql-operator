@@ -25,16 +25,14 @@ func runBurn(args []string) error {
 	defer cancel()
 	var wg sync.WaitGroup
 	errs := make([]string, *sessions)
-	for i := 0; i < *sessions; i++ {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
+	for i := range *sessions {
+		wg.Go(func() {
 			db, err := t.open(fmt.Sprintf("sqlkit-burn-%d", i))
 			if err != nil {
 				errs[i] = shortErr(err)
 				return
 			}
-			defer db.Close()
+			defer func() { _ = db.Close() }()
 			db.SetMaxOpenConns(1)
 			for ctx.Err() == nil {
 				_, err := db.ExecContext(ctx, `DECLARE @i bigint = 0; WHILE @i < 5000000000 SET @i += 1;`)
@@ -43,8 +41,10 @@ func runBurn(args []string) error {
 					time.Sleep(time.Second)
 				}
 			}
-		}(i)
+		})
 	}
 	wg.Wait()
-	return writeJSON(*out, map[string]any{"target": t.Name, "sessions": *sessions, "duration": duration.String(), "errors": errs})
+	return writeJSON(*out, map[string]any{
+		"target": t.Name, "sessions": *sessions, "duration": duration.String(), "errors": errs,
+	})
 }

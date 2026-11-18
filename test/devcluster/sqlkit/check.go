@@ -5,9 +5,15 @@ import (
 	"flag"
 	"fmt"
 	"os"
-	"sort"
+	"slices"
 	"strings"
 	"time"
+)
+
+const (
+	verdictPass    = "PASS"
+	verdictFail    = "FAIL"
+	verdictUnknown = "UNKNOWN"
 )
 
 // Outage is one period in which the client's writes to a database failed or stalled.
@@ -65,7 +71,7 @@ func runCheck(args []string) error {
 			return err
 		}
 		r := checkOne(t, *dir, from, to, *wait)
-		if r.Verdict != "PASS" {
+		if r.Verdict != verdictPass {
 			failed = true
 		}
 		results = append(results, r)
@@ -84,7 +90,7 @@ func checkOne(t Target, dir string, from, to time.Time, wait time.Duration) Chec
 	r := CheckResult{Name: t.Name, Database: t.Database, Outages: []Outage{}}
 	events, err := readLedger(ledgerPath(dir, t.Name))
 	if err != nil {
-		r.Verdict, r.Reason = "UNKNOWN", "ledger: "+err.Error()
+		r.Verdict, r.Reason = verdictUnknown, "ledger: "+err.Error()
 		return r
 	}
 	acked := map[int64]bool{}
@@ -112,10 +118,11 @@ func checkOne(t Target, dir string, from, to time.Time, wait time.Duration) Chec
 			if err != nil {
 				return err
 			}
-			defer db.Close()
+			defer func() { _ = db.Close() }()
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
-			if err := db.QueryRowContext(ctx, `SELECT @@SERVERNAME, CAST(DATABASEPROPERTYEX(DB_NAME(), 'Updateability') AS nvarchar(20))`).
+			if err := db.QueryRowContext(ctx,
+				`SELECT @@SERVERNAME, CAST(DATABASEPROPERTYEX(DB_NAME(), 'Updateability') AS nvarchar(20))`).
 				Scan(&r.Server, &r.Updateability); err != nil {
 				return err
 			}
@@ -123,7 +130,7 @@ func checkOne(t Target, dir string, from, to time.Time, wait time.Duration) Chec
 			if err != nil {
 				return err
 			}
-			defer rows.Close()
+			defer func() { _ = rows.Close() }()
 			for rows.Next() {
 				var id, n int64
 				if err := rows.Scan(&id, &n); err != nil {
@@ -140,7 +147,7 @@ func checkOne(t Target, dir string, from, to time.Time, wait time.Duration) Chec
 		time.Sleep(5 * time.Second)
 	}
 	if lastErr != nil {
-		r.Verdict, r.Reason = "UNKNOWN", "primary not readable through the client address: "+shortErr(lastErr)
+		r.Verdict, r.Reason = verdictUnknown, "primary not readable through the client address: "+shortErr(lastErr)
 		return r
 	}
 	for id := range acked {
@@ -156,23 +163,23 @@ func checkOne(t Target, dir string, from, to time.Time, wait time.Duration) Chec
 			r.ExtraCommitted++
 		}
 	}
-	sort.Slice(r.Missing, func(i, j int) bool { return r.Missing[i] < r.Missing[j] })
-	sort.Slice(r.Duplicates, func(i, j int) bool { return r.Duplicates[i] < r.Duplicates[j] })
+	slices.Sort(r.Missing)
+	slices.Sort(r.Duplicates)
 	r.MissingCount = len(r.Missing)
 	if len(r.Missing) > 50 {
 		r.Missing = r.Missing[:50]
 	}
 	switch {
 	case r.Updateability != "READ_WRITE":
-		r.Verdict, r.Reason = "UNKNOWN", "the client address does not lead to a writable primary ("+r.Updateability+")"
+		r.Verdict, r.Reason = verdictUnknown, "the client address does not lead to a writable primary ("+r.Updateability+")"
 	case r.MissingCount > 0:
-		r.Verdict, r.Reason = "FAIL", fmt.Sprintf("%d acknowledged writes are not on the primary", r.MissingCount)
+		r.Verdict, r.Reason = verdictFail, fmt.Sprintf("%d acknowledged writes are not on the primary", r.MissingCount)
 	case len(r.Duplicates) > 0:
-		r.Verdict, r.Reason = "FAIL", fmt.Sprintf("%d ids are present more than once", len(r.Duplicates))
+		r.Verdict, r.Reason = verdictFail, fmt.Sprintf("%d ids are present more than once", len(r.Duplicates))
 	case r.Acknowledged == 0:
-		r.Verdict, r.Reason = "UNKNOWN", "no acknowledged write in the ledger"
+		r.Verdict, r.Reason = verdictUnknown, "no acknowledged write in the ledger"
 	default:
-		r.Verdict = "PASS"
+		r.Verdict = verdictPass
 	}
 	return r
 }

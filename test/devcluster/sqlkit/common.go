@@ -34,7 +34,7 @@ type Target struct {
 func parseTarget(spec string) (Target, error) {
 	t := Target{Port: 1433}
 	kv := map[string]string{}
-	for _, part := range strings.Split(spec, ",") {
+	for part := range strings.SplitSeq(spec, ",") {
 		k, v, ok := strings.Cut(part, "=")
 		if !ok {
 			return t, fmt.Errorf("target %q: %q is not key=value", spec, part)
@@ -106,7 +106,8 @@ func (m *multiFlag) Set(s string) error { *m = append(*m, s); return nil }
 // openDB returns a pool for one address. The connection timeout is left to contexts (go-mssqldb
 // applies "connection timeout" to every read, which fails long statements); dial is bounded.
 func openDB(host string, port int, user, password, database, app string) (*sql.DB, error) {
-	u := &url.URL{Scheme: "sqlserver", User: url.UserPassword(user, password), Host: net.JoinHostPort(host, strconv.Itoa(port))}
+	u := &url.URL{Scheme: "sqlserver", User: url.UserPassword(user, password),
+		Host: net.JoinHostPort(host, strconv.Itoa(port))}
 	q := url.Values{}
 	q.Set("database", database)
 	q.Set("encrypt", "true")
@@ -141,7 +142,7 @@ type jsonLines struct {
 	sync bool
 }
 
-func openJSONLines(path string, sync bool) (*jsonLines, error) {
+func openJSONLines(path string, syncEach bool) (*jsonLines, error) {
 	if path == "-" {
 		return &jsonLines{f: os.Stdout}, nil
 	}
@@ -152,7 +153,7 @@ func openJSONLines(path string, sync bool) (*jsonLines, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &jsonLines{f: f, sync: sync}, nil
+	return &jsonLines{f: f, sync: syncEach}, nil
 }
 
 func (j *jsonLines) write(v any) {

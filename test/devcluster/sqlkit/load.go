@@ -37,7 +37,7 @@ func readLedger(path string) ([]ledgerEvent, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	var out []ledgerEvent
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 1<<20), 1<<20)
@@ -82,13 +82,11 @@ func runLoad(args []string) error {
 	writer := fmt.Sprintf("%s-%d", host, time.Now().Unix())
 	var wg sync.WaitGroup
 	for _, t := range targets {
-		wg.Add(1)
-		go func(t Target) {
-			defer wg.Done()
+		wg.Go(func() {
 			if err := loadOne(ctx, t, *dir, writer, *interval, *stmtTimeout, *maxBackoff); err != nil {
 				fmt.Fprintf(os.Stderr, "load %s: %v\n", t.Name, err)
 			}
-		}(t)
+		})
 	}
 	wg.Wait()
 	return nil
@@ -125,7 +123,8 @@ func loadOne(ctx context.Context, t Target, dir, writer string, interval, stmtTi
 		next++
 		sent := nowUTC()
 		c, cancel := context.WithTimeout(ctx, stmtTimeout)
-		_, err := db.ExecContext(c, `INSERT dbo.kit_ledger (id, writer, client_sent) VALUES (@p1, @p2, @p3);`, id, writer, sent)
+		_, err := db.ExecContext(c,
+			`INSERT dbo.kit_ledger (id, writer, client_sent) VALUES (@p1, @p2, @p3);`, id, writer, sent)
 		cancel()
 		if ctx.Err() != nil && err != nil {
 			break // stopping: this attempt is neither acknowledged nor a failure of the tier
@@ -136,7 +135,8 @@ func loadOne(ctx context.Context, t Target, dir, writer string, interval, stmtTi
 			sleepCtx(ctx, interval)
 			continue
 		}
-		out.write(ledgerEvent{T: "fail", DB: t.Name, ID: id, Sent: sent, At: nowUTC(), Err: shortErr(err), Timeout: isTimeout(err)})
+		out.write(ledgerEvent{T: "fail", DB: t.Name, ID: id, Sent: sent, At: nowUTC(),
+			Err: shortErr(err), Timeout: isTimeout(err)})
 		fails++
 		// Drop the pool: the next attempt resolves the Service again and opens a new connection.
 		_ = db.Close()
