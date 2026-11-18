@@ -211,27 +211,7 @@ func ledgerDiff(rec *ledgerRecord, now ledgerRecord) string {
 	if rec.Identity != nil && (now.Identity == nil || !sameIdentity(rec.Identity, now.Identity)) {
 		d = append(d, "status.sourceIdentity")
 	}
-	for _, m := range rec.CopySeen {
-		if !slices.Contains(now.CopySeen, m) {
-			d = append(d, "status.membersSeenWithCopy ("+m+")")
-		}
-	}
-	if rec.Removal != nil && rec.Removal.DoneAt != nil && (now.Removal == nil || now.Removal.DoneAt == nil || !now.Removal.SentAt.Equal(&rec.Removal.SentAt)) {
-		d = append(d, "status.rollback.newGroupRemoval")
-	}
-	if rec.Removal != nil && now.Removal != nil && now.Removal.SentAt.Equal(&rec.Removal.SentAt) && !slices.EqualFunc(rec.Hardened, now.Hardened, sameReading) {
-		d = append(d, "status.rollback.hardenedReadings")
-	}
-	for _, l := range rec.Lost {
-		if l.Declaration.LapsedAt == nil {
-			continue
-		}
-		for _, n := range now.Lost {
-			if n.Member == l.Member && n.Declaration.Fingerprint == l.Declaration.Fingerprint && n.Declaration.LapsedAt == nil {
-				d = append(d, "status.wayBackMembers ("+l.Member+"'s lapsed statement)")
-			}
-		}
-	}
+	d = append(d, wayBackDiff(rec, now)...)
 	switch {
 	case now.Attempt < rec.Attempt:
 		d = append(d, "status.cutoverAttempt")
@@ -263,6 +243,33 @@ func ledgerDiff(rec *ledgerRecord, now ledgerRecord) string {
 		}
 	}
 	return strings.Join(d, ", ")
+}
+
+// wayBackDiff lists the way back's recorded facts the status lost or changed.
+func wayBackDiff(rec *ledgerRecord, now ledgerRecord) []string {
+	var d []string
+	for _, m := range rec.CopySeen {
+		if !slices.Contains(now.CopySeen, m) {
+			d = append(d, "status.membersSeenWithCopy ("+m+")")
+		}
+	}
+	if rec.Removal != nil && rec.Removal.DoneAt != nil && (now.Removal == nil || now.Removal.DoneAt == nil || !now.Removal.SentAt.Equal(&rec.Removal.SentAt)) {
+		d = append(d, "status.rollback.newGroupRemoval")
+	}
+	if rec.Removal != nil && now.Removal != nil && now.Removal.SentAt.Equal(&rec.Removal.SentAt) && !slices.EqualFunc(rec.Hardened, now.Hardened, sameReading) {
+		d = append(d, "status.rollback.hardenedReadings")
+	}
+	for _, l := range rec.Lost {
+		if l.Declaration.LapsedAt == nil {
+			continue
+		}
+		for _, n := range now.Lost {
+			if n.Member == l.Member && n.Declaration.Fingerprint == l.Declaration.Fingerprint && n.Declaration.LapsedAt == nil {
+				d = append(d, "status.wayBackMembers ("+l.Member+"'s lapsed statement)")
+			}
+		}
+	}
+	return d
 }
 
 func sameReading(a, b sqlv1alpha1.MoveHardenedReading) bool {
