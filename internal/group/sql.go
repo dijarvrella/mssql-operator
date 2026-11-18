@@ -110,13 +110,65 @@ func RemoveReplicaSQL(agName, server string) string {
 	return externalCluster + fmt.Sprintf("ALTER AVAILABILITY GROUP %s REMOVE REPLICA ON %s;", quoteName(agName), quoteString(server))
 }
 
-// DropCopySQL removes the group and the database copy on a replica that was removed from the group.
-// It never drops a writable database: the copy is dropped only when it is not ONLINE (a removed
-// secondary's copy is RESTORING), and the controller sends it only to a member observed not PRIMARY.
+// detachGuard is the in-batch guard of every statement that detaches, drops or restores on a
+// replica (review F3): it refuses, in the same batch and on the server's own state at that moment,
+// when the local replica of the group is PRIMARY or when the database there is ONLINE and writable.
+// The controller's own checks before it (an observed SECONDARY / RESOLVING / removed member, a
+// writable new primary re-read) are not enough on their own: the state can change in between.
+func detachGuard(agName, database string) string {
+	return fmt.Sprintf("IF EXISTS (SELECT 1 FROM sys.dm_hadr_availability_replica_states AS rs "+
+		"JOIN sys.availability_groups AS ag ON ag.group_id = rs.group_id "+
+		"WHERE ag.name = %[1]s AND rs.is_local = 1 AND rs.role_desc = N'PRIMARY')\n"+
+		"    THROW 50001, %[3]s, 1;\n"+
+		"IF EXISTS (SELECT 1 FROM sys.databases WHERE name = %[2]s AND state_desc = N'ONLINE' "+
+		"AND CONVERT(nvarchar(20), DATABASEPROPERTYEX(name, 'Updateability')) = N'READ_WRITE')\n"+
+		"    THROW 50002, %[4]s, 1;\n",
+		quoteString(agName), quoteString(database),
+		quoteString("sqlop guard: the local replica of "+agName+" is PRIMARY; nothing is detached, dropped or restored"),
+		quoteString("sqlop guard: database "+database+" is ONLINE and writable here; nothing is detached, dropped or restored"))
+}
+
+// DropGroupSQL detaches a removed replica from the group and KEEPS its database (RESTORING): the
+// copy-preserving rejoin (run 44235077160).
+func DropGroupSQL(agName, database string) string {
+	return detachGuard(agName, database) +
+		fmt.Sprintf("IF EXISTS (SELECT 1 FROM sys.availability_groups WHERE name = %s) DROP AVAILABILITY GROUP %s;", quoteString(agName), quoteName(agName))
+}
+
+// DropCopySQL removes the group and the database copy on a removed replica: only the explicit
+// opt-in spec.resync.reseedWithoutBackup. Guarded in the batch; the copy is dropped only when it is
+// not ONLINE (a removed secondary's copy is RESTORING).
 func DropCopySQL(agName, database string) string {
-	return fmt.Sprintf("IF EXISTS (SELECT 1 FROM sys.availability_groups WHERE name = %[1]s) DROP AVAILABILITY GROUP %[2]s;\n"+
-		"IF EXISTS (SELECT 1 FROM sys.databases WHERE name = %[3]s AND state_desc <> N'ONLINE') DROP DATABASE %[4]s;",
-		quoteString(agName), quoteName(agName), quoteString(database), quoteName(database))
+	return DropGroupSQL(agName, database) + "\n" +
+		fmt.Sprintf("IF EXISTS (SELECT 1 FROM sys.databases WHERE name = %s AND state_desc <> N'ONLINE') DROP DATABASE %s;", quoteString(database), quoteName(database))
+}
+
+// BackupLogSQL is the operator's own log backup for a copy-preserving rejoin, on the primary.
+// COPY_ONLY: it "preserves the existing log archive point and, therefore, doesn't affect the
+// sequencing of regular log backups", and the log is not truncated by it (Microsoft, Copy-Only
+// Backups). target is URL = N'...' or DISK = N'...'.
+func BackupLogSQL(database, target string) string {
+	return fmt.Sprintf("BACKUP LOG %s TO %s WITH COPY_ONLY;", quoteName(database), target)
+}
+
+// RestoreLogSQL applies that log backup to the kept copy on the removed replica. Guarded in the
+// batch: never on a PRIMARY or a writable database, and only on a database that is RESTORING.
+func RestoreLogSQL(agName, database, source string) string {
+	return detachGuard(agName, database) +
+		fmt.Sprintf("IF NOT EXISTS (SELECT 1 FROM sys.databases WHERE name = %s AND state_desc = N'RESTORING')\n"+
+			"    THROW 50003, %s, 1;\n"+
+			"RESTORE LOG %s FROM %s WITH NORECOVERY;",
+			quoteString(database), quoteString("sqlop guard: database "+database+" is not RESTORING here; nothing is restored"), quoteName(database), source)
+}
+
+// RejoinDatabaseSQL attaches the restored copy to the group on the rejoined replica (guarded).
+func RejoinDatabaseSQL(agName, database string) string {
+	return detachGuard(agName, database) + JoinRestoredDatabaseSQL(agName, database)
+}
+
+// SeedingModeSQL sets a replica's seeding mode back (on the primary) after a manual rejoin.
+func SeedingModeSQL(agName, server, mode string) string {
+	return externalCluster + fmt.Sprintf("ALTER AVAILABILITY GROUP %s MODIFY REPLICA ON %s WITH (SEEDING_MODE = %s);", quoteName(agName), quoteString(server), mode)
 }
 
 // AddReplicaSQL adds a replica back to the group (on the primary), with the same options as CREATE.

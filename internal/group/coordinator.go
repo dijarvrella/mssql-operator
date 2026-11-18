@@ -138,6 +138,16 @@ func (c Coordinator) PrepareRestart(ctx context.Context, set *sqlv1alpha1.SQLIns
 			aborted = append(aborted, g.Name)
 		}
 	}
+	var degraded []string
+	for _, g := range held {
+		if c := findCond(g, CondResyncIncomplete); c != nil && c.Status == "True" {
+			degraded = append(degraded, g.Name)
+		}
+	}
+	if len(degraded) > 0 {
+		return false, fmt.Sprintf("member %s holds the primary of %s, whose last move ended degraded (ResyncIncomplete): planned moves of it are refused until every replica is SYNCHRONIZED; not restarting",
+			m.Name, strings.Join(degraded, ", ")), nil
+	}
 	if len(aborted) > 0 {
 		return false, fmt.Sprintf("member %s: the planned move of %s was aborted; a person must re-request it (annotation %s) before this member restarts",
 			m.Name, strings.Join(aborted, ", "), AnnotationMovePrimaryTo), nil

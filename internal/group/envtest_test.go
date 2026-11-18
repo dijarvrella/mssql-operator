@@ -58,6 +58,8 @@ func TestMain(m *testing.M) {
 		os.Exit(m.Run())
 	}
 	env := &envtest.Environment{CRDDirectoryPaths: []string{filepath.Join("..", "..", "config", "crd", "bases")}, ErrorIfCRDPathMissing: true}
+	// a /16 service range: one test creates 85 groups (one client Service each)
+	env.ControlPlane.GetAPIServer().Configure().Set("service-cluster-ip-range", "10.96.0.0/16")
 	cfg, err := env.Start()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "envtest:", err)
@@ -147,6 +149,9 @@ func newHarness(t *testing.T, edition sqlv1alpha1.SQLEdition) *harness {
 	h.cache = &SnapshotCache{Observer: h.fake, TTL: time.Nanosecond, Now: func() time.Time { return time.Now() }}
 	h.rec = &recordingRecorder{}
 	h.r = &Reconciler{Client: k8sClient, Snapshots: h.cache, Exec: h.fake, Query: h.fake, Recorder: h.rec, Now: func() time.Time { return h.now }}
+	// a short settle interval for tests of other behaviour; the run-44239666531 regression test uses
+	// the default (30 s)
+	h.r.ResyncSettle = 6 * time.Second
 	return h
 }
 

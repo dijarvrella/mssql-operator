@@ -180,7 +180,9 @@ Notes:
 - The non-forced `ALTER AVAILABILITY GROUP ... FAILOVER` is never sent. On EXTERNAL groups it promoted the
   target without demoting the old primary (incident 2026-10-01). v0.46 sends it from the preStop hook
   (`internal/controller/ag_helpers.go:94-96`) and from automatic failover (`sqlserveravailabilitygroup_controller.go:2639-2640`).
-  **Tested and rejected as a planned-move sequence (SQLOP-6, 2026-11-18).** On a fully SYNCHRONIZED,
+  **Tested and rejected as a planned-move sequence (SQLOP-6, 2026-11-18; confirmed over a 16-case
+  matrix in run 44235077160: two PRIMARY replicas in five cases, once with the stale primary
+  acknowledging a write after the promotion).** On a fully SYNCHRONIZED,
   healthy three-replica EXTERNAL group (REQUIRED 1, every row CONNECTED / SYNCHRONIZED / HEALTHY, every
   member on the same sequence number) it once demoted the old primary cleanly (run 44231864816, case
   TR4: all SYNCHRONIZED at once, first write after 90 ms) and once reproduced the 2026-10-01 incident
@@ -233,57 +235,149 @@ its `last_hardened_lsn`, which confirms it must stay evidence only. The candidat
 ### 3.5.2 As built (SQLOP-6): after the promotion, from real SQL Server
 
 Corrected from the real SQL Server findings (`docs/design/14-real-sql-findings.md`, SQLOP-8, PR #17;
-runs 44219312407, 44223843697, 44225792820, 44231864816, 44233465469):
+runs 44219312407, 44223843697, 44225792820, 44231864816, 44233465469, 44235077160, 44238752070):
 
 - **Every other replica is suspended after FORCE_FAILOVER**, as Microsoft's "Essential tasks after a
-  forced failover" says. The new primary shows each one `SUSPEND_FROM_PARTNER` while the replica's
-  own row says `is_suspended = 0`, so a RESUME guarded on the local flag never reached the third
-  replica (T01: the move was reported Done with the third replica suspended and the next move was
-  refused). `ResumeSQL` is now unguarded, and every decision about suspension or synchronization is
-  taken from the **primary's** rows (health, Protected, join completion, the coordinator's restart
-  answers, the candidates of the LSN comparison, status `synchronizationState` = SUSPENDED).
-- **What resumes a replica.** On the old primary (RESOLVING after OFFLINE) `SET (ROLE = SECONDARY)`
-  then RESUME back to back works. On a replica that stayed SECONDARY during the promotion, back to back
-  did nothing in 46 s (two runs), nor did waiting, RESUME alone, RESUME on the new primary or an
-  endpoint restart; `SET (ROLE = SECONDARY)`, a wait of about 5 s, then RESUME synchronized it in 5.6 s.
-  Re-seeding it (REMOVE REPLICA, drop its copy, ADD REPLICA, JOIN) always worked (15.8 s for 5 MB).
-- **The ladder** (`internal/group/ladder.go`), per replica, judged from the new primary's view after
-  each rung: SET ROLE; wait `ResumeWait` (5 s) as a persisted step with its own start time and a
-  requeue, never a sleep; RESUME; verify 5 s; rounds with waits 5, 10, 20 s; then a guarded re-seed:
-  only from a primary that is PRIMARY and accepts writes, only on a replica the primary reports not
-  synchronized (so never the last synchronized secondary), one replica at a time, after taking a
-  seeding slot of that member (no seed while the backup holds its Lease; the seed Lease is kept while
-  it seeds), only with automatic seeding and a database at most `spec.resync.reseedMaxSize` (default
-  10Gi; `0` = never). Otherwise the move stays in the named Blocked state `ResyncNeedsReseed` with the
-  database size, the expected seeding time and the statements a person runs. The REMOVE REPLICA is
-  preceded by a new generation. The drop runs only on a member observed not PRIMARY and drops the copy
-  only when it is not ONLINE.
-- **Exit condition.** The move is Done only when the new primary shows every other replica
-  CONNECTED, SYNCHRONIZED and not suspended. Until then it stays in step `Resynchronize`
-  (condition `Resynchronizing`, after 2 min with an unreachable replica `ResyncPending`), never Done
-  and never silently degraded.
-- **The old primary first.** With REQUIRED 1 the new primary refuses writes (msg 988) until one
-  secondary is SYNCHRONIZED. The old primary gets its SET ROLE and an immediate RESUME first (plus the
-  waited RESUME); the third replica starts its ladder only once the old primary is SYNCHRONIZED or
-  cannot be worked on, while clients are already back.
-- **The client address** is published for the new primary in the same reconcile in which its view
-  shows enough synchronized secondaries for REQUIRED (`acceptsWrites`) and exactly one member reports
-  PRIMARY; never before.
-- **One reconcile for the cheap steps.** Consecutive steps (withdraw, check, OFFLINE, LSN check,
-  FORCE, the old primary's SET ROLE + RESUME) run in one reconcile while each verification passes at
-  once on a fresh read; every step is still persisted (optimistic lock, generation) before its
-  statement. The 6.3 s outage measured in T01 was entirely "no address published" across 6 reconciles;
-  the statements themselves took 20-50 ms.
+  forced failover" says. The new primary shows each one `SUSPEND_FROM_PARTNER` while the replica's own
+  row says `is_suspended = 0` (its error log: "The database has already joined the availability
+  group": it stays attached to the old epoch). A RESUME guarded on the local flag never reached it
+  (T01). `ResumeSQL` is unguarded, and every decision about suspension or synchronization is taken
+  from the **primary's** rows (health, Protected, the coordinator's restart answers, the LSN
+  candidates, status `synchronizationState` = SUSPENDED).
+- **What resumes a replica (provisional).** On a replica that stayed SECONDARY: back to back did
+  nothing in 46 s (two runs), nor did waiting, RESUME alone, RESUME on the new primary or an endpoint
+  restart; `SET (ROLE = SECONDARY)`, a wait of about 5 s, then RESUME synchronized it (5.6 s, 5.4 s).
+  These are one sample per run, on 5-150 MB databases on 2-CPU runners: the wait is a setting
+  (`Reconciler.ResumeWait`, default 5 s, doubled each round), the rounds escalate, and success is
+  judged ONLY from the primary's rows, never from a statement's return code.
+- **The old primary is a secondary like any other** (run 44239666531). After FORCE its SET ROLE
+  returned in 1 ms; it was then SECONDARY with its database RECOVERING and NOT suspended on either
+  view, so a RESUME then was a no-op; about 22 s later, with no statement from anyone, it finished
+  recovery and the new primary SUSPENDED it (SUSPEND_FROM_PARTNER on both rows), and the third
+  replica's RESUME had been a no-op too (guarded on its own row): both secondaries suspended, the new
+  primary refusing every commit (msg 988), the address published, and the old controller reported
+  Done 0.8 s after its statements. Now: an early RESUME after its SET ROLE is still sent as a cheap
+  first try, but nothing depends on it; a replica whose copy is RECOVERING (its own row's
+  database_state, or its database) is neither done nor resumable: the ladder waits for it to settle
+  and runs the rung (SET ROLE, wait, RESUME) only once the primary shows it suspended; "not suspended
+  on the primary" is never success, only CONNECTED + SYNCHRONIZED + not suspended is.
+- **The ladder** (`internal/group/ladder.go`, state in `status.resync`), per replica, judged from the
+  primary's rows:
+  1. rounds: SET ROLE; a wait (`ResumeWait` 5 s) saved as a rung with its own start time and a
+     requeue, never a sleep; RESUME; verify 5 s; rounds with waits 5, 10, 20 s;
+  2. **rejoin keeping the copy**, preferred for every database size (run 44235077160: SYNCHRONIZED in
+     20 s, no re-seed): REMOVE REPLICA on the primary; `DROP AVAILABILITY GROUP` on the replica (its
+     database stays RESTORING); the restore set (below); `RESTORE LOG ... WITH NORECOVERY` of each
+     file on the replica; `ADD REPLICA ... SEEDING_MODE = MANUAL`; JOIN; `ALTER DATABASE ... SET HADR
+     AVAILABILITY GROUP`; once SYNCHRONIZED the replica's seeding mode is set back to AUTOMATIC. It
+     needs a backup location on the instance set: `spec.backupCredential` (URL, production, the
+     credential every member already holds) or `spec.rejoinBackupDisk` (a DISK directory every
+     member can read; CI). Dropping the copy and seeding it again is only the explicit opt-in
+     `spec.resync.reseedWithoutBackup` (default off) for a set without a backup location, under the
+     same guards and up to `spec.resync.reseedMaxSize` (default 10Gi). `spec.resync.automaticRejoin:
+     false` leaves the rejoin to a person. When a rejoin is not allowed, condition
+     `ResyncNeedsRejoin` names the statements a person runs.
+- **The restore set** (run 44238752070). A COPY_ONLY log backup alone was refused on the replica with
+  msg 4305 when a regular log backup had run after the replica's position: every log backup, copy-only
+  or not, starts where the last REGULAR log backup ended. The operator reads the replica's own
+  `last_hardened_lsn` before REMOVE REPLICA (its own row is the source for its position), takes a
+  uniquely named COPY_ONLY log backup on the primary (`sqlop-rejoin-<ns>-<group>-<member>-g<gen>-<unix>.trn`
+  under the backup location), reads `msdb.dbo.backupset` + `backupmediafamily` on every member that
+  answers (a backup taken on another member before a move is in that member's msdb) and merges them,
+  and restores every regular log backup from the one that contains the position (first_lsn <=
+  position < last_lsn) onward, each starting where the previous one ended, then the tail. A chain
+  that is not gapless is never restored and never skipped: the group goes Blocked
+  (`RestoreChainGap`) naming the gap. Each RESTORE (and the tail BACKUP) runs under its own bound, a
+  minute plus the backup size at 20 MB/s (5 min for the tail), with a per-read cap above it, not
+  Exec's 60 s.
+- **The tenant's backup chain.** The operator's log backup is `COPY_ONLY`: per Microsoft
+  ("Copy-Only Backups") a copy-only log backup "preserves the existing log archive point and,
+  therefore, doesn't affect the sequencing of regular log backups", and "the transaction log is never
+  truncated after a copy-only backup". It is recorded with `is_copy_only = 1` in `msdb.dbo.backupset`
+  (harness: flagged copy-only, the regular chain unbroken). So the 15-minute log backup job's chain is
+  unchanged (its next backup starts where its previous one ended), and restore-verify, when it builds
+  its sequence from msdb, must skip `is_copy_only = 1` rows (they are not needed for a point-in-time
+  restore of the regular chain). The operator does not delete its tail file; it is small and
+  uniquely named (a retention rule for `sqlop-rejoin-*` belongs to the backup store's lifecycle).
+- **The seed Lease during a move.** The operator holds the group's seed Lease (`SeedLeaseName`) from the
+  start of a planned move until the ladder has nothing left, so a Lease-honouring backup job skips the
+  database meanwhile and the restore set is, in the common case, just the tail. **The log backup job
+  of the new tier MUST honour this Lease** (SQLOP-9); a job that does not makes the set longer, never
+  wrong (the chain is assembled from msdb), and a backup missing from every msdb blocks the rejoin.
+- **Guards** (review F3, F4): every statement that detaches, drops or restores on a replica carries
+  its own guard in the same batch (THROW when the local replica of the group is PRIMARY or the
+  database is ONLINE and READ_WRITE; RESTORE also requires RESTORING), and before it the controller
+  re-reads the members: the replica must report SECONDARY or RESOLVING for the group or have no
+  replica row at all (removed), never merely "not PRIMARY", and the primary must accept writes. One
+  replica is rejoined at a time; never one the primary shows SYNCHRONIZED (so never the last
+  synchronized secondary); the opt-in re-seed also takes a seeding slot of the member.
+- **Which statements take a new generation.** The locked generation write (`status.generation` + 1
+  with the optimistic lock, before the statement) is for statements that change who is primary or
+  the group's membership: CREATE AVAILABILITY GROUP, JOIN (join path and rejoin), REQUIRED changes,
+  OFFLINE, FORCE_FAILOVER (move and returned-primary recovery), REMOVE REPLICA, `DROP AVAILABILITY
+  GROUP` on a replica, ADD REPLICA, `SET HADR AVAILABILITY GROUP` (attach). SET ROLE and RESUME on a
+  secondary, BACKUP LOG (COPY_ONLY tail), RESTORE LOG and MODIFY REPLICA (seeding mode) do not change
+  either: they are preceded only by their rung saved with the optimistic lock (`status.resync`); a
+  conflict sends nothing.
+- **In normal operation (review F1)** the ladder acts only on a replica the primary shows CONNECTED
+  and suspended (or RESOLVING and connected), never on one that is disconnected (endpoint, network or
+  instance down) or seeding: such a replica is **reported** (condition `ReplicaDisconnected` with
+  since when) and nothing is sent to it, no generation, no transition. The rounds are bounded (three),
+  then the rejoin if allowed, otherwise `ResyncNeedsRejoin`.
+- **Order after FORCE.** Every remaining replica gets its SET ROLE in the same reconcile as the
+  promotion, the old primary first (it also gets an immediate RESUME: back to back works on it and its
+  resync ends the write outage); the waits then run in parallel. Run 44238752070: when the third
+  replica was left able to reconnect to an isolated old primary, that old primary acknowledged a
+  write 7-8 s after the promotion that was most probably lost; with the third replica moved to the new
+  primary at once, no such write. In a planned move the old primary is OFFLINE, so this is not exposed
+  there, but the order is the same for the unplanned case (part 2).
+- **Exit condition, settle, and Done-degraded (review F2).** The move is Done when the new primary has
+  shown every other replica CONNECTED, SYNCHRONIZED and not suspended for an unbroken settle interval
+  (`DefaultResyncSettle` 30 s, saved as `status.transition.settledSince`; a break restarts it): the
+  suspension can appear tens of seconds after the statements (22 s in run 44239666531). If the exit
+  condition does not hold after 2 min and the new primary accepts writes, the move ends
+  **Done-degraded**: the transition is closed, the new primary is recorded (the coordinator
+  counts the group's primary as known), `Protected=False/ResyncIncomplete` names the replica, and
+  condition `ResyncIncomplete` says what remains; the ladder continues in normal operation.
+  Done-degraded refuses planned moves of that group (and so the restart of the member holding its
+  primary) until every replica is SYNCHRONIZED again; restarts of members that hold no primary of it
+  stay allowed.
+- **Primary up, writes refused is never Done.** If after 2 min no secondary is SYNCHRONIZED, the new
+  primary refuses every commit (msg 988): the move ends with `PlannedMove=WritesRefused` (not Done,
+  not Done-degraded), the group is Blocked (`WritesRefused`), `ResyncIncomplete` and `WritesBlocked`
+  are True, and the ladder keeps working. Documented choice: the address stays published, so reads
+  work and the application sees msg 988 rather than a connection failure. The condition names the
+  manual options: bring one secondary back (the rejoin), or, as an explicit human decision to accept
+  writes without a synchronized standby, `SET (REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT = 0)`. The
+  operator never lowers REQUIRED by itself. The same Blocked state is raised in normal operation when
+  the primary refuses writes and the ladder has nothing left to try.
+- **After Done the controller keeps observing.** `WritesBlocked` is raised the moment the primary's
+  rows show fewer than REQUIRED synchronized secondaries, and a replica suspended later is handled by
+  the bounded ladder of normal operation. Every pass records both views of every replica (its own row
+  and the primary's row: role, connected, synchronization state, suspended and reason, database
+  state) and every member's sequence number in `status.replicas`, and each move step adds a line to
+  `status.transition.observations`; an epoch change on the primary that no operator step made raises
+  `EpochChanged` (in run 44239666531 the sequence number moved twice after Done).
+- **The client address** is published for the new primary in the same reconcile in which its rows
+  show enough synchronized secondaries for REQUIRED (`acceptsWrites`) and exactly one member reports
+  PRIMARY. Known limit: this is judged from the primary's DMV view, not a write probe, so a short msg
+  988 window after publishing is possible; to be measured in the dev cluster tests.
+- **One reconcile for the cheap steps.** Consecutive steps (withdraw, check, OFFLINE, LSN check, FORCE,
+  the replicas' SET ROLE) run in one reconcile while each verification passes on a fresh read; every
+  step is saved first. The 6.3 s outage measured in T01 was entirely "no address published" across 6
+  reconciles; the statements took 20-50 ms.
 
-**Expected write outage of a planned move after this change**: from the address withdrawal to the
-first write through the published address, about 1.5-6.5 s: the SQL statements (about 0.1 s), plus the
-time until the old primary is SYNCHRONIZED again after its SET ROLE + RESUME (OFFLINE to first write
-was 1.3-5.5 s on real SQL Server with this order), plus one requeue of at most 1-2 s to observe it and
-publish, plus the EndpointSlice propagation and the clients' reconnect (not measured; a cluster test).
-It is bounded by how fast ONE secondary resynchronizes; if the old primary does not resynchronize, the
-address stays withdrawn until the third replica's ladder synchronizes it (another 10-40 s) or the move
-blocks. [unverified on real SQL Server for the operator's controller with this change; T01 in the
-harness measures it.]
+The restore set's size is not assumed (one 5 MB run is no evidence for a 67 GB database): it is
+built from msdb every time, and each RESTORE is bounded by its own size.
+
+**Expected write outage of a planned move**: about 1.5-6.5 s from the address withdrawal to the first
+write through the published address: the statements (about 0.1 s), plus the time until the old primary
+is SYNCHRONIZED again after its SET ROLE + RESUME (OFFLINE to first write 1.3-5.5 s on real SQL Server
+with this order), plus one requeue of at most 1-2 s to observe it and publish, plus EndpointSlice
+propagation and the clients' reconnect (not measured; a cluster test). It is bounded by how fast ONE
+secondary resynchronizes; if the old primary does not, the third replica's rounds (running in parallel)
+can satisfy REQUIRED after their 5 s wait, or the move ends degraded after 2 min. [unverified on real SQL
+Server for the operator's controller with this change; T01 in the harness measures it.]
 
 ## 3.6 Unplanned failover sequence (primary member dead or unreachable)
 
@@ -338,16 +432,18 @@ REQUIRED 1 with the remaining secondary).
   first (3.5); unplanned moves promote only when it is unreachable from operator and peers.
 - When an old primary comes back still PRIMARY, the operator (as built, SQLOP-6, `internal/group/stale.go`)
   acts only when the recorded generation proves which one is legitimate: exactly two members report
-  PRIMARY, one of them is the recorded primary (or, while a planned move is past its persisted Promote
-  step, the move's target), and the other's epoch (high 32 bits of `sequence_number`) is lower. Then:
-  generation + 1 and the address withdrawn, `OFFLINE` on the returned one (resent until it leaves
-  PRIMARY, 60 s bound), `SET (ROLE = SECONDARY)` retried while it is refused with 41104 (refused 2 s
-  after OFFLINE on real SQL Server, accepted 16 s after; bound 2 min), an immediate RESUME, then the
-  ladder of 3.5.2 (wait, RESUME, verify, rounds, guarded re-seed) until the legitimate primary shows it
-  SYNCHRONIZED. Otherwise (epoch higher or equal, unreadable, more than two PRIMARY rows, or a FAILOVER
-  a person ran by hand) the group stays Blocked (`TwoPrimaries`) with the address withdrawn, nothing
-  sent, both epochs in the message, and the manual text says what works (OFFLINE, about 20 s, SET ROLE,
-  about 5 s, RESUME; RESUME alone does nothing).
+  PRIMARY, one of them is the recorded primary (or, while a planned move is past its saved Promote
+  step, the move's target), and the other's epoch (high 32 bits of `sequence_number`) is lower. Then,
+  with the sequence that worked in every case of the harness (run 44235077160): generation + 1 and the
+  address withdrawn; `OFFLINE` on the returned one (resent until it leaves PRIMARY, 60 s bound); then
+  `SET (ROLE = SECONDARY)` retried with backoff (2, 4, 8 s) for up to 60 s, gated on the legitimate
+  primary showing the stale member CONNECTED (at most 20 s): 41104 is expected meanwhile (refused 2 s
+  after OFFLINE, accepted 16 s after in the harness: an observation window, not a measured minimum);
+  RESUME; verify from the legitimate primary over the settle interval, after which the bounded ladder
+  of 3.5.2 takes over if it is not SYNCHRONIZED. Otherwise (epoch
+  higher or equal, unreadable, more than two PRIMARY rows, or a FAILOVER a person ran by hand) the group
+  stays Blocked (`TwoPrimaries`) with the address withdrawn, nothing sent, both epochs in the message,
+  and the manual text says what works (OFFLINE, about 16-20 s, SET ROLE, about 5 s, RESUME).
 - With U2, the returning replica is no longer a member; the operator runs `DROP AVAILABILITY GROUP [ag]` on it
   and handles the left-behind database copy (section 4.4, stale copy rule).
 - The HADR endpoint is never restarted on a member that holds a primary. v0.46 restarts endpoints on both

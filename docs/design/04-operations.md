@@ -35,23 +35,32 @@ human-initiated move is allowed (the human chose the time); automatic moves are 
 
 As built (SQLOP-6): the move is OFFLINE + FORCE_FAILOVER (the non-forced FAILOVER was tested and
 rejected, 3.5), then step `Resynchronize` brings every other replica back with the ladder of 3.5.2
-(old primary first; SET ROLE, wait 5 s, RESUME, verify; rounds 5/10/20 s; then a guarded re-seed)
-and the move is Done only when the new primary shows every replica CONNECTED, SYNCHRONIZED and not
-suspended. The address is published once the new primary accepts writes (one secondary
-SYNCHRONIZED with REQUIRED 1); expected write outage about 1.5-6.5 s (3.5.2). Refused on Standard
-edition (section 7). What a person sees and does:
+(SET ROLE on every replica in the reconcile of the promotion, old primary first; wait 5 s, RESUME,
+verify; rounds 5/10/20 s; then the copy-preserving rejoin) and the move is Done only when the new
+primary shows every replica CONNECTED, SYNCHRONIZED and not suspended, or Done-degraded after 2 min.
+The address is published once the new primary accepts writes; expected write outage about 1.5-6.5 s
+(3.5.2). The seed Lease is held for the whole move and while the ladder works: the log backup job
+must honour it. Refused on Standard edition (section 7). What a person sees and does:
 
 | Condition | Meaning | What to do |
 |---|---|---|
 | PlannedMove `Resynchronizing` | promoted; the ladder is working | wait; the message lists each replica's rung |
-| PlannedMove `ResyncPending` | a replica is unreachable from the new primary for > 2 min | bring it back; the operator continues by itself |
-| Blocked `ResyncNeedsReseed` | the rounds did not resume a replica and the re-seed is not allowed (switch off, database above `spec.resync.reseedMaxSize`, manual seeding, or the primary not writable) | run the statements in the message (REMOVE REPLICA, drop that replica's copy, ADD REPLICA, JOIN), or raise the threshold |
-| Blocked `ResyncReseedStalled` | a re-seed sub-step did not take effect within 2 min (seeding: 3x the expected time + 5 min) | check the replica and the seeding (`sys.dm_hadr_automatic_seeding`) |
-| Blocked `TwoPrimaries` | two members report PRIMARY and the generation does not prove which one is legitimate (for example a FAILOVER run by hand) | follow the message: OFFLINE on the one that loses, about 20 s, SET ROLE, about 5 s, RESUME |
+| PlannedMove `DoneDegraded` + `ResyncIncomplete=True` + `Protected=False/ResyncIncomplete` | the move ended after 2 min with a replica not SYNCHRONIZED; the new primary is recorded | planned moves of the group (and the restart of the member holding its primary) are refused until it clears; follow `ReplicaDisconnected` / `ResyncNeedsRejoin` |
+| PlannedMove `Settling` | every replica SYNCHRONIZED; Done after it held for 30 s | wait |
+| PlannedMove `WritesRefused` + Blocked `WritesRefused` | no secondary SYNCHRONIZED: the primary refuses writes (msg 988); the address stays published | bring one secondary back (rejoin), or, as an explicit decision, `SET (REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT = 0)`; the operator never lowers REQUIRED |
+| `EpochChanged=True` | the primary's epoch changed without an operator step | read `status.replicas` (own and primary views) and the events; find what changed roles |
+| `ReplicaDisconnected=True` | the primary does not show a replica connected (since when in the message); nothing is sent to it | fix the member's endpoint, network or instance; the operator acts once it is connected |
+| `ResyncNeedsRejoin=True` | the rounds did not resume a replica and the rejoin is not allowed (no backup location and no opt-in, opt-in above `reseedMaxSize`, `automaticRejoin=false`, primary not writable) or a rejoin step stalled | run the statements in the message, or configure `spec.backupCredential` / `spec.rejoinBackupDisk`, or set the switch |
+| Blocked `RestoreChainGap` | a log backup between the replica's position and now is in no member's msdb | restore the missing log backups on the replica WITH NORECOVERY, then the rest of the chain; nothing is skipped by the operator |
+| Blocked `TwoPrimaries` | two members report PRIMARY and the generation does not prove which one is legitimate (for example a FAILOVER run by hand) | follow the message: OFFLINE on the one that loses, about 16-20 s, SET ROLE, about 5 s, RESUME |
 
-Manual recovery, corrected: after a forced failover, on EVERY other member (also one that reports
-SECONDARY): `SET (ROLE = SECONDARY)`, wait about 5 s, then `ALTER DATABASE [db] SET HADR RESUME` on
-that member; RESUME alone, or right after SET ROLE, does nothing; SET ROLE is refused with 41104 for
+Manual recovery, corrected: after a forced failover, at once on EVERY other member (also one that
+reports SECONDARY; a remaining secondary must not stay attached to the old primary):
+`SET (ROLE = SECONDARY)`, wait about 5 s, then `ALTER DATABASE [db] SET HADR RESUME` on that member;
+RESUME alone, or right after SET ROLE, does nothing; if it never resumes, rejoin it keeping its copy
+(REMOVE REPLICA, DROP AVAILABILITY GROUP on it, RESTORE LOG of the regular log backups since its
+position and a COPY_ONLY tail WITH NORECOVERY, ADD REPLICA with manual seeding, JOIN, SET HADR
+AVAILABILITY GROUP); SET ROLE is refused with 41104 for
 some seconds after OFFLINE (retry after about 20 s); done only when the new primary shows every
 replica CONNECTED, SYNCHRONIZED and not suspended (with REQUIRED 1 it refuses writes, msg 988, until
 one is).

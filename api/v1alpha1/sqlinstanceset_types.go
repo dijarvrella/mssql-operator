@@ -283,6 +283,13 @@ type SQLInstanceSetSpec struct {
 	// +optional
 	BackupCredential *BackupCredentialSpec `json:"backupCredential,omitempty"`
 
+	// RejoinBackupDisk is a directory every member can read and write (a shared volume), used for
+	// the operator's COPY_ONLY log backups of a copy-preserving rejoin when spec.backupCredential is
+	// not set (CI and test sets). Production uses the backup URL.
+	// +kubebuilder:validation:Pattern=`^/[A-Za-z0-9_./-]+$`
+	// +optional
+	RejoinBackupDisk string `json:"rejoinBackupDisk,omitempty"`
+
 	// ServerLogins are reconciled in SQLOP-7 (accepted and stored, not acted on yet).
 	// +optional
 	ServerLogins []ServerLoginSpec `json:"serverLogins,omitempty"`

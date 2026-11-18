@@ -24,7 +24,6 @@ import (
 	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
-	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 
@@ -88,7 +87,7 @@ func TestFakeModelsPostForceSuspension(t *testing.T) {
 	if ri := h.primaryView(ipC, "a"); !ri.Suspended || ri.SyncState != syncNOT {
 		t.Fatalf("c must show a suspended: %+v", ri)
 	}
-	if err := f.tryWrite(ag, 1); err == nil || !strings.Contains(err.Error(), "988") {
+	if err := f.tryWrite(ag); err == nil || !strings.Contains(err.Error(), "988") {
 		t.Fatalf("REQUIRED 1 and no synchronized secondary: msg 988 expected, got %v", err)
 	}
 	for range 3 {
@@ -107,7 +106,7 @@ func TestFakeModelsPostForceSuspension(t *testing.T) {
 	if ri := h.primaryView(ipC, "a"); !synchronized(ri) {
 		t.Fatalf("SET ROLE, wait, RESUME must resume a: %+v", ri)
 	}
-	if err := f.tryWrite(ag, 1); err != nil {
+	if err := f.tryWrite(ag); err != nil {
 		t.Fatalf("one synchronized secondary: writes accepted, got %v", err)
 	}
 }
@@ -141,7 +140,7 @@ func TestMoveResynchronizesEveryReplica(t *testing.T) {
 	}
 	seq := h.fake.all()[n:]
 	for _, m := range []string{ipA, ipB} {
-		if countOf(h.fake.kinds(m)[0:], "SETROLE") == 0 || countOf(h.fake.kinds(m), "RESUME") == 0 {
+		if countOf(h.fake.kinds(m)[0:], kSetRole) == 0 || countOf(h.fake.kinds(m), kResume) == 0 {
 			t.Fatalf("%s needs SET ROLE + RESUME after the promotion: %v", m, seq)
 		}
 	}
@@ -153,7 +152,7 @@ func TestMoveResynchronizesEveryReplica(t *testing.T) {
 	if a := addresses(h.slice("g")); !slices.Equal(a, []string{ipC}) {
 		t.Fatalf("slice: %v", a)
 	}
-	if err := h.fake.tryWrite(AGName(g), 1); err != nil {
+	if err := h.fake.tryWrite(AGName(g)); err != nil {
 		t.Fatalf("writes after the move: %v", err)
 	}
 	// A second move and the move back must be accepted (the findings' T01 refused the second one).
@@ -179,7 +178,7 @@ func TestMovePersistsStepBeforeEachStatement(t *testing.T) {
 	gen0 := h.group("g").Status.Generation
 	var problems []string
 	h.fake.onExec = func(host, kind string) {
-		want := map[string][]string{kOffline: {StepOffline}, kForce: {StepPromote}, "SETROLE": {StepOldSecondary, StepResync}}[kind]
+		want := map[string][]string{kOffline: {StepOffline}, kForce: {StepPromote}, kSetRole: {StepOldSecondary, StepResync}}[kind]
 		if want == nil {
 			return
 		}
@@ -247,22 +246,55 @@ func TestMoveStaysResynchronizingWhileAReplicaIsMissing(t *testing.T) {
 	if g.Status.Transition == nil || g.Status.Transition.Step != StepResync {
 		t.Fatalf("a still missing: the move is not Done: %+v", g.Status.Transition)
 	}
-	// After the resync bound: a named condition with what a person does.
+	// After the resync bound the move ends Done-degraded (review F2): the transition is closed, c is
+	// the recorded primary, Protected=False names a, ResyncIncomplete says what remains, a is
+	// reported disconnected (not acted on), and further planned moves are refused.
 	h.now = h.now.Add(resyncTimeout + time.Minute)
-	h.reconcile("g")
+	n := len(h.fake.kinds(ipA))
+	h.reconcileN("g", 2)
 	g = h.group("g")
-	c := cond(g, CondMove)
-	if c == nil || c.Reason != "ResyncPending" || !strings.Contains(c.Message, "a: ") || !strings.Contains(c.Message, "RESUME alone does nothing") {
-		t.Fatalf("ResyncPending expected: %+v", c)
+	if g.Status.Transition != nil || g.Status.Primary != "c" {
+		t.Fatalf("Done-degraded: transition closed, primary c: %+v %s", g.Status.Transition, g.Status.Primary)
 	}
-	if g.Status.Transition == nil || g.Status.Phase == PhaseHealthy {
-		t.Fatalf("not Done, not Healthy: %+v %s", g.Status.Transition, g.Status.Phase)
+	if c := cond(g, CondMove); c == nil || c.Reason != "DoneDegraded" {
+		t.Fatalf("PlannedMove DoneDegraded: %+v", c)
 	}
-	// a returns: the operator still checks, remedies and completes.
+	if c := cond(g, CondResyncIncomplete); c == nil || c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, "a: ") {
+		t.Fatalf("ResyncIncomplete naming a: %+v", c)
+	}
+	if c := cond(g, CondProtected); c == nil || c.Status != metav1.ConditionFalse || c.Reason != "ResyncIncomplete" || !strings.Contains(c.Message, "a (") {
+		t.Fatalf("Protected=False naming a: %+v", c)
+	}
+	if c := cond(g, CondReplicaDisconnected); c == nil || c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, "a (") || !strings.Contains(c.Message, "since") {
+		t.Fatalf("ReplicaDisconnected with since-when: %+v", c)
+	}
+	if len(h.fake.kinds(ipA)) != n {
+		t.Fatalf("nothing is sent to a disconnected replica: %v", h.fake.kinds(ipA)[n:])
+	}
+	set := &sqlv1alpha1.SQLInstanceSet{}
+	_ = k8sClient.Get(context.Background(), types.NamespacedName{Name: "tier1", Namespace: h.ns}, set)
+	co := Coordinator{Reader: k8sClient, Writer: k8sClient, Now: func() time.Time { return h.now }, AllowPlannedMoves: true}
+	if ready, why, _ := co.PrepareRestart(context.Background(), set, instanceset.MemberView{Name: "c", Primaries: 1}); ready || !strings.Contains(why, "ended degraded") {
+		t.Fatalf("restart of the member holding the degraded group's primary: refused with the reason, got %v %q", ready, why)
+	}
+	if ready, why, _ := co.PrepareRestart(context.Background(), set, instanceset.MemberView{Name: "b", Primaries: 0}); !ready {
+		t.Fatalf("restart of a member holding no primary of it: allowed (primary known), got %q", why)
+	}
+	h.annotate(AnnotationMovePrimaryTo, "b")
+	h.reconcile("g")
+	if c := cond(h.group("g"), CondMove); c == nil || c.Reason != reasonRefused || !strings.Contains(c.Message, "ended degraded") {
+		t.Fatalf("planned moves refused while degraded: %+v", c)
+	}
+	h.annotate(AnnotationMovePrimaryTo, "")
+	// a returns: normal operation remedies it (bounded) and the degraded state clears.
 	delete(h.fake.disconnect, srvA)
-	h.reconcileN("g", 10)
-	if g = h.group("g"); g.Status.Transition != nil || g.Status.Primary != "c" {
-		t.Fatalf("Done once every replica is SYNCHRONIZED: %+v", g.Status.Transition)
+	h.reconcileN("g", 12)
+	g = h.group("g")
+	if c := cond(g, CondResyncIncomplete); c == nil || c.Status != metav1.ConditionFalse {
+		t.Fatalf("ResyncIncomplete cleared once every replica is SYNCHRONIZED: %+v", c)
+	}
+	if g.Status.Phase != PhaseHealthy {
+		t.Fatalf("Healthy again: %s", g.Status.Phase)
 	}
 }
 
@@ -272,14 +304,14 @@ func TestMoveRetriesSetRoleThrough41104(t *testing.T) {
 	h.tick = 3 * time.Second // the ladder's rungs time out in real time
 	h.healthyThree()
 	h.setPlannedMoves()
-	h.fake.setRoleRefusals[ipA] = 2
+	h.fake.setRoleRefusedUntil[ipA] = h.now.Add(20 * time.Second)
 	h.annotate(AnnotationMovePrimaryTo, "c")
-	h.reconcileN("g", 14)
+	h.reconcileN("g", 20)
 	g := h.group("g")
 	if g.Status.Transition != nil || g.Status.Primary != "c" || g.Status.Phase == PhaseBlocked {
 		t.Fatalf("the move completes after the refusals: %+v %s", g.Status.Transition, g.Status.Phase)
 	}
-	if n := countOf(h.fake.kinds(ipA), "SETROLE"); n < 3 {
+	if n := countOf(h.fake.kinds(ipA), kSetRole); n < 3 {
 		t.Fatalf("SET ROLE on a must be retried: %d", n)
 	}
 }
@@ -293,21 +325,23 @@ func TestPrimaryViewDecidesSuspension(t *testing.T) {
 	h.fake.byHost[ipA].ags[ag].needsRole = true
 	h.fake.byHost[ipA].ags[ag].needsWait = true
 	h.tick = 3 * time.Second
-	// one observation without acting: health from the primary's view
-	h.fake.setRoleRefusals[ipA] = 1
 	h.reconcile("g")
 	g := h.group("g")
 	if g.Status.Phase == PhaseHealthy {
 		t.Fatalf("a suspended as seen from the primary: not Healthy")
 	}
-	if c := cond(g, CondProtected); c == nil || c.Status == "True" {
+	if c := cond(g, CondProtected); c == nil || c.Status == metav1.ConditionTrue {
 		t.Fatalf("not Protected while a is suspended on the primary: %+v", c)
 	}
+	gen := h.group("g").Status.Generation
 	h.reconcileN("g", 6)
 	if ri := h.primaryView(ipB, "a"); !synchronized(ri) {
 		t.Fatalf("SET ROLE, wait, RESUME must bring a back: %+v", ri)
 	}
-	if ka := h.fake.kinds(ipA); countOf(ka, "SETROLE") < 1 || countOf(ka, "RESUME") < 1 {
+	if g2 := h.group("g"); g2.Status.Generation != gen || g2.Status.Transition != nil {
+		t.Fatalf("SET ROLE / RESUME on a secondary take no generation and no transition: %d -> %d %+v", gen, g2.Status.Generation, g2.Status.Transition)
+	}
+	if ka := h.fake.kinds(ipA); countOf(ka, kSetRole) < 1 || countOf(ka, kResume) < 1 {
 		t.Fatalf("SET ROLE and RESUME on a: %v", ka)
 	}
 	if g = h.group("g"); g.Status.Phase != PhaseHealthy {
@@ -316,8 +350,8 @@ func TestPrimaryViewDecidesSuspension(t *testing.T) {
 }
 
 // Point 4: a returned old primary (still PRIMARY, older epoch) is demoted when the recorded
-// generation proves the operator promoted the other one: OFFLINE, SET ROLE retried through 41104,
-// RESUME, verified from the legitimate primary. The client address never points at it.
+// generation proves the operator promoted the other one: OFFLINE, a persisted 16 s wait (41104
+// before it), SET ROLE, RESUME, verified from the legitimate primary. The client address never points at it.
 func TestReturnedOldPrimaryIsDemoted(t *testing.T) {
 	h := newHarness(t, "")
 	h.tick = 3 * time.Second // the ladder's rungs time out in real time
@@ -332,7 +366,15 @@ func TestReturnedOldPrimaryIsDemoted(t *testing.T) {
 	// b comes back from isolation believing it is PRIMARY under the old epoch.
 	b := h.fake.byHost[ipB].ags[ag]
 	b.role, b.seq = rolePRIMARY, oldSeq
-	h.fake.setRoleRefusals[ipB] = 2
+	var offlineAt, setRoleAt time.Time
+	h.fake.onExec = func(host, kind string) {
+		if host == ipB && kind == kOffline && offlineAt.IsZero() {
+			offlineAt = h.now
+		}
+		if host == ipB && kind == kSetRole && setRoleAt.IsZero() {
+			setRoleAt = h.now
+		}
+	}
 	h.reconcile("g")
 	g := h.group("g")
 	if g.Status.Transition == nil || g.Status.Transition.Kind != KindDemoteStale || g.Status.Transition.From != "b" {
@@ -341,14 +383,20 @@ func TestReturnedOldPrimaryIsDemoted(t *testing.T) {
 	if a := addresses(h.slice("g")); slices.Contains(a, ipB) {
 		t.Fatalf("never the stale primary's address: %v", a)
 	}
-	h.reconcileN("g", 8)
+	h.reconcileN("g", 14)
 	g = h.group("g")
 	if g.Status.Transition != nil || g.Status.Phase == PhaseBlocked {
 		t.Fatalf("recovery must complete: %+v %s %+v", g.Status.Transition, g.Status.Phase, cond(g, CondBlocked))
 	}
+	h.fake.onExec = nil
 	kb := h.fake.kinds(ipB)
-	if countOf(kb, kOffline) < 2 || countOf(kb, "SETROLE") < 3 || countOf(kb, "RESUME") < 1 {
-		t.Fatalf("OFFLINE, SET ROLE retried, RESUME on b: %v", kb)
+	if countOf(kb, kOffline) < 1 || countOf(kb, kSetRole) < 1 || countOf(kb, kResume) < 1 {
+		t.Fatalf("OFFLINE, SET ROLE, RESUME on b: %v", kb)
+	}
+	// the fake refuses SET ROLE with 41104 for 16 s after OFFLINE (as observed): accepted only after
+	// retries with backoff, never treated as a failure
+	if setRoleAt.Sub(offlineAt) < 16*time.Second || countOf(kb, kSetRole) < 2 {
+		t.Fatalf("SET ROLE retried through 41104 until accepted: accepted %s after OFFLINE, %d attempts", setRoleAt.Sub(offlineAt), countOf(kb, kSetRole))
 	}
 	if ri := h.primaryView(ipC, "b"); !synchronized(ri) {
 		t.Fatalf("b SYNCHRONIZED on c: %+v", ri)
@@ -375,7 +423,7 @@ func TestTwoPrimariesNotProvableStayBlocked(t *testing.T) {
 	if len(h.fake.all()) != n {
 		t.Fatalf("no statement: %v", h.fake.all()[n:])
 	}
-	for _, s := range []string{"41104", "about 20 s", "SET (ROLE = SECONDARY)", "SET HADR RESUME", "SYNCHRONIZED and not suspended"} {
+	for _, s := range []string{"41104", "about 16 s", "SET (ROLE = SECONDARY)", "SET HADR RESUME", "SYNCHRONIZED and not suspended"} {
 		if !strings.Contains(c.Message, s) {
 			t.Fatalf("manual text lacks %q: %s", s, c.Message)
 		}
@@ -388,7 +436,7 @@ func TestManualRecoveryTextIsCorrected(t *testing.T) {
 	h.healthyThree()
 	st := &state{g: h.group("g"), set: h.set, ag: AGName(h.group("g")), members: []string{"a", "b", "c"}, snaps: map[string]*MemberSnapshot{}}
 	txt := manualRecovery(st, "")
-	for _, s := range []string{"EVERY other member, also one that already reports SECONDARY", "RESUME alone does nothing", "41104", "about 20 s", "msg 988", "CONNECTED, SYNCHRONIZED and not suspended"} {
+	for _, s := range []string{"EVERY other member, also one that already reports SECONDARY", "RESUME alone does nothing", "41104", "about 16 s", "msg 988", "CONNECTED, SYNCHRONIZED and not suspended"} {
 		if !strings.Contains(txt, s) {
 			t.Fatalf("manual text lacks %q: %s", s, txt)
 		}
@@ -411,7 +459,7 @@ func TestStandardRefusesMovesAndClaimsNoProtection(t *testing.T) {
 	if g.Status.Phase != PhaseHealthy {
 		t.Fatalf("Standard group Healthy: %s %+v", g.Status.Phase, g.Status.Conditions)
 	}
-	if c := cond(g, CondProtected); c == nil || c.Status != "False" || c.Reason != "EditionStandard" || !strings.Contains(c.Message, "does not hold") {
+	if c := cond(g, CondProtected); c == nil || c.Status != metav1.ConditionFalse || c.Reason != "EditionStandard" || !strings.Contains(c.Message, "does not hold") {
 		t.Fatalf("Protected=False EditionStandard: %+v", c)
 	}
 	h.setPlannedMoves()
@@ -474,7 +522,7 @@ func TestLadderRepeatsSetRole(t *testing.T) {
 	if g.Status.Transition != nil {
 		t.Fatalf("Done expected: %+v %+v", g.Status.Transition, cond(g, CondMove))
 	}
-	if n := countOf(h.fake.kinds(ipA), "SETROLE"); n < 3 {
+	if n := countOf(h.fake.kinds(ipA), kSetRole); n < 3 {
 		t.Fatalf("SET ROLE repeated on a: %d", n)
 	}
 	if slices.Contains(h.fake.kinds(ipC), kRemove) {
@@ -482,61 +530,125 @@ func TestLadderRepeatsSetRole(t *testing.T) {
 	}
 }
 
-// SET ROLE + RESUME never works for a: after the bounded attempts it is re-seeded (REMOVE on the
-// primary, drop on a, ADD on the primary, JOIN on a) under a new generation; Done once SYNCHRONIZED.
-func TestLadderReseedsAStuckReplica(t *testing.T) {
+func (h *harness) updateSet(mutate func(*sqlv1alpha1.SQLInstanceSet)) {
+	h.t.Helper()
+	set := &sqlv1alpha1.SQLInstanceSet{}
+	if err := k8sClient.Get(context.Background(), types.NamespacedName{Name: "tier1", Namespace: h.ns}, set); err != nil {
+		h.t.Fatal(err)
+	}
+	mutate(set)
+	if err := k8sClient.Update(context.Background(), set); err != nil {
+		h.t.Fatal(err)
+	}
+}
+
+// SET ROLE / wait / RESUME never works for a: after the bounded rounds it is rejoined KEEPING its
+// copy (run 44235077160): REMOVE REPLICA on the primary, DROP AVAILABILITY GROUP on a (database
+// kept), a COPY_ONLY log backup on the primary to the instance set's backup location, RESTORE LOG
+// on a, ADD REPLICA with manual seeding, JOIN, SET HADR AVAILABILITY GROUP; no DROP DATABASE. Every
+// statement is preceded by its rung saved with the lock; membership statements by a new generation.
+func TestLadderRejoinKeepsTheCopy(t *testing.T) {
 	h := newHarness(t, "")
 	h.tick = 3 * time.Second
+	h.updateSet(func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.RejoinBackupDisk = testRejoinDisk })
 	h.healthyThree()
 	h.setPlannedMoves()
 	h.fake.setRoleIneffective[instanceset.PodName(h.set, "a")] = -1
-	h.annotate(AnnotationMovePrimaryTo, "c")
-	var genAtRemove int64
+	type seen struct {
+		kind, rung string
+		gen        int64
+	}
+	var evs []seen
+	membership := map[string]bool{kRemove: true, kDropGrp: true, kAdd: true, kJoin: true, kJoinDB: true}
 	h.fake.onExec = func(host, kind string) {
-		if kind == kRemove {
-			g := &sqlv1alpha1.SQLDatabaseGroup{}
-			_ = k8sClient.Get(context.Background(), types.NamespacedName{Name: "g", Namespace: h.ns}, g)
-			if tr := g.Status.Transition; tr != nil && len(tr.Remedies) > 0 && tr.Remedies[0].Rung == RungRejoinRemove {
-				genAtRemove = g.Status.Generation
+		g := &sqlv1alpha1.SQLDatabaseGroup{}
+		_ = k8sClient.Get(context.Background(), types.NamespacedName{Name: "g", Namespace: h.ns}, g)
+		rung := ""
+		for _, r := range g.Status.Resync {
+			if r.Member == "a" {
+				rung = r.Rung
 			}
 		}
+		evs = append(evs, seen{kind, rung, g.Status.Generation})
 	}
-	h.reconcileN("g", 60)
+	h.annotate(AnnotationMovePrimaryTo, "c")
+	h.reconcileN("g", 80)
 	h.fake.onExec = nil
 	g := h.group("g")
-	if g.Status.Transition != nil || g.Status.Primary != "c" {
-		t.Fatalf("Done after the re-seed: %+v %+v %+v", g.Status.Transition, cond(g, CondMove), cond(g, CondBlocked))
+	if ri := h.primaryView(ipC, "a"); !synchronized(ri) {
+		t.Fatalf("a SYNCHRONIZED after the rejoin: %+v %+v", ri, cond(g, CondResyncNeedsRejoin))
 	}
 	ka, kc := h.fake.kinds(ipA), h.fake.kinds(ipC)
-	if !slices.Contains(kc, kRemove) || !slices.Contains(ka, kDropCopy) || !slices.Contains(kc, kAdd) || countOf(ka, kJoin) < 2 {
-		t.Fatalf("REMOVE, drop, ADD, JOIN expected: a=%v c=%v", ka, kc)
+	for _, want := range []struct {
+		host string
+		k    string
+	}{{ipC, kRemove}, {ipA, kDropGrp}, {ipC, kBackup}, {ipA, kRestore}, {ipC, kAdd}, {ipA, kJoin}, {ipA, kJoinDB}, {ipC, kModify}} {
+		if !slices.Contains(h.fake.kinds(want.host), want.k) {
+			t.Fatalf("%s on %s expected: a=%v c=%v", want.k, want.host, ka, kc)
+		}
 	}
-	if slices.Contains(h.fake.kinds(ipB), kDropCopy) || slices.Contains(kc, kDropCopy) {
-		t.Fatalf("only a's copy may be dropped: %v", h.fake.all())
+	for _, k := range [][]string{ka, kc, h.fake.kinds(ipB)} {
+		if slices.Contains(k, kDropCopy) {
+			t.Fatalf("no database copy may be dropped: %v", h.fake.all())
+		}
 	}
-	if genAtRemove == 0 {
-		t.Fatalf("the re-seed rung and a new generation must be persisted before REMOVE REPLICA")
+	if len(h.fake.backups) != 1 {
+		t.Fatalf("one operator-owned COPY_ONLY log backup: %v", h.fake.backups)
+	}
+	for f := range h.fake.backups {
+		if !strings.HasPrefix(f, "/var/opt/mssql/rejoin/sqlop-rejoin-") {
+			t.Fatalf("backup file name: %s", f)
+		}
+	}
+	// rung saved (locked) before each statement; membership statements under a new generation
+	var prevGen int64
+	for _, e := range evs {
+		if !isRejoin(e.rung) && (e.kind == kRemove || e.kind == kDropGrp || e.kind == kBackup || e.kind == kRestore || e.kind == kAdd || e.kind == kModify) {
+			t.Fatalf("%s sent with rung %q saved: %+v", e.kind, e.rung, evs)
+		}
+		if membership[e.kind] && isRejoin(e.rung) && e.gen <= prevGen {
+			t.Fatalf("%s not preceded by a new generation: %+v", e.kind, evs)
+		}
+		if isRejoin(e.rung) {
+			prevGen = e.gen
+		}
+	}
+	if !strings.Contains(h.rec.all(), "ReplicaRejoined") {
+		t.Fatalf("ReplicaRejoined event expected: %v", h.rec.all())
+	}
+}
+
+// Without a backup location, dropping the copy and seeding it again is only an explicit opt-in.
+func TestLadderReseedOnlyAsOptIn(t *testing.T) {
+	h := newHarness(t, "")
+	h.tick = 3 * time.Second
+	h.fake.addDB(ipB, stateONLINE)
+	h.newGroup("g", "b", func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Spec.Resync.ReseedWithoutBackup = true })
+	h.reconcileN("g", 8)
+	h.setPlannedMoves()
+	h.fake.setRoleIneffective[instanceset.PodName(h.set, "a")] = -1
+	h.annotate(AnnotationMovePrimaryTo, "c")
+	h.reconcileN("g", 80)
+	ka, kc := h.fake.kinds(ipA), h.fake.kinds(ipC)
+	if !slices.Contains(kc, kRemove) || !slices.Contains(ka, kDropCopy) || !slices.Contains(kc, kAdd) || slices.Contains(kc, kBackup) {
+		t.Fatalf("opt-in drop-and-seed: REMOVE, DROP copy, ADD, no log backup: a=%v c=%v", ka, kc)
 	}
 	if ri := h.primaryView(ipC, "a"); !synchronized(ri) {
 		t.Fatalf("a SYNCHRONIZED after the re-seed: %+v", ri)
 	}
-	if !strings.Contains(h.rec.all(), "ReplicaReseed") {
-		t.Fatalf("ReplicaReseed event expected: %v", h.rec.all())
-	}
 }
 
-// The re-seed switch off (reseedMaxSize 0), or a database above the threshold: the move ends in a
-// named Blocked state with the size, the expected seeding time and the statements; nothing is
-// dropped; the move is not Done.
-func TestLadderReseedGuards(t *testing.T) {
+// No backup location and no opt-in, or the opt-in above its size bound: nothing is removed or
+// dropped; a person is told what to run (ResyncNeedsRejoin, not Blocked); the move ends degraded.
+func TestLadderRejoinGuards(t *testing.T) {
 	for _, c := range []struct {
 		name  string
-		max   string
+		optIn bool
 		size  int64
 		wants []string
 	}{
-		{"switch off", "0", 5, []string{"reseedMaxSize = 0", "REMOVE REPLICA", "DROP DATABASE", "expected seeding time"}},
-		{"too large", "", 20000, []string{"above spec.resync.reseedMaxSize (10Gi)", "20000 MB", "ADD REPLICA"}},
+		{"no location, no opt-in", false, 5, []string{"no backup location", "REMOVE REPLICA", "RESTORE LOG", "WITH COPY_ONLY", "reseedWithoutBackup=false"}},
+		{"opt-in, too large", true, 20000, []string{"20000 MB", "spec.resync.reseedMaxSize (10Gi)", "expected seeding about"}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			h := newHarness(t, "")
@@ -545,74 +657,68 @@ func TestLadderReseedGuards(t *testing.T) {
 			d := h.fake.byHost[ipB].dbs[db]
 			d.SizeMB = c.size
 			h.fake.byHost[ipB].dbs[db] = d
-			h.newGroup("g", "b", func(g *sqlv1alpha1.SQLDatabaseGroup) {
-				if c.max != "" {
-					q := resource.MustParse(c.max)
-					g.Spec.Resync.ReseedMaxSize = &q
-				}
-			})
+			h.newGroup("g", "b", func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Spec.Resync.ReseedWithoutBackup = c.optIn })
 			h.reconcileN("g", 8)
 			h.setPlannedMoves()
 			h.fake.setRoleIneffective[instanceset.PodName(h.set, "a")] = -1
 			h.annotate(AnnotationMovePrimaryTo, "c")
-			h.reconcileN("g", 45)
+			h.reconcileN("g", 50)
 			g := h.group("g")
-			bc := cond(g, CondBlocked)
-			if bc == nil || bc.Reason != "ResyncNeedsReseed" {
-				t.Fatalf("ResyncNeedsReseed expected: %+v", bc)
+			nc := cond(g, CondResyncNeedsRejoin)
+			if nc == nil || nc.Status != metav1.ConditionTrue {
+				t.Fatalf("ResyncNeedsRejoin expected: %+v", nc)
 			}
 			for _, w := range c.wants {
-				if !strings.Contains(bc.Message, w) {
-					t.Fatalf("message lacks %q: %s", w, bc.Message)
+				if !strings.Contains(nc.Message, w) {
+					t.Fatalf("message lacks %q: %s", w, nc.Message)
 				}
 			}
-			if g.Status.Transition == nil || g.Status.Transition.Step != StepResync {
-				t.Fatalf("not Done: %+v", g.Status.Transition)
+			if g.Status.Phase == PhaseBlocked {
+				t.Fatalf("a person is asked; the group is not Blocked: %+v", cond(g, CondBlocked))
+			}
+			if g.Status.Transition != nil || cond(g, CondResyncIncomplete) == nil || cond(g, CondResyncIncomplete).Status != metav1.ConditionTrue {
+				t.Fatalf("the move ended degraded: %+v %+v", g.Status.Transition, cond(g, CondResyncIncomplete))
 			}
 			if slices.Contains(h.fake.kinds(ipC), kRemove) || slices.Contains(h.fake.kinds(ipA), kDropCopy) {
 				t.Fatalf("nothing removed or dropped: %v", h.fake.all())
-			}
-			if a := addresses(h.slice("g")); !slices.Equal(a, []string{ipC}) {
-				t.Fatalf("c accepts writes (b synchronized): address stays published: %v", a)
 			}
 		})
 	}
 }
 
-// Never re-seed from a primary that does not accept writes: with both other replicas stuck, the
-// new primary refuses writes (REQUIRED 1, msg 988) and the move blocks instead of dropping a copy.
-func TestLadderNoReseedFromUnwritablePrimary(t *testing.T) {
+// Never rejoin from a primary that does not accept writes: with both other replicas stuck the new
+// primary refuses writes (REQUIRED 1, msg 988); nothing is removed and a person is told.
+func TestLadderNoRejoinFromUnwritablePrimary(t *testing.T) {
 	h := newHarness(t, "")
 	h.tick = 3 * time.Second
+	h.updateSet(func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.RejoinBackupDisk = testRejoinDisk })
 	h.healthyThree()
 	h.setPlannedMoves()
 	h.fake.setRoleIneffective[instanceset.PodName(h.set, "a")] = -1
 	h.fake.setRoleIneffective[instanceset.PodName(h.set, "b")] = -1
 	h.annotate(AnnotationMovePrimaryTo, "c")
-	h.reconcileN("g", 45)
+	h.reconcileN("g", 30)
 	g := h.group("g")
-	if bc := cond(g, CondBlocked); bc == nil || bc.Reason != "ResyncNeedsReseed" || !strings.Contains(bc.Message, "does not accept writes") {
-		t.Fatalf("blocked expected: %+v", bc)
+	if nc := cond(g, CondMove); nc == nil || !strings.Contains(nc.Message, "does not accept writes") {
+		t.Fatalf("a person is told the primary is not writable: %+v", nc)
 	}
+	if a := addresses(h.slice("g")); len(a) != 0 {
+		t.Fatalf("c refuses writes: no address during the move, got %v", a)
+	}
+	h.reconcileN("g", 20)
 	if slices.Contains(h.fake.kinds(ipC), kRemove) {
 		t.Fatalf("no REMOVE REPLICA: %v", h.fake.all())
 	}
-	if a := addresses(h.slice("g")); len(a) != 0 {
-		t.Fatalf("c refuses writes: no address, got %v", a)
-	}
 }
 
-// The re-seed waits for a seeding slot of the member (another group holds the only one).
+// The opt-in re-seed waits for a seeding slot of the member (another group holds the only one).
 func TestLadderReseedWaitsForSeedingSlot(t *testing.T) {
 	h := newHarness(t, "")
 	h.tick = 3 * time.Second
-	set := &sqlv1alpha1.SQLInstanceSet{}
-	_ = k8sClient.Get(context.Background(), types.NamespacedName{Name: "tier1", Namespace: h.ns}, set)
-	set.Spec.Seeding.MaxConcurrentPerInstance = 1
-	if err := k8sClient.Update(context.Background(), set); err != nil {
-		t.Fatal(err)
-	}
-	h.healthyThree()
+	h.updateSet(func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Seeding.MaxConcurrentPerInstance = 1 })
+	h.fake.addDB(ipB, stateONLINE)
+	h.newGroup("g", "b", func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Spec.Resync.ReseedWithoutBackup = true })
+	h.reconcileN("g", 8)
 	other := "other"
 	dur := int32(3600)
 	renew := metav1.NewMicroTime(h.now.Add(time.Hour))
@@ -626,7 +732,7 @@ func TestLadderReseedWaitsForSeedingSlot(t *testing.T) {
 	h.setPlannedMoves()
 	h.fake.setRoleIneffective[instanceset.PodName(h.set, "a")] = -1
 	h.annotate(AnnotationMovePrimaryTo, "c")
-	h.reconcileN("g", 45)
+	h.reconcileN("g", 30)
 	if slices.Contains(h.fake.kinds(ipC), kRemove) {
 		t.Fatalf("no re-seed while the slot is held: %v", h.fake.all())
 	}
@@ -635,11 +741,12 @@ func TestLadderReseedWaitsForSeedingSlot(t *testing.T) {
 	}
 }
 
-// The ladder's order and its wait: the old primary first (SET ROLE + immediate RESUME, which ends
-// the write outage), the third replica after it, with RESUME at least ResumeWait after its SET ROLE
+// The ladder's order and its wait: in the reconcile of the promotion, the old primary first (SET
+// ROLE + immediate RESUME, which ends the write outage) and the third replica right after it (it
+// must be pointed at the new primary at once: run 44238752070), with RESUME at least ResumeWait after its SET ROLE
 // (back to back does nothing on real SQL Server); the wait is a persisted step and a requeue, not a
 // sleep: the reconcile that sends SET ROLE returns at once with a requeue of about the wait.
-func TestLadderWaitsBeforeResumeAndOldPrimaryFirst(t *testing.T) {
+func TestLadderOrderAndWait(t *testing.T) {
 	h := newHarness(t, "")
 	h.tick = time.Second
 	h.healthyThree()
@@ -677,14 +784,15 @@ func TestLadderWaitsBeforeResumeAndOldPrimaryFirst(t *testing.T) {
 		t.Fatalf("no %s on %s: %v", kind, host, evs)
 		return time.Time{}, -1
 	}
-	bSet, bSetI := first(ipB, "SETROLE")
+	bSet, bSetI := first(ipB, kSetRole)
 	_, bResI := first(ipB, "RESUME")
-	aSet, aSetI := first(ipA, "SETROLE")
+	aSet, aSetI := first(ipA, kSetRole)
 	if bResI != bSetI+1 {
 		t.Fatalf("the old primary gets RESUME right after SET ROLE: %v", evs)
 	}
-	if aSetI < bSetI || !aSet.After(bSet) {
-		t.Fatalf("the third replica follows the old primary: %v", evs)
+	cForce, _ := first(ipC, kForce)
+	if aSetI < bSetI || !aSet.Equal(cForce) || !bSet.Equal(cForce) {
+		t.Fatalf("both replicas get SET ROLE in the reconcile of the promotion (old primary first): %v", evs)
 	}
 	var aRes time.Time
 	for _, e := range evs {
@@ -712,7 +820,7 @@ func TestCoordinatorUsesThePrimarysView(t *testing.T) {
 	ag := h.healthyThree()
 	h.fake.byHost[ipA].ags[ag].suspended = true
 	h.fake.byHost[ipA].ags[ag].needsRole = true
-	h.fake.setRoleRefusals[ipA] = 100 // keep the join path from repairing it in this test
+	h.fake.setRoleRefusedUntil[ipA] = h.now.Add(time.Hour) // keep the ladder from repairing it in this test
 	h.reconcile("g")
 	g := h.group("g")
 	for _, rs := range g.Status.Replicas {

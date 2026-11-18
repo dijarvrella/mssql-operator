@@ -18,6 +18,7 @@ package group
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -51,6 +52,23 @@ type ReplicaInfo struct {
 	Suspended    bool
 	LastHardened string // last_hardened_lsn ("" when NULL)
 	EndOfLog     string // end_of_log_lsn ("" when NULL); recorded as evidence only
+	// SuspendReason (suspend_reason_desc, e.g. SUSPEND_FROM_PARTNER) and DBState (database_state_desc
+	// of this replica's database copy, e.g. RECOVERING) as this member shows them.
+	SuspendReason string
+	DBState       string
+}
+
+// view is a compact form of one row (both views are recorded in status, SQLOP-6 review).
+func (ri ReplicaInfo) view() string {
+	if ri.Server == "" && ri.Role == "" {
+		return "no row"
+	}
+	return fmt.Sprintf("%s/%s/%s suspended=%v%s db=%s", nz(ri.Role, "-"), nz(ri.Connected, "-"), nz(ri.SyncState, "-"), ri.Suspended, func() string {
+		if ri.SuspendReason != "" && ri.SuspendReason != sqlNULL {
+			return "(" + ri.SuspendReason + ")"
+		}
+		return ""
+	}(), nz(ri.DBState, "-"))
 }
 
 // GroupInfo is one availability group as seen by a member.
@@ -129,6 +147,12 @@ type Observer interface {
 // Executor runs statements on a member.
 type Executor interface {
 	Exec(ctx context.Context, t instanceset.Target, batch string) error
+}
+
+// BoundedExecutor runs a long statement (RESTORE LOG, BACKUP LOG of a rejoin) under its own
+// context bound, with a per-read cap above it; Exec's 60 s bound is not used for those.
+type BoundedExecutor interface {
+	ExecWithin(ctx context.Context, t instanceset.Target, batch string, bound time.Duration) error
 }
 
 // Querier reads rows from a member (first result set, as strings). args are sent as parameters

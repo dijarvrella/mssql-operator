@@ -50,9 +50,26 @@ type fakeAG struct {
 	// SET ROLE, wait 5 s, RESUME synchronized in 5.6 s). The old primary (RESOLVING) does not.
 	needsWait bool
 	setRoleAt time.Time
+	// recoveringUntil: a former primary after SET ROLE is RECOVERING until then (run 44239666531):
+	// not suspended on either view, RESUME is a no-op, and when recovery ends the primary's view
+	// flips to SUSPEND_FROM_PARTNER (recoverPending).
+	recoveringUntil time.Time
+	recoverPending  bool
+	// awaitingDB: joined with manual seeding; the database is attached by SET HADR AVAILABILITY
+	// GROUP (only after its log was restored: restored).
+	awaitingDB bool
 }
 
 const fakeResumeWait = 5 * time.Second
+
+// testRejoinDisk is the rejoin backup directory of the tests' instance sets.
+const testRejoinDisk = "/var/opt/mssql/rejoin"
+
+type fakeLogBackup struct {
+	db, path    string
+	first, last int64
+	copyOnly    bool
+}
 
 // fakeMember is one SQL Server instance.
 type fakeMember struct {
@@ -78,9 +95,24 @@ type fakeCluster struct {
 	failOn     string   // statement substring that fails
 	snapshots  int
 	disconnect map[string]bool // server -> its replica is DISCONNECTED as seen by the primary
-	// setRoleRefusals: the next n SET ROLE statements on a host fail with 41104.
-	setRoleRefusals map[string]int
-	resumes         int
+	// setRoleRefusedUntil: SET ROLE on a host fails with 41104 until this time. OFFLINE on a
+	// member that was a second PRIMARY (a returned old primary) sets it to 16 s later, as on real
+	// SQL Server (refused 2 s after OFFLINE, accepted 16 s after; run 44235077160).
+	setRoleRefusedUntil map[string]time.Time
+	// backups: log backups taken (path -> backup); history: per server, as in its msdb;
+	// archive: per database, where the last REGULAR log backup ended (every log backup, copy-only
+	// or not, starts there: run 44238752070). restored: member server -> db -> LSN restored to.
+	backups  map[string]fakeLogBackup
+	history  map[string][]fakeLogBackup
+	archive  map[string]int64
+	restored map[string]map[string]int64
+	// keptLSN: where a detached copy stands (server/db).
+	keptLSN map[string]int64
+	// manualSeed: replicas added with SEEDING_MODE = MANUAL.
+	manualSeed map[string]bool
+	// logGap: RESTORE LOG on these servers fails with msg 4305 (a regular log backup in between).
+	logGap  map[string]bool
+	resumes int
 	// setRoleIneffective: SET ROLE on these servers does not clear the suspension (as in the run
 	// where SET ROLE + RESUME did not resynchronize the third replica); -1 = never, n > 0 = the
 	// next n SET ROLE statements. A re-seed (REMOVE, drop, ADD, JOIN) always works.
@@ -88,6 +120,8 @@ type fakeCluster struct {
 	// failoverNoDemote: a non-forced FAILOVER promotes the target but leaves the old primary
 	// PRIMARY (the 2026-10-01 incident); otherwise it demotes it (run 44231864816).
 	failoverNoDemote bool
+	// recoverFor: how long a former primary stays RECOVERING after SET ROLE (0 = not modelled).
+	recoverFor time.Duration
 	// now is the fake's clock (the harness's); nil = time.Now.
 	now func() time.Time
 	// onExec, when set, runs after each accepted statement (lock held): host and statement kind.
@@ -104,7 +138,8 @@ type fakeCluster struct {
 
 func newFakeCluster() *fakeCluster {
 	return &fakeCluster{byHost: map[string]*fakeMember{}, byServer: map[string]*fakeMember{}, seedDone: true, disconnect: map[string]bool{},
-		users: map[string]map[string]*fakeUser{}, setRoleRefusals: map[string]int{}, setRoleIneffective: map[string]int{}}
+		users: map[string]map[string]*fakeUser{}, setRoleRefusedUntil: map[string]time.Time{}, setRoleIneffective: map[string]int{},
+		backups: map[string]fakeLogBackup{}, history: map[string][]fakeLogBackup{}, archive: map[string]int64{}, restored: map[string]map[string]int64{}, manualSeed: map[string]bool{}, logGap: map[string]bool{}, keptLSN: map[string]int64{}}
 }
 
 func (c *fakeCluster) add(host, server string) {
@@ -129,6 +164,11 @@ const (
 	kAdd      = "ADD"
 	kDropCopy = "DROPCOPY"
 	kResume   = "RESUME"
+	kSetRole  = "SETROLE"
+	kDropGrp  = "DROPGROUP"
+	kBackup   = "BACKUPLOG"
+	kRestore  = "RESTORELOG"
+	kModify   = "MODIFY"
 )
 
 var (
@@ -138,11 +178,23 @@ var (
 	reResumeDB = regexp.MustCompile(`ALTER DATABASE \[([^\]]+)\] SET HADR RESUME`)
 	reRemove   = regexp.MustCompile(`REMOVE REPLICA ON N'([^']+)'`)
 	reAdd      = regexp.MustCompile(`ADD REPLICA ON N'([^']+)'`)
+	reFile     = regexp.MustCompile(`(?:URL|DISK) = N'([^']+)'`)
+	reLogDB    = regexp.MustCompile(`(?:BACKUP|RESTORE) LOG \[([^\]]+)\]`)
 	reReq      = regexp.MustCompile(`REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT = (\d+)`)
 )
 
 func kind(batch string) string {
 	switch {
+	case strings.Contains(batch, "BACKUP LOG"):
+		return kBackup
+	case strings.Contains(batch, "RESTORE LOG"):
+		return kRestore
+	case strings.Contains(batch, "MODIFY REPLICA"):
+		return kModify
+	case strings.Contains(batch, "DROP DATABASE") && strings.Contains(batch, "DROP AVAILABILITY GROUP"):
+		return kDropCopy
+	case strings.Contains(batch, "DROP AVAILABILITY GROUP"):
+		return kDropGrp
 	case strings.Contains(batch, " LOGIN ") || strings.Contains(batch, "VIEW ANY DATABASE"):
 		if strings.Contains(batch, "USER ") || strings.Contains(batch, "ALTER ROLE") {
 			return kUser
@@ -157,7 +209,7 @@ func kind(batch string) string {
 	case strings.Contains(batch, "SET HADR AVAILABILITY GROUP"):
 		return kJoinDB
 	case strings.Contains(batch, "SET (ROLE = SECONDARY)"):
-		return "SETROLE"
+		return kSetRole
 	case strings.Contains(batch, "REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT"):
 		return "REQUIRED"
 	case strings.Contains(batch, " OFFLINE;"):
@@ -170,8 +222,6 @@ func kind(batch string) string {
 		return kRemove
 	case strings.Contains(batch, "ADD REPLICA"):
 		return kAdd
-	case strings.Contains(batch, "DROP AVAILABILITY GROUP"):
-		return kDropCopy
 	case strings.Contains(batch, "SET HADR RESUME"):
 		return kResume
 	}
@@ -185,6 +235,7 @@ func (c *fakeCluster) Exec(_ context.Context, t instanceset.Target, batch string
 	if m == nil || m.down {
 		return errors.New("connection refused")
 	}
+	c.settle()
 	k := kind(batch)
 	c.log = append(c.log, t.Host+": "+k)
 	if c.failOn != "" && strings.Contains(batch, c.failOn) {
@@ -197,6 +248,9 @@ func (c *fakeCluster) Exec(_ context.Context, t instanceset.Target, batch string
 		if !strings.Contains(batch, "external_cluster") && k != kJoinDB && k != kResume {
 			return errors.New("Msg 41105: statement needs sp_set_session_context external_cluster")
 		}
+	}
+	if err := c.guard(m, batch); err != nil {
+		return err
 	}
 	if err := c.execAG(m, t, k, batch); err != nil {
 		return err
@@ -232,22 +286,36 @@ func (c *fakeCluster) execAG(m *fakeMember, t instanceset.Target, k, batch strin
 		if !slices.Contains(pa.servers, m.server) {
 			return errors.New("Msg 19405: the local instance is not a replica of the availability group")
 		}
+		if c.manualSeed[m.server] {
+			// manual seeding: the kept copy is attached later (SET HADR AVAILABILITY GROUP)
+			m.ags[ag] = &fakeAG{role: roleSECONDARY, seq: pa.seq, servers: pa.servers, lsn: 0, db: pa.db, awaitingDB: true}
+			return nil
+		}
 		m.ags[ag] = &fakeAG{role: roleSECONDARY, seq: pa.seq, servers: pa.servers, lsn: pa.lsn, db: pa.db}
 		m.dbs[pa.db] = DatabaseInfo{Name: pa.db, State: stateRESTORING, RecoveryModel: "FULL", Updateability: "READ_WRITE", InGroup: true, LogChain: true, SizeMB: prim.dbs[pa.db].SizeMB}
 	case kJoinDB:
-	case "SETROLE":
+		return c.execAttach(m, batch)
+	case kSetRole:
 		ag := reAG.FindStringSubmatch(batch)[1]
 		if a := m.ags[ag]; a != nil {
 			if a.role == rolePRIMARY {
 				return errors.New("sql error 41104: Failover of the availability group to the local replica failed")
 			}
-			if c.setRoleRefusals[t.Host] > 0 {
-				// shortly after OFFLINE SET ROLE is refused with 41104 (accepted 16 s later on real SQL)
-				c.setRoleRefusals[t.Host]--
+			if c.clock().Before(c.setRoleRefusedUntil[t.Host]) {
 				return errors.New("sql error 41104: the local availability replica is not in a state to change its role")
 			}
+			wasResolving := a.role == roleRESOLVING
 			a.role = roleSECONDARY
 			srv := m.server
+			if wasResolving && c.recoverFor > 0 {
+				a.recoveringUntil, a.recoverPending = c.clock().Add(c.recoverFor), true
+				a.suspended, a.needsRole, a.needsWait = false, false, false
+				a.setRoleAt = c.clock()
+				if p := c.primaryOf(ag); p != nil {
+					a.seq = p.ags[ag].seq
+				}
+				return nil
+			}
 			if n := c.setRoleIneffective[srv]; n != 0 {
 				if n > 0 {
 					c.setRoleIneffective[srv]--
@@ -271,17 +339,43 @@ func (c *fakeCluster) execAG(m *fakeMember, t instanceset.Target, k, batch strin
 		}
 	case kOffline:
 		ag := reAG.FindStringSubmatch(batch)[1]
+		for _, o := range c.byHost {
+			if o != m && o.ags[ag] != nil && o.ags[ag].role == rolePRIMARY && !o.down && m.ags[ag].role == rolePRIMARY {
+				// a returned old primary taken OFFLINE while another member is PRIMARY
+				c.setRoleRefusedUntil[t.Host] = c.clock().Add(16 * time.Second)
+			}
+		}
 		m.ags[ag].role = roleRESOLVING
 	case kResume:
 		db := reResumeDB.FindStringSubmatch(batch)[1]
 		for _, a := range m.ags {
-			if a.db == db && !a.needsRole && (!a.needsWait || c.clock().Sub(a.setRoleAt) >= fakeResumeWait) {
+			if a.db == db && !a.recovering(c.clock()) && !a.needsRole && (!a.needsWait || c.clock().Sub(a.setRoleAt) >= fakeResumeWait) {
 				a.suspended, a.needsWait = false, false
 			}
 		}
 		c.resumes++
 	default:
 		return c.execRoles(m, k, batch)
+	}
+	return nil
+}
+
+// execAttach applies SET HADR AVAILABILITY GROUP: a manually seeded copy is attached only after
+// its log was restored.
+func (c *fakeCluster) execAttach(m *fakeMember, batch string) error {
+	for _, a := range m.ags {
+		if a.awaitingDB {
+			if _, ok := c.restored[m.server][a.db]; !ok {
+				return errors.New("Msg 1478: the mirror database has insufficient transaction log data (not rolled forward)")
+			}
+			if p := c.primaryOf(reAGName(batch)); p != nil {
+				a.lsn = p.ags[reAGName(batch)].lsn
+			}
+			a.awaitingDB = false
+			d := m.dbs[a.db]
+			d.InGroup = true
+			m.dbs[a.db] = d
+		}
 	}
 	return nil
 }
@@ -371,6 +465,52 @@ func (c *fakeCluster) execReseed(m *fakeMember, k, batch string) error {
 		if !slices.Contains(a.servers, srv) {
 			a.servers = append(slices.Clone(a.servers), srv)
 		}
+		c.manualSeed[srv] = strings.Contains(batch, "SEEDING_MODE = MANUAL")
+	case kDropGrp:
+		for name, a := range m.ags {
+			if strings.Contains(batch, "N'"+name+"'") {
+				c.keptLSN[m.server+"/"+a.db] = a.lsn // the kept copy stands where it stood
+				delete(m.ags, name)
+				if d, ok := m.dbs[a.db]; ok {
+					d.State, d.InGroup = stateRESTORING, false
+					m.dbs[a.db] = d
+				}
+			}
+		}
+	case kBackup:
+		db := reLogDB.FindStringSubmatch(batch)[1]
+		for _, a := range m.ags {
+			if a.db == db && a.role == rolePRIMARY {
+				c.logBackup(m, db, reFile.FindStringSubmatch(batch)[1], strings.Contains(batch, "COPY_ONLY"))
+				return nil
+			}
+		}
+		return errors.New("BACKUP LOG: not the primary of this database in this test")
+	case kRestore:
+		if c.logGap[m.server] {
+			return errors.New("sql error 4305: The log in this backup set begins at LSN 2000, which is too recent to apply to the database")
+		}
+		db := reLogDB.FindStringSubmatch(batch)[1]
+		b, ok := c.backups[reFile.FindStringSubmatch(batch)[1]]
+		if !ok {
+			return errors.New("Cannot open backup device: file not found")
+		}
+		if c.restored[m.server] == nil {
+			c.restored[m.server] = map[string]int64{}
+		}
+		at, ok := c.restored[m.server][db]
+		if !ok {
+			at = c.keptLSN[m.server+"/"+db]
+		}
+		switch {
+		case b.first > at:
+			return fmt.Errorf("sql error 4305: The log in this backup set begins at LSN %d, which is too recent to apply to the database. An earlier log backup that includes LSN %d can be restored", b.first, at)
+		case b.last <= at:
+			return fmt.Errorf("sql error 4326: The log in this backup set terminates at LSN %d, which is too early to apply to the database", b.last)
+		}
+		c.restored[m.server][db] = b.last
+	case kModify:
+		delete(c.manualSeed, reAdd.FindStringSubmatch(strings.Replace(batch, "MODIFY REPLICA", "ADD REPLICA", 1))[1])
 	case kDropCopy:
 		for name, a := range m.ags {
 			if strings.Contains(batch, "N'"+name+"'") {
@@ -385,6 +525,68 @@ func (c *fakeCluster) execReseed(m *fakeMember, k, batch string) error {
 		}
 	}
 	return nil
+}
+
+func reAGName(batch string) string {
+	if mm := reAG.FindStringSubmatch(batch); mm != nil {
+		return mm[1]
+	}
+	return ""
+}
+
+// guard evaluates the in-batch guards of the detach / drop / restore statements as SQL Server
+// would (THROW 50001-50003) on the member's state at that moment.
+func (c *fakeCluster) guard(m *fakeMember, batch string) error {
+	if !strings.Contains(batch, "sqlop guard") {
+		return nil
+	}
+	for name, a := range m.ags {
+		if a.role == rolePRIMARY && strings.Contains(batch, "WHERE ag.name = N'"+name+"'") {
+			return errors.New("sql error 50001: sqlop guard: the local replica is PRIMARY")
+		}
+	}
+	for name, d := range m.dbs {
+		if !strings.Contains(batch, "WHERE name = N'"+name+"'") {
+			continue
+		}
+		if d.State == stateONLINE && d.Updateability == updRW && !m.isSecondaryCopy(name) {
+			return errors.New("sql error 50002: sqlop guard: database is ONLINE and writable")
+		}
+		if strings.Contains(batch, "RESTORE LOG") && d.State != stateRESTORING {
+			return errors.New("sql error 50003: sqlop guard: database is not RESTORING")
+		}
+	}
+	return nil
+}
+
+// isSecondaryCopy: the fake keeps READ_WRITE on secondary copies; a copy in a SECONDARY or
+// RESOLVING replica is not writable on real SQL Server.
+func (m *fakeMember) isSecondaryCopy(db string) bool {
+	for _, a := range m.ags {
+		if a.db == db && a.role != rolePRIMARY {
+			return true
+		}
+	}
+	return false
+}
+
+// recovering: still RECOVERING at now.
+func (a *fakeAG) recovering(now time.Time) bool {
+	return a.recoverPending && now.Before(a.recoveringUntil)
+}
+
+// settle applies what happens without any statement: a recovery that ended flips the primary's
+// view to SUSPEND_FROM_PARTNER (the replica then needs SET ROLE, a wait, RESUME).
+func (c *fakeCluster) settle() {
+	now := c.clock()
+	for _, m := range c.byHost {
+		for _, a := range m.ags {
+			if a.recoverPending && !now.Before(a.recoveringUntil) {
+				a.recoverPending = false
+				a.suspended, a.needsRole, a.needsWait = true, true, true
+			}
+		}
+	}
 }
 
 func (c *fakeCluster) clock() time.Time {
@@ -407,6 +609,7 @@ func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*Member
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.snapshots++
+	c.settle()
 	m := c.byHost[t.Host]
 	if m == nil || m.down {
 		return nil, errors.New("connection refused")
@@ -422,7 +625,10 @@ func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*Member
 	snap.RG.Groups = maps.Clone(m.rg.Groups)
 	for name, a := range m.ags {
 		gi := &GroupInfo{Name: name, Sequence: fmt.Sprint(a.seq), Required: a.required, LocalRole: a.role, Replicas: map[string]ReplicaInfo{}}
-		local := ReplicaInfo{Server: m.server, IsLocal: true, Role: a.role, Connected: connCONNECTED, LastHardened: fmt.Sprint(a.lsn), EndOfLog: fmt.Sprint(a.lsn)}
+		local := ReplicaInfo{Server: m.server, IsLocal: true, Role: a.role, Connected: connCONNECTED, LastHardened: fmt.Sprint(a.lsn), EndOfLog: fmt.Sprint(a.lsn), DBState: stateONLINE}
+		if a.recovering(c.clock()) {
+			local.DBState = stateRECOVERING
+		}
 		if c.nullLocalLSN[m.server] {
 			local.LastHardened, local.EndOfLog = "", ""
 		}
@@ -438,8 +644,11 @@ func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*Member
 					ri.Role, ri.Connected = o.ags[name].role, connCONNECTED
 					ri.SyncState = "SYNCHRONIZING"
 					ri.LastHardened = fmt.Sprint(o.ags[name].lsn)
-					if o.ags[name].suspended {
-						ri.Suspended, ri.SyncState = true, syncNOT
+					ri.DBState = stateONLINE
+					if o.ags[name].awaitingDB || o.ags[name].recovering(c.clock()) {
+						ri.SyncState = syncNOT
+					} else if o.ags[name].suspended {
+						ri.Suspended, ri.SyncState, ri.SuspendReason = true, syncNOT, "SUSPEND_FROM_PARTNER"
 					} else if c.seedDone && o.ags[name].role == roleSECONDARY {
 						ri.SyncState = stateSYNCED
 					} else if !c.seedDone {
@@ -488,8 +697,8 @@ func (c *fakeCluster) write(ag string, n int64) {
 	}
 	p.ags[ag].lsn += n
 	for _, o := range c.byHost {
-		if o != p && o.ags[ag] != nil && !o.down && !c.disconnect[o.server] {
-			o.ags[ag].lsn = p.ags[ag].lsn
+		if a := o.ags[ag]; o != p && a != nil && !o.down && !c.disconnect[o.server] && !a.suspended && !a.awaitingDB && !a.recovering(c.clock()) {
+			a.lsn = p.ags[ag].lsn
 		}
 	}
 }
@@ -501,7 +710,7 @@ func (c *fakeCluster) addDBNamed(name string) {
 
 // tryWrite commits n log units like write, but refuses as SQL Server does with msg 988 while the
 // primary's REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT exceeds its synchronized secondaries.
-func (c *fakeCluster) tryWrite(ag string, n int64) error {
+func (c *fakeCluster) tryWrite(ag string) error {
 	c.mu.Lock()
 	p := c.primaryOf(ag)
 	if p == nil {
@@ -523,6 +732,53 @@ func (c *fakeCluster) tryWrite(ag string, n int64) error {
 	if req > 0 && synced < req {
 		return errors.New("Msg 988: the database lacks a quorum of nodes for high availability")
 	}
-	c.write(ag, n)
+	c.write(ag, 1)
 	return nil
+}
+
+// logBackup records a log backup on primary m: it starts where the last regular log backup ended;
+// a regular one moves that point, a copy-only one does not.
+func (c *fakeCluster) logBackup(m *fakeMember, db, path string, copyOnly bool) {
+	var lsn int64
+	for _, a := range m.ags {
+		if a.db == db {
+			lsn = a.lsn
+		}
+	}
+	first, ok := c.archive[db]
+	if !ok {
+		first = 500
+	}
+	b := fakeLogBackup{db: db, path: path, first: first, last: lsn + 1, copyOnly: copyOnly}
+	if !copyOnly {
+		c.archive[db] = b.last
+	}
+	c.backups[path] = b
+	c.history[m.server] = append(c.history[m.server], b)
+}
+
+// regularLogBackup is the tenant's 15-minute log backup job, on the current primary of ag.
+func (c *fakeCluster) regularLogBackup(ag, path string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	p := c.primaryOf(ag)
+	c.logBackup(p, p.ags[ag].db, path, false)
+}
+
+// queryLogBackups answers LogBackupsSQL from the member's own history (its msdb).
+func (c *fakeCluster) queryLogBackups(m *fakeMember, args []any) [][]string {
+	db := args[0].(string)
+	since, _ := strconv.ParseInt(args[1].(string), 10, 64)
+	var out [][]string
+	for _, b := range c.history[m.server] {
+		if b.db != db || b.last <= since {
+			continue
+		}
+		co := "0"
+		if b.copyOnly {
+			co = "1"
+		}
+		out = append(out, []string{strconv.FormatInt(b.first, 10), strconv.FormatInt(b.last, 10), co, "2", b.path, "1048576", b.path})
+	}
+	return out
 }

@@ -57,7 +57,8 @@ SELECT ag.name, ar.replica_server_name, CAST(ISNULL(ars.is_local, 0) AS bit),
        ISNULL(ars.role_desc, N''), ISNULL(ars.connected_state_desc, N''),
        ISNULL(drs.synchronization_state_desc, N''), CAST(ISNULL(drs.is_suspended, 0) AS bit),
        ISNULL(CAST(drs.last_hardened_lsn AS nvarchar(40)), N''),
-       ISNULL(CAST(drs.end_of_log_lsn AS nvarchar(40)), N'')
+       ISNULL(CAST(drs.end_of_log_lsn AS nvarchar(40)), N''),
+       ISNULL(drs.suspend_reason_desc, N''), ISNULL(drs.database_state_desc, N'')
 FROM sys.availability_groups ag
 JOIN sys.availability_replicas ar ON ar.group_id = ag.group_id
 LEFT JOIN sys.dm_hadr_availability_replica_states ars ON ars.replica_id = ar.replica_id
@@ -181,6 +182,19 @@ func (p *Pool) Exec(ctx context.Context, t instanceset.Target, batch string) err
 	return sanitize(err)
 }
 
+// ExecWithin runs one batch under its own bound (and a per-read cap of bound + readCapMargin):
+// the rejoin's BACKUP LOG / RESTORE LOG, sized by the caller from the backup size.
+func (p *Pool) ExecWithin(ctx context.Context, t instanceset.Target, batch string, bound time.Duration) error {
+	db, err := p.db(t, bound)
+	if err != nil {
+		return sanitize(err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, bound)
+	defer cancel()
+	_, err = db.ExecContext(ctx, batch)
+	return sanitize(err)
+}
+
 // Snapshot runs SnapshotSQL.
 func (p *Pool) Snapshot(ctx context.Context, t instanceset.Target) (*MemberSnapshot, error) {
 	db, err := p.db(t, snapshotTimeout)
@@ -218,7 +232,7 @@ func (p *Pool) Snapshot(ctx context.Context, t instanceset.Target) (*MemberSnaps
 	for rows.Next() {
 		var ag string
 		var r ReplicaInfo
-		if err := rows.Scan(&ag, &r.Server, &r.IsLocal, &r.Role, &r.Connected, &r.SyncState, &r.Suspended, &r.LastHardened, &r.EndOfLog); err != nil {
+		if err := rows.Scan(&ag, &r.Server, &r.IsLocal, &r.Role, &r.Connected, &r.SyncState, &r.Suspended, &r.LastHardened, &r.EndOfLog, &r.SuspendReason, &r.DBState); err != nil {
 			return nil, sanitize(err)
 		}
 		if g, ok := snap.Groups[ag]; ok {

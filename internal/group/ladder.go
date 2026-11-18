@@ -26,57 +26,93 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 )
 
-// The re-synchronization ladder after a forced promotion, for every other replica (the old primary
-// first). On real SQL Server (runs 44231864816, 44233465469) a replica that stayed SECONDARY during
-// FORCE_FAILOVER stays SUSPEND_FROM_PARTNER on the new primary; what resumes it is
-// SET (ROLE = SECONDARY) on that replica, a WAIT of about 5 s, then RESUME on it (SYNCHRONIZED in
-// 5.6 s); the same two statements back to back did nothing in 46 s (two runs), and waiting alone,
-// RESUME on the new primary, RESUME alone and an endpoint restart did nothing either. Microsoft's
-// "Essential tasks after a forced failover" only says every secondary database is suspended and must
-// be resumed on each secondary. Rungs, each judged from the new primary's view:
-//  1. SET ROLE, wait resumeWaits[round] (a persisted step with its own start time and a requeue,
-//     never a sleep in a reconcile), RESUME, verify for verifyWindow; rounds with waits 5, 10, 20 s;
-//  2. re-seed: REMOVE REPLICA on the primary, drop the group and the database copy on the replica,
-//     ADD REPLICA, JOIN, automatic seeding (15.8 s for 5 MB in the runs; scales with the size).
-//     Destructive to that replica's copy only, guarded (startRejoin).
+// The re-synchronization ladder, for every replica the primary shows suspended: after a forced
+// promotion (the old primary first) and in normal operation. Real SQL Server (runs 44225792820,
+// 44231864816, 44233465469, 44235077160): after FORCE_FAILOVER a replica that stayed SECONDARY stays
+// SUSPEND_FROM_PARTNER on the new primary (its error log: "The database has already joined the
+// availability group": it stays attached to the old epoch); SET (ROLE = SECONDARY), a wait of
+// about 5 s, then RESUME on it synchronized it (5.6 s, 5.4 s); back to back did nothing in 46 s.
+// Rungs, each judged from the primary's rows:
+//  1. rounds: SET ROLE; a persisted wait (resumeWaits: 5, 10, 20 s; a step with its own start time
+//     and a requeue, never a sleep); RESUME; verify for verifyWindow;
+//  2. rejoin, preferred for every size: keep the copy (REMOVE REPLICA; DROP AVAILABILITY GROUP on
+//     the replica, the database stays RESTORING; a COPY_ONLY log backup on the primary; RESTORE LOG
+//     WITH NORECOVERY on the replica; ADD REPLICA with manual seeding; JOIN; SET HADR AVAILABILITY
+//     GROUP: SYNCHRONIZED in 20 s in run 44235077160, no re-seed). Only with a backup location on
+//     the instance set; without one, only the explicit opt-in drops the copy and seeds it again.
 //
-// The old primary (RESOLVING after OFFLINE) also gets an immediate RESUME after its SET ROLE: on it
-// the two statements back to back worked in every run (OFFLINE to the first write 1.3-5.5 s), and
-// with REQUIRED 1 the write outage lasts until one secondary is SYNCHRONIZED. The other replicas
-// start their ladder once the old primary is SYNCHRONIZED (or cannot be worked on), while clients
-// are already back. The move is Done only on the exit condition; an exhausted ladder is not Done.
+// Eligible are only replicas the primary shows CONNECTED and suspended, or a RESOLVING replica
+// (the old primary right after OFFLINE; otherwise only when CONNECTED). A replica that is
+// disconnected, not observed or seeding is reported, never acted on (review F1). SET ROLE and
+// RESUME on a secondary do not change who is primary: they are saved as a rung (locked status
+// write) before they are sent, without a new generation. Statements that change membership
+// (REMOVE / ADD REPLICA, DROP AVAILABILITY GROUP on the replica, JOIN, SET HADR AVAILABILITY GROUP)
+// take a new generation in that same locked write; BACKUP LOG, RESTORE LOG and MODIFY REPLICA
+// (seeding mode) are rung-saved only (review F4).
 const (
 	RungSetRole      = "SetRoleWait"
 	RungResume       = "ResumeVerify"
+	RungRoundsDone   = "RoundsDone"
 	RungRejoinRemove = "RejoinRemoveReplica"
+	RungRejoinDetach = "RejoinDetach"
+	RungRejoinBackup = "RejoinBackupLog"
+	RungRejoinChain  = "RejoinRestoreSet"
+	RungRejoinRest   = "RejoinRestoreLog"
 	RungRejoinDrop   = "RejoinDropCopy"
 	RungRejoinAdd    = "RejoinAddReplica"
 	RungRejoinJoin   = "RejoinJoin"
+	RungRejoinAttach = "RejoinAttach"
+	RungRejoinCatch  = "RejoinCatchUp"
 	RungRejoinSeed   = "RejoinSeeding"
 )
 
-// ResumeWait is the wait between SET (ROLE = SECONDARY) and RESUME on a replica (first round).
-const ResumeWait = 5 * time.Second
+// DefaultResumeWait is the first wait between SET (ROLE = SECONDARY) and RESUME (one sample per
+// run on real SQL Server: provisional; Reconciler.ResumeWait overrides it).
+const DefaultResumeWait = 5 * time.Second
 
-// resumeWaits are the waits of the SET ROLE / wait / RESUME rounds before the re-seed rung.
-var resumeWaits = []time.Duration{ResumeWait, 2 * ResumeWait, 4 * ResumeWait}
+// ResumeWait is the default first wait (kept for callers and docs).
+const ResumeWait = DefaultResumeWait
+
+// DefaultResyncSettle is how long the exit condition must hold before a move is Done: in run
+// 44239666531 the old primary was RECOVERING, not suspended on either view, and was suspended by
+// the new primary about 22 s after FORCE, with no statement from anyone.
+const DefaultResyncSettle = 30 * time.Second
+
+// resumeWaits are the waits of the SET ROLE / wait / RESUME rounds before the rejoin rung.
+func (r *Reconciler) resumeWaits() []time.Duration {
+	w := r.ResumeWait
+	if w <= 0 {
+		w = DefaultResumeWait
+	}
+	return []time.Duration{w, 2 * w, 4 * w}
+}
+
+func (r *Reconciler) resyncSettle() time.Duration {
+	if r.ResyncSettle > 0 {
+		return r.ResyncSettle
+	}
+	return DefaultResyncSettle
+}
 
 const (
 	// verifyWindow is how long the primary's view is checked after a RESUME before the next round.
-	verifyWindow      = 5 * time.Second
+	verifyWindow = 5 * time.Second
+	// rejoinStepTimeout bounds each rejoin statement step; resendEvery spaces the resends.
 	rejoinStepTimeout = 2 * time.Minute
-	// Expected automatic seeding time: a fixed part plus the size at an assumed rate. An estimate
-	// for the condition and the bound (3x + 5 min), not a measurement on the target network.
+	resendEvery       = 10 * time.Second
+	catchUpTimeout    = 5 * time.Minute
+	// Expected automatic seeding time (opt-in drop-and-seed only): an estimate, not a measurement.
 	seedFixedTime = 30 * time.Second
 	seedRateMBps  = 50
 )
 
-// DefaultReseedMaxSize is the size up to which a replica is re-seeded automatically.
+// DefaultReseedMaxSize bounds the opt-in drop-and-seed rejoin.
 var DefaultReseedMaxSize = resource.MustParse("10Gi")
 
 func expectedSeedTime(sizeMB int64) time.Duration {
@@ -85,16 +121,16 @@ func expectedSeedTime(sizeMB int64) time.Duration {
 
 func isRejoin(rung string) bool { return strings.HasPrefix(rung, "Rejoin") }
 
-func inRounds(rung string) bool { return rung == RungSetRole || rung == RungResume }
-
 type ladderResult struct {
-	notes       []string
-	progress    bool          // some replica is still on a rung the operator acts on
-	seeding     bool          // a re-seed is running (seeding slot and seed Lease are kept)
-	sent        bool          // a statement was sent in this pass
-	next        time.Duration // when the ladder needs the next pass (0 = default)
-	blockReason string        // a named Blocked state: a person must act
-	blockMsg    string
+	notes        []string
+	progress     bool          // some replica is on a rung the operator acts on
+	seeding      bool          // an opt-in re-seed is running (slot and seed Lease kept)
+	sent         bool          // a statement was sent in this pass
+	next         time.Duration // when the ladder needs the next pass (0 = default)
+	disconnected []string      // reported, not acted on
+	needReason   string        // a person must act (condition)
+	needMsg      string
+	blocking     bool // ... and the group is Blocked (a restore chain gap: never skipped)
 }
 
 func (lr *ladderResult) after(d time.Duration) {
@@ -106,167 +142,10 @@ func (lr *ladderResult) after(d time.Duration) {
 	}
 }
 
-func (lr *ladderResult) block(reason, msg string) {
-	if lr.blockReason == "" {
-		lr.blockReason, lr.blockMsg = reason, msg
+func (lr *ladderResult) need(reason, msg string) {
+	if lr.needReason == "" {
+		lr.needReason, lr.needMsg = reason, msg
 	}
-}
-
-// resync is the common step after promotion: Done only when, on the new primary, every other
-// replica is connected, SYNCHRONIZED and not suspended; meanwhile the ladder runs per replica.
-func (r *Reconciler) resync(ctx context.Context, st *state, t *sqlv1alpha1.GroupTransition, age time.Duration) (time.Duration, error) {
-	g := st.g
-	from, to := t.From, t.To
-	if st.localRoles()[to] != rolePRIMARY {
-		return 2 * time.Second, nil // not observed this pass; moveStep's guards handle another primary
-	}
-	missing := st.resyncExit(to)
-	if missing == "" {
-		return r.endMove(ctx, st, to, "Done", fmt.Sprintf("%s -> %s; every replica SYNCHRONIZED on %s; %s", from, to, to, t.Evidence), false)
-	}
-	lr, err := r.ladder(ctx, st, t)
-	if err != nil {
-		return 0, err
-	}
-	if err := r.persistTransition(ctx, st, t); err != nil {
-		return 0, err
-	}
-	if lr.sent {
-		// Read the members again: the address decision of this reconcile (msg 988 until one
-		// secondary is SYNCHRONIZED) and the exit condition use the state after the statements.
-		r.refresh(ctx, st)
-		if missing = st.resyncExit(to); missing == "" {
-			return r.endMove(ctx, st, to, "Done", fmt.Sprintf("%s -> %s; every replica SYNCHRONIZED on %s; %s", from, to, to, t.Evidence), false)
-		}
-	}
-	if lr.seeding {
-		if err := r.syncSeeding(ctx, st); err != nil {
-			return 0, err
-		}
-	}
-	if lr.blockReason != "" {
-		setCond(g, CondMove, metav1.ConditionTrue, "ResyncBlocked", fmt.Sprintf("%s -> %s promoted; not Done: %s", from, to, lr.blockMsg))
-		return r.block(st, lr.blockReason, lr.blockMsg)
-	}
-	if lr.progress || age <= resyncTimeout {
-		setCond(g, CondMove, metav1.ConditionTrue, "Resynchronizing", fmt.Sprintf("%s -> %s promoted; waiting for: %s; %s", from, to, missing, strings.Join(lr.notes, "; ")))
-		if lr.next > 0 {
-			return lr.next, nil
-		}
-		return 2 * time.Second, nil
-	}
-	setCond(g, CondMove, metav1.ConditionTrue, "ResyncPending", fmt.Sprintf(
-		"%s -> %s promoted %s ago but not every replica is SYNCHRONIZED as seen from %s: %s. The move is not Done. %s. "+
-			"A person checks those members: SET (ROLE = SECONDARY) on the replica, then ALTER DATABASE %s SET HADR RESUME "+
-			"(SET ROLE, wait about 5 s, then RESUME: back to back or RESUME alone does nothing); if it stays "+
-			"suspended, re-seed it (REMOVE REPLICA, drop its copy, ADD REPLICA, JOIN); verify on %s",
-		from, to, age.Round(time.Second), to, missing, strings.Join(lr.notes, "; "), quoteName(g.Spec.DatabaseName), to))
-	return 30 * time.Second, nil
-}
-
-// ladder advances each replica that is not synchronized on the new primary by at most one rung
-// per pass, the old primary first; t.Remedies is updated in place (persisted by the caller).
-func (r *Reconciler) ladder(ctx context.Context, st *state, t *sqlv1alpha1.GroupTransition) (*ladderResult, error) {
-	lr := &ladderResult{}
-	from, to := t.From, t.To
-	order := []string{}
-	if from != to && contains(st.members, from) {
-		order = append(order, from)
-	}
-	for _, m := range st.members {
-		if m != to && m != from {
-			order = append(order, m)
-		}
-	}
-	holdOthers := false
-	for _, m := range order {
-		ri, seen := st.followerState(to, m)
-		idx := slices.IndexFunc(t.Remedies, func(x sqlv1alpha1.ReplicaRemedy) bool { return x.Member == m })
-		if seen && synchronized(ri) {
-			if idx >= 0 {
-				lr.notes = append(lr.notes, m+": SYNCHRONIZED after "+t.Remedies[idx].Rung)
-				t.Remedies = slices.Delete(t.Remedies, idx, idx+1)
-			}
-			continue
-		}
-		if idx >= 0 && isRejoin(t.Remedies[idx].Rung) {
-			r.rejoinStep(ctx, st, t, idx, lr)
-			continue
-		}
-		if st.snaps[m] == nil || !seen || ri.Connected != connCONNECTED {
-			lr.notes = append(lr.notes, fmt.Sprintf("%s: not reachable (observed %v, seen by %s %v, %s); nothing is sent to it", m, st.snaps[m] != nil, to, seen, ri.Connected))
-			continue
-		}
-		if holdOthers {
-			lr.notes = append(lr.notes, m+": waits until the old primary is SYNCHRONIZED")
-			continue
-		}
-		if err := r.rung(ctx, st, t, m, idx, lr); err != nil {
-			return nil, err
-		}
-		if m == from {
-			// The old primary's rounds end the write outage; the others follow. Once it reaches
-			// the re-seed rung (or cannot be worked on) the others are not held any longer.
-			if i := slices.IndexFunc(t.Remedies, func(x sqlv1alpha1.ReplicaRemedy) bool { return x.Member == m }); i >= 0 {
-				holdOthers = inRounds(t.Remedies[i].Rung)
-			}
-		}
-	}
-	return lr, nil
-}
-
-// rung runs the SET ROLE / wait / RESUME rounds of one replica, then the re-seed gate.
-func (r *Reconciler) rung(ctx context.Context, st *state, t *sqlv1alpha1.GroupTransition, m string, idx int, lr *ladderResult) error {
-	now := metav1.NewTime(r.now())
-	db := st.g.Spec.DatabaseName
-	if idx < 0 {
-		t.Remedies = append(t.Remedies, sqlv1alpha1.ReplicaRemedy{Member: m, Rung: RungSetRole})
-		idx = len(t.Remedies) - 1
-	}
-	rem := &t.Remedies[idx]
-	lr.progress = true
-	setRole := func() {
-		rem.Rung, rem.RungStartedAt = RungSetRole, &now
-		err := lr.exec(ctx, r, st, m, SetRoleSecondarySQL(st.ag))
-		note := fmt.Sprintf("%s: SET ROLE (round %d/%d)%s; RESUME after %s", m, rem.Attempts+1, len(resumeWaits), errNote(err), resumeWaits[rem.Attempts])
-		if err == nil && m == t.From {
-			// the old primary: back to back works there (and ends the write outage sooner)
-			note += "; immediate RESUME" + errNote(lr.exec(ctx, r, st, m, ResumeSQL(db)))
-		}
-		if err != nil {
-			rem.RungStartedAt = nil // refused (41104 shortly after OFFLINE): SET ROLE again next pass
-		}
-		lr.notes = append(lr.notes, note)
-		lr.after(resumeWaits[rem.Attempts])
-	}
-	if rem.RungStartedAt == nil {
-		setRole()
-		return nil
-	}
-	rungAge := r.now().Sub(rem.RungStartedAt.Time)
-	switch rem.Rung {
-	case RungSetRole:
-		if wait := resumeWaits[rem.Attempts]; rungAge < wait {
-			lr.after(wait - rungAge)
-			lr.notes = append(lr.notes, fmt.Sprintf("%s: waiting %s after SET ROLE before RESUME", m, (wait-rungAge).Round(time.Second)))
-			return nil
-		}
-		rem.Rung, rem.RungStartedAt = RungResume, &now
-		lr.notes = append(lr.notes, m+": RESUME after the wait"+errNote(lr.exec(ctx, r, st, m, ResumeSQL(db))))
-		lr.after(time.Second)
-	case RungResume:
-		if rungAge < verifyWindow {
-			lr.after(time.Second)
-			return nil
-		}
-		if rem.Attempts+1 < int32(len(resumeWaits)) {
-			rem.Attempts++
-			setRole()
-			return nil
-		}
-		return r.startRejoin(ctx, st, t, idx, lr)
-	}
-	return nil
 }
 
 // exec sends a statement and notes that the members must be read again.
@@ -282,7 +161,253 @@ func errNote(err error) string {
 	return " (" + err.Error() + ")"
 }
 
-// reseedMaxBytes is spec.resync.reseedMaxSize, 10Gi when unset, 0 = never automatically.
+// saveRung writes status.resync with the optimistic lock BEFORE the statement it announces; a
+// membership statement also takes a new generation in the same write. A conflict sends nothing.
+func (r *Reconciler) saveRung(ctx context.Context, st *state, membership bool) error {
+	base := st.orig.DeepCopy()
+	next := st.orig.DeepCopy()
+	next.Status.Resync = cloneRemedies(st.g.Status.Resync)
+	if membership {
+		next.Status.Generation++
+	}
+	if err := r.Status().Patch(ctx, next, client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})); err != nil {
+		return err
+	}
+	for _, o := range []*sqlv1alpha1.SQLDatabaseGroup{st.orig, st.g} {
+		o.Status.Resync = cloneRemedies(next.Status.Resync)
+		o.Status.Generation = next.Status.Generation
+		o.ResourceVersion = next.ResourceVersion
+	}
+	return nil
+}
+
+func cloneRemedies(in []sqlv1alpha1.ReplicaRemedy) []sqlv1alpha1.ReplicaRemedy {
+	if in == nil {
+		return nil
+	}
+	out := make([]sqlv1alpha1.ReplicaRemedy, len(in))
+	for i := range in {
+		in[i].DeepCopyInto(&out[i])
+	}
+	return out
+}
+
+func (st *state) remedyIndex(m string) int {
+	return slices.IndexFunc(st.g.Status.Resync, func(x sqlv1alpha1.ReplicaRemedy) bool { return x.Member == m })
+}
+
+// Replica cases as seen from the primary.
+const (
+	rcSynced = iota
+	rcUnobserved
+	rcDisconnected
+	rcSeeding
+	rcSuspended
+	rcRecovering // its copy is RECOVERING: not done, not resumable yet; wait for it to settle
+	rcOther      // connected, not suspended, not synchronized yet (catching up), or not joined
+)
+
+// replicaCase classifies m from the primary's rows. oldPrimary (during a move) is eligible while
+// RESOLVING even if the new primary does not show it connected yet.
+func (st *state) replicaCase(primary, m, oldPrimary string) (int, ReplicaInfo) {
+	ri, seen := st.followerState(primary, m)
+	if seen && synchronized(ri) {
+		return rcSynced, ri
+	}
+	if st.snaps[m] == nil {
+		return rcUnobserved, ri
+	}
+	role := st.localRoles()[m]
+	if ps := st.snaps[primary]; ps != nil && ps.Groups[st.ag] != nil && ps.Groups[st.ag].SeedingTo[instanceset.PodName(st.set, m)] {
+		return rcSeeding, ri
+	}
+	if own := st.snaps[m].Groups[st.ag]; own != nil {
+		if l := own.Local(); l.DBState == stateRECOVERING {
+			return rcRecovering, ri
+		}
+	}
+	if d, ok := st.snaps[m].Databases[st.g.Spec.DatabaseName]; ok && d.State == stateRECOVERING {
+		return rcRecovering, ri
+	}
+	if role == roleRESOLVING && m == oldPrimary {
+		return rcSuspended, ri
+	}
+	if !seen || ri.Connected != connCONNECTED {
+		if role == "" {
+			return rcOther, ri // not joined: the join path handles it
+		}
+		return rcDisconnected, ri
+	}
+	if role == roleRESOLVING || (role == roleSECONDARY && ri.Suspended) {
+		return rcSuspended, ri
+	}
+	return rcOther, ri
+}
+
+// ladder advances each replica by at most one rung per pass, oldPrimary first (during a move);
+// status.resync is saved before every statement.
+func (r *Reconciler) ladder(ctx context.Context, st *state, primary, oldPrimary string) (*ladderResult, error) {
+	lr := &ladderResult{}
+	order := []string{}
+	if oldPrimary != "" && oldPrimary != primary && contains(st.members, oldPrimary) {
+		order = append(order, oldPrimary)
+	}
+	for _, m := range st.members {
+		if m != primary && m != oldPrimary {
+			order = append(order, m)
+		}
+	}
+	changed := false
+	for _, m := range order {
+		idx := st.remedyIndex(m)
+		if idx >= 0 && isRejoin(st.g.Status.Resync[idx].Rung) {
+			if err := r.rejoinStep(ctx, st, primary, idx, lr); err != nil {
+				return nil, err
+			}
+			continue
+		}
+		rc, ri := st.replicaCase(primary, m, oldPrimary)
+		switch rc {
+		case rcSynced:
+			if idx >= 0 {
+				lr.notes = append(lr.notes, m+": SYNCHRONIZED after "+st.g.Status.Resync[idx].Rung)
+				st.g.Status.Resync = slices.Delete(st.g.Status.Resync, idx, idx+1)
+				changed = true
+			}
+			continue
+		case rcUnobserved, rcDisconnected:
+			lr.disconnected = append(lr.disconnected, fmt.Sprintf("%s (%s as seen from %s)", m, nz(ri.Connected, "not seen"), primary))
+			continue
+		case rcSeeding:
+			lr.notes = append(lr.notes, m+": seeding; nothing is sent to it")
+			continue
+		case rcRecovering:
+			// run 44239666531: a former primary RECOVERING after SET ROLE is neither suspended nor
+			// synchronizing; RESUME then is a no-op and the suspension comes when recovery ends.
+			lr.notes = append(lr.notes, m+": RECOVERING; waits until it settles")
+			lr.after(2 * time.Second)
+			continue
+		case rcOther:
+			continue
+		}
+		// Every eligible replica starts in the same pass as the promotion (old primary first): a
+		// remaining secondary must be detached from the old primary and pointed at the new one at
+		// once (run 44238752070: a third replica left able to reconnect to an isolated old primary
+		// let it acknowledge a write 7-8 s after the promotion). The waits run in parallel.
+		if err := r.rounds(ctx, st, primary, m, m == oldPrimary, lr); err != nil {
+			return nil, err
+		}
+	}
+	if changed && !lr.sent {
+		if err := r.saveRung(ctx, st, false); err != nil {
+			return nil, err
+		}
+	}
+	return lr, nil
+}
+
+func nz(s, d string) string {
+	if s == "" {
+		return d
+	}
+	return s
+}
+
+// rounds runs the SET ROLE / wait / RESUME rounds of one eligible replica, then the rejoin gate.
+func (r *Reconciler) rounds(ctx context.Context, st *state, primary, m string, oldPrimary bool, lr *ladderResult) error {
+	now := metav1.NewTime(r.now())
+	db := st.g.Spec.DatabaseName
+	idx := st.remedyIndex(m)
+	if idx < 0 {
+		st.g.Status.Resync = append(st.g.Status.Resync, sqlv1alpha1.ReplicaRemedy{Member: m, Rung: RungSetRole})
+		idx = len(st.g.Status.Resync) - 1
+	}
+	rem := &st.g.Status.Resync[idx]
+	lr.progress = true
+	setRole := func() error {
+		rem.Rung, rem.RungStartedAt = RungSetRole, &now
+		if err := r.saveRung(ctx, st, false); err != nil {
+			return err
+		}
+		rem = &st.g.Status.Resync[st.remedyIndex(m)]
+		err := lr.exec(ctx, r, st, m, SetRoleSecondarySQL(st.ag))
+		note := fmt.Sprintf("%s: SET ROLE (round %d/%d)%s; RESUME after %s", m, rem.Attempts+1, len(r.resumeWaits()), errNote(err), r.resumeWaits()[rem.Attempts])
+		if err == nil && oldPrimary {
+			// the old primary: back to back works there and ends the write outage sooner
+			note += "; immediate RESUME" + errNote(lr.exec(ctx, r, st, m, ResumeSQL(db)))
+		}
+		if err != nil {
+			// refused (41104 for some seconds after OFFLINE): SET ROLE again next pass, same round
+			rem.RungStartedAt = nil
+		}
+		lr.notes = append(lr.notes, note)
+		lr.after(r.resumeWaits()[rem.Attempts])
+		return nil
+	}
+	if rem.RungStartedAt == nil && rem.Rung != RungRoundsDone {
+		return setRole()
+	}
+	switch rem.Rung {
+	case RungSetRole:
+		rungAge := r.now().Sub(rem.RungStartedAt.Time)
+		if wait := r.resumeWaits()[rem.Attempts]; rungAge < wait {
+			lr.after(wait - rungAge)
+			lr.notes = append(lr.notes, fmt.Sprintf("%s: waiting %s after SET ROLE before RESUME", m, (wait-rungAge).Round(time.Second)))
+			return nil
+		}
+		rem.Rung, rem.RungStartedAt = RungResume, &now
+		if err := r.saveRung(ctx, st, false); err != nil {
+			return err
+		}
+		lr.notes = append(lr.notes, m+": RESUME after the wait"+errNote(lr.exec(ctx, r, st, m, ResumeSQL(db))))
+		lr.after(time.Second)
+	case RungResume:
+		if r.now().Sub(rem.RungStartedAt.Time) < verifyWindow {
+			lr.after(time.Second)
+			return nil
+		}
+		if rem.Attempts+1 < int32(len(r.resumeWaits())) {
+			rem.Attempts++
+			return setRole()
+		}
+		rem.Rung, rem.RungStartedAt = RungRoundsDone, &now
+		if err := r.saveRung(ctx, st, false); err != nil {
+			return err
+		}
+		return r.startRejoin(ctx, st, primary, st.remedyIndex(m), lr)
+	case RungRoundsDone:
+		return r.startRejoin(ctx, st, primary, idx, lr)
+	}
+	return nil
+}
+
+// backupLocation is where the operator's COPY_ONLY log backups go: the instance set's backup URL
+// (production, with the credential every member already holds) or its rejoinBackupDisk (CI).
+func backupLocation(set *sqlv1alpha1.SQLInstanceSet) (kind, base string, ok bool) {
+	if bc := set.Spec.BackupCredential; bc != nil && bc.URL != "" {
+		return "URL", strings.TrimRight(bc.URL, "/"), true
+	}
+	if set.Spec.RejoinBackupDisk != "" {
+		return "DISK", strings.TrimRight(set.Spec.RejoinBackupDisk, "/"), true
+	}
+	return "", "", false
+}
+
+// rejoinBackupTarget names a unique, operator-owned log backup file for member m.
+func rejoinBackupTarget(st *state, m string, now time.Time) string {
+	kind, base, _ := backupLocation(st.set)
+	name := fmt.Sprintf("sqlop-rejoin-%s-%s-%s-g%d-%d.trn", st.g.Namespace, st.g.Name, m, st.g.Status.Generation+1, now.Unix())
+	path := base + "/" + name
+	if kind == "URL" {
+		path = base + "/sqlop-rejoin/" + name
+	}
+	return kind + " = " + quoteString(path)
+}
+
+func automaticRejoin(g *sqlv1alpha1.SQLDatabaseGroup) bool {
+	return g.Spec.Resync.AutomaticRejoin == nil || *g.Spec.Resync.AutomaticRejoin
+}
+
 func reseedMaxBytes(g *sqlv1alpha1.SQLDatabaseGroup) int64 {
 	if q := g.Spec.Resync.ReseedMaxSize; q != nil {
 		return q.Value()
@@ -290,162 +415,654 @@ func reseedMaxBytes(g *sqlv1alpha1.SQLDatabaseGroup) int64 {
 	return DefaultReseedMaxSize.Value()
 }
 
-// reseedManualText is what a person runs to re-seed member m by hand.
-func reseedManualText(st *state, to, m string) string {
+// rejoinManualText is what a person runs to rejoin member m keeping its copy.
+func rejoinManualText(st *state, primary, m string) string {
 	ctxSQL := strings.ReplaceAll(externalCluster, "\n", " ")
-	return fmt.Sprintf("to re-seed %[1]s by hand: on %[2]s %[3]sALTER AVAILABILITY GROUP %[4]s REMOVE REPLICA ON N'%[5]s'; "+
-		"on %[1]s DROP AVAILABILITY GROUP %[4]s; DROP DATABASE %[6]s (only that replica's copy, never the primary's); "+
-		"on %[2]s ALTER AVAILABILITY GROUP %[4]s ADD REPLICA ON N'%[5]s' WITH (ENDPOINT_URL = N'%[7]s', AVAILABILITY_MODE = SYNCHRONOUS_COMMIT, FAILOVER_MODE = EXTERNAL, SEEDING_MODE = AUTOMATIC); "+
-		"on %[1]s %[3]sALTER AVAILABILITY GROUP %[4]s JOIN WITH (CLUSTER_TYPE = EXTERNAL); ALTER AVAILABILITY GROUP %[4]s GRANT CREATE ANY DATABASE; "+
-		"then wait until %[2]s shows it SYNCHRONIZED",
-		m, to, ctxSQL, quoteName(st.ag), instanceset.PodName(st.set, m), quoteName(st.g.Spec.DatabaseName), instanceset.EndpointURL(st.set, m))
+	return fmt.Sprintf("to rejoin %[1]s keeping its copy: on %[2]s %[3]sALTER AVAILABILITY GROUP %[4]s REMOVE REPLICA ON N'%[5]s'; "+
+		"on %[1]s DROP AVAILABILITY GROUP %[4]s (the database stays, RESTORING); on %[2]s BACKUP LOG %[6]s TO <location> WITH COPY_ONLY; "+
+		"on %[1]s RESTORE LOG %[6]s FROM <location> WITH NORECOVERY; on %[2]s %[3]sALTER AVAILABILITY GROUP %[4]s ADD REPLICA ON N'%[5]s' "+
+		"WITH (ENDPOINT_URL = N'%[7]s', AVAILABILITY_MODE = SYNCHRONOUS_COMMIT, FAILOVER_MODE = EXTERNAL, SEEDING_MODE = MANUAL); "+
+		"on %[1]s %[3]sALTER AVAILABILITY GROUP %[4]s JOIN WITH (CLUSTER_TYPE = EXTERNAL); ALTER DATABASE %[6]s SET HADR AVAILABILITY GROUP = %[4]s; "+
+		"then wait until %[2]s shows it SYNCHRONIZED. If RESTORE LOG reports a gap (a regular log backup ran after the replica stopped), "+
+		"restore the tenant's log backups since then first",
+		m, primary, ctxSQL, quoteName(st.ag), instanceset.PodName(st.set, m), quoteName(st.g.Spec.DatabaseName), instanceset.EndpointURL(st.set, m))
 }
 
-// startRejoin checks the re-seed guards and, when they hold, records the rung and the new
-// generation (persisted before the statement) and sends REMOVE REPLICA on the primary. Guards:
-// the switch and size threshold; automatic seeding; one replica at a time; the primary PRIMARY and
-// writable; the replica observed, not PRIMARY and not synchronized on the primary (so never the
-// last synchronized secondary); a seeding slot of the member (no seed while the backup holds its
-// Lease).
-func (r *Reconciler) startRejoin(ctx context.Context, st *state, t *sqlv1alpha1.GroupTransition, idx int, lr *ladderResult) error {
+// startRejoin checks the rejoin guards and, when they hold, saves the first rung with a new
+// generation and sends REMOVE REPLICA on the primary. Guards: allowed (spec), a method (backup
+// location, or the opt-in drop-and-seed within its size bound and automatic seeding), one replica
+// at a time, the primary PRIMARY and accepting writes on a fresh read, and the replica observed
+// SECONDARY or RESOLVING and not synchronized on the primary (so never the last synchronized one).
+func (r *Reconciler) startRejoin(ctx context.Context, st *state, primary string, idx int, lr *ladderResult) error {
 	g := st.g
-	to, m := t.To, t.Remedies[idx].Member
+	m := g.Status.Resync[idx].Member
+	stuck := fmt.Sprintf("%s stays suspended on %s after %d rounds of SET ROLE, wait, RESUME", m, primary, len(r.resumeWaits()))
+	manual := rejoinManualText(st, primary, m)
+	_, _, hasLoc := backupLocation(st.set)
 	var sizeMB int64
-	if s := st.snaps[to]; s != nil {
+	if s := st.snaps[primary]; s != nil {
 		sizeMB = s.Databases[g.Spec.DatabaseName].SizeMB
 	}
-	expect := expectedSeedTime(sizeMB)
-	sizeText := fmt.Sprintf("database %s is %d MB on %s, expected seeding time about %s", g.Spec.DatabaseName, sizeMB, to, expect.Round(time.Second))
-	manual := reseedManualText(st, to, m)
-	stuck := fmt.Sprintf("%s stays suspended or NOT SYNCHRONIZING on %s after %d rounds of SET ROLE, wait, RESUME", m, to, len(resumeWaits))
-	maxB := reseedMaxBytes(g)
 	switch {
-	case seedingMode(g) != sqlv1alpha1.SeedingAutomatic:
-		lr.block("ResyncNeedsReseed", fmt.Sprintf("%s; seeding mode is Manual, so the operator does not re-seed; %s; %s", stuck, sizeText, manual))
+	case !automaticRejoin(g):
+		lr.need("ResyncNeedsRejoin", fmt.Sprintf("%s; automatic rejoin is off (spec.resync.automaticRejoin=false); %s", stuck, manual))
 		return nil
-	case maxB == 0:
-		lr.block("ResyncNeedsReseed", fmt.Sprintf("%s; automatic re-seeding is off (spec.resync.reseedMaxSize = 0); %s; %s", stuck, sizeText, manual))
+	case !hasLoc && !g.Spec.Resync.ReseedWithoutBackup:
+		lr.need("ResyncNeedsRejoin", fmt.Sprintf("%s; the instance set has no backup location (spec.backupCredential or spec.rejoinBackupDisk) for the copy-preserving rejoin, "+
+			"and dropping the copy is not allowed (spec.resync.reseedWithoutBackup=false); %s", stuck, manual))
 		return nil
-	case sizeMB <= 0:
-		lr.block("ResyncNeedsReseed", fmt.Sprintf("%s; the database size on %s cannot be read, so the operator does not re-seed; %s", stuck, to, manual))
+	case !hasLoc && seedingMode(g) != sqlv1alpha1.SeedingAutomatic:
+		lr.need("ResyncNeedsRejoin", fmt.Sprintf("%s; no backup location and manual seeding: the operator does not re-seed; %s", stuck, manual))
 		return nil
-	case sizeMB*1024*1024 > maxB:
-		lr.block("ResyncNeedsReseed", fmt.Sprintf("%s; %s, above spec.resync.reseedMaxSize (%s), so the operator does not re-seed; %s", stuck, sizeText, resource.NewQuantity(maxB, resource.BinarySI).String(), manual))
+	case !hasLoc && (sizeMB <= 0 || sizeMB*1024*1024 > reseedMaxBytes(g)):
+		lr.need("ResyncNeedsRejoin", fmt.Sprintf("%s; no backup location, and the database is %d MB, outside spec.resync.reseedMaxSize (%s) for dropping and re-seeding the copy (expected seeding about %s); %s",
+			stuck, sizeMB, resource.NewQuantity(reseedMaxBytes(g), resource.BinarySI).String(), expectedSeedTime(sizeMB).Round(time.Second), manual))
 		return nil
 	}
-	for _, o := range t.Remedies {
+	for _, o := range g.Status.Resync {
 		if o.Member != m && isRejoin(o.Rung) {
-			lr.notes = append(lr.notes, fmt.Sprintf("%s: re-seed waits, %s is being re-seeded (one replica at a time)", m, o.Member))
+			lr.notes = append(lr.notes, fmt.Sprintf("%s: rejoin waits, %s is being rejoined (one replica at a time)", m, o.Member))
 			return nil
 		}
 	}
-	if !st.acceptsWrites(to) {
-		for _, o := range t.Remedies {
-			if o.Member != m && inRounds(o.Rung) {
-				lr.notes = append(lr.notes, fmt.Sprintf("%s: re-seed waits; %s does not accept writes yet and %s is still in its SET ROLE / wait / RESUME rounds", m, to, o.Member))
-				return nil
-			}
+	r.refresh(ctx, st) // the primary's writability and the replica's role, read now
+	if !st.acceptsWrites(primary) {
+		lr.need("ResyncNeedsRejoin", fmt.Sprintf("%s; %s does not accept writes now (no synchronized secondary for REQUIRED), and a replica is rejoined only from a writable primary; %s", stuck, primary, manual))
+		return nil
+	}
+	if rc, _ := st.replicaCase(primary, m, ""); rc == rcSynced || !st.detachable(m) {
+		lr.notes = append(lr.notes, m+": rejoin not started (synchronized again, not observed, or not SECONDARY / RESOLVING)")
+		return nil
+	}
+	if !hasLoc {
+		if wait, why, err := r.seedingSlot(ctx, st, m); err != nil {
+			return err
+		} else if wait {
+			lr.notes = append(lr.notes, m+": re-seed waits: "+why)
+			return nil
 		}
-		lr.progress = false
-		lr.block("ResyncNeedsReseed", fmt.Sprintf("%s; %s does not accept writes now (no synchronized secondary for REQUIRED), and a replica is re-seeded only from a writable primary; %s; %s", stuck, to, sizeText, manual))
-		return nil
-	}
-	if ri, ok := st.followerState(to, m); !ok || synchronized(ri) || st.snaps[m] == nil || st.localRoles()[m] == rolePRIMARY {
-		lr.notes = append(lr.notes, m+": re-seed not started (not observed, synchronized, or PRIMARY)")
-		return nil
-	}
-	if wait, why, err := r.seedingSlot(ctx, st, m); err != nil {
-		return err
-	} else if wait {
-		lr.notes = append(lr.notes, m+": re-seed waits: "+why)
-		return nil
 	}
 	now := metav1.NewTime(r.now())
-	t.Remedies[idx].Rung, t.Remedies[idx].Attempts, t.Remedies[idx].RungStartedAt = RungRejoinRemove, 0, &now
-	startedAt := t.StartedAt
-	if err := r.bump(ctx, st, *t); err != nil { // membership change: new generation, persisted first
+	rem := &g.Status.Resync[idx]
+	rem.Rung, rem.Attempts, rem.RungStartedAt, rem.BackupFile = RungRejoinRemove, 0, &now, ""
+	if hasLoc {
+		rem.BackupFile = rejoinBackupTarget(st, m, r.now())
+		// the replica's own row is the source of ITS position (read before REMOVE REPLICA)
+		if s := st.snaps[m]; s != nil && s.Groups[st.ag] != nil {
+			rem.FromLSN = s.Groups[st.ag].LocalHardenedLSN()
+		}
+		if rem.FromLSN == "" {
+			rem.Rung, rem.RungStartedAt, rem.BackupFile = RungRoundsDone, &now, ""
+			lr.need("ResyncNeedsRejoin", fmt.Sprintf("%s; its own last_hardened_lsn cannot be read, so the log restore set cannot be built; nothing is removed; %s", stuck, manual))
+			return nil
+		}
+	}
+	if err := r.saveRung(ctx, st, true); err != nil {
 		return err
 	}
-	*t = *st.g.Status.Transition.DeepCopy()
-	t.StartedAt = startedAt
-	msg := fmt.Sprintf("%s; re-seeding it: REMOVE REPLICA, drop its copy, ADD REPLICA, JOIN; %s", stuck, sizeText)
-	r.event(g, corev1.EventTypeWarning, "ReplicaReseed", msg)
-	lr.notes = append(lr.notes, m+": "+msg+errNote(lr.exec(ctx, r, st, to, RemoveReplicaSQL(st.ag, instanceset.PodName(st.set, m)))))
+	how := "keeping its copy (COPY_ONLY log backup + RESTORE LOG)"
+	if !hasLoc {
+		how = fmt.Sprintf("dropping its copy and seeding it again (opt-in; %d MB, expected about %s)", sizeMB, expectedSeedTime(sizeMB).Round(time.Second))
+	}
+	msg := fmt.Sprintf("%s; rejoining it %s", stuck, how)
+	r.event(g, corev1.EventTypeWarning, "ReplicaRejoin", msg)
 	lr.progress = true
+	lr.notes = append(lr.notes, m+": "+msg+"; REMOVE REPLICA"+errNote(lr.exec(ctx, r, st, primary, RemoveReplicaSQL(st.ag, instanceset.PodName(st.set, m)))))
 	return nil
 }
 
-// rejoinStep advances a running re-seed by one sub-step, each judged from what the members report.
-func (r *Reconciler) rejoinStep(ctx context.Context, st *state, t *sqlv1alpha1.GroupTransition, idx int, lr *ladderResult) {
-	g := st.g
-	rem := &t.Remedies[idx]
-	to, m := t.To, rem.Member
-	pod := instanceset.PodName(st.set, m)
-	now := metav1.NewTime(r.now())
-	rungAge := r.now().Sub(rem.RungStartedAt.Time)
-	advance := func(rung string) { rem.Rung, rem.Attempts, rem.RungStartedAt = rung, 0, &now }
-	_, seen := st.followerState(to, m)
-	ms := st.snaps[m]
-	var sizeMB int64
-	if s := st.snaps[to]; s != nil {
-		sizeMB = s.Databases[g.Spec.DatabaseName].SizeMB
+// detachable: m is observed and reports SECONDARY or RESOLVING for this group, or has no replica
+// row for it at all (the removed state); never merely "not PRIMARY" (review, guard b).
+func (st *state) detachable(m string) bool {
+	s := st.snaps[m]
+	if s == nil {
+		return false
 	}
+	gi := s.Groups[st.ag]
+	return gi == nil || gi.LocalRole == roleSECONDARY || gi.LocalRole == roleRESOLVING
+}
+
+// rejoinStep advances a running rejoin by one sub-step, each judged from what the members report
+// and saved (locked) before its statement.
+func (r *Reconciler) rejoinStep(ctx context.Context, st *state, primary string, idx int, lr *ladderResult) error {
+	g := st.g
+	rem := &g.Status.Resync[idx]
+	m := rem.Member
+	pod := instanceset.PodName(st.set, m)
+	db := g.Spec.DatabaseName
+	preserve := rem.BackupFile != ""
+	rungAge := r.now().Sub(rem.RungStartedAt.Time)
+	_, seen := st.followerState(primary, m)
+	ms := st.snaps[m]
 	lr.progress = true
-	if rem.Rung != RungRejoinSeed && rungAge > rejoinStepTimeout {
-		lr.block("ResyncReseedStalled", fmt.Sprintf("re-seed of %s: step %s not in effect after %s; nothing more is sent; %s", m, rem.Rung, rejoinStepTimeout, reseedManualText(st, to, m)))
-		return
+	advance := func(rung string, membership bool) error {
+		now := metav1.NewTime(r.now())
+		rem.Rung, rem.Attempts, rem.RungStartedAt = rung, 0, &now
+		return r.saveRung(ctx, st, membership)
+	}
+	// resend: the same statement under the rung already saved, spaced and bounded.
+	resend := func(member, batch, what string) {
+		if rungAge > rejoinStepTimeout {
+			lr.need("ResyncRejoinStalled", fmt.Sprintf("rejoin of %s: %s not in effect after %s; nothing more is sent; %s", m, what, rejoinStepTimeout, rejoinManualText(st, primary, m)))
+			return
+		}
+		if rungAge < time.Duration(rem.Attempts+1)*resendEvery {
+			lr.after(resendEvery)
+			return
+		}
+		rem.Attempts++
+		lr.notes = append(lr.notes, m+": "+what+" resent"+errNote(lr.exec(ctx, r, st, member, batch)))
+	}
+	def := ReplicaDef{ServerName: pod, EndpointURL: instanceset.EndpointURL(st.set, m)}
+	detachOK := func() bool {
+		ok := r.detachReady(ctx, st, primary, m, lr)
+		ms = st.snaps[m]
+		return ok
 	}
 	switch rem.Rung {
 	case RungRejoinRemove:
 		if seen {
-			lr.notes = append(lr.notes, m+": REMOVE REPLICA resent"+errNote(lr.exec(ctx, r, st, to, RemoveReplicaSQL(st.ag, pod))))
-			return
+			resend(primary, RemoveReplicaSQL(st.ag, pod), "REMOVE REPLICA")
+			return nil
 		}
-		if ms == nil || st.localRoles()[m] == rolePRIMARY {
-			lr.notes = append(lr.notes, m+": removed from the group; waiting to observe it before dropping its copy")
-			return
+		if !detachOK() {
+			return nil
 		}
-		advance(RungRejoinDrop)
-		lr.notes = append(lr.notes, m+": dropping its group and database copy"+errNote(lr.exec(ctx, r, st, m, DropCopySQL(st.ag, g.Spec.DatabaseName))))
-	case RungRejoinDrop:
+		if preserve {
+			if err := advance(RungRejoinDetach, true); err != nil {
+				return err
+			}
+			lr.notes = append(lr.notes, m+": detached from the group, its database kept"+errNote(lr.exec(ctx, r, st, m, DropGroupSQL(st.ag, db))))
+			return nil
+		}
+		if err := advance(RungRejoinDrop, true); err != nil {
+			return err
+		}
+		lr.notes = append(lr.notes, m+": group and database copy dropped (opt-in)"+errNote(lr.exec(ctx, r, st, m, DropCopySQL(st.ag, db))))
+	case RungRejoinDetach:
 		if ms == nil {
-			lr.notes = append(lr.notes, m+": not observed")
-			return
+			return nil
 		}
-		if st.localRoles()[m] == rolePRIMARY {
-			lr.block("ResyncReseedStalled", m+" reports PRIMARY during its re-seed; nothing is dropped; a person checks it")
-			return
+		if ms.Groups[st.ag] != nil {
+			if detachOK() {
+				resend(m, DropGroupSQL(st.ag, db), "DROP AVAILABILITY GROUP")
+			}
+			return nil
 		}
-		if _, hasDB := ms.Databases[g.Spec.DatabaseName]; ms.Groups[st.ag] != nil || hasDB {
-			lr.notes = append(lr.notes, m+": drop resent"+errNote(lr.exec(ctx, r, st, m, DropCopySQL(st.ag, g.Spec.DatabaseName))))
-			return
+		if d, ok := ms.Databases[db]; !ok || d.State != stateRESTORING {
+			lr.need("ResyncRejoinStalled", fmt.Sprintf("rejoin of %s: after DROP AVAILABILITY GROUP its database is %s, not RESTORING: the copy cannot be rolled forward; %s", m, nz(d.State, "missing"), rejoinManualText(st, primary, m)))
+			return nil
 		}
-		advance(RungRejoinAdd)
-		def := ReplicaDef{ServerName: pod, EndpointURL: instanceset.EndpointURL(st.set, m)}
-		lr.notes = append(lr.notes, m+": ADD REPLICA"+errNote(lr.exec(ctx, r, st, to, AddReplicaSQL(st.ag, string(seedingMode(g)), g.Spec.ReadableSecondary, def))))
+		if err := advance(RungRejoinBackup, false); err != nil {
+			return err
+		}
+		return r.rejoinTail(ctx, st, primary, idx, lr)
+	case RungRejoinBackup:
+		if rungAge > rejoinStepTimeout {
+			lr.need("ResyncRejoinStalled", fmt.Sprintf("rejoin of %s: the COPY_ONLY log backup on %s fails (%s); %s", m, primary, rem.BackupFile, rejoinManualText(st, primary, m)))
+			return nil
+		}
+		if rem.Attempts > 0 && rungAge < time.Duration(rem.Attempts)*resendEvery {
+			lr.after(resendEvery)
+			return nil
+		}
+		// a retry writes a new file (a BACKUP that failed half-way must not leave a second backup
+		// set in the same file)
+		rem.Attempts++
+		rem.BackupFile = rejoinBackupTarget(st, m, r.now())
+		if err := r.saveRung(ctx, st, false); err != nil {
+			return err
+		}
+		return r.rejoinTail(ctx, st, primary, idx, lr)
+	case RungRejoinChain:
+		return r.rejoinChain(ctx, st, primary, idx, lr)
+	case RungRejoinRest:
+		return r.rejoinRestore(ctx, st, primary, idx, lr)
+	case RungRejoinDrop:
+		return r.rejoinDropped(ctx, st, primary, idx, lr)
 	case RungRejoinAdd:
 		if !seen {
-			def := ReplicaDef{ServerName: pod, EndpointURL: instanceset.EndpointURL(st.set, m)}
-			lr.notes = append(lr.notes, m+": ADD REPLICA resent"+errNote(lr.exec(ctx, r, st, to, AddReplicaSQL(st.ag, string(seedingMode(g)), g.Spec.ReadableSecondary, def))))
-			return
+			mode := sqlv1alpha1.SeedingAutomatic
+			if preserve {
+				mode = sqlv1alpha1.SeedingManual
+			}
+			resend(primary, AddReplicaSQL(st.ag, string(mode), g.Spec.ReadableSecondary, def), "ADD REPLICA")
+			return nil
 		}
-		advance(RungRejoinJoin)
+		if err := advance(RungRejoinJoin, true); err != nil {
+			return err
+		}
 		lr.notes = append(lr.notes, m+": JOIN"+errNote(lr.exec(ctx, r, st, m, JoinSQL(st.ag))))
 	case RungRejoinJoin:
-		lr.seeding = true
 		if ms == nil || ms.Groups[st.ag] == nil {
-			lr.notes = append(lr.notes, m+": JOIN resent"+errNote(lr.exec(ctx, r, st, m, JoinSQL(st.ag))))
-			return
+			resend(m, JoinSQL(st.ag), "JOIN")
+			return nil
 		}
-		advance(RungRejoinSeed)
-		lr.notes = append(lr.notes, m+": joined, seeding")
+		if !preserve {
+			lr.seeding = true
+			return advance(RungRejoinSeed, false)
+		}
+		if err := advance(RungRejoinAttach, true); err != nil {
+			return err
+		}
+		lr.notes = append(lr.notes, m+": joined; attaching its database"+errNote(lr.exec(ctx, r, st, m, RejoinDatabaseSQL(st.ag, db))))
+	case RungRejoinAttach, RungRejoinCatch, RungRejoinSeed:
+		return r.rejoinFinish(ctx, st, primary, idx, lr)
+	}
+	return nil
+}
+
+// rejoinDropped (opt-in drop-and-seed): once the copy is gone, ADD REPLICA with automatic seeding.
+func (r *Reconciler) rejoinDropped(ctx context.Context, st *state, primary string, idx int, lr *ladderResult) error {
+	g := st.g
+	rem := &g.Status.Resync[idx]
+	m := rem.Member
+	db := g.Spec.DatabaseName
+	ms := st.snaps[m]
+	rungAge := r.now().Sub(rem.RungStartedAt.Time)
+	lr.progress = true
+	def := ReplicaDef{ServerName: instanceset.PodName(st.set, m), EndpointURL: instanceset.EndpointURL(st.set, m)}
+	advance := func(rung string, membership bool) error { return r.advanceRung(ctx, st, idx, rung, membership) }
+	detachOK := func() bool { return r.detachReady(ctx, st, primary, m, lr) }
+	resend := func(member, batch, what string) {
+		r.resendRung(ctx, st, primary, idx, member, batch, what, rungAge, lr)
+	}
+	if ms == nil {
+		return nil
+	}
+	if _, hasDB := ms.Databases[db]; ms.Groups[st.ag] != nil || hasDB {
+		if detachOK() {
+			resend(m, DropCopySQL(st.ag, db), "drop of the copy")
+		}
+		return nil
+	}
+	if err := advance(RungRejoinAdd, true); err != nil {
+		return err
+	}
+	lr.notes = append(lr.notes, m+": ADD REPLICA (automatic seeding)"+errNote(lr.exec(ctx, r, st, primary, AddReplicaSQL(st.ag, string(sqlv1alpha1.SeedingAutomatic), g.Spec.ReadableSecondary, def))))
+	return nil
+}
+
+// resendRung sends the same statement again under the rung already saved, spaced and bounded.
+func (r *Reconciler) resendRung(ctx context.Context, st *state, primary string, idx int, member, batch, what string, rungAge time.Duration, lr *ladderResult) {
+	rem := &st.g.Status.Resync[idx]
+	m := rem.Member
+	if rungAge > rejoinStepTimeout {
+		lr.need("ResyncRejoinStalled", fmt.Sprintf("rejoin of %s: %s not in effect after %s; nothing more is sent; %s", m, what, rejoinStepTimeout, rejoinManualText(st, primary, m)))
+		return
+	}
+	if rungAge < time.Duration(rem.Attempts+1)*resendEvery {
+		lr.after(resendEvery)
+		return
+	}
+	rem.Attempts++
+	lr.notes = append(lr.notes, m+": "+what+" resent"+errNote(lr.exec(ctx, r, st, member, batch)))
+}
+
+// detachReady re-reads the members before a detach / drop / restore on m: m must be observed
+// SECONDARY, RESOLVING or removed, and the primary must accept writes.
+func (r *Reconciler) detachReady(ctx context.Context, st *state, primary, m string, lr *ladderResult) bool {
+	r.refresh(ctx, st)
+	if !st.detachable(m) || !st.acceptsWrites(primary) {
+		lr.notes = append(lr.notes, fmt.Sprintf("%s: waits: it must be observed SECONDARY / RESOLVING / removed and %s must accept writes", m, primary))
+		return false
+	}
+	return true
+}
+
+// advanceRung records the next rung (locked, with a new generation for a membership statement).
+func (r *Reconciler) advanceRung(ctx context.Context, st *state, idx int, rung string, membership bool) error {
+	now := metav1.NewTime(r.now())
+	rem := &st.g.Status.Resync[idx]
+	rem.Rung, rem.Attempts, rem.RungStartedAt = rung, 0, &now
+	return r.saveRung(ctx, st, membership)
+}
+
+// rejoinRestore restores the saved restore set file by file on the replica, each under its own bound.
+func (r *Reconciler) rejoinRestore(ctx context.Context, st *state, primary string, idx int, lr *ladderResult) error {
+	g := st.g
+	rem := &g.Status.Resync[idx]
+	m := rem.Member
+	db := g.Spec.DatabaseName
+	rungAge := r.now().Sub(rem.RungStartedAt.Time)
+	ms := st.snaps[m]
+	lr.progress = true
+	def := ReplicaDef{ServerName: instanceset.PodName(st.set, m), EndpointURL: instanceset.EndpointURL(st.set, m)}
+	advance := func(rung string, membership bool) error { return r.advanceRung(ctx, st, idx, rung, membership) }
+	detachOK := func() bool { return r.detachReady(ctx, st, primary, m, lr) }
+	if ms == nil {
+		return nil
+	}
+	if rem.Restored >= int32(len(rem.RestoreFiles)) {
+		if err := advance(RungRejoinAdd, true); err != nil {
+			return err
+		}
+		lr.notes = append(lr.notes, m+": log restored; ADD REPLICA (manual seeding)"+errNote(lr.exec(ctx, r, st, primary, AddReplicaSQL(st.ag, string(sqlv1alpha1.SeedingManual), g.Spec.ReadableSecondary, def))))
+		return nil
+	}
+	if !detachOK() {
+		return nil
+	}
+	k := rem.Restored
+	var size int64
+	if int(k) < len(rem.RestoreBytes) {
+		size = rem.RestoreBytes[k]
+	}
+	lr.sent = true
+	err := r.execWithin(ctx, st, m, RestoreLogSQL(st.ag, db, rem.RestoreFiles[k]), restoreBound(size))
+	switch {
+	case err == nil || strings.Contains(err.Error(), "4326"): // 4326: already applied
+		rem.Restored++
+		if err := r.saveRung(ctx, st, false); err != nil {
+			return err
+		}
+		lr.notes = append(lr.notes, fmt.Sprintf("%s: restored log backup %d/%d", m, k+1, len(rem.RestoreFiles)))
+		lr.after(time.Second)
+	case strings.Contains(err.Error(), "4305"):
+		lr.need("RestoreChainGap", fmt.Sprintf("rejoin of %s: RESTORE LOG of file %d/%d (%s) is refused as too recent (msg 4305): the restore set has a gap; nothing is skipped%s; %s",
+			m, k+1, len(rem.RestoreFiles), rem.RestoreFiles[k], errNote(err), rejoinManualText(st, primary, m)))
+		lr.blocking = true
+	case rungAge > rejoinStepTimeout:
+		lr.need("ResyncRejoinStalled", fmt.Sprintf("rejoin of %s: RESTORE LOG of %s fails%s; %s", m, rem.RestoreFiles[k], errNote(err), rejoinManualText(st, primary, m)))
+	default:
+		lr.notes = append(lr.notes, m+": RESTORE LOG failed, retried"+errNote(err))
+		lr.after(resendEvery)
+	}
+	return nil
+}
+
+// rejoinFinish waits for the rejoined replica: SYNCHRONIZED ends its ladder (seeding mode back to
+// AUTOMATIC after a manual rejoin).
+func (r *Reconciler) rejoinFinish(ctx context.Context, st *state, primary string, idx int, lr *ladderResult) error {
+	g := st.g
+	rem := &g.Status.Resync[idx]
+	m := rem.Member
+	pod := instanceset.PodName(st.set, m)
+	db := g.Spec.DatabaseName
+	rungAge := r.now().Sub(rem.RungStartedAt.Time)
+	lr.progress = true
+	advance := func(rung string, membership bool) error { return r.advanceRung(ctx, st, idx, rung, membership) }
+	detachOK := func() bool { return r.detachReady(ctx, st, primary, m, lr) }
+	switch rem.Rung {
+	case RungRejoinAttach, RungRejoinCatch:
+		ri, ok := st.followerState(primary, m)
+		if ok && synchronized(ri) {
+			if seedingMode(g) == sqlv1alpha1.SeedingAutomatic {
+				if err := advance(RungRejoinCatch, false); err != nil {
+					return err
+				}
+				lr.notes = append(lr.notes, m+": SYNCHRONIZED; seeding mode back to AUTOMATIC"+errNote(lr.exec(ctx, r, st, primary, SeedingModeSQL(st.ag, pod, "AUTOMATIC"))))
+			}
+			st.g.Status.Resync = slices.Delete(st.g.Status.Resync, idx, idx+1)
+			r.event(g, corev1.EventTypeNormal, "ReplicaRejoined", fmt.Sprintf("%s rejoined %s keeping its copy and is SYNCHRONIZED", m, st.ag))
+			return r.saveRung(ctx, st, false)
+		}
+		if rem.Rung == RungRejoinAttach && rungAge > resendEvery && rem.Attempts == 0 && detachOK() {
+			rem.Attempts++
+			lr.notes = append(lr.notes, m+": attach resent"+errNote(lr.exec(ctx, r, st, m, RejoinDatabaseSQL(st.ag, db))))
+		}
+		if rungAge > catchUpTimeout {
+			lr.need("ResyncRejoinStalled", fmt.Sprintf("rejoin of %s: not SYNCHRONIZED on %s %s after the attach; %s", m, primary, rungAge.Round(time.Second), rejoinManualText(st, primary, m)))
+		}
 	case RungRejoinSeed:
 		lr.seeding = true
-		bound := 3*expectedSeedTime(sizeMB) + 5*time.Minute
-		if rungAge > bound {
-			lr.block("ResyncReseedStalled", fmt.Sprintf("re-seed of %s: not SYNCHRONIZED on %s %s after JOIN (bound %s for %d MB); %s", m, to, rungAge.Round(time.Second), bound, sizeMB, reseedManualText(st, to, m)))
-			return
+		var sizeMB int64
+		if s := st.snaps[primary]; s != nil {
+			sizeMB = s.Databases[db].SizeMB
 		}
-		lr.notes = append(lr.notes, fmt.Sprintf("%s: seeding %d MB, running %s, expected about %s", m, sizeMB, rungAge.Round(time.Second), expectedSeedTime(sizeMB).Round(time.Second)))
+		if ri, ok := st.followerState(primary, m); ok && synchronized(ri) {
+			st.g.Status.Resync = slices.Delete(st.g.Status.Resync, idx, idx+1)
+			r.event(g, corev1.EventTypeNormal, "ReplicaRejoined", fmt.Sprintf("%s re-seeded into %s and SYNCHRONIZED", m, st.ag))
+			return r.saveRung(ctx, st, false)
+		}
+		if bound := 3*expectedSeedTime(sizeMB) + 5*time.Minute; rungAge > bound {
+			lr.need("ResyncRejoinStalled", fmt.Sprintf("re-seed of %s: not SYNCHRONIZED on %s %s after JOIN (bound %s for %d MB); %s", m, primary, rungAge.Round(time.Second), bound, sizeMB, rejoinManualText(st, primary, m)))
+		}
+	}
+	return nil
+}
+
+// rejoinTail takes the operator's COPY_ONLY tail log backup on the primary, once per file and
+// under its own bound, then records RejoinRestoreSet (saved) and builds the restore set.
+func (r *Reconciler) rejoinTail(ctx context.Context, st *state, primary string, idx int, lr *ladderResult) error {
+	g := st.g
+	rem := &g.Status.Resync[idx]
+	m := rem.Member
+	lr.progress = true
+	lr.sent = true
+	if err := r.execWithin(ctx, st, primary, BackupLogSQL(g.Spec.DatabaseName, rem.BackupFile), 5*time.Minute); err != nil {
+		lr.notes = append(lr.notes, m+": COPY_ONLY tail log backup failed, retried to a new file"+errNote(err))
+		lr.after(resendEvery)
+		return nil
+	}
+	now := metav1.NewTime(r.now())
+	rem.Rung, rem.Attempts, rem.RungStartedAt = RungRejoinChain, 0, &now
+	if err := r.saveRung(ctx, st, false); err != nil {
+		return err
+	}
+	return r.rejoinChain(ctx, st, primary, st.remedyIndex(m), lr)
+}
+
+// rejoinChain builds the gapless restore set from msdb on every member that answers and saves it
+// (locked) before the first RESTORE. A gap stops the rejoin with the group Blocked, re-checked on
+// every pass (nothing is restored or skipped meanwhile, no new backup is taken).
+func (r *Reconciler) rejoinChain(ctx context.Context, st *state, primary string, idx int, lr *ladderResult) error {
+	g := st.g
+	rem := &g.Status.Resync[idx]
+	m := rem.Member
+	lr.progress = true
+	backups, err := r.logBackupsSince(ctx, st, rem.FromLSN)
+	if err != nil {
+		if r.now().Sub(rem.RungStartedAt.Time) > rejoinStepTimeout {
+			lr.need("ResyncRejoinStalled", fmt.Sprintf("rejoin of %s: the log backup history cannot be read (%s); %s", m, err, rejoinManualText(st, primary, m)))
+		}
+		lr.after(resendEvery)
+		return nil
+	}
+	set, gap := restoreSet(rem.FromLSN, backups, rem.BackupFile)
+	if gap != "" {
+		lr.need("RestoreChainGap", fmt.Sprintf("rejoin of %s (its copy at LSN %s): %s; nothing is restored or skipped; a person restores the missing log backups on %s WITH NORECOVERY, then the rest of the chain; %s",
+			m, rem.FromLSN, gap, m, rejoinManualText(st, primary, m)))
+		lr.blocking = true
+		return nil
+	}
+	rem.RestoreFiles, rem.RestoreBytes, rem.Restored = nil, nil, 0
+	for _, b := range set {
+		rem.RestoreFiles = append(rem.RestoreFiles, b.From())
+		rem.RestoreBytes = append(rem.RestoreBytes, b.Bytes)
+	}
+	now := metav1.NewTime(r.now())
+	rem.Rung, rem.Attempts, rem.RungStartedAt = RungRejoinRest, 0, &now
+	if err := r.saveRung(ctx, st, false); err != nil {
+		return err
+	}
+	lr.notes = append(lr.notes, fmt.Sprintf("%s: restore set of %d log backup(s) from LSN %s (regular chain + COPY_ONLY tail)", m, len(set), rem.FromLSN))
+	lr.after(time.Second)
+	return nil
+}
+
+// resync is the move's step after promotion: Done when, on the new primary, every other replica is
+// CONNECTED, SYNCHRONIZED and not suspended. After resyncTimeout the move ends Done-degraded (review
+// F2): the transition is closed with the new primary recorded, Protected=False and
+// ResyncIncomplete=True say what remains, and the ladder continues in normal operation.
+func (r *Reconciler) resync(ctx context.Context, st *state, t *sqlv1alpha1.GroupTransition, age time.Duration) (time.Duration, error) {
+	g := st.g
+	from, to := t.From, t.To
+	if st.localRoles()[to] != rolePRIMARY {
+		return 2 * time.Second, nil // not observed this pass; moveStep's guards handle another primary
+	}
+	lr := &ladderResult{}
+	if st.resyncExit(to) != "" {
+		var err error
+		if lr, err = r.ladder(ctx, st, to, from); err != nil {
+			return 0, err
+		}
+		if lr.sent {
+			// Read the members again: the address decision of this reconcile (msg 988 until one
+			// secondary is SYNCHRONIZED) and the exit condition use the state after the statements.
+			r.refresh(ctx, st)
+		}
+		if lr.seeding {
+			if err := r.syncSeeding(ctx, st); err != nil {
+				return 0, err
+			}
+		}
+		st.reportResync(lr, to, r.now())
+	}
+	missing := st.resyncExit(to)
+	// Done only after the exit condition held for the settle interval (persisted): run 44239666531
+	// reported Done 0.8 s after the statements and the old primary was suspended ~22 s later.
+	if missing == "" {
+		if t.SettledSince == nil {
+			now := metav1.NewTime(r.now())
+			t.SettledSince = &now
+			st.observe(t, "exit condition holds; settling", r.now())
+			if err := r.persistTransition(ctx, st, t); err != nil {
+				return 0, err
+			}
+		}
+		if held := r.now().Sub(t.SettledSince.Time); held < r.resyncSettle() {
+			setCond(g, CondMove, metav1.ConditionTrue, "Settling", fmt.Sprintf("%s -> %s: every replica SYNCHRONIZED on %s for %s; Done after %s", from, to, to, held.Round(time.Second), r.resyncSettle()))
+			return min(5*time.Second, r.resyncSettle()-held), nil
+		}
+		st.observe(t, "Done", r.now())
+		return r.endMove(ctx, st, to, "Done", fmt.Sprintf("%s -> %s; every replica SYNCHRONIZED on %s for %s; %s", from, to, to, r.resyncSettle(), t.Evidence), false)
+	}
+	if t.SettledSince != nil {
+		t.SettledSince = nil // the condition broke: settle again from the next time it holds
+		st.observe(t, "exit condition broke: "+missing, r.now())
+		if err := r.persistTransition(ctx, st, t); err != nil {
+			return 0, err
+		}
+	}
+	if age > resyncTimeout {
+		st.observe(t, "resync bound reached: "+missing, r.now())
+		if !st.acceptsWrites(to) {
+			// Not Done-degraded: no secondary is synchronized and the primary refuses writes (msg
+			// 988). The move ends without Done, the group is Blocked (WritesRefused) and the address
+			// stays published (reads work and the application sees 988, not a connection failure).
+			msg := writesRefusedText(st, to, missing)
+			setCond(g, CondResyncIncomplete, metav1.ConditionTrue, ReasonWritesRefused, msg)
+			if _, err := r.endMove(ctx, st, to, ReasonWritesRefused, msg, false); err != nil {
+				return 0, err
+			}
+			return r.block(st, ReasonWritesRefused, msg)
+		}
+		msg := fmt.Sprintf("%s -> %s: %s is the primary and accepts writes; after %s not every replica is SYNCHRONIZED on %s: %s. The move ended degraded: "+
+			"Protected=False, planned moves of this group are refused until every replica is SYNCHRONIZED; restarts of members that hold "+
+			"no primary of it stay allowed; the operator keeps working on the replica(s) (bounded rounds, then the rejoin) and reports "+
+			"the rest (ReplicaDisconnected, ResyncNeedsRejoin). %s", from, to, to, resyncTimeout, to, missing, strings.Join(lr.notes, "; "))
+		setCond(g, CondResyncIncomplete, metav1.ConditionTrue, "MoveEndedDegraded", msg)
+		return r.endMove(ctx, st, to, "DoneDegraded", msg, false)
+	}
+	if lr.blocking {
+		setCond(g, CondMove, metav1.ConditionTrue, "Resynchronizing", fmt.Sprintf("%s -> %s promoted; %s", from, to, lr.needMsg))
+		return r.block(st, lr.needReason, lr.needMsg)
+	}
+	note := strings.Join(lr.notes, "; ")
+	if lr.needMsg != "" {
+		note += "; needs a person: " + lr.needMsg
+	}
+	setCond(g, CondMove, metav1.ConditionTrue, "Resynchronizing", fmt.Sprintf("%s -> %s promoted; waiting for: %s; %s", from, to, missing, note))
+	if lr.next > 0 {
+		return lr.next, nil
+	}
+	return 2 * time.Second, nil
+}
+
+// writesRefusedText names the state "primary up, writes refused" and the manual options. The
+// operator never lowers REQUIRED by itself.
+func writesRefusedText(st *state, primary, missing string) string {
+	return fmt.Sprintf("%s is PRIMARY but no secondary is SYNCHRONIZED (%s): with REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT >= 1 it refuses every commit (msg 988). "+
+		"The address stays published (reads work; the application sees msg 988 rather than a connection failure). The operator never lowers REQUIRED by itself. "+
+		"A person either brings one secondary back (the rejoin keeping its copy: %s), or, as an explicit decision to accept writes without a synchronized standby, "+
+		"runs on %s %sALTER AVAILABILITY GROUP %s SET (REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT = 0) (the operator raises it again once a secondary is SYNCHRONIZED)",
+		primary, missing, "REMOVE REPLICA, DROP AVAILABILITY GROUP on it, RESTORE LOG of the log chain since its position and a COPY_ONLY tail, ADD REPLICA with manual seeding, JOIN, SET HADR AVAILABILITY GROUP",
+		primary, strings.ReplaceAll(externalCluster, "\n", " "), quoteName(st.ag))
+}
+
+// observe appends one line with both views of every replica and every member's sequence number to
+// the move's observations (bounded), recorded with the next persisted step.
+func (st *state) observe(t *sqlv1alpha1.GroupTransition, label string, now time.Time) {
+	parts := make([]string, 0, len(st.members)+1)
+	parts = append(parts, now.UTC().Format(time.RFC3339)+" "+t.Step+": "+label)
+	for _, m := range st.members {
+		own, seq := "unobserved", "-"
+		if s := st.snaps[m]; s != nil && s.Groups[st.ag] != nil {
+			own, seq = s.Groups[st.ag].Local().view(), s.Groups[st.ag].Sequence
+		} else if s != nil {
+			own = "no group"
+		}
+		pv := "-"
+		if t.To != m {
+			if ri, ok := st.followerState(t.To, m); ok {
+				pv = ri.view()
+			}
+		}
+		parts = append(parts, fmt.Sprintf("%s seq=%s own=[%s] on-%s=[%s]", m, seq, own, t.To, pv))
+	}
+	t.Observations = append(t.Observations, strings.Join(parts, "; "))
+	if n := len(t.Observations); n > maxObservations {
+		t.Observations = t.Observations[n-maxObservations:]
+	}
+}
+
+const maxObservations = 20
+
+// resyncSteady runs the ladder in normal operation (no transition). It acts only on replicas the
+// primary shows CONNECTED and suspended (or RESOLVING and connected), bounded; a disconnected,
+// unobserved or seeding replica is reported, never acted on (review F1). done=true while it sent a
+// statement or waits between SET ROLE and RESUME.
+func (r *Reconciler) resyncSteady(ctx context.Context, st *state) (time.Duration, bool, error) {
+	prim := st.g.Status.Primary
+	if st.localRoles()[prim] != rolePRIMARY {
+		return 0, false, nil
+	}
+	lr, err := r.ladder(ctx, st, prim, "")
+	if err != nil {
+		return 0, true, err
+	}
+	if len(st.g.Status.Resync) > 0 {
+		if err := r.syncSeeding(ctx, st); err != nil { // keeps the seed Lease while the ladder works
+			return 0, true, err
+		}
+	}
+	st.reportResync(lr, prim, r.now())
+	if lr.blocking {
+		d, err := r.block(st, lr.needReason, lr.needMsg)
+		return d, true, err
+	}
+	if (!lr.progress || lr.needReason != "") && st.g.Status.RequiredSynchronizedSecondaries >= 1 && !st.acceptsWrites(prim) && len(st.g.Status.Resync) > 0 {
+		// the ladder has nothing left to try and the primary refuses writes: Blocked, never quiet
+		d, err := r.block(st, ReasonWritesRefused, writesRefusedText(st, prim, st.resyncExit(prim)))
+		return d, true, err
+	}
+	if lr.progress && lr.needReason == "" {
+		if lr.next > 0 {
+			return lr.next, true, nil
+		}
+		return 2 * time.Second, true, nil
+	}
+	return 0, false, nil
+}
+
+// reportResync sets ReplicaDisconnected (since when) and ResyncNeedsRejoin from a ladder pass.
+func (st *state) reportResync(lr *ladderResult, primary string, now time.Time) {
+	g := st.g
+	if len(lr.disconnected) > 0 {
+		since := now
+		if prev := findCond(st.orig, CondReplicaDisconnected); prev != nil && prev.Status == metav1.ConditionTrue {
+			since = prev.LastTransitionTime.Time
+		}
+		setCond(g, CondReplicaDisconnected, metav1.ConditionTrue, "Disconnected", fmt.Sprintf(
+			"%s since %s; nothing is sent to a replica the primary does not show connected (its endpoint, network or instance): "+
+				"the operator reports it and acts once %s shows it CONNECTED", strings.Join(lr.disconnected, ", "), since.UTC().Format(time.RFC3339), primary))
+	} else if c := findCond(g, CondReplicaDisconnected); c != nil && c.Status == metav1.ConditionTrue {
+		setCond(g, CondReplicaDisconnected, metav1.ConditionFalse, "Connected", "")
+	}
+	if lr.needReason != "" {
+		setCond(g, CondResyncNeedsRejoin, metav1.ConditionTrue, lr.needReason, lr.needMsg)
+	} else if c := findCond(g, CondResyncNeedsRejoin); c != nil && c.Status == metav1.ConditionTrue {
+		setCond(g, CondResyncNeedsRejoin, metav1.ConditionFalse, "None", "")
 	}
 }

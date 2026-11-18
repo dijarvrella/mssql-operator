@@ -130,14 +130,25 @@ type SQLDatabaseGroupSpec struct {
 	Resync GroupResyncSpec `json:"resync,omitempty"`
 }
 
-// GroupResyncSpec governs the last rung of the re-synchronization ladder after a planned move: a
-// replica that stays suspended or NOT SYNCHRONIZING on the new primary after RESUME and repeated
-// SET ROLE + RESUME is re-seeded (REMOVE REPLICA, its database copy dropped on that replica, ADD
-// REPLICA, JOIN, automatic seeding). This drops a secondary's copy, never the primary's.
+// GroupResyncSpec governs the last rung of the re-synchronization ladder (docs/design/03-correctness.md
+// 3.5.2): a replica the primary still shows suspended after the SET ROLE / wait / RESUME rounds is
+// rejoined. The preferred rejoin keeps the replica's copy: REMOVE REPLICA, DROP AVAILABILITY GROUP
+// on the replica (its database stays RESTORING), a COPY_ONLY log backup on the primary to the
+// instance set's backup location, RESTORE LOG WITH NORECOVERY on the replica, ADD REPLICA (manual
+// seeding), JOIN, SET HADR AVAILABILITY GROUP. It needs a backup location on the SQLInstanceSet
+// (spec.backupCredential URL, or spec.rejoinBackupDisk).
 type GroupResyncSpec struct {
-	// ReseedMaxSize: re-seed automatically only while the database (data + log files on the
-	// primary) is at most this size. Unset = 10Gi; "0" = never automatically: the move then stays
-	// Blocked (ResyncNeedsReseed) and says what a person runs.
+	// AutomaticRejoin lets the operator run the rejoin by itself. Unset = true. false: the group
+	// reports ResyncNeedsRejoin with the statements and a person runs them (or sets this to true).
+	// +optional
+	AutomaticRejoin *bool `json:"automaticRejoin,omitempty"`
+	// ReseedWithoutBackup is the explicit opt-in (default off) for groups whose instance set has no
+	// backup location: the replica's database copy is DROPPED and re-created by automatic seeding,
+	// under the same guards and only up to ReseedMaxSize.
+	// +optional
+	ReseedWithoutBackup bool `json:"reseedWithoutBackup,omitempty"`
+	// ReseedMaxSize bounds ReseedWithoutBackup: the database (data + log files on the primary) must
+	// be at most this size. Unset = 10Gi.
 	// +optional
 	ReseedMaxSize *resource.Quantity `json:"reseedMaxSize,omitempty"`
 }
@@ -242,6 +253,13 @@ type GroupReplicaStatus struct {
 	LastHardenedLSN string `json:"lastHardenedLSN,omitempty"`
 	// +optional
 	SequenceNumber string `json:"sequenceNumber,omitempty"`
+	// OwnView is the replica's own row (role/connected/synchronization suspended=(reason) db=state),
+	// PrimaryView the primary's row for it: recorded on every pass, so a surprise can be read from
+	// the object (SQLOP-6: a replica's own row and the primary's can disagree).
+	// +optional
+	OwnView string `json:"ownView,omitempty"`
+	// +optional
+	PrimaryView string `json:"primaryView,omitempty"`
 }
 
 // GroupTransition records a role or membership change in progress (design section 3.1, point 3).
@@ -272,17 +290,39 @@ type GroupTransition struct {
 	// Evidence records the hardened LSNs read before OFFLINE and before promotion.
 	// +optional
 	Evidence string `json:"evidence,omitempty"`
-	// Remedies is the re-synchronization ladder per replica after promotion.
+	// SettledSince is when the move's exit condition (every replica CONNECTED, SYNCHRONIZED and not
+	// suspended on the new primary) was first seen in the current unbroken run; Done only after it
+	// held for the settle interval.
 	// +optional
-	Remedies []ReplicaRemedy `json:"remedies,omitempty"`
+	SettledSince *metav1.Time `json:"settledSince,omitempty"`
+	// Observations are the last steps of the move with both views of every replica and every
+	// member's sequence number (bounded).
+	// +optional
+	Observations []string `json:"observations,omitempty"`
 }
 
 // ReplicaRemedy is where one replica stands on the re-synchronization ladder.
 type ReplicaRemedy struct {
 	Member string `json:"member"`
-	// Rung: Resume, SetRoleResume, RejoinRemoveReplica, RejoinDropCopy, RejoinAddReplica,
-	// RejoinJoin, RejoinSeeding.
+	// Rung: SetRoleWait, ResumeVerify, or a Rejoin* step (docs/design/03-correctness.md 3.5.2).
 	Rung string `json:"rung"`
+	// BackupFile is the operator-owned COPY_ONLY log backup of a copy-preserving rejoin.
+	// +optional
+	BackupFile string `json:"backupFile,omitempty"`
+	// FromLSN is the replica's own last_hardened_lsn read before it was detached: where its copy
+	// stands, and where the restore chain must start.
+	// +optional
+	FromLSN string `json:"fromLSN,omitempty"`
+	// RestoreFiles is the log restore set, in order: every regular log backup from the one that
+	// contains FromLSN onward, then the COPY_ONLY tail (each a FROM clause: URL = N'...' or DISK = N'...').
+	// +optional
+	RestoreFiles []string `json:"restoreFiles,omitempty"`
+	// RestoreBytes is the size of each file of RestoreFiles (from msdb), for each RESTORE's bound.
+	// +optional
+	RestoreBytes []int64 `json:"restoreBytes,omitempty"`
+	// Restored counts the files of RestoreFiles already restored.
+	// +optional
+	Restored int32 `json:"restored,omitempty"`
 	// +optional
 	Attempts int32 `json:"attempts,omitempty"`
 	// +optional
@@ -330,6 +370,10 @@ type SQLDatabaseGroupStatus struct {
 	Replicas []GroupReplicaStatus `json:"replicas,omitempty"`
 	// +optional
 	Transition *GroupTransition `json:"transition,omitempty"`
+	// Resync is the re-synchronization ladder per replica (during a planned move and in normal
+	// operation), saved before each statement it sends.
+	// +optional
+	Resync []ReplicaRemedy `json:"resync,omitempty"`
 	// Login is the tenant login state (spec.login).
 	// +optional
 	Login *GroupLoginStatus `json:"login,omitempty"`

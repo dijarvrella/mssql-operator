@@ -19,7 +19,6 @@ package group
 import (
 	"context"
 	"fmt"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -36,17 +35,32 @@ import (
 // PRIMARY too.
 const KindDemoteStale = "DemoteStale"
 
-// Steps of KindDemoteStale (design 3.7, as built from the SQLOP-8 findings).
+// Steps of KindDemoteStale: OFFLINE on the stale primary; SET (ROLE = SECONDARY) retried with
+// backoff (41104 is expected for some seconds: refused 2 s after OFFLINE, accepted 16 s after in
+// the harness, an observation window, not a measured minimum), preferably once the legitimate
+// primary shows the stale member CONNECTED, bounded; RESUME; verify from the legitimate primary.
 const (
 	StepStaleOffline = "StaleOffline"
 	StepStaleSetRole = "StaleSetRole"
 	StepStaleResync  = "StaleResync"
 )
 
-// staleSetRoleTimeout bounds the SET ROLE retries on the returned old primary: it is refused with
-// 41104 for some seconds after OFFLINE (on real SQL Server: refused 2 s after OFFLINE, accepted
-// 16 s after).
-const staleSetRoleTimeout = 2 * time.Minute
+// staleSetRoleTimeout bounds the SET ROLE retries after OFFLINE took effect.
+const staleSetRoleTimeout = 60 * time.Second
+
+// staleConnectGrace: SET ROLE is tried without the CONNECTED gate after this long.
+const staleConnectGrace = 20 * time.Second
+
+// staleBackoff is the next retry of SET ROLE: 2 s, then 4 s, then 8 s.
+func staleBackoff(age time.Duration) time.Duration {
+	switch {
+	case age < 10*time.Second:
+		return 2 * time.Second
+	case age < 30*time.Second:
+		return 4 * time.Second
+	}
+	return 8 * time.Second
+}
 
 // epoch is the availability group epoch: the high 32 bits of sequence_number (SQLOP-8 findings:
 // 4294967308 = 1:12 before FORCE_FAILOVER, 8589934593 = 2:1 after). ok=false when unreadable.
@@ -168,7 +182,7 @@ func (r *Reconciler) continueDemoteStale(ctx context.Context, st *state) (time.D
 		if err := next(StepStaleSetRole); err != nil {
 			return 0, err
 		}
-		return time.Second, nil
+		return 2 * time.Second, nil
 	case StepStaleSetRole:
 		if _, ok := st.snaps[stale]; !ok {
 			return 5 * time.Second, nil
@@ -176,69 +190,34 @@ func (r *Reconciler) continueDemoteStale(ctx context.Context, st *state) (time.D
 		if roles[stale] == rolePRIMARY {
 			return r.block(st, "StaleDemotionStalled", stale+" reports PRIMARY again after OFFLINE; nothing more is sent. "+manualRecovery(st, prim))
 		}
+		if ri, ok := st.followerState(prim, stale); (!ok || ri.Connected != connCONNECTED) && age < staleConnectGrace {
+			setCond(g, CondJoinWaiting, metav1.ConditionTrue, "StaleSetRoleWait", fmt.Sprintf("waiting for %s to show %s CONNECTED before SET ROLE (at most %s)", prim, stale, staleConnectGrace))
+			return 2 * time.Second, nil
+		}
 		if err := r.exec(ctx, st, stale, SetRoleSecondarySQL(st.ag)); err != nil {
 			if age > staleSetRoleTimeout {
-				return r.block(st, "StaleDemotionStalled", fmt.Sprintf("SET ROLE = SECONDARY on %s still refused after %s (%s). %s", stale, staleSetRoleTimeout, err, manualRecovery(st, prim)))
+				return r.block(st, "StaleDemotionStalled", fmt.Sprintf("SET ROLE = SECONDARY on %s still refused %s after OFFLINE took effect (%s). %s", stale, staleSetRoleTimeout, err, manualRecovery(st, prim)))
 			}
-			setCond(g, CondJoinWaiting, metav1.ConditionTrue, "StaleSetRoleRetry", fmt.Sprintf("SET ROLE = SECONDARY on %s refused for now (%s); retried until %s after OFFLINE", stale, err, staleSetRoleTimeout))
-			return 3 * time.Second, nil
+			setCond(g, CondJoinWaiting, metav1.ConditionTrue, "StaleSetRoleRetry", fmt.Sprintf("SET ROLE = SECONDARY on %s refused for now (%s); retried with backoff for %s", stale, err, staleSetRoleTimeout))
+			return staleBackoff(age), nil
 		}
-		// SET ROLE accepted: an immediate RESUME (back to back worked on a returned old primary,
-		// 16 s after OFFLINE), then the ladder: wait, RESUME, verify, rounds, re-seed (ladder.go).
-		now := metav1.NewTime(r.now())
-		t.Remedies = []sqlv1alpha1.ReplicaRemedy{{Member: stale, Rung: RungSetRole, RungStartedAt: &now}}
 		if err := next(StepStaleResync); err != nil {
 			return 0, err
 		}
 		_ = r.exec(ctx, st, stale, ResumeSQL(g.Spec.DatabaseName))
-		return ResumeWait, nil
+		return 2 * time.Second, nil
 	case StepStaleResync:
 		ri, ok := st.followerState(prim, stale)
 		if ok && synchronized(ri) {
 			return done(fmt.Sprintf("%s demoted and SYNCHRONIZED again as seen from %s", stale, prim))
 		}
-		lr := &ladderResult{}
-		idx := slices.IndexFunc(t.Remedies, func(x sqlv1alpha1.ReplicaRemedy) bool { return x.Member == stale })
-		var err error
-		switch {
-		case !ok || st.snaps[stale] == nil || ri.Connected != connCONNECTED:
-			lr.notes = append(lr.notes, stale+": not reachable from "+prim)
-		case idx >= 0 && isRejoin(t.Remedies[idx].Rung):
-			r.rejoinStep(ctx, st, &t, idx, lr)
-		default:
-			err = r.rung(ctx, st, &t, stale, idx, lr)
+		if age < r.resyncSettle() {
+			return 2 * time.Second, nil // judged from the primary's view only, over a settle interval
 		}
-		if err != nil {
-			return 0, err
-		}
-		if err := r.persistTransition(ctx, st, &t); err != nil {
-			return 0, err
-		}
-		if lr.seeding {
-			if err := r.syncSeeding(ctx, st); err != nil {
-				return 0, err
-			}
-		}
-		if lr.sent {
-			r.refresh(ctx, st)
-			if ri, ok := st.followerState(prim, stale); ok && synchronized(ri) {
-				return done(fmt.Sprintf("%s demoted and SYNCHRONIZED again as seen from %s", stale, prim))
-			}
-		}
-		if lr.blockReason != "" {
-			return r.block(st, lr.blockReason, lr.blockMsg)
-		}
-		if lr.progress || age <= resyncTimeout {
-			setCond(g, CondJoinWaiting, metav1.ConditionTrue, "StaleResync", strings.Join(lr.notes, "; "))
-			if lr.next > 0 {
-				return lr.next, nil
-			}
-			return 2 * time.Second, nil
-		}
-		setCond(g, CondJoinWaiting, metav1.ConditionTrue, "StaleResyncPending", fmt.Sprintf(
-			"%s is SECONDARY again but %s does not show it SYNCHRONIZED (%s/%s suspended=%v): %s; a person checks it: SET (ROLE = SECONDARY), wait about 5 s, then ALTER DATABASE %s SET HADR RESUME on %s",
-			stale, prim, ri.Connected, ri.SyncState, ri.Suspended, strings.Join(lr.notes, "; "), quoteName(g.Spec.DatabaseName), stale))
-		return 30 * time.Second, nil
+		// Not SYNCHRONIZED after SET ROLE + RESUME: it is SECONDARY now and no longer a second
+		// PRIMARY; the bounded re-synchronization ladder of normal operation takes over.
+		return done(fmt.Sprintf("%s demoted (SECONDARY); not SYNCHRONIZED yet on %s (%s/%s suspended=%v): handed to the re-synchronization ladder",
+			stale, prim, ri.Connected, ri.SyncState, ri.Suspended))
 	}
 	return r.block(st, "StaleDemotionStalled", "unknown step "+t.Step+"; "+manualRecovery(st, prim))
 }
@@ -257,7 +236,7 @@ func stalePrimaryText(st *state, prims []string) string {
 	}
 	return fmt.Sprintf("Members %s all report PRIMARY (%s) and the recorded generation does not prove which one is legitimate "+
 		"(a non-forced FAILOVER run by hand can leave two PRIMARY replicas: SQLOP-8 run 44233465469). "+
-		"A person decides which one keeps the writes (normally the higher epoch); on the other: %sALTER AVAILABILITY GROUP %s OFFLINE; wait about 20 s "+
+		"A person decides which one keeps the writes (normally the higher epoch); on the other: %sALTER AVAILABILITY GROUP %s OFFLINE; wait about 16 s "+
 		"(SET ROLE is refused with 41104 for some seconds after OFFLINE: retry), then SET (ROLE = SECONDARY), wait about 5 s, then "+
 		"ALTER DATABASE %s SET HADR RESUME (back to back, RESUME does nothing); verify on the remaining primary that it is CONNECTED, SYNCHRONIZED and not suspended",
 		strings.Join(prims, ", "), strings.Join(epochs, ", "), strings.ReplaceAll(externalCluster, "\n", " "), quoteName(st.ag), quoteName(st.g.Spec.DatabaseName))

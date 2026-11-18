@@ -221,8 +221,8 @@ func (r *Reconciler) maybeStartMove(ctx context.Context, st *state) (time.Durati
 	g := st.g
 	to, why := moveRequest(st)
 	if to == "" {
-		// An aborted move stays visible until the next request (a person re-requests it).
-		if c := findCond(g, CondMove); c == nil || c.Reason != ReasonMoveAborted {
+		// An aborted or degraded move stays visible until the next request.
+		if c := findCond(g, CondMove); c == nil || (c.Reason != ReasonMoveAborted && c.Reason != "DoneDegraded" && c.Reason != ReasonWritesRefused) {
 			setCond(g, CondMove, metav1.ConditionFalse, "None", "")
 		}
 		return 0, r.clearMoveAnnotations(ctx, st)
@@ -240,6 +240,9 @@ func (r *Reconciler) maybeStartMove(ctx context.Context, st *state) (time.Durati
 	if to == "-" {
 		return refuse(why)
 	}
+	if c := findCond(g, CondResyncIncomplete); c != nil && c.Status == metav1.ConditionTrue {
+		return refuse("the last planned move ended degraded (ResyncIncomplete: " + c.Message + "); planned moves of this group are refused until every replica is SYNCHRONIZED")
+	}
 	old := g.Status.Primary
 	if msg := st.targetReady(old, to); msg != "" {
 		return refuse(msg + "; not moving")
@@ -247,7 +250,14 @@ func (r *Reconciler) maybeStartMove(ctx context.Context, st *state) (time.Durati
 	if err := r.bump(ctx, st, sqlv1alpha1.GroupTransition{Kind: KindPlannedMove, From: old, To: to, Step: StepEmptyEndpoint, Reason: why}); err != nil {
 		return 0, err
 	}
+	// The seed Lease is held from the start of the move until the ladder ends: a Lease-honouring
+	// log backup job skips this database meanwhile, so a rejoin's restore set is just the COPY_ONLY
+	// tail in the common case (docs/design/03-correctness.md 3.5.2).
+	if err := r.syncSeedLease(ctx, st, true); err != nil {
+		return 0, err
+	}
 	setCond(g, CondMove, metav1.ConditionTrue, "Started", fmt.Sprintf("%s -> %s: %s", old, to, why))
+	setCond(g, CondEpochChanged, metav1.ConditionFalse, "OperatorMove", "")
 	r.event(g, corev1.EventTypeNormal, "PlannedMoveStarted", fmt.Sprintf("%s -> %s: %s", old, to, why))
 	return time.Second, nil
 }
@@ -309,6 +319,9 @@ func (r *Reconciler) continueMove(ctx context.Context, st *state) (time.Duration
 	// with no address published). Every step is still persisted before its statement.
 	var d time.Duration
 	var err error
+	if err := r.syncSeedLease(ctx, st, true); err != nil { // held for the whole move (maybeStartMove)
+		return 0, err
+	}
 	limit := maxStepsPerReconcile
 	if r.StepsPerReconcile > 0 {
 		limit = r.StepsPerReconcile
@@ -446,7 +459,9 @@ func (r *Reconciler) enterResync(ctx context.Context, st *state, to string) (tim
 	t := *st.g.Status.Transition
 	t.Step = StepResync
 	t.StepStartedAt = nil
-	t.Remedies = nil
+	t.SettledSince = nil
+	st.observe(&t, to+" observed PRIMARY", r.now())
+	st.g.Status.Resync = nil // the ladder starts afresh for the new primary
 	st.g.Status.Primary, st.g.Status.PrimaryPod = to, instanceset.PodName(st.set, to)
 	if err := r.persistTransition(ctx, st, &t); err != nil {
 		return 0, err
@@ -462,17 +477,6 @@ func (st *state) followerState(primary, m string) (ReplicaInfo, bool) {
 	}
 	ri, ok := snap.Groups[st.ag].Replicas[instanceset.PodName(st.set, m)]
 	return ri, ok
-}
-
-// needsRemedy: the replica is RESOLVING, or the primary shows it suspended or not synchronizing.
-// A replica's own view never decides: after FORCE_FAILOVER it says is_suspended = 0 while the new
-// primary shows it SUSPEND_FROM_PARTNER.
-func (st *state) needsRemedy(primary, m string) bool {
-	if st.localRoles()[m] == roleRESOLVING {
-		return true
-	}
-	ri, ok := st.followerState(primary, m)
-	return ok && (ri.Suspended || ri.SyncState == syncNOT)
 }
 
 // resyncExit is "" when, on the new primary, every other placement replica is connected,

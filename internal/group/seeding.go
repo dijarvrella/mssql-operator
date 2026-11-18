@@ -187,7 +187,9 @@ func (r *Reconciler) syncSeeding(ctx context.Context, st *state) error {
 			return err
 		}
 	}
-	return r.syncSeedLease(ctx, st, len(seeding) > 0)
+	// The seed Lease is also held while the re-synchronization ladder has work (a rejoin's log
+	// restore set must not be overtaken by a regular log backup; run 44238752070).
+	return r.syncSeedLease(ctx, st, len(seeding) > 0 || len(st.g.Status.Resync) > 0)
 }
 
 // syncSeedLease holds the seed Lease while this group is seeding and removes it otherwise. The log

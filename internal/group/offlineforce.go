@@ -49,6 +49,7 @@ type moveRun struct {
 func (mv *moveRun) next(ctx context.Context, step string) error {
 	mv.t.Step = step
 	mv.t.StepStartedAt = nil
+	mv.st.observe(mv.t, "step recorded", mv.r.now())
 	return mv.r.persistTransition(ctx, mv.st, mv.t)
 }
 

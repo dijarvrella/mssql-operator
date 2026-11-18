@@ -135,6 +135,9 @@ func (c *fakeCluster) Query(_ context.Context, t instanceset.Target, batch strin
 		return nil, errors.New("connection refused")
 	}
 	c.log = append(c.log, t.Host+": QUERY")
+	if batch == LogBackupsSQL {
+		return c.queryLogBackups(m, args), nil
+	}
 	if batch == logins.PasswordCheckSQL {
 		l := m.logins[strings.ToLower(args[1].(string))]
 		if l == nil {

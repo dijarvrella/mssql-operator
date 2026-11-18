@@ -70,6 +70,15 @@ const (
 	CondWritesBlocked = "WritesBlocked"
 	// CondJoinWaiting: a member is not joined yet because a precondition on it is not met.
 	CondJoinWaiting = "JoinWaiting"
+	// CondResyncIncomplete: the last planned move ended Done-degraded (a replica not SYNCHRONIZED
+	// on the new primary); planned moves of the group are refused until it is cleared.
+	CondResyncIncomplete = "ResyncIncomplete"
+	// CondReplicaDisconnected: a replica the primary does not show connected (reported, not acted on).
+	CondReplicaDisconnected = "ReplicaDisconnected"
+	// CondResyncNeedsRejoin: the ladder needs a person (rejoin not allowed or stalled).
+	CondResyncNeedsRejoin = "ResyncNeedsRejoin"
+	// CondEpochChanged: the primary's epoch changed without an operator step.
+	CondEpochChanged = "EpochChanged"
 )
 
 // reasonNotObserved: the recorded primary does not answer and still has the published IP.
@@ -85,10 +94,6 @@ var stickyReasons = map[string]bool{
 	"NoPrimary":            true,
 }
 
-// StepJoinResume: SET (ROLE = SECONDARY) was sent to a suspended secondary; RESUME follows after
-// ResumeWait.
-const StepJoinResume = "ResumeAfterWait"
-
 // Transition kinds.
 const (
 	KindBootstrap      = "Bootstrap"
@@ -103,6 +108,10 @@ const (
 	syncNOT            = "NOT SYNCHRONIZING"
 	stateRESTORING     = "RESTORING"
 	updRW              = "READ_WRITE"
+	stateRECOVERING    = "RECOVERING"
+	sqlNULL            = "NULL"
+	// ReasonWritesRefused: the primary refuses commits (msg 988) and no secondary can be brought back.
+	ReasonWritesRefused = "WritesRefused"
 )
 
 const (
@@ -130,6 +139,13 @@ type Reconciler struct {
 	Now      func() time.Time
 	// AllowPlannedMoves is the operator flag --allow-planned-moves; without it no planned move runs.
 	AllowPlannedMoves bool
+	// ResumeWait is the first wait between SET (ROLE = SECONDARY) and RESUME of the ladder's rounds
+	// (doubled each round); 0 = DefaultResumeWait. Provisional (one sample per run on real SQL
+	// Server), hence a setting, and success is only ever judged from the primary's rows.
+	ResumeWait time.Duration
+	// ResyncSettle is how long the move's exit condition must hold before Done; 0 =
+	// DefaultResyncSettle.
+	ResyncSettle time.Duration
 	// StepsPerReconcile bounds the consecutive planned-move steps of one reconcile (0 = the default;
 	// tests set 1 to observe each step).
 	StepsPerReconcile int
@@ -147,11 +163,13 @@ type Reconciler struct {
 
 type state struct {
 	orig, g *sqlv1alpha1.SQLDatabaseGroup
-	set     *sqlv1alpha1.SQLInstanceSet
-	members []string
-	targets map[string]instanceset.Target
-	snaps   map[string]*MemberSnapshot
-	ag      string
+	// startGeneration is status.generation when this reconcile started (an operator step bumps it).
+	startGeneration int64
+	set             *sqlv1alpha1.SQLInstanceSet
+	members         []string
+	targets         map[string]instanceset.Target
+	snaps           map[string]*MemberSnapshot
+	ag              string
 	// configured: the instance set reports the member Reachable and Configured (endpoint and peer
 	// certificates in place). Needed for JOIN and bootstrap, not for observing.
 	configured map[string]bool
@@ -205,7 +223,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			return ctrl.Result{}, err
 		}
 	}
-	st := &state{orig: g.DeepCopy(), g: g, ag: AGName(g)}
+	st := &state{orig: g.DeepCopy(), g: g, ag: AGName(g), startGeneration: g.Status.Generation}
 
 	set := &sqlv1alpha1.SQLInstanceSet{}
 	if err := r.reader().Get(ctx, types.NamespacedName{Name: g.Spec.InstanceSet, Namespace: g.Namespace}, set); err != nil {
@@ -430,6 +448,7 @@ func (r *Reconciler) bump(ctx context.Context, st *state, t sqlv1alpha1.GroupTra
 	next.Status.Generation = t.Generation
 	next.Status.Transition = t.DeepCopy()
 	next.Status.Primary, next.Status.PrimaryPod = st.g.Status.Primary, st.g.Status.PrimaryPod
+	next.Status.Resync = cloneRemedies(st.g.Status.Resync)
 	if t.Kind == KindBootstrap {
 		// The name CREATE will use is fixed before the statement runs (CEL refuses edits from here).
 		next.Status.BootstrapAvailabilityGroupName = st.ag
@@ -441,6 +460,7 @@ func (r *Reconciler) bump(ctx context.Context, st *state, t sqlv1alpha1.GroupTra
 		o.Status.Generation = t.Generation
 		o.Status.Transition = t.DeepCopy()
 		o.Status.Primary, o.Status.PrimaryPod = next.Status.Primary, next.Status.PrimaryPod
+		o.Status.Resync = cloneRemedies(next.Status.Resync)
 		o.Status.BootstrapAvailabilityGroupName = next.Status.BootstrapAvailabilityGroupName
 		o.ResourceVersion = next.ResourceVersion
 	}
@@ -464,6 +484,7 @@ func (r *Reconciler) persistTransition(ctx context.Context, st *state, t *sqlv1a
 	// The primary is written with every step: a planned move records the new primary when it is
 	// observed PRIMARY (Resynchronize), not only at Done.
 	next.Status.Primary, next.Status.PrimaryPod = st.g.Status.Primary, st.g.Status.PrimaryPod
+	next.Status.Resync = cloneRemedies(st.g.Status.Resync)
 	for _, c := range conds {
 		c.ObservedGeneration = st.g.Generation
 		apimeta.SetStatusCondition(&next.Status.Conditions, c)
@@ -474,6 +495,7 @@ func (r *Reconciler) persistTransition(ctx context.Context, st *state, t *sqlv1a
 	for _, o := range []*sqlv1alpha1.SQLDatabaseGroup{st.orig, st.g} {
 		o.Status.Transition = t.DeepCopy()
 		o.Status.Primary, o.Status.PrimaryPod = next.Status.Primary, next.Status.PrimaryPod
+		o.Status.Resync = cloneRemedies(next.Status.Resync)
 		for _, c := range conds {
 			c.ObservedGeneration = st.g.Generation
 			apimeta.SetStatusCondition(&o.Status.Conditions, c)
@@ -491,6 +513,22 @@ func (r *Reconciler) exec(ctx context.Context, st *state, member, batch string) 
 		return fmt.Errorf("member %s has no address", member)
 	}
 	err := r.Exec.Exec(ctx, t, batch)
+	r.Snapshots.Invalidate(t.Host)
+	return err
+}
+
+// execWithin runs a long statement under its own bound when the executor supports it.
+func (r *Reconciler) execWithin(ctx context.Context, st *state, member, batch string, bound time.Duration) error {
+	t, ok := st.targets[member]
+	if !ok {
+		return fmt.Errorf("member %s has no address", member)
+	}
+	var err error
+	if be, ok := r.Exec.(BoundedExecutor); ok {
+		err = be.ExecWithin(ctx, t, batch, bound)
+	} else {
+		err = r.Exec.Exec(ctx, t, batch)
+	}
 	r.Snapshots.Invalidate(t.Host)
 	return err
 }
@@ -562,14 +600,6 @@ func (r *Reconciler) drive(ctx context.Context, st *state) (time.Duration, error
 		if t.Kind == KindPlannedMove {
 			return r.continueMove(ctx, st)
 		}
-		if t.Kind == KindJoin && t.Step == StepJoinResume {
-			// SET ROLE was sent to t.To; RESUME after the wait, then re-plan.
-			if age := r.stepAge(t); age < ResumeWait {
-				return ResumeWait - age, nil
-			}
-			_ = r.exec(ctx, st, t.To, ResumeSQL(g.Spec.DatabaseName))
-			return 2 * time.Second, r.persistTransition(ctx, st, nil)
-		}
 		// One-step transitions are idempotent: re-plan from what the members report.
 		if err := r.persistTransition(ctx, st, nil); err != nil {
 			return 0, err
@@ -606,6 +636,9 @@ func (r *Reconciler) drive(ctx context.Context, st *state) (time.Duration, error
 		return r.block(st, "MembershipChangeNotSupported", msg)
 	}
 	if d, done, err := r.joinNext(ctx, st); done || err != nil {
+		return d, err
+	}
+	if d, done, err := r.resyncSteady(ctx, st); done || err != nil {
 		return d, err
 	}
 	if d, done, err := r.adjustRequired(ctx, st); done || err != nil {
@@ -650,7 +683,7 @@ func manualRecovery(st *state, preferred string) string {
 		l := gi.LocalHardenedLSN()
 		lsns[m] = l
 		if l == "" {
-			l = "NULL"
+			l = sqlNULL
 		}
 		readings = append(readings, fmt.Sprintf("%s=%s (%s)", m, l, gi.LocalRole))
 	}
@@ -687,9 +720,10 @@ func manualRecovery(st *state, preferred string) string {
 	fmt.Fprintf(&b, "Manual recovery: on %s run %sALTER AVAILABILITY GROUP %s FORCE_FAILOVER_ALLOW_DATA_LOSS; "+
 		"then on EVERY other member, also one that already reports SECONDARY, run %sALTER AVAILABILITY GROUP %s SET (ROLE = SECONDARY); "+
 		"wait about 5 s; then ALTER DATABASE %s SET HADR RESUME on that member (RESUME alone does nothing on a replica the new primary shows SUSPEND_FROM_PARTNER, "+
-		"and neither does RESUME sent right after SET ROLE; repeat with a longer wait if it stays suspended; if it never resumes, re-seed it: "+
-		"REMOVE REPLICA on the primary, drop its copy, ADD REPLICA, JOIN; "+
-		"SET ROLE is refused with 41104 for some seconds after OFFLINE: retry after about 20 s). "+
+		"and neither does RESUME sent right after SET ROLE; repeat with a longer wait if it stays suspended; if it never resumes, rejoin it keeping its copy: "+
+		"REMOVE REPLICA on the primary, DROP AVAILABILITY GROUP on it, RESTORE LOG WITH NORECOVERY of the regular log backups since its position and a COPY_ONLY tail, "+
+		"ADD REPLICA with SEEDING_MODE = MANUAL, JOIN, SET HADR AVAILABILITY GROUP; "+
+		"SET ROLE is refused with 41104 for some seconds after OFFLINE: retry after about 16 s). "+
 		"Done only when the new primary shows every replica CONNECTED, SYNCHRONIZED and not suspended "+
 		"(with REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT = 1 it refuses writes, msg 988, until one is). "+
 		"Local last_hardened_lsn read now: %s",
@@ -806,39 +840,13 @@ func (r *Reconciler) joinNext(ctx context.Context, st *state) (time.Duration, bo
 		if _, ok := st.snaps[m]; !ok {
 			continue
 		}
-		switch {
-		case roles[m] == roleRESOLVING || (roles[m] == roleSECONDARY && st.needsRemedy(g.Status.Primary, m)):
-			// A RESOLVING replica, or a SECONDARY the primary shows suspended / not synchronizing:
-			// SET (ROLE = SECONDARY), then an unguarded RESUME (RESUME alone does nothing on a
-			// replica the primary shows SUSPEND_FROM_PARTNER; SQLOP-8 findings 14.1).
-			if err := r.bump(ctx, st, sqlv1alpha1.GroupTransition{Kind: KindJoin, To: m, Step: "Resynchronize"}); err != nil {
-				return 0, true, err
-			}
-			if err := r.exec(ctx, st, m, SetRoleSecondarySQL(st.ag)); err != nil {
-				if strings.Contains(err.Error(), "41104") {
-					// Shortly after OFFLINE SET ROLE is refused with 41104 for some seconds (it worked
-					// 16 s after OFFLINE on real SQL Server): not final, retried.
-					setCond(g, CondJoinWaiting, metav1.ConditionTrue, "SetRoleRetry", "SET ROLE = SECONDARY on "+m+" refused for now (41104); retried")
-					return 5 * time.Second, true, r.persistTransition(ctx, st, nil)
-				}
-				d, e := r.block(st, "SetRoleFailed", "SET ROLE = SECONDARY on "+m+" failed: "+err.Error())
-				return d, true, e
-			}
-			// RESUME follows after ResumeWait, as a persisted step (drive, StepJoinResume): sent
-			// right after SET ROLE it does nothing on a replica the primary shows
-			// SUSPEND_FROM_PARTNER (runs 44233465469). A RESOLVING replica also gets one at once
-			// (back to back worked on a demoted old primary).
-			if roles[m] == roleRESOLVING {
-				_ = r.exec(ctx, st, m, ResumeSQL(g.Spec.DatabaseName))
-			}
-			t := *g.Status.Transition
-			t.Step = StepJoinResume
-			t.StepStartedAt = nil
-			setCond(g, CondJoinWaiting, metav1.ConditionTrue, "Resuming", fmt.Sprintf("SET ROLE = SECONDARY sent to %s; RESUME follows after %s", m, ResumeWait))
-			return ResumeWait, true, r.persistTransition(ctx, st, &t)
-		case roles[m] == roleSECONDARY:
-			continue
-		case roles[m] == "":
+		if i := st.remedyIndex(m); i >= 0 && isRejoin(g.Status.Resync[i].Rung) {
+			continue // being rejoined by the ladder (ladder.go)
+		}
+		switch roles[m] {
+		case roleRESOLVING, roleSECONDARY:
+			continue // suspended ones: the re-synchronization ladder (resyncSteady), bounded, only when connected
+		case "":
 			if !st.configured[m] {
 				continue // endpoint or peer certificates not in place yet (instance set)
 			}
@@ -900,6 +908,9 @@ func (st *state) membershipDrift() string {
 	for _, m := range st.members {
 		pod := instanceset.PodName(st.set, m)
 		want[pod] = true
+		if i := st.remedyIndex(m); i >= 0 && isRejoin(st.g.Status.Resync[i].Rung) {
+			continue // removed and re-added by the ladder's rejoin
+		}
 		if !defined[pod] {
 			missing = append(missing, m)
 		}
@@ -1223,46 +1234,10 @@ func (r *Reconciler) setEndpoint(ctx context.Context, st *state, ip string) erro
 func (r *Reconciler) summarize(st *state) {
 	standard := instanceset.Edition(st.set).IsStandard()
 	g := st.g
-	roles := st.localRoles()
-	sec := st.secondaryStates()
-	reps := make([]sqlv1alpha1.GroupReplicaStatus, 0, len(st.members))
-	allSynced := true
-	for _, m := range st.members {
-		rs := sqlv1alpha1.GroupReplicaStatus{Member: m}
-		if snap := st.snaps[m]; snap != nil {
-			if gi := snap.Groups[st.ag]; gi != nil {
-				rs.Role, rs.Joined, rs.SequenceNumber = gi.LocalRole, gi.LocalRole != "", gi.Sequence
-			}
-		} else {
-			rs.Role = "Unknown"
-		}
-		if m == g.Status.Primary {
-			rs.Connected = roles[m] == rolePRIMARY
-			if snap := st.snaps[m]; snap != nil {
-				if db, ok := snap.Databases[g.Spec.DatabaseName]; ok {
-					rs.SynchronizationState = db.State
-				}
-			}
-		} else if ri, ok := sec[m]; ok {
-			// The primary's view decides (a replica's own row says not suspended while the
-			// primary shows it SUSPEND_FROM_PARTNER after a forced failover).
-			rs.Connected = ri.Connected == connCONNECTED
-			rs.SynchronizationState = ri.SyncState
-			if ri.Suspended {
-				rs.SynchronizationState = "SUSPENDED"
-			}
-			rs.LastHardenedLSN = ri.LastHardened
-			rs.Promotable = synchronized(ri) && g.Status.RequiredSynchronizedSecondaries >= 1
-			if !synchronized(ri) {
-				allSynced = false
-			}
-		} else {
-			allSynced = false
-		}
-		reps = append(reps, rs)
-	}
+	reps, allSynced, notSynced := st.replicaStatuses()
 	g.Status.Replicas = reps
 	if snap := st.snaps[g.Status.Primary]; snap != nil && snap.Groups[st.ag] != nil {
+		st.epochWatch(snap.Groups[st.ag].Sequence)
 		g.Status.SequenceNumber = snap.Groups[st.ag].Sequence
 	}
 	st.writesBlocked()
@@ -1295,8 +1270,91 @@ func (r *Reconciler) summarize(st *state) {
 	} else if g.Status.RequiredSynchronizedSecondaries >= 1 && allSynced {
 		setCond(g, CondProtected, metav1.ConditionTrue, "Synchronized", fmt.Sprintf("REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT=%d, all secondaries SYNCHRONIZED", g.Status.RequiredSynchronizedSecondaries))
 	} else {
-		setCond(g, CondProtected, metav1.ConditionFalse, "NotProtected", fmt.Sprintf("REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT=%d; not every secondary is SYNCHRONIZED", g.Status.RequiredSynchronizedSecondaries))
+		reason := "NotProtected"
+		if c := findCond(g, CondResyncIncomplete); c != nil && c.Status == metav1.ConditionTrue {
+			reason = "ResyncIncomplete"
+		}
+		setCond(g, CondProtected, metav1.ConditionFalse, reason, fmt.Sprintf("REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT=%d; not SYNCHRONIZED on the primary: %s", g.Status.RequiredSynchronizedSecondaries, strings.Join(notSynced, ", ")))
 	}
+	if c := findCond(g, CondResyncIncomplete); c != nil && c.Status == metav1.ConditionTrue && allSynced && g.Status.Transition == nil {
+		setCond(g, CondResyncIncomplete, metav1.ConditionFalse, "AllSynchronized", "every replica SYNCHRONIZED on the primary again")
+	}
+}
+
+// replicaStatuses builds status.replicas: both views of every replica (its own row and the
+// primary's), its sequence number, and whether every secondary is SYNCHRONIZED on the primary.
+func (st *state) replicaStatuses() ([]sqlv1alpha1.GroupReplicaStatus, bool, []string) {
+	g := st.g
+	roles := st.localRoles()
+	sec := st.secondaryStates()
+	reps := make([]sqlv1alpha1.GroupReplicaStatus, 0, len(st.members))
+	allSynced := true
+	var notSynced []string
+	for _, m := range st.members {
+		rs := sqlv1alpha1.GroupReplicaStatus{Member: m}
+		if snap := st.snaps[m]; snap != nil {
+			if gi := snap.Groups[st.ag]; gi != nil {
+				rs.Role, rs.Joined, rs.SequenceNumber = gi.LocalRole, gi.LocalRole != "", gi.Sequence
+				rs.OwnView = gi.Local().view()
+			}
+			if m != g.Status.Primary {
+				if ri, ok := st.followerState(g.Status.Primary, m); ok {
+					rs.PrimaryView = ri.view()
+				}
+			}
+		} else {
+			rs.Role = "Unknown"
+		}
+		if m == g.Status.Primary {
+			rs.Connected = roles[m] == rolePRIMARY
+			if snap := st.snaps[m]; snap != nil {
+				if db, ok := snap.Databases[g.Spec.DatabaseName]; ok {
+					rs.SynchronizationState = db.State
+				}
+			}
+		} else if ri, ok := sec[m]; ok {
+			// The primary's view decides (a replica's own row says not suspended while the
+			// primary shows it SUSPEND_FROM_PARTNER after a forced failover).
+			rs.Connected = ri.Connected == connCONNECTED
+			rs.SynchronizationState = ri.SyncState
+			if ri.Suspended {
+				rs.SynchronizationState = "SUSPENDED"
+			}
+			rs.LastHardenedLSN = ri.LastHardened
+			rs.Promotable = synchronized(ri) && g.Status.RequiredSynchronizedSecondaries >= 1
+			if !synchronized(ri) {
+				allSynced = false
+				notSynced = append(notSynced, fmt.Sprintf("%s (%s/%s suspended=%v)", m, nz(ri.Connected, "?"), nz(ri.SyncState, "?"), ri.Suspended))
+			}
+		} else {
+			allSynced = false
+			notSynced = append(notSynced, m+" (not seen by the primary)")
+		}
+		reps = append(reps, rs)
+	}
+	return reps, allSynced, notSynced
+}
+
+// epochWatch reports an epoch change (high 32 bits of sequence_number) on the primary that no
+// operator step made: no transition and no new generation in this reconcile (run 44239666531: the
+// sequence number moved twice after Done, from SQL Server's own role synchronisation).
+func (st *state) epochWatch(seq string) {
+	g := st.g
+	prev := st.orig.Status.SequenceNumber
+	if prev == "" || seq == "" {
+		return
+	}
+	pe, ok1 := epoch(prev)
+	ne, ok2 := epoch(seq)
+	if !ok1 || !ok2 || pe == ne {
+		return
+	}
+	if g.Status.Transition != nil || st.orig.Status.Transition != nil || g.Status.Generation != st.startGeneration {
+		return // our own step
+	}
+	setCond(g, CondEpochChanged, metav1.ConditionTrue, "UnexpectedEpochChange", fmt.Sprintf(
+		"the epoch of %s on the primary %s changed from %d to %d (sequence_number %s -> %s) without an operator step: something changed roles; "+
+			"see status.replicas (own and primary views)", st.ag, g.Status.Primary, pe, ne, prev, seq))
 }
 
 // writesBlocked sets WritesBlocked when the primary's REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT

@@ -278,16 +278,25 @@ Carried forward to SQLOP-6 from the SQLOP-5 review (round 3):
 `14-real-sql-findings.md`, and the coordinator's later runs 44231864816, 44233465469):
 - Step 2 above changed: the planned sequence is `EmptyEndpoint, OldPrimaryOffline, Promote,
   OldToSecondary, Resynchronize`, in `internal/group/move.go`, `offlineforce.go` and `ladder.go`.
-  "Resume / WaitWritable / SetEndpoint / Finish" became one step `Resynchronize` with a per-replica
-  ladder (`status.transition.remedies`): SET ROLE, a persisted wait (`ResumeWait` 5 s), RESUME,
-  verify; rounds 5/10/20 s; then a guarded re-seed (REMOVE REPLICA, drop the replica's copy, ADD
-  REPLICA, JOIN) under `spec.resync.reseedMaxSize` (default 10Gi). Done only when the new primary shows
-  every replica CONNECTED, SYNCHRONIZED and not suspended. The address is published when the new primary
-  accepts writes, not at the end. Consecutive cheap steps run in one reconcile, each persisted first.
+  "Resume / WaitWritable / SetEndpoint / Finish" became one step `Resynchronize` running the ladder
+  (`status.resync`, shared with normal operation): SET ROLE on every replica in the reconcile of the
+  promotion, a saved wait (`ResumeWait` 5 s), RESUME, verify; rounds 5/10/20 s; then the
+  copy-preserving rejoin (COPY_ONLY tail + the regular log chain from msdb, `chain.go`; DISK path
+  `spec.rejoinBackupDisk` on the instance set for CI) or, only as the opt-in
+  `spec.resync.reseedWithoutBackup`, drop-and-seed. Done when the new primary shows every replica
+  CONNECTED, SYNCHRONIZED and not suspended, Done-degraded after 2 min (`ResyncIncomplete`). The
+  address is published when the new primary accepts writes. Cheap steps run in one reconcile, each
+  saved first. The seed Lease is held from the move's start until the ladder ends.
+- Run 44239666531 (a write outage after a reported Done): Done only after the exit condition held
+  for `DefaultResyncSettle` (30 s); a RECOVERING replica is waited for, not resumed; the old primary
+  goes through the same ladder; "primary up, writes refused" ends the move `WritesRefused` and Blocked
+  (never Done; REQUIRED never lowered by the operator); both views of every replica and every
+  member's sequence number are recorded; `EpochChanged` reports a role change no operator step made.
 - Every decision about suspension and synchronization uses the primary's rows (`followerState`,
   `secondaryStates`); status `synchronizationState` reports SUSPENDED; the coordinator's
-  `RestartComplete` needs connected and SYNCHRONIZED from the primary's view; the join path resumes a
-  suspended secondary with SET ROLE, a persisted wait (`StepJoinResume`), RESUME.
+  `RestartComplete` needs connected and SYNCHRONIZED from the primary's view. In normal operation the
+  ladder acts only on a CONNECTED, suspended replica (bounded, no generation, no transition); a
+  disconnected or seeding one is reported (`ReplicaDisconnected`), never acted on (review F1).
 - Step 5 (returning replica, 3.7) is built for the provable case only (`internal/group/stale.go`):
   generation + epoch (high 32 bits of `sequence_number`) prove the legitimate primary; otherwise
   `TwoPrimaries` stays Blocked.
@@ -297,9 +306,10 @@ Carried forward to SQLOP-6 from the SQLOP-5 review (round 3):
   (group and coordinator), section 7.
 - Resource Governor client: the held session's per-read cap is the longest call on it (Exec 60 s) +
   5 s = 65 s; Observe 15 s + 5 s; errors keep their class instead of "connection failed".
-- Still open for SQLOP-6 part 2: unplanned failover (3.6, U2 = REMOVE REPLICA for two replicas), the
-  fence agent, drain, rebalance. The join path resumes a stuck secondary without a bound or a re-seed
-  rung outside a move (it retries SET ROLE / wait / RESUME every pass).
+- Still open for SQLOP-6 part 2: unplanned failover (3.6, U2 = REMOVE REPLICA for two replicas; the
+  remaining secondary pointed at the new primary at once, 3.5.2), the fence agent, drain, rebalance.
+- For SQLOP-9: the log backup job MUST honour the group's seed Lease, and restore-verify must skip
+  `is_copy_only = 1` log backups (the operator's rejoin tails) when it builds its sequence.
 - For SQLOP-9 (do not build here): a RESTORE path runs for minutes to hours and needs its own context
   bound and per-read cap; it must not reuse the group or Resource Governor `Exec` bound of 60 s.
 
