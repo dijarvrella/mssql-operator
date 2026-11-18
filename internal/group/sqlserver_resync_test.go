@@ -91,6 +91,18 @@ func TestSQLServerResyncAfterMove(t *testing.T) {
 			_ = k.Run(third, "ALTER ENDPOINT STOPPED then STARTED on the third replica",
 				"ALTER ENDPOINT [sqlop_hadr] STATE = STOPPED; WAITFOR DELAY '00:00:02'; ALTER ENDPOINT [sqlop_hadr] STATE = STARTED;")
 		}},
+		{"SET (ROLE = SECONDARY), wait 5 s, RESUME on the third replica, up to three times", func(k *sqltest.Case, prim, third *sqltest.Instance) {
+			for i := range 3 {
+				_ = k.Run(third, fmt.Sprintf("SET (ROLE = SECONDARY) on the third replica (round %d)", i+1), SetRoleSecondarySQL(ag))
+				time.Sleep(5 * time.Second)
+				_ = k.Run(third, fmt.Sprintf("RESUME on the third replica (round %d)", i+1), UnguardedResumeSQL(database))
+				r := e.Observe(prim, ag, database).Row(third.Member)
+				if !r.Suspended && r.SyncState == stateSYNCED {
+					return
+				}
+				time.Sleep(5 * time.Second)
+			}
+		}},
 		{"rejoin: REMOVE REPLICA, drop the copy, ADD REPLICA, JOIN (automatic seeding)", rejoinThird},
 	}
 	thirdOK := func(prim, third *sqltest.Instance) func() (bool, string) {
@@ -157,6 +169,65 @@ func TestSQLServerResyncAfterMove(t *testing.T) {
 		k.Observed(fmt.Sprintf("%s: third replica SYNCHRONIZED %v", rm.name, ok))
 		from, to = to, from
 	}
+	// RS-F: the planned move by a plain (non-forced) FAILOVER on the synchronized target, the old
+	// primary untouched (TR4 showed it demoted on a healthy EXTERNAL group). Three moves around the
+	// members; after each: the first acknowledged write, every role, and whether all three
+	// replicas are SYNCHRONIZED without any further statement.
+	cur := from
+	for i := range 3 {
+		idx := 0
+		for j, in := range ins {
+			if in == cur {
+				idx = j
+			}
+		}
+		next := ins[(idx+1)%len(ins)]
+		k := e.NewCase(t, fmt.Sprintf("RS-F%d planned move %s -> %s by plain FAILOVER on the target", i+1, cur.Member, next.Member), ag, database, true)
+		rest := []*sqltest.Instance{}
+		for _, in := range ins {
+			if in != next {
+				rest = append(rest, in)
+			}
+		}
+		if ok, st := synced(e, cur, ag, rest...)(); !ok {
+			k.Note("not all SYNCHRONIZED before the move (%s); skipped", st)
+			k.Observed("skipped: group not healthy")
+			break
+		}
+		k.Step("before", ins...)
+		at := time.Now()
+		err := k.Run(next, "FAILOVER (non-forced) on the synchronized target", externalCluster+fmt.Sprintf("ALTER AVAILABILITY GROUP %s FAILOVER;", quoteName(ag)))
+		primary.Store(next)
+		_, wrote, _ := sqltest.Poll(30*time.Second, func() (bool, string) {
+			for _, a := range w.Acks() {
+				if a.At.After(at) && a.Host == next.Conn().Host {
+					return true, ""
+				}
+			}
+			return false, ""
+		})
+		var first time.Duration
+		for _, a := range w.Acks() {
+			if a.At.After(at) && a.Host == next.Conn().Host {
+				first = a.At.Sub(at)
+				break
+			}
+		}
+		k.Number("first acknowledged write on the new primary after FAILOVER", "%v %s", wrote, first.Round(time.Millisecond))
+		d, ok, last := sqltest.Poll(30*time.Second, synced(e, next, ag, rest...))
+		k.Number("all replicas SYNCHRONIZED with no further statement", "%v after %s (%s)", ok, d.Round(time.Millisecond), last)
+		v := k.Step("after FAILOVER", ins...)
+		roles := ""
+		for _, x := range v {
+			roles += fmt.Sprintf("%s=%s seq %s; ", x.Member, x.LocalRole, x.Sequence)
+		}
+		k.Number("roles after FAILOVER", "%s", roles)
+		k.Observed(fmt.Sprintf("FAILOVER: %s; first write %v %s; all SYNCHRONIZED %v", sqltest.Describe(err), wrote, first.Round(time.Millisecond), ok))
+		cur = next
+	}
+	primary.Store(cur)
+	time.Sleep(2 * time.Second)
+
 	w.Stop()
 	missing, _, err := sqltest.Missing(primary.Load().Conn(), database, w.Acks())
 	e.Report.Note(t, "RS setup: three-replica group, REQUIRED = 1", "after all iterations: %d acknowledged writes, %d missing on the primary (%s)", len(w.Acks()), len(missing), sqltest.Describe(err))

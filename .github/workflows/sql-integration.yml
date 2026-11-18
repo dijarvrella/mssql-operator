@@ -270,19 +270,19 @@ jobs:
           set -o pipefail
           "$RUNNER_TEMP/itest-instanceset" -test.v -test.timeout 10m -test.run 'TestSQLServer' 2>&1 | tee "$RUNNER_TEMP/report/instanceset.log"
 
+      - name: Resource Governor on a real instance (before the group tests disturb member a)
+        if: ${{ success() && matrix.rg }}
+        working-directory: internal/rg
+        run: |
+          set -o pipefail
+          "$RUNNER_TEMP/itest-rg" -test.v -test.timeout 10m -test.run 'TestSQLServer' 2>&1 | tee "$RUNNER_TEMP/report/rg.log"
+
       - name: Groups, planned moves and observations
         if: ${{ !cancelled() }}
         working-directory: internal/group
         run: |
           set -o pipefail
           "$RUNNER_TEMP/itest-group" -test.v -test.timeout 28m -test.run '${{ matrix.tests }}' 2>&1 | tee "$RUNNER_TEMP/report/group.log"
-
-      - name: Resource Governor on a real instance
-        if: ${{ !cancelled() && matrix.rg }}
-        working-directory: internal/rg
-        run: |
-          set -o pipefail
-          "$RUNNER_TEMP/itest-rg" -test.v -test.timeout 10m -test.run 'TestSQLServer' 2>&1 | tee "$RUNNER_TEMP/report/rg.log"
 
       - name: Long host name (OBSERVATION, Standard job only)
         if: ${{ !cancelled() && matrix.edition == 'StandardDeveloper' }}
