@@ -7,8 +7,21 @@
 # table to the job summary. A test listed in test/devcluster/known-failures.tsv is FAILING-KNOWN and
 # does not fail the job; any other FAIL or ERROR does.
 #
-# Runs on demand, nightly, and on pull requests that carry the label `devcluster-kind` (the gate job;
-# ordinary pull requests only run the gate). Never touches any other cluster.
+# COST (billed minutes, Linux 2-CPU runner, measured 2026-11-18):
+#   - full run: 90 min measured (run 44243759499: setup 10 min, install 7 min, tests 79 min, with seven
+#     tests skipped after a 5-minute health wait each); with every test running expect 120-150 min.
+#   - single test (workflow_dispatch with only="T00", for example): about 20-25 min (setup and
+#     install ~17 min, cold image cache adds ~6 min, then the test).
+#   - a push to a pull request (labelled or not): nothing runs (only the label event triggers).
+#
+# WHEN IT RUNS (cost policy, same as sql-integration):
+#   - workflow_dispatch, with `only` to run a subset;
+#   - on a pull request, ONLY on the event of adding the label `devcluster-kind` (the gate checks it is
+#     that label). Later pushes run nothing. To run again: remove the label and add it again.
+#   - No nightly schedule: it returns after the owner sets an Actions budget
+#     (schedule: - cron: '41 3 * * *').
+#
+# Never touches any other cluster.
 name: devcluster-kind
 
 on:
@@ -18,10 +31,8 @@ on:
         description: 'test ids to run (space separated; empty = all)'
         required: false
         default: ''
-  schedule:
-    - cron: '41 3 * * *'
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+    types: [labeled]
 
 permissions:
   contents: read
@@ -53,15 +64,12 @@ jobs:
         env:
           ACTION: ${{ github.event.action }}
           ADDED_LABEL: ${{ github.event.label.name }}
-          HAS_LABEL: ${{ contains(github.event.pull_request.labels.*.name, 'devcluster-kind') }}
         run: |
           run=false
-          if [ "$ACTION" = labeled ] && [ "$ADDED_LABEL" != devcluster-kind ]; then
-            echo "another label was added; nothing to do"
-          elif [ "$HAS_LABEL" = true ]; then
-            run=true; echo "label devcluster-kind present"
+          if [ "$ACTION" = labeled ] && [ "$ADDED_LABEL" = devcluster-kind ]; then
+            run=true; echo "label devcluster-kind added: full kind run"
           else
-            echo "no devcluster-kind label: skipped (run it by adding the label or from the Actions tab)"
+            echo "not the devcluster-kind label being added: nothing to do (remove and re-add the label to run)"
           fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
 
