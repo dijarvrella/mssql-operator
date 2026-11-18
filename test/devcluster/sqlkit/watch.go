@@ -171,6 +171,160 @@ type RoundViolation struct {
 	Members           []string  `json:"members"`
 }
 
+// watchData is what analyze reads from a watch file for one time window.
+type watchData struct {
+	perDB       map[string][]probeOK
+	samples     map[string]int
+	unreachable map[string]int
+	reached     map[string][]time.Time
+	rounds      map[string]map[int64]map[string]bool // ag -> round -> members reporting PRIMARY
+	first, last time.Time
+}
+
+type probeOK struct {
+	m  string
+	at time.Time
+}
+
+func readWatch(path string, from, to time.Time, interval time.Duration) (*watchData, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	w := &watchData{perDB: map[string][]probeOK{}, samples: map[string]int{}, unreachable: map[string]int{},
+		reached: map[string][]time.Time{}, rounds: map[string]map[int64]map[string]bool{}}
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 4<<20), 4<<20)
+	for sc.Scan() {
+		var s tick
+		if json.Unmarshal(sc.Bytes(), &s) != nil || s.T != "tick" {
+			continue
+		}
+		if (!from.IsZero() && s.At.Before(from)) || (!to.IsZero() && s.At.After(to)) {
+			continue
+		}
+		w.add(s, interval)
+	}
+	return w, sc.Err()
+}
+
+func (w *watchData) add(s tick, interval time.Duration) {
+	if w.first.IsZero() || s.At.Before(w.first) {
+		w.first = s.At
+	}
+	if s.At.After(w.last) {
+		w.last = s.At
+	}
+	w.samples[s.Member]++
+	if !s.Reach {
+		w.unreachable[s.Member]++
+		return
+	}
+	w.reached[s.Member] = append(w.reached[s.Member], s.At)
+	for d, ok := range s.Probes {
+		if !ok {
+			continue
+		}
+		at := s.At
+		if v, err := time.Parse(time.RFC3339Nano, s.ProbeAt[d]); err == nil {
+			at = v
+		}
+		w.perDB[d] = append(w.perDB[d], probeOK{s.Member, at})
+	}
+	round := s.At.UnixNano() / int64(interval)
+	for ag, role := range s.Roles {
+		if role != "PRIMARY" {
+			continue
+		}
+		if w.rounds[ag] == nil {
+			w.rounds[ag] = map[int64]map[string]bool{}
+		}
+		if w.rounds[ag][round] == nil {
+			w.rounds[ag][round] = map[string]bool{}
+		}
+		w.rounds[ag][round][s.Member] = true
+	}
+}
+
+// probeViolations finds two members accepting a write for one database within the window, and the
+// primary changes seen by the probes.
+func (w *watchData) probeViolations(window time.Duration) ([]Violation, []PrimaryChange) {
+	var violations []Violation
+	var changes []PrimaryChange
+	for d, list := range w.perDB {
+		sort.Slice(list, func(i, j int) bool { return list[i].at.Before(list[j].at) })
+		for i := range list {
+			for j := i + 1; j < len(list) && list[j].at.Sub(list[i].at) < window; j++ {
+				if list[j].m != list[i].m {
+					violations = append(violations, Violation{d, list[i].m, list[i].at, list[j].m, list[j].at})
+				}
+			}
+			if i > 0 && list[i].m != list[i-1].m {
+				changes = append(changes, PrimaryChange{
+					Database: d, From: list[i-1].m, To: list[i].m, At: list[i].at,
+					GapSeconds: list[i].at.Sub(list[i-1].at).Seconds(),
+				})
+			}
+		}
+	}
+	if len(violations) > 200 {
+		violations = violations[:200]
+	}
+	return violations, changes
+}
+
+func (w *watchData) roundViolations(interval time.Duration) []RoundViolation {
+	var out []RoundViolation
+	for ag, byRound := range w.rounds {
+		for r, members := range byRound {
+			if len(members) < 2 {
+				continue
+			}
+			ms := make([]string, 0, len(members))
+			for m := range members {
+				ms = append(ms, m)
+			}
+			sort.Strings(ms)
+			out = append(out, RoundViolation{ag, time.Unix(0, r*int64(interval)).UTC(), ms})
+		}
+	}
+	return out
+}
+
+// blindShares is, per member, the share of [start, end] not covered by successful samples (gaps
+// longer than three intervals, and before the first / after the last successful sample).
+func (w *watchData) blindShares(start, end time.Time, interval time.Duration,
+	extra map[string]bool) map[string]float64 {
+	span := end.Sub(start)
+	out := map[string]float64{}
+	if span <= 0 {
+		return out
+	}
+	members := map[string]bool{}
+	for m := range w.samples {
+		members[m] = true
+	}
+	for m := range extra {
+		members[m] = true
+	}
+	for m := range members {
+		ts := w.reached[m]
+		sort.Slice(ts, func(i, j int) bool { return ts[i].Before(ts[j]) })
+		gap := span
+		if len(ts) > 0 {
+			gap = ts[0].Sub(start) + end.Sub(ts[len(ts)-1])
+			for i := 1; i < len(ts); i++ {
+				if d := ts[i].Sub(ts[i-1]); d > 3*interval {
+					gap += d
+				}
+			}
+		}
+		out[m] = gap.Seconds() / span.Seconds()
+	}
+	return out
+}
+
 func runAnalyze(args []string) error {
 	fs := flag.NewFlagSet("analyze", flag.ExitOnError)
 	in := fs.String("in", "/watch/watch.jsonl", "")
@@ -198,144 +352,28 @@ func runAnalyze(args []string) error {
 			expected[m] = true
 		}
 	}
-	f, err := os.Open(*in)
+	w, err := readWatch(*in, from, to, *interval)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = f.Close() }()
-	type succ struct {
-		m  string
-		at time.Time
-	}
-	perDB := map[string][]succ{}
-	samples := map[string]int{}
-	unreachable := map[string]int{}
-	reached := map[string][]time.Time{}
-	rounds := map[string]map[int64]map[string]bool{} // ag -> round -> members reporting PRIMARY
-	var first, last time.Time
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 4<<20), 4<<20)
-	for sc.Scan() {
-		var s tick
-		if json.Unmarshal(sc.Bytes(), &s) != nil || s.T != "tick" {
-			continue
-		}
-		if (!from.IsZero() && s.At.Before(from)) || (!to.IsZero() && s.At.After(to)) {
-			continue
-		}
-		if first.IsZero() || s.At.Before(first) {
-			first = s.At
-		}
-		if s.At.After(last) {
-			last = s.At
-		}
-		samples[s.Member]++
-		if !s.Reach {
-			unreachable[s.Member]++
-			continue
-		}
-		reached[s.Member] = append(reached[s.Member], s.At)
-		for d, ok := range s.Probes {
-			if ok {
-				at := s.At
-				if v, err := time.Parse(time.RFC3339Nano, s.ProbeAt[d]); err == nil {
-					at = v
-				}
-				perDB[d] = append(perDB[d], succ{s.Member, at})
-			}
-		}
-		round := s.At.UnixNano() / int64(*interval)
-		for ag, role := range s.Roles {
-			if role != "PRIMARY" {
-				continue
-			}
-			if rounds[ag] == nil {
-				rounds[ag] = map[int64]map[string]bool{}
-			}
-			if rounds[ag][round] == nil {
-				rounds[ag][round] = map[string]bool{}
-			}
-			rounds[ag][round][s.Member] = true
-		}
-	}
-	var violations []Violation
-	var changes []PrimaryChange
-	for d, list := range perDB {
-		sort.Slice(list, func(i, j int) bool { return list[i].at.Before(list[j].at) })
-		for i := range list {
-			for j := i + 1; j < len(list) && list[j].at.Sub(list[i].at) < *window; j++ {
-				if list[j].m != list[i].m {
-					violations = append(violations, Violation{d, list[i].m, list[i].at, list[j].m, list[j].at})
-				}
-			}
-			if i > 0 && list[i].m != list[i-1].m {
-				changes = append(changes, PrimaryChange{
-					Database: d, From: list[i-1].m, To: list[i].m, At: list[i].at,
-					GapSeconds: list[i].at.Sub(list[i-1].at).Seconds(),
-				})
-			}
-		}
-	}
-	if len(violations) > 200 {
-		violations = violations[:200]
-	}
-	var roundViolations []RoundViolation
-	for ag, byRound := range rounds {
-		for r, members := range byRound {
-			if len(members) < 2 {
-				continue
-			}
-			ms := make([]string, 0, len(members))
-			for m := range members {
-				ms = append(ms, m)
-			}
-			sort.Strings(ms)
-			roundViolations = append(roundViolations, RoundViolation{ag, time.Unix(0, r*int64(*interval)).UTC(), ms})
-		}
-	}
-	// Blind share per member: the part of the window not covered by successful samples (gaps longer
-	// than three intervals, and before the first / after the last successful sample).
+	violations, changes := w.probeViolations(*window)
+	roundViolations := w.roundViolations(*interval)
 	start, end := from, to
 	if start.IsZero() {
-		start = first
+		start = w.first
 	}
 	if end.IsZero() {
-		end = last
+		end = w.last
 	}
-	span := end.Sub(start)
-	blind := map[string]float64{}
+	blind := w.blindShares(start, end, *interval, expected)
 	var blindMembers, expectedBlind []string
-	if span > 0 {
-		members := map[string]bool{}
-		for m := range samples {
-			members[m] = true
-		}
-		for m := range expected {
-			members[m] = true
-		}
-		for m := range members {
-			ts := reached[m]
-			sort.Slice(ts, func(i, j int) bool { return ts[i].Before(ts[j]) })
-			var gap time.Duration
-			if len(ts) == 0 {
-				gap = span
-			} else {
-				gap = ts[0].Sub(start) + end.Sub(ts[len(ts)-1])
-				for i := 1; i < len(ts); i++ {
-					if d := ts[i].Sub(ts[i-1]); d > 3**interval {
-						gap += d
-					}
-				}
-			}
-			share := gap.Seconds() / span.Seconds()
-			blind[m] = share
-			if share > *maxBlind {
-				if expected[m] {
-					expectedBlind = append(expectedBlind, m)
-				} else {
-					blindMembers = append(blindMembers, m)
-				}
-			}
+	for m, share := range blind {
+		switch {
+		case share <= *maxBlind:
+		case expected[m]:
+			expectedBlind = append(expectedBlind, m)
+		default:
+			blindMembers = append(blindMembers, m)
 		}
 	}
 	sort.Strings(blindMembers)
@@ -346,7 +384,7 @@ func runAnalyze(args []string) error {
 		verdict, reason = verdictFail, "two members accepted a probe write for one database within the window"
 	case len(roundViolations) > 0:
 		verdict, reason = verdictFail, "two members reported PRIMARY for one availability group in the same sample round"
-	case len(samples) == 0:
+	case len(w.samples) == 0:
 		verdict, reason = verdictUnknown, "no samples in the window"
 	case len(blindMembers) > 0:
 		verdict = verdictUnknown
@@ -354,8 +392,8 @@ func runAnalyze(args []string) error {
 			strings.Join(blindMembers, ","), *maxBlind*100)
 	}
 	return writeJSON(*out, map[string]any{
-		"verdict": verdict, "reason": reason, "window": window.String(), "samplesPerMember": samples,
-		"unreachableSamples": unreachable, "blindShare": blind, "blindExpected": expectedBlind,
+		"verdict": verdict, "reason": reason, "window": window.String(), "samplesPerMember": w.samples,
+		"unreachableSamples": w.unreachable, "blindShare": blind, "blindExpected": expectedBlind,
 		"twoPrimariesByProbe": violations, "twoPrimariesByRole": roundViolations, "primaryChanges": changes,
 	})
 }
