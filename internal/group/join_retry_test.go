@@ -308,3 +308,64 @@ func TestErroredJoinThatTookEffectGetsItsSlotBack(t *testing.T) {
 		t.Fatalf("the operator sent no second JOIN: %d", n)
 	}
 }
+
+// Review of PR #38 (delta 2): a member whose seeding reads "unclear" (an open row toward it, its
+// own view unreadable) holds the seed Lease for at most maxLeaseHold per stretch, creates no slot,
+// is named in a condition with until when; at the limit the Lease is released with a warning event
+// and not re-taken in the same stretch; a clear reading ends the stretch and a new one holds again.
+func TestUnclearSeedingHoldIsBounded(t *testing.T) {
+	h := newHarness(t, "")
+	h.fake.addDB(ipB, stateONLINE)
+	h.newGroup("g", "b", func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Spec.Placement.Members = []string{"a", "b"} })
+	h.reconcileN("g", 8)
+	if g := h.group("g"); g.Status.Phase != PhaseHealthy {
+		t.Fatalf("setup: Healthy: %s", g.Status.Phase)
+	}
+	h.reconcileN("g", 2)
+	h.assertNoSeedHold(t)
+	seedLease := func() bool {
+		err := k8sClient.Get(context.Background(), types.NamespacedName{Name: SeedLeaseName(h.group("g")), Namespace: h.ns}, &coordinationv1.Lease{})
+		return err == nil
+	}
+	h.fake.mu.Lock()
+	h.fake.openRows = map[string]map[string]string{instanceset.PodName(h.set, "b"): {instanceset.PodName(h.set, "a"): "SEEDING"}}
+	h.fake.mu.Unlock()
+	h.down(ipA, true) // a unreadable: its own view cannot be read -> unclear
+	start := h.now
+	h.reconcileN("g", 2)
+	g := h.group("g")
+	if !seedLease() || h.slots("a") != 0 {
+		t.Fatalf("unclear: the seed Lease is held, no slot is created: lease %v slots %d", seedLease(), h.slots("a"))
+	}
+	if c := cond(g, CondSeedingUnclear); c == nil || c.Reason != "Holding" || !strings.Contains(c.Message, "a reads unclear") ||
+		!strings.Contains(c.Message, start.Add(maxLeaseHold).UTC().Format(time.RFC3339)) {
+		t.Fatalf("SeedingUnclear Holding names a and until when: %+v", c)
+	}
+	h.now = start.Add(maxLeaseHold + time.Minute)
+	h.reconcileN("g", 2)
+	g = h.group("g")
+	if seedLease() {
+		t.Fatalf("released at the limit")
+	}
+	if c := cond(g, CondSeedingUnclear); c == nil || c.Reason != "HoldReleased" || !strings.Contains(c.Message, "transferred bytes") {
+		t.Fatalf("SeedingUnclear HoldReleased says what to check: %+v", c)
+	}
+	if !strings.Contains(h.rec.all(), "SeedingUnclearReleased") {
+		t.Fatalf("a warning event at the release: %s", h.rec.all())
+	}
+	h.now = h.now.Add(10 * time.Minute)
+	h.reconcileN("g", 2)
+	if seedLease() || h.slots("a") != 0 {
+		t.Fatalf("nothing re-takes the Lease or a slot in the same stretch")
+	}
+	h.down(ipA, false) // a clear reading: joined on both views -> the stretch ends
+	h.reconcileN("g", 2)
+	if g = h.group("g"); len(g.Status.SeedingUnclear) != 0 {
+		t.Fatalf("a clear reading ends the stretch: %+v", g.Status.SeedingUnclear)
+	}
+	h.down(ipA, true) // a new stretch holds again
+	h.reconcileN("g", 2)
+	if !seedLease() {
+		t.Fatalf("a new stretch holds the seed Lease again")
+	}
+}

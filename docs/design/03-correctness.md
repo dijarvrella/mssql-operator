@@ -363,8 +363,15 @@ runs 44219312407, 44223843697, 44225792820, 44231864816, 44233465469, 4423507716
   rows are open: observed in run 44308245665 (n = 1 run, 3 moves), at every FORCE SQL Server opens
   NEW rows toward the other replicas, in CHECK_IF_SEEDING_NEEDED or CATCHUP, and one stayed open past
   Done; in run 44284994153 such rows kept a and c "seeding" and nothing was sent for two minutes.
-  When the views disagree or one cannot be read, the slots and the seed Lease hold and the ladder
-  sends nothing to it in that pass; after the operator's own promotion a 10-second backstop (recorded)
+  When the views disagree or one cannot be read ("unclear"), the slot it already holds and the seed
+  Lease hold (no new slot is created for it) and the ladder sends nothing to it in that pass, for at
+  most 30 minutes per stretch (wall clock from its first unclear reading, `status.seedingUnclear`; a
+  clear reading ends the stretch; the same bound as a rejoin's hold): condition `SeedingUnclear`
+  (Holding, with the row, both views and until when), then the slot and the Lease are released
+  (HoldReleased and a warning event naming what to check: the row's state and transferred bytes)
+  and not taken again in that stretch. The trade-off: holding the Lease protects a seed that may be
+  running from a log backup; releasing it protects the tenant's recovery point; 30 minutes is at
+  most two skipped 15-minute log backups; after the operator's own promotion a 10-second backstop (recorded)
   lets such a member, shown CONNECTED and SUSPEND_FROM_PARTNER, take the gated path. A joined member
   shown CONNECTED and SUSPEND_FROM_PARTNER takes it at once. `status.replicas[].seeding` says which
   of the three it is, with the row and both views. **Established on real SQL Server** (runs 44316883608,

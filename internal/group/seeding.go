@@ -19,6 +19,7 @@ package group
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -178,10 +179,19 @@ func (st *state) seedingMembers(slots map[string]*coordinationv1.Lease, now time
 		if m == st.g.Status.Primary {
 			continue
 		}
-		if cls, _ := st.seedClassOf(st.g.Status.Primary, m); cls != seedNo {
-			out[m] = true // being seeded, or unclear: hold
+		cls, why := st.seedClassOf(st.g.Status.Primary, m)
+		switch cls {
+		case seedYes:
+			st.endUnclear(m)
+			out[m] = true // being seeded: hold
 			continue
+		case seedUnclear:
+			if st.holdUnclear(m, why, now) {
+				out[m] = true // unclear: hold, at most maxLeaseHold per stretch
+			}
+			continue // released: no slot and no Lease, the join grace included
 		}
+		st.endUnclear(m)
 		// the join grace bridges a JOIN that was sent until its seeding row appears; a member whose
 		// last JOIN failed (status.joinAttempts) is not being seeded: no slot, no seed Lease during
 		// its backoff
@@ -189,7 +199,84 @@ func (st *state) seedingMembers(slots map[string]*coordinationv1.Lease, now time
 			out[m] = true
 		}
 	}
+	st.unclearCondition()
 	return out, true
+}
+
+// holdUnclear: m reads unclear in this pass. Its stretch begins at the first such reading (wall
+// clock) and ends with a clear one (endUnclear); the slot and the seed Lease are held for at most
+// maxLeaseHold of it, then released for the rest of the stretch, with a warning event once.
+// Holding protects a seed from a log backup; releasing protects the tenant's recovery point.
+func (st *state) holdUnclear(m, why string, now time.Time) bool {
+	u := st.unclear(m)
+	if u == nil {
+		st.g.Status.SeedingUnclear = append(st.g.Status.SeedingUnclear, sqlv1alpha1.UnclearSeeding{Member: m, Since: metav1.NewTime(now)})
+		u = &st.g.Status.SeedingUnclear[len(st.g.Status.SeedingUnclear)-1]
+	}
+	if st.unclearWhy == nil {
+		st.unclearWhy = map[string]string{}
+	}
+	st.unclearWhy[m] = why
+	if u.Released {
+		return false
+	}
+	if now.Sub(u.Since.Time) < maxLeaseHold {
+		return true
+	}
+	u.Released = true
+	st.events = append(st.events, [3]string{corev1.EventTypeWarning, "SeedingUnclearReleased", fmt.Sprintf(
+		"%s read unclear for %s (%s): its seeding slot and the seed Lease are released, so log backups of %s run again. %s",
+		m, maxLeaseHold, why, st.g.Spec.DatabaseName, unclearCheck(m))})
+	return false
+}
+
+func unclearCheck(m string) string {
+	return fmt.Sprintf("Check whether a seed really runs toward %s: the row's state on the primary (sys.dm_hadr_automatic_seeding) and "+
+		"its transferred bytes (sys.dm_hadr_physical_seeding_stats). If it does, expect the next log backup to disturb it and %s to need a re-seed", m, m)
+}
+
+func (st *state) unclear(m string) *sqlv1alpha1.UnclearSeeding {
+	for i := range st.g.Status.SeedingUnclear {
+		if st.g.Status.SeedingUnclear[i].Member == m {
+			return &st.g.Status.SeedingUnclear[i]
+		}
+	}
+	return nil
+}
+
+// endUnclear ends m's unclear stretch (a clear reading: being seeded or not being seeded).
+func (st *state) endUnclear(m string) {
+	st.g.Status.SeedingUnclear = slices.DeleteFunc(st.g.Status.SeedingUnclear, func(u sqlv1alpha1.UnclearSeeding) bool { return u.Member == m })
+}
+
+// unclearCondition publishes which members read unclear in this pass, why, and until when their
+// hold lasts (or that it was released, with what a person checks).
+func (st *state) unclearCondition() {
+	defer func() { st.unclearWhy = nil }()
+	if len(st.unclearWhy) == 0 {
+		if c := findCond(st.g, CondSeedingUnclear); c != nil && c.Status == metav1.ConditionTrue {
+			setCond(st.g, CondSeedingUnclear, metav1.ConditionFalse, "None", "")
+		}
+		return
+	}
+	reason := "Holding"
+	var parts []string
+	for _, u := range st.g.Status.SeedingUnclear {
+		why, ok := st.unclearWhy[u.Member]
+		if !ok {
+			continue
+		}
+		until := u.Since.Add(maxLeaseHold).UTC().Format(time.RFC3339)
+		line := fmt.Sprintf("%s reads unclear since %s: %s; ", u.Member, u.Since.UTC().Format(time.RFC3339), why)
+		if u.Released {
+			reason = "HoldReleased"
+			line += "its seeding slot and the seed Lease were released at " + until + " (log backups run); " + unclearCheck(u.Member)
+		} else {
+			line += "its seeding slot and the seed Lease are held until " + until
+		}
+		parts = append(parts, line)
+	}
+	setCond(st.g, CondSeedingUnclear, metav1.ConditionTrue, reason, strings.Join(parts, " | "))
 }
 
 // syncSeeding renews this group's seeding slots and its seed Lease while seeding actually runs and
@@ -216,7 +303,7 @@ func (r *Reconciler) syncSeeding(ctx context.Context, st *state) error {
 	// slot was released, and the JOIN took effect a moment later) gets one again: it may exceed
 	// the limit by that one seed; another member's slot is never taken for it.
 	for m := range seeding {
-		if slots[m] == nil {
+		if cls, _ := st.seedClassOf(st.g.Status.Primary, m); slots[m] == nil && cls == seedYes { // never for "unclear"
 			if l, err := r.ensureSlot(ctx, st, m); err != nil {
 				return err
 			} else if l != nil {

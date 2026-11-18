@@ -231,6 +231,15 @@ type GroupLoginStatus struct {
 	Members []LoginMemberStatus `json:"members,omitempty"`
 }
 
+// UnclearSeeding is one member's current stretch of "unclear" seeding readings.
+type UnclearSeeding struct {
+	Member string      `json:"member"`
+	Since  metav1.Time `json:"since"`
+	// Released: the 30-minute hold ended; nothing is held again in this stretch.
+	// +optional
+	Released bool `json:"released,omitempty"`
+}
+
 // JoinAttempt is the failed JOINs of one member that is not joined yet.
 type JoinAttempt struct {
 	Member   string `json:"member"`
@@ -499,6 +508,13 @@ type SQLDatabaseGroupStatus struct {
 	// Blocked JoinFailed only after the last attempt. The entry is removed once the member is joined.
 	// +optional
 	JoinAttempts []JoinAttempt `json:"joinAttempts,omitempty"`
+	// SeedingUnclear records members whose seeding reads "unclear" (an open seeding row toward
+	// them while one view disagrees or cannot be read): when the current stretch began (wall
+	// clock) and whether its hold ended. The seeding slot and the seed Lease are held for such a
+	// member for at most 30 minutes per stretch (the rejoin's maximum seed Lease hold), then
+	// released and not taken again until a clear reading ends the stretch.
+	// +optional
+	SeedingUnclear []UnclearSeeding `json:"seedingUnclear,omitempty"`
 	// PrimaryHistory records, per member that was primary, the epoch and the position at which it
 	// stopped being primary (its fork; "" = unknown): filled at bootstrap / adoption, at a planned
 	// move's promotion, at a stale-primary demotion and from observation (a primary change or an epoch

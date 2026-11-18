@@ -83,6 +83,9 @@ const (
 	CondEpochChanged = "EpochChanged"
 	// CondSeedLeaseReleased: a rejoin ran past the maximum seed Lease hold; the Lease was released.
 	CondSeedLeaseReleased = "SeedLeaseReleased"
+	// CondSeedingUnclear: a member's seeding reads unclear; the slot and the seed Lease are held
+	// for it until the hold limit (reason Holding), then released (reason HoldReleased).
+	CondSeedingUnclear = "SeedingUnclear"
 	// CondAutomaticRemedyOff: a remedy the operator would send itself is off (flags); it reports what
 	// it would send.
 	CondAutomaticRemedyOff = "AutomaticRemedyOff"
@@ -205,12 +208,14 @@ type state struct {
 	// this pass still explains its own promotion).
 	startTransition *sqlv1alpha1.GroupTransition
 	// events collected by state methods (no recorder there), emitted by the reconcile
-	events  [][3]string
-	set     *sqlv1alpha1.SQLInstanceSet
-	members []string
-	targets map[string]instanceset.Target
-	snaps   map[string]*MemberSnapshot
-	ag      string
+	events [][3]string
+	// unclearWhy: members whose seeding reads unclear in this pass, with why (seeding.go)
+	unclearWhy map[string]string
+	set        *sqlv1alpha1.SQLInstanceSet
+	members    []string
+	targets    map[string]instanceset.Target
+	snaps      map[string]*MemberSnapshot
+	ag         string
 	// configured: the instance set reports the member Reachable and Configured (endpoint and peer
 	// certificates in place). Needed for JOIN and bootstrap, not for observing.
 	configured map[string]bool

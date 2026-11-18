@@ -670,6 +670,31 @@ spec:
                   - member
                   type: object
                 type: array
+              seedingUnclear:
+                description: |-
+                  SeedingUnclear records members whose seeding reads "unclear" (an open seeding row toward
+                  them while one view disagrees or cannot be read): when the current stretch began (wall
+                  clock) and whether its hold ended. The seeding slot and the seed Lease are held for such a
+                  member for at most 30 minutes per stretch (the rejoin's maximum seed Lease hold), then
+                  released and not taken again until a clear reading ends the stretch.
+                items:
+                  description: UnclearSeeding is one member's current stretch of "unclear"
+                    seeding readings.
+                  properties:
+                    member:
+                      type: string
+                    released:
+                      description: 'Released: the 30-minute hold ended; nothing is
+                        held again in this stretch.'
+                      type: boolean
+                    since:
+                      format: date-time
+                      type: string
+                  required:
+                  - member
+                  - since
+                  type: object
+                type: array
               sequenceNumber:
                 type: string
               serviceUID:

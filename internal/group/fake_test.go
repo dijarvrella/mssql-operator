@@ -152,6 +152,9 @@ type fakeCluster struct {
 	// 41180 (run 44322899497); joinErrNotJoined: the next n JOINs return 41180 without effect
 	// (-1: every JOIN).
 	joinErrJoined, joinErrNotJoined map[string]int
+	// openRows: open seeding rows a primary shows whatever the replica's state (primary server ->
+	// replica server -> current_state), e.g. toward a replica it cannot reach.
+	openRows map[string]map[string]string
 	// joinErrResolving: the next n JOINs create the local replica but leave it RESOLVING (never
 	// connected) and return 41180.
 	joinErrResolving map[string]int
@@ -802,6 +805,9 @@ func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*Member
 					ri.SyncState = syncNOT
 				}
 				gi.Replicas[s] = ri
+			}
+			for s, state := range c.openRows[m.server] {
+				c.seedRow(gi, s, state, c.clock())
 			}
 		}
 		snap.Groups[name] = gi
