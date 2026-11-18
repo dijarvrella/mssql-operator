@@ -24,7 +24,7 @@ days from N on, and the key tables are copied into this document.
 |---|---|---|---|
 | H | https://github.com/dijarvrella/mssql-operator/actions/runs/44239666531 | eb7ac9b | core, t03-three, t03-two, resync, failover-boundary, Standard (all green at the time; the core job's T01 XFAIL hid a write outage, 14.2 item 2) |
 | N | https://github.com/dijarvrella/mssql-operator/actions/runs/44244193150 | eeb0dc1 | the matrix after the review: remedy-rate, stale-primary added (its core job FAILED on a harness bug in T01, fixed in 52bee47; its 1 GB LR case filled the disk, see C18) |
-| N2 | RUN_N2_PLACEHOLDER | RUN_N2_COMMIT | the landing run of this PR |
+| N3 | https://github.com/dijarvrella/mssql-operator/actions/runs/44248535460 | 8904a16 | the matrix with T01 in its own part (T01 XFAIL on the exact #20 signature in this run; resync job not started, runner refusal; remedy-rate-1 INCOMPLETE on a JOIN race, msg 41180) |
 
 Earlier exploratory runs (44219312407 ... 44235077160) were made from commits that were rebased
 away; they are not cited. Results only those runs had were re-run in H or N. The fencing,
@@ -51,7 +51,7 @@ partial-partition and COPY_ONLY rejoin cases are in the follow-up PR #28 and its
 | C15 | A plain, non-forced FAILOVER on a SYNCHRONIZED target can leave two primaries, the target one epoch ahead (the 2026-10-01 state) | RECORDED | TR4, FB matrix | H: two primaries in TR4 and in 6 of 14 FB cases, including a fresh healthy three-replica group (FBa) |
 | C16 | No DMV-checkable precondition separates the FAILOVER cases that demote from those that do not | RECORDED, weak | FB before-state tables | one run per case; the same case gave different results in an earlier run |
 | C17 | The post-promotion step "SET (ROLE = SECONDARY), wait W, RESUME" resynchronizes a suspended replica; back to back (W = 0) it does not | RECORDED, rate measured | `TestSQLServerRemedyRate` (5 fresh groups per W) | N: W = 0 s: 0 of 5; W = 1, 2, 3, 5, 10 s: 5 of 5 each (30 fresh groups, 5 MB) |
-| C18 | Rejoin keeping the left-behind copy (REMOVE REPLICA, RESTORE LOG WITH NORECOVERY, ADD REPLICA with manual seeding, JOIN, SET HADR AVAILABILITY GROUP) resynchronizes without a re-seed | RECORDED | RS7 (5 MB), LR (1 GB) | H: 16.0 s on 5 MB; 1 GB filled the runner disk in N; 500 MB: LR_PLACEHOLDER |
+| C18 | Rejoin keeping the left-behind copy (REMOVE REPLICA, RESTORE LOG WITH NORECOVERY, ADD REPLICA with manual seeding, JOIN, SET HADR AVAILABILITY GROUP) resynchronizes without a re-seed | RECORDED | RS7 (5 MB), LR (1 GB) | H: 16.0 s on 5 MB; N3: 34 s on 520 MB (copy-only tail); 1 GB filled the runner disk in N |
 | C19 | Its time follows the log since the replica's position, not the database size, so a 67 GB database needs no full re-seed | EXTRAPOLATED from 5 MB and 1 GB | RS7, LR | nothing above 1 GB was run (runner disk) |
 | C20 | A returned isolated old primary (still PRIMARY) refuses SET ROLE (41104); after OFFLINE it accepts SET ROLE once enough time has passed | RECORDED, threshold measured | `TestSQLServerStalePrimaryWait` | N: SET ROLE after OFFLINE + 2 s and + 4 s: 41104 (new primary still showed it DISCONNECTED); + 8, 12, 16 s: accepted; waiting until the new primary showed it CONNECTED: 4.2 s, accepted, SYNCHRONIZED. One sample per wait |
 | C21 | On Enterprise, REQUIRED and OFFLINE are accepted without the `external_cluster` context; FAILOVER is not (msg 47104) | RECORDED | TR2, FBj | H |
@@ -195,7 +195,10 @@ the Linux article's force-failover steps refer to that section
 (https://learn.microsoft.com/en-us/sql/linux/sql-server-linux-availability-group-failover-ha).
 Neither mentions the SET ROLE and the wait that the evidence needs on EXTERNAL groups.
 
-**Large databases** (C18, C19): LR_TABLE_PLACEHOLDER
+**Large databases** (C18, C19): in N3 the copy-preserving rejoin (COPY_ONLY tail, no regular log
+backup since before the move) of a 520 MB database was SYNCHRONIZED 34 s after it started (16 s on
+5 MB in H). A 1 GB database with three instances filled the runner's disk in N. Nothing larger was
+run; the 67 GB case stays EXTRAPOLATED.
 
 ## 14.5 Plain FAILOVER (H, one run per case: RECORDED)
 
