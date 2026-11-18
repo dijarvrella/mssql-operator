@@ -352,7 +352,14 @@ runs 44219312407, 44223843697, 44225792820, 44231864816, 44233465469, 4423507716
   on a replica the single recorded primary shows CONNECTED and SUSPEND_FROM_PARTNER (D2), never on one
   that is disconnected (endpoint, network or instance down) or seeding: such a replica is
   **reported** (condition `ReplicaDisconnected` with since when) and nothing is sent to it, no
-  generation, no transition. The attempts are bounded, then the rejoin if allowed, otherwise
+  generation, no transition. "Seeding" means a seeding of the replica's current incarnation: a row
+  of the primary's `sys.dm_hadr_automatic_seeding` in state SEEDING that started after the operator
+  last joined the member (`status.memberJoins`); a row in another state, or from before the last
+  JOIN, is not. After the operator's own promotion (planned move, more than 10 s after the step) the
+  seeding belief is not kept for a replica the primary shows CONNECTED and SUSPEND_FROM_PARTNER, nor
+  for the move's RESOLVING old primary: they take the gated SET ROLE / RESUME path, with a note (T01,
+  run 44284994153: open rows after FORCE kept a and c "seeding" and nothing was sent for two
+  minutes). The attempts are bounded, then the rejoin if allowed, otherwise
   `ResyncNeedsRejoin`. Time during which a member cannot be read does not count against its attempts
   (item 4). More than `FlapLimit` remedy cycles of one replica within `FlapWindow` (default 3 in an
   hour; the cycles are kept after a remedy is cleared) stop automatic action for it: `ResyncFlapping`
