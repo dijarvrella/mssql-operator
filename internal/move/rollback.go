@@ -247,12 +247,12 @@ func (r *Reconciler) rollbackView(ctx context.Context, st *state) (writableOn, b
 }
 
 func lostWayOut(blocking []string) string {
-	var names []string
+	names := make([]string, 0, len(blocking))
 	for _, u := range blocking {
 		n, _, _ := strings.Cut(u, " ")
 		names = append(names, n)
 	}
-	var asserts []string
+	asserts := make([]string, 0, len(names))
 	for _, n := range names {
 		asserts = append(asserts, lostAssertion(n))
 	}
@@ -356,15 +356,6 @@ func (r *Reconciler) newTierQuiet(ctx context.Context, st *state) (string, error
 	return "", nil
 }
 
-// sourceRecoveryWrite sends a rollback statement to the source behind its switch and the identity
-// guard (same batch). guard is GuardTail (RESTORING after this move's tail) or GuardOnlineNoGroup.
-func (r *Reconciler) sourceRecoveryWrite(ctx context.Context, st *state, guard, stmt string, bound time.Duration) error {
-	batch, err := sourceRecoveryBatch(st, guard, stmt)
-	if err != nil {
-		return err
-	}
-	return r.SQL.Exec(ctx, st.source, "", batch, bound)
-}
 
 // sourceRecoveryBatch builds the guarded batch in the reconcile (never in a statement's goroutine).
 func sourceRecoveryBatch(st *state, guard, stmt string) (string, error) {
