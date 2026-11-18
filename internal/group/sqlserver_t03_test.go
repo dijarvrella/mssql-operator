@@ -338,7 +338,7 @@ func rejoin(k *sqltest.Case, p, prim *sqltest.Instance) {
 // twoReplicaUnblock runs the design 3.6 variants U1 and U2 on a two-replica group whose promoted
 // target cannot commit: U1 lowers REQUIRED to 0; if that is not enough, U2 removes the lost replica.
 func twoReplicaUnblock(k *sqltest.Case, target, lost *sqltest.Instance, probeBase int64, forceAt time.Time) time.Duration {
-	_ = k.Run(target, "U1: REQUIRED=0 on the new primary", SetRequiredSQL(k.AG, 0))
+	_ = k.RunWithin(target, "U1: REQUIRED=0 on the new primary (20 s bound)", SetRequiredSQL(k.AG, 0), 20*time.Second)
 	pr := sqltest.ProbeWrite(target.Conn(), k.Database, probeBase+800_000, 20*time.Second)
 	k.Number("U1 (REQUIRED 0): write", "%s", pr.String())
 	if pr.OK {

@@ -81,6 +81,15 @@ func (c *Case) Run(in *Instance, what, batch string) error {
 	return err
 }
 
+// RunWithin is Run with its own timeout (for statements that may block, such as REQUIRED changes
+// on a primary without synchronized partners).
+func (c *Case) RunWithin(in *Instance, what, batch string, timeout time.Duration) error {
+	c.T.Helper()
+	d, err := ExecTimed(in.Conn(), "master", batch, timeout)
+	c.Env.Report.Statement(c.T, c.ID, in.Member, what, d, err)
+	return err
+}
+
 // RunIn sends a batch in a database.
 func (c *Case) RunIn(in *Instance, database, what, batch string) error {
 	c.T.Helper()

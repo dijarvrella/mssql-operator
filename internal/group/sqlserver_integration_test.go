@@ -30,6 +30,7 @@ package group
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"slices"
@@ -63,6 +64,31 @@ func maxServerMemoryMB() int64 {
 		return v
 	}
 	return 768
+}
+
+// itestMember, open and execIn serve the single-instance tenant login test
+// (sqlserver_logins_integration_test.go), which reaches one instance on 127.0.0.1 through
+// SQLOP_TEST_SQL_PORT; the workflow publishes member a's port for it.
+type itestMember struct {
+	name   string
+	target instanceset.Target
+}
+
+func open(t instanceset.Target, database string) (*sql.DB, error) {
+	return sqltest.Open(sqltest.Conn{Host: t.Host, Port: t.Port, User: t.User, Password: t.Password}, database)
+}
+
+func execIn(t *testing.T, tg instanceset.Target, database, q string) error {
+	t.Helper()
+	db, err := open(tg, database)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = db.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	_, err = db.ExecContext(ctx, q)
+	return err
 }
 
 // itestSet is the SQLInstanceSet the container names and endpoint aliases were derived from.
