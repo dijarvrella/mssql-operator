@@ -87,8 +87,9 @@ test logs. Run N below means the workflow run in this table.
 8. **A plain, non-forced FAILOVER on a SYNCHRONIZED target can leave two primaries** (the 2026-10-01
    state) even on a healthy three-replica group: in run 8 (RS-F1) the old primary stayed PRIMARY at
    epoch 8 while the target became PRIMARY at epoch 9, and no write reached the target in 30 s. On a
-   fresh group the same statement demoted the old primary cleanly (TR4, run 7). The boundary is
-   being mapped (14.6); until then the non-forced path is not safe.
+   fresh group the same statement demoted the old primary cleanly (TR4, run 7). The boundary matrix
+   (14.6, run 9) found two primaries in five situations, one with a write accepted by the old
+   primary after the promotion, and no DMV-checkable precondition: the non-forced path is rejected.
 9. On Enterprise both `REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT` and OFFLINE were accepted
    WITHOUT the `external_cluster` session context (TR2, run 7). `SET (ROLE = SECONDARY)` on a
    healthy primary, and on a RESOLVING replica while nobody is PRIMARY, is refused with 41104 (TR1,
@@ -107,8 +108,8 @@ REPLICA. Standard mode cannot work as designed.
 1. **Every promotion (planned and unplanned) ends with a verified re-synchronization step**
    (move.go `demoteOld` / `StepResume`; design 3.5 and 3.6 step 5). Evidence: items 2 and 3.
    Sequence in 14.3. The move is Done only when the exit condition there holds.
-2. **Do not use the non-forced FAILOVER** for planned moves until 14.6 gives a checkable
-   precondition; keep OFFLINE + FORCE_FAILOVER. Evidence: item 8.
+2. **Do not use the non-forced FAILOVER**; keep OFFLINE + FORCE_FAILOVER, and detect two primaries
+   (recover: OFFLINE on the stale one, wait, SET ROLE, RESUME). Evidence: item 8, 14.6.
 3. **Two-replica unplanned failover = U2 (REMOVE REPLICA)**, with 30-60 s for the statement in the
    budget; drop U1. Evidence: item 4.
 4. **Standard mode**: drop it, or redesign its write fence without REQUIRED. Evidence: item 5.
@@ -223,11 +224,43 @@ groups (https://learn.microsoft.com/en-us/sql/linux/sql-server-linux-availabilit
 Neither mentions that a RESUME may need a preceding `SET (ROLE = SECONDARY)` and a wait, which is
 what the evidence shows on EXTERNAL groups.
 
-## 14.6 Plain FAILOVER boundary (run 9)
+## 14.6 Plain FAILOVER boundary (run 9, CONFIRMED)
 
-To be filled from run 9: cases FBa-FBl (two/three replicas, REQUIRED 0/1, third replica suspended
-or cut, old primary paused, endpoint stopped, cut, or restarted concurrently as in the incident,
-ten databases in one group, no session context, after forced promotions, after a re-added replica).
+`ALTER AVAILABILITY GROUP [ag] FAILOVER` (non-forced, with the `external_cluster` context) on a
+SYNCHRONIZED target, writer on the old primary, one fresh group per case (`TestSQLServerFailoverBoundary`).
+"Third" = the replica that took no part.
+
+| Case | Result | Old primary after | Writes | Recovery that worked |
+|---|---|---|---|---|
+| FBa 3 replicas, REQUIRED 1, healthy | demoted, one epoch | SECONDARY | target 0.11 s; old refused (976) | third NOT SYNCHRONIZING: SET ROLE / wait / RESUME |
+| FBb 2 replicas, REQUIRED 1, healthy | demoted, all SYNCHRONIZED | SECONDARY | target 0.18 s | none needed |
+| **FBc 2 replicas, REQUIRED 0, healthy** | **two PRIMARY**: old epoch 1, target epoch 2 | PRIMARY (writes time out) | target refused (983) | SET ROLE on old -> 41104; OFFLINE, 16 s, SET ROLE ok, RESUME |
+| FBd 3 replicas, REQUIRED 0, healthy | demoted | SECONDARY | target 0.09 s | third stuck, ladder |
+| FBe1 third replica suspended | demoted | SECONDARY | target 0.10 s | ladder |
+| FBe2 third replica cut off | demoted | SECONDARY | target 0.24 s | ladder |
+| **FBf old primary paused (docker pause) at FAILOVER** | **two PRIMARY** (old epoch 1, target epoch 2) | PRIMARY | target refused (988) | 41104, then OFFLINE / 16 s / SET ROLE ok |
+| **FBg1 old primary's endpoint stopped** | **two PRIMARY** | PRIMARY and **accepted a write 0.47 s after the FAILOVER** | target refused (988) | 41104, then OFFLINE / 16 s / SET ROLE ok |
+| FBg2 old primary cut from its peers | demoted | SECONDARY | target 0.19 s | ladder |
+| FBh 2 replicas, REQUIRED 0, old primary restarted concurrently (the incident's timing) | demoted, all SYNCHRONIZED | SECONDARY | target 0.19 s | none needed |
+| FBh3 same with 3 replicas, REQUIRED 1 | demoted | SECONDARY | target 0.12 s | ladder |
+| **FBi 2 replicas, REQUIRED 0, ten databases** | **two PRIMARY** | PRIMARY | target refused (983) | 41104, then OFFLINE / 16 s / SET ROLE ok |
+| FBi-h ten databases, old primary restarted concurrently | FAILOVER refused, msg 41142 | RESOLVING, nobody PRIMARY | none | ladder |
+| FBj without the `external_cluster` context | refused, msg 47104 ("EXTERNAL cluster type") | PRIMARY, unchanged | old 0.10 s | none needed |
+| FBk after two forced promotions | demoted | SECONDARY | target 0.11 s | ladder |
+| FBl after the third replica was re-added | demoted | SECONDARY | target 0.15 s | ladder |
+| RS-F1, run 8: 3 replicas, REQUIRED 1, healthy, long history | **two PRIMARY** | PRIMARY | none on the target in 30 s | (not recovered in that run) |
+
+What it means: the non-forced FAILOVER left two primaries in five situations, including a
+completely healthy two-replica group with REQUIRED 0 (FBc) and a healthy three-replica group with a
+long history (RS-F1), and once the old primary even acknowledged a write after the target was
+promoted (FBg1). The before-state DMVs of FBc and RS-F1 were indistinguishable from the cases that
+demoted, so **no precondition checkable from the DMVs was found**; the non-forced path is rejected
+(coordinator decision 2026-11-18). Where it demoted, the third replica was left NOT SYNCHRONIZING
+exactly as after FORCE_FAILOVER, so it saves no recovery step either. The two-primary state is the
+2026-10-01 incident; it is recovered by OFFLINE on the stale primary, a wait until the new primary
+sees it CONNECTED (16 s here), SET (ROLE = SECONDARY), RESUME. In every case no acknowledged write
+from before the FAILOVER was missing on the target. Without the session context FAILOVER is refused
+(47104), unlike REQUIRED and OFFLINE (item 9).
 
 ## 14.7 Can `--allow-planned-moves` be enabled?
 
