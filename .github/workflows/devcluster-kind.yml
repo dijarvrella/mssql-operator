@@ -122,12 +122,13 @@ jobs:
 
       - name: SQL Server images into the local registry (pulled once from mcr)
         run: |
+          # skopeo copies the manifest as it is, so the digest stays the one in the manifests
+          # (docker pull + push rewrites an OCI manifest and changes the digest).
           for img in "$SQL_IMAGE" "$SQL_ROLLOUT_IMAGE"; do
-            docker pull -q "$img"
             digest=${img#*@}
-            docker tag "$img" "localhost:5001/mssql/server:${digest#sha256:}"
-            docker push -q "localhost:5001/mssql/server:${digest#sha256:}"
-            docker rmi "$img" "localhost:5001/mssql/server:${digest#sha256:}" >/dev/null
+            skopeo copy --quiet --dest-tls-verify=false "docker://$img" "docker://localhost:5001/mssql/server:${digest#sha256:}"
+            got=$(skopeo inspect --tls-verify=false --format '{{.Digest}}' "docker://localhost:5001/mssql/server:${digest#sha256:}")
+            [ "$got" = "$digest" ] || { echo "::error::digest changed in the copy: $got"; exit 1; }
           done
           # same manifest, same digest, served by the local registry
           echo "LOCAL_SQL_IMAGE=localhost:5001/mssql/server@${SQL_IMAGE#*@}" >> "$GITHUB_ENV"
