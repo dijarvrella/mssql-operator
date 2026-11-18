@@ -82,9 +82,18 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/kit-tools"
           if ! command -v shellcheck >/dev/null; then
+            # the release is .tar.xz; the self-hosted runner image has no xz
+            if ! command -v xz >/dev/null; then
+              for i in 1 2 3; do
+                sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends xz-utils && break
+                [ "$i" = 3 ] && { echo "::error::apt-get failed three times"; exit 1; }
+                sleep $((i * 10))
+              done
+            fi
             curl -fsSL -o "$RUNNER_TEMP/sc.tar.xz" https://github.com/koalaman/shellcheck/releases/download/v0.10.0/shellcheck-v0.10.0.linux.x86_64.tar.xz
             echo "6c881ab0698e4e6ea235245f22832860544f17ba386442fe7e9d629f8cbedf87  $RUNNER_TEMP/sc.tar.xz" | sha256sum -c -
-            tar -xJf "$RUNNER_TEMP/sc.tar.xz" -C "$RUNNER_TEMP" && mv "$RUNNER_TEMP/shellcheck-v0.10.0/shellcheck" "$RUNNER_TEMP/kit-tools/"
+            tar -xJf "$RUNNER_TEMP/sc.tar.xz" -C "$RUNNER_TEMP"
+            mv "$RUNNER_TEMP/shellcheck-v0.10.0/shellcheck" "$RUNNER_TEMP/kit-tools/"
           fi
           if ! command -v yq >/dev/null; then
             curl -fsSL -o "$RUNNER_TEMP/kit-tools/yq" https://github.com/mikefarah/yq/releases/download/v4.44.3/yq_linux_amd64
@@ -92,6 +101,7 @@ jobs:
             chmod +x "$RUNNER_TEMP/kit-tools/yq"
           fi
           echo "$RUNNER_TEMP/kit-tools" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/kit-tools/shellcheck" --version 2>/dev/null | sed -n 2p || shellcheck --version | sed -n 2p
 
       - name: Dev cluster kit (rendered manifests current and valid, scripts lint)
         run: |
