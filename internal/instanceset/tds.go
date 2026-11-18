@@ -40,7 +40,11 @@ const tdsTimeout = 30 * time.Second
 // certificate); the connection is still encrypted. Pinning the member's certificate is SQLOP-6.
 type TDSClient struct{}
 
-func (TDSClient) open(t Target) (*sql.DB, error) {
+// tdsDSN is the instance set's connection string. It sets no "connection timeout": go-mssqldb
+// applies that to every read on the connection, so it failed any statement running longer than its
+// value ("i/o timeout"; SQLOP-8 real-SQL run). Every call is bounded by its context instead;
+// "dial timeout" bounds the TCP connect.
+func tdsDSN(t Target) string {
 	u := &url.URL{
 		Scheme: "sqlserver",
 		User:   url.UserPassword(t.User, t.Password),
@@ -50,13 +54,14 @@ func (TDSClient) open(t Target) (*sql.DB, error) {
 	q.Set("database", "master")
 	q.Set("encrypt", "true")
 	q.Set("TrustServerCertificate", "true")
-	// No "connection timeout": go-mssqldb applies it to every read on the connection, so it failed
-	// any statement running longer than 5 s ("i/o timeout", SQLOP-8 real-SQL run). Every call is
-	// bounded by its context instead; "dial timeout" bounds the TCP connect.
 	q.Set("dial timeout", "3")
 	q.Set("app name", "mssql-operator")
 	u.RawQuery = q.Encode()
-	db, err := sql.Open("sqlserver", u.String())
+	return u.String()
+}
+
+func (TDSClient) open(t Target) (*sql.DB, error) {
+	db, err := sql.Open("sqlserver", tdsDSN(t))
 	if err != nil {
 		return nil, err
 	}

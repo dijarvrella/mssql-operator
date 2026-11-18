@@ -99,6 +99,22 @@ func poolKey(t instanceset.Target) string {
 	return fmt.Sprintf("%s:%d/%x", t.Host, t.Port, sum[:8])
 }
 
+// poolDSN is the connection string of the group pool. It sets no "connection timeout":
+// go-mssqldb applies that to every read on the connection, so it failed any statement running
+// longer than its value ("i/o timeout"; JOIN takes 8-13 s on real SQL Server, SQLOP-8). Every call
+// is bounded by its context instead; "dial timeout" bounds the TCP connect.
+func poolDSN(t instanceset.Target) string {
+	u := &url.URL{Scheme: "sqlserver", User: url.UserPassword(t.User, t.Password), Host: net.JoinHostPort(t.Host, strconv.Itoa(t.Port))}
+	q := url.Values{}
+	q.Set("database", "master")
+	q.Set("encrypt", "true")
+	q.Set("TrustServerCertificate", "true")
+	q.Set("dial timeout", "3")
+	q.Set("app name", "mssql-operator-groups")
+	u.RawQuery = q.Encode()
+	return u.String()
+}
+
 func (p *Pool) db(t instanceset.Target) (*sql.DB, error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -117,18 +133,7 @@ func (p *Pool) db(t instanceset.Target) (*sql.DB, error) {
 			delete(p.dbs, old)
 		}
 	}
-	u := &url.URL{Scheme: "sqlserver", User: url.UserPassword(t.User, t.Password), Host: net.JoinHostPort(t.Host, strconv.Itoa(t.Port))}
-	q := url.Values{}
-	q.Set("database", "master")
-	q.Set("encrypt", "true")
-	q.Set("TrustServerCertificate", "true")
-	// No "connection timeout": go-mssqldb applies it to every read on the connection, so it failed
-	// any statement running longer than 5 s ("i/o timeout", SQLOP-8 real-SQL run). Every call is
-	// bounded by its context instead; "dial timeout" bounds the TCP connect.
-	q.Set("dial timeout", "3")
-	q.Set("app name", "mssql-operator-groups")
-	u.RawQuery = q.Encode()
-	db, err := sql.Open("sqlserver", u.String())
+	db, err := sql.Open("sqlserver", poolDSN(t))
 	if err != nil {
 		return nil, err
 	}
