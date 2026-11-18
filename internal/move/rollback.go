@@ -18,6 +18,8 @@ package move
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"slices"
@@ -212,71 +214,178 @@ func lostAssertion(m string) string {
 	return fmt.Sprintf("%s's copy is destroyed or will never be started again, and any write that only %s held is given up", m, m)
 }
 
-// rollbackView reads every recorded member. Without a recorded RECOVER no copy can be writable
-// and unreadable members do not block. With one, an unreadable member blocks unless a person
-// declared it lost (honoured only while the operator observes it unreadable).
-func (r *Reconciler) rollbackView(ctx context.Context, st *state) (writableOn, blocking, lost []string, warn string) {
-	w, unreadable := r.writableMembers(ctx, st)
-	if !recoverRecorded(st.mv) {
-		return w, nil, nil, ""
-	}
-	for _, u := range unreadable {
-		m, _, _ := strings.Cut(u, " ")
-		if l, ok := lostDeclared(st.mv, m); ok {
-			lost = append(lost, m)
-			if rb := st.mv.Status.Rollback; rb == nil || !slices.Contains(rb.LostMembers, m) {
-				if rb != nil {
-					rb.LostMembers = append(rb.LostMembers, m)
-				}
-				r.event(st.mv, corev1.EventTypeWarning, "MemberDeclaredLost", fmt.Sprintf("%s declared lost by %s (%s): %s", m, l.By, l.Reason, lostAssertion(m)))
-			}
-			continue
-		}
-		blocking = append(blocking, u)
-	}
-	if (len(blocking) > 0 || len(lost) > 0) && len(w) == 0 {
-		var names []string
-		for _, u := range blocking {
-			n, _, _ := strings.Cut(u, " ")
-			names = append(names, n)
-		}
-		names = append(names, lost...)
-		warn = fmt.Sprintf(" No readable member reports itself PRIMARY: the newest data may be only on %s; the right action is a failover on the new tier, not a way back.", strings.Join(names, ", "))
-	}
-	return w, blocking, lost, warn
+// The way back's rule, once a RECOVER was recorded: the source may be recovered only when EVERY
+// member is positively proven to hold nothing beyond what was shipped back to the source, or a
+// person declared it lost. Proven means exactly one of:
+//   (a) its copy does not exist;
+//   (b) its copy is RESTORING, in no availability group, and the highest position its instance
+//       reports (restore history, backups taken there, redo start) is not beyond the shipped bound;
+//   (c) it is the member this rollback took the new-tier tail from WITH NORECOVERY, RESTORING at
+//       that tail.
+// Every other observation (ONLINE in any role, RESOLVING, SECONDARY, in a group, position unknown,
+// member unreadable) blocks, with a condition that lists what was seen per member. "Not writable"
+// is not a proof: a RESOLVING ex-primary or a SECONDARY of a group without primary can hold the
+// tenant's newest writes.
+
+// memberStateID identifies one observation of a member (quoted by a lost-member statement).
+func memberStateID(m string, ms *MemberState) string {
+	sum := sha256.Sum256([]byte(strings.Join([]string{m, fmt.Sprint(ms.Exists), ms.State, ms.Group, ms.Role, ms.RestoredLSN, ms.BackedUpLSN, ms.RedoLSN}, "|")))
+	return hex.EncodeToString(sum[:8])
 }
 
-func lostWayOut(blocking []string) string {
-	names := make([]string, 0, len(blocking))
-	for _, u := range blocking {
-		n, _, _ := strings.Cut(u, " ")
-		names = append(names, n)
+func describe(ms *MemberState) string {
+	if !ms.Exists {
+		return "no copy"
 	}
-	asserts := make([]string, 0, len(names))
-	for _, n := range names {
-		asserts = append(asserts, lostAssertion(n))
+	g := "in no availability group"
+	if ms.Group != "" {
+		g = fmt.Sprintf("in availability group %s as %s", ms.Group, ms.Role)
 	}
-	return fmt.Sprintf(" The only way out without them: spec.rollback.lostMembers [{member, by, reason}] for %s, by which a person asserts that %s.",
-		strings.Join(names, ", "), strings.Join(asserts, "; and that "))
+	pos := ms.Position()
+	if pos == "" {
+		pos = "unknown"
+	}
+	return fmt.Sprintf("%s, %s, position %s (restored %q, backed up %q, redo %q)", ms.State, g, pos, ms.RestoredLSN, ms.BackedUpLSN, ms.RedoLSN)
+}
+
+// proofInput is what a proof is measured against.
+type proofInput struct {
+	bound      string // the position the source holds (what was shipped back), or the cutover tail
+	tailMember string // the member this rollback took the new-tier tail from ("" = none)
+	tailLSN    string
+	// stateOnly: the shipped bound is not known yet (the path is being chosen); only states are
+	// judged, positions are checked again before the recovery.
+	stateOnly bool
+}
+
+// proveMembers reads every recorded member and returns the observations and the members that
+// block. Declarations are honoured: for an unreadable member as they stand, for a readable one only
+// when they quote the observation's state id; never for a writable copy.
+func (r *Reconciler) proveMembers(ctx context.Context, st *state, in proofInput) (obs []sqlv1alpha1.MoveMemberObservation, blocking []string) {
+	mv := st.mv
+	for _, m := range recordedMembers(st) {
+		o := sqlv1alpha1.MoveMemberObservation{Member: m}
+		t, ok := st.targets[m]
+		var ms *MemberState
+		err := fmt.Errorf("no pod IP")
+		if ok {
+			ms, err = r.SQL.MemberState(ctx, t, mv.Spec.DatabaseName, mv.Status.SourceFamilyGUID)
+		}
+		if err != nil {
+			o.Detail = "cannot be read (" + err.Error() + ")"
+			if l, declared := lostDeclared(mv, m); declared {
+				o.Proof = "declared lost by " + l.By + " while unreadable"
+				r.honourLost(st, m, l, lostAssertion(m))
+			} else {
+				blocking = append(blocking, fmt.Sprintf("%s cannot be read (%v): it may hold the newest data", m, err))
+			}
+			obs = append(obs, o)
+			continue
+		}
+		o.Readable, o.State, o.Group, o.Role, o.Position = true, ms.State, ms.Group, ms.Role, ms.Position()
+		o.StateID = memberStateID(m, ms)
+		o.Detail = describe(ms)
+		restoringOutside := ms.Exists && ms.State == stateRESTORING && ms.Group == ""
+		pos := ms.Position()
+		switch {
+		case !ms.Exists:
+			o.Proof = "no copy"
+		case restoringOutside && in.tailMember == m && pos != "" && group.CompareLSN(pos, in.tailLSN) == 0:
+			o.Proof = "RESTORING at the new-tier tail " + in.tailLSN + " taken from it"
+		case restoringOutside && in.stateOnly:
+			o.Proof = "RESTORING in no group (its position is checked again before the recovery)"
+		case restoringOutside && pos != "" && in.bound != "" && group.CompareLSN(pos, in.bound) <= 0:
+			o.Proof = fmt.Sprintf("RESTORING in no group at %s, not beyond %s", pos, in.bound)
+		}
+		if o.Proof == "" {
+			l, declared := lostDeclared(mv, m)
+			isWritable := ms.Exists && ms.State == stateONLINE && (ms.Group == "" || ms.Role == rolePRIMARY)
+			if declared && !isWritable && l.StateID == o.StateID {
+				o.Proof = "declared lost by " + l.By + " for state " + o.StateID
+				r.honourLost(st, m, l, fmt.Sprintf("the copy on %s exists in state %s; declaring it lost gives up every write beyond %s and you must make sure it is never started as a primary again",
+					m, o.Detail, boundText(in)))
+			} else {
+				why := fmt.Sprintf("%s: %s, not proven to hold nothing beyond %s", m, o.Detail, boundText(in))
+				if declared && l.StateID != o.StateID && !isWritable {
+					why += fmt.Sprintf(" (the lost-member statement quotes state %q, observed now %q)", l.StateID, o.StateID)
+				}
+				blocking = append(blocking, why)
+			}
+		}
+		obs = append(obs, o)
+	}
+	mv.Status.WayBackObservations = obs
+	return obs, blocking
+}
+
+func boundText(in proofInput) string {
+	if in.bound == "" {
+		return "what is shipped back"
+	}
+	return "position " + in.bound
+}
+
+func (r *Reconciler) honourLost(st *state, m string, l sqlv1alpha1.MoveLostMember, assertion string) {
+	if rb := st.mv.Status.Rollback; rb != nil && slices.Contains(rb.LostMembers, m) {
+		return
+	}
+	if rb := st.mv.Status.Rollback; rb != nil {
+		rb.LostMembers = append(rb.LostMembers, m)
+	}
+	if !slices.Contains(st.lostHonoured, m) {
+		st.lostHonoured = append(st.lostHonoured, m)
+		r.event(st.mv, corev1.EventTypeWarning, "MemberDeclaredLost", fmt.Sprintf("%s declared lost by %s (%s): %s", m, l.By, l.Reason, assertion))
+	}
+}
+
+// proofHelp says, in plain words, what a person can do about members that block.
+func proofHelp() string {
+	return " What a person can do, per member: bring its copy to a state the move can take a tail from or prove (make the copy holding the newest " +
+		"writes ONLINE and PRIMARY, or outside its group, so the move takes its tail WITH NORECOVERY; take other copies out of their group, e.g. " +
+		"ALTER DATABASE ... SET HADR OFF, so they are RESTORING; the move sends none of these), or declare it lost in spec.rollback.lostMembers " +
+		"[{member, by, reason, stateID}] quoting the stateID in status.wayBackObservations (not needed for a member that cannot be read)."
 }
 
 // choosePath decides from the persisted record and what the instances report now.
 func (r *Reconciler) choosePath(ctx context.Context, st *state) (string, string, error) {
 	mv := st.mv
 	c := mv.Status.Cutover
-	writableOn, blocking, lost, warn := r.rollbackView(ctx, st)
+	writableOn, _ := r.writableMembers(ctx, st)
 	if len(writableOn) > 1 {
 		return "", "", fmt.Errorf("more than one member copy is writable (%s); a person must look first", strings.Join(writableOn, ", "))
 	}
 	if recoverRecorded(mv) {
-		if len(blocking) > 0 {
-			return "", "", fmt.Errorf("RECOVER was recorded, so the new tier may hold newer data on any member, and members cannot be read (%s).%s%s",
-				strings.Join(blocking, ", "), warn, lostWayOut(blocking))
-		}
-		st.lostHonoured = lost
 		if len(writableOn) == 1 {
-			// The current primary, from what the instances report now (not recoverSentTo).
-			return PathAfterRecovery, writableOn[0], nil
+			w := writableOn[0]
+			// Never "whoever says PRIMARY": no other member may be ahead of it.
+			obs, blocking := r.proveMembers(ctx, st, proofInput{stateOnly: true})
+			var wpos string
+			for _, o := range obs {
+				if o.Member == w {
+					wpos = o.Position
+				}
+			}
+			var ahead []string
+			for _, o := range obs {
+				if o.Member != w && o.Position != "" && wpos != "" && group.CompareLSN(o.Position, wpos) > 0 {
+					ahead = append(ahead, fmt.Sprintf("%s at %s", o.Member, o.Position))
+				}
+			}
+			if len(ahead) > 0 {
+				return "", "", fmt.Errorf("%s reports a writable copy at %s, but %s is ahead of it; the newest data is not on the writable copy. A person must look first", w, wpos, strings.Join(ahead, ", "))
+			}
+			for _, b := range blocking {
+				if strings.HasPrefix(b, w+" ") {
+					continue // the writable member is the one the tail is taken from
+				}
+				if strings.Contains(b, "cannot be read") {
+					return "", "", fmt.Errorf("RECOVER was recorded and %s; the newest data may be there.%s", b, proofHelp())
+				}
+			}
+			if wpos == "" {
+				r.event(mv, corev1.EventTypeWarning, "PositionUnknown", w+" reports a writable copy whose position is unknown; the other members are proven against its tail before the recovery")
+			}
+			return PathAfterRecovery, w, nil
 		}
 		g, err := r.getGroup(ctx, st)
 		if err != nil {
@@ -285,11 +394,14 @@ func (r *Reconciler) choosePath(ctx context.Context, st *state) (string, string,
 		if g != nil {
 			return "", "", fmt.Errorf("RECOVER was recorded and SQLDatabaseGroup %s exists; delete the group first (annotation %s)", g.Name, group.AnnotationConfirmDelete)
 		}
-		if warn != "" {
-			r.event(mv, corev1.EventTypeWarning, "WayBackWithoutPrimary", strings.TrimSpace(warn)+" Proceeding on the person's statement: the new tier's backups that exist are shipped back")
+		_, blocking := r.proveMembers(ctx, st, proofInput{stateOnly: true})
+		if len(blocking) > 0 {
+			return "", "", fmt.Errorf("RECOVER was recorded, so the new tier may hold newer data, and no member reports a writable copy to take a tail from. Not proven: %s.%s",
+				strings.Join(blocking, "; "), proofHelp())
 		}
-		// No member is writable now: every newer write is in a new-tier log backup (taking a copy back
-		// to RESTORING makes one) or on a member declared lost.
+		// Every member is absent, RESTORING outside any group, or declared lost: what newer data
+		// exists is in new-tier log backups, which are shipped; the positions are proven again
+		// before the recovery.
 		return PathAfterRecovery, "", nil
 	}
 	if len(writableOn) > 0 {
@@ -334,24 +446,42 @@ func (r *Reconciler) tailInSourceHistory(ctx context.Context, st *state) (bool, 
 	return false, nil
 }
 
-// newTierQuiet is checked before the source is recovered: no new-tier copy writable; with a
-// recorded RECOVER every member read (or declared lost) and the group gone.
+// newTierQuiet is checked in the same pass immediately before RESTORE ... WITH RECOVERY on the
+// source. Without a recorded RECOVER no member copy can come from this move: no readable copy may be
+// writable. With one, every member must be proven against the position the source now holds (what
+// was shipped back), and the group object must be gone.
 func (r *Reconciler) newTierQuiet(ctx context.Context, st *state) (string, error) {
-	writableOn, blocking, _, warn := r.rollbackView(ctx, st)
-	if len(blocking) > 0 {
-		return "members cannot be read (" + strings.Join(blocking, ", ") + "); the source is not recovered until every member is read." + warn + lostWayOut(blocking), nil
-	}
-	if len(writableOn) > 0 {
-		return "a new-tier copy is writable (" + strings.Join(writableOn, ", ") + "); the source is never recovered while one is", nil
-	}
-	if recoverRecorded(st.mv) {
-		g, err := r.getGroup(ctx, st)
-		if err != nil {
-			return "", err
+	mv := st.mv
+	if !recoverRecorded(mv) {
+		writableOn, _ := r.writableMembers(ctx, st)
+		if len(writableOn) > 0 {
+			return "a new-tier copy is writable (" + strings.Join(writableOn, ", ") + "); the source is never recovered while one is", nil
 		}
-		if g != nil {
-			return "SQLDatabaseGroup " + g.Name + " still exists", nil
+		return "", nil
+	}
+	g, err := r.getGroup(ctx, st)
+	if err != nil {
+		return "", err
+	}
+	if g != nil {
+		return "SQLDatabaseGroup " + g.Name + " still exists", nil
+	}
+	in := proofInput{bound: mv.Status.Cutover.Tail.LastLSN}
+	if rb := mv.Status.Rollback; rb != nil {
+		if rb.SourceAt != nil && rb.SourceAt.LastLSN != "" {
+			in.bound = rb.SourceAt.LastLSN
 		}
+		if rb.NewTierTail != nil {
+			in.tailMember, in.tailLSN = rb.NewTierPrimary, rb.NewTierTail.LastLSN
+		}
+	}
+	if st.source.Host != "" && mv.Status.Rollback != nil {
+		if pos, _, err := r.sourcePosition(ctx, st); err == nil {
+			in.bound = pos
+		}
+	}
+	if _, blocking := r.proveMembers(ctx, st, in); len(blocking) > 0 {
+		return "the source is not recovered: not every member is proven to hold nothing beyond what was shipped back. " + strings.Join(blocking, "; ") + "." + proofHelp(), nil
 	}
 	return "", nil
 }
@@ -583,8 +713,7 @@ func (r *Reconciler) rShipBack(ctx context.Context, st *state) {
 				}
 				continue
 			}
-			u := []string{m + " (" + err.Error() + ")"}
-			r.rbBlocked(st, "MemberUnreachable", m+"'s msdb may hold new-tier log backups and cannot be read ("+err.Error()+")."+lostWayOut(u))
+			r.rbBlocked(st, "MemberUnreachable", m+"'s msdb may hold new-tier log backups and cannot be read ("+err.Error()+")."+proofHelp())
 			return
 		}
 		hs = append(hs, h)

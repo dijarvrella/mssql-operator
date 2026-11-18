@@ -234,3 +234,17 @@ func underAny(device string, prefixes []string) bool {
 	}
 	return false
 }
+
+// maxLSN returns the largest LSN ("" counts as unknown and is ignored).
+func maxLSN(lsns ...string) string {
+	out := ""
+	for _, l := range lsns {
+		if l == "" {
+			continue
+		}
+		if out == "" || group.CompareLSN(l, out) > 0 {
+			out = l
+		}
+	}
+	return out
+}

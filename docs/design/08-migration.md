@@ -445,6 +445,38 @@ or its primary).
     observed mismatch id; the operator never sends `ADD DATABASE`; same source = group id + group_database_id or a
     shared address (the family GUID alone is shared by restored copies such as the -test replicas).
 
+13. Review round 4: after a recorded RECOVER the way back no longer asks "is any copy writable?". The source is
+    recovered only when every member is positively proven to hold nothing beyond what was shipped back (rule below),
+    re-checked in the same pass immediately before `RESTORE ... WITH RECOVERY`; the "outside its group" alarm is a
+    condition of its own (`SourceOutsideGroup`) raised from the recorded REMOVE time before anything else is read;
+    the allowlist entry's fingerprint is recorded at the cutover gate, so a valid but changed entry after a restart is
+    a person's stop.
+
+**The way back's proof (round 4).** Once a RECOVER was recorded, each member is, as its own instance reports it
+(`status.wayBackObservations`):
+
+| Member state | What the way back does |
+|---|---|
+| copy does not exist | proven |
+| RESTORING, in no availability group, highest position (restore history, backups taken there, redo start) not beyond the position the source holds after shipping (or the cutover tail when nothing was shipped) | proven |
+| the member this rollback took the new-tier tail from WITH NORECOVERY, RESTORING at that tail | proven |
+| ONLINE and PRIMARY, or ONLINE in no group (writable), exactly one such member | the tail is taken from it, after checking that no other member reports a higher position (a member ahead blocks, with the positions) |
+| two or more writable | blocks: a person looks first |
+| RESTORING but position unknown or beyond the shipped position | blocks (a newer new-tier log backup is shipped first if one exists) |
+| ONLINE as SECONDARY or RESOLVING, RESTORING in a group, RECOVERING, SUSPECT, any other state | blocks; the condition lists state, group, role and positions; a person brings it to a provable state (the copy with the newest writes ONLINE as primary or outside its group so the move takes its tail; other copies out of their group, e.g. `ALTER DATABASE ... SET HADR OFF`; the move sends none of these) or declares it lost quoting its `stateID` |
+| cannot be read | blocks; declaring it lost (no state id needed) lets the way back go on and gives up every write only it held |
+
+A statement for a readable member must quote the `stateID` of the observation: it cannot be set in advance or reused
+after the state changed, and it is never honoured for a writable copy. Its wording: the copy exists in state X at
+position Y; declaring it lost gives up every write beyond the shipped position, and a person must make sure it is
+never started as a primary again. Before round 4 a RESOLVING ex-primary counted as "not writable" and the source could
+be recovered over its writes (reviewer probe `TestR24...`, kept as `TestR4WayBackRefusesAResolvingExPrimary`).
+
+[unverified] That `sys.master_files.redo_start_lsn` of a RESTORING ex-secondary reflects the log it received through
+the availability group (not only restores); until T-MIG shows it, a secondary that was ahead of the shipped position
+but reports a lower one would be counted as proven. The removal on the new primary is assumed to leave every
+secondary copy RESTORING outside the group (Microsoft documentation; modelled so in the fake).
+
 **Unverified (G8), each with the test that settles it:** that `last_log_backup_lsn` is set right after `RESTORE
 ... WITH RECOVERY` so the group's `NoLogChain` check passes (`TestSQLServerMove`, both cases); that a restored
 backup keeps its `backup_set_uuid` in the target's msdb, which lets the differential be chosen

@@ -326,6 +326,13 @@ spec:
                           maxLength: 1000
                           minLength: 10
                           type: string
+                        stateID:
+                          description: |-
+                            StateID must quote status.wayBackObservations[].stateID when the member can be read (its
+                            copy exists in a state the move cannot prove harmless): the statement then answers that
+                            observation only, and a changed state needs a new statement. Not needed for a member that
+                            cannot be read.
+                          type: string
                       required:
                       - by
                       - member
@@ -1058,6 +1065,44 @@ spec:
                       type: object
                     type: array
                 type: object
+              wayBackObservations:
+                description: |-
+                  WayBackObservations are the members as the last pass of the way back saw them, with the
+                  proof (or why there is none) that each holds nothing beyond what was shipped to the source.
+                items:
+                  description: MoveMemberObservation is one member as the way back
+                    saw it.
+                  properties:
+                    detail:
+                      type: string
+                    group:
+                      type: string
+                    member:
+                      type: string
+                    position:
+                      description: Position is the highest LSN the instance reported
+                        for its copy.
+                      type: string
+                    proof:
+                      description: Proof says why the member holds nothing beyond
+                        what was shipped ("" = not proven).
+                      type: string
+                    readable:
+                      description: 'Readable: the instance answered.'
+                      type: boolean
+                    role:
+                      type: string
+                    state:
+                      type: string
+                    stateID:
+                      description: StateID identifies this observation; a lost-member
+                        statement for a readable member quotes it.
+                      type: string
+                  required:
+                  - member
+                  - readable
+                  type: object
+                type: array
             type: object
         required:
         - spec

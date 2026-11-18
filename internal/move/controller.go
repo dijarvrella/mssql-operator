@@ -250,6 +250,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		if apierrors.IsConflict(err) {
 			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 		}
+		if outsideGroup(mv) {
+			// The alarm is shown even when the pass failed for another reason.
+			_ = r.Status().Patch(ctx, mv, client.MergeFromWithOptions(st.orig, client.MergeFromWithOptimisticLock{}))
+		}
 		return ctrl.Result{}, err
 	}
 	mv.Status.ObservedGeneration = mv.Generation
@@ -283,6 +287,9 @@ func (r *Reconciler) persist(ctx context.Context, st *state) error {
 
 func (r *Reconciler) drive(ctx context.Context, st *state) (ctrl.Result, error) {
 	mv := st.mv
+	// The "outside its group" alarm needs nothing but the recorded REMOVE time: it is raised before
+	// the record, the allowlist or the credential is consulted, and no other condition replaces it.
+	outsideGroupAlarm(mv, st.now)
 	set := &sqlv1alpha1.SQLInstanceSet{}
 	if err := r.reader().Get(ctx, types.NamespacedName{Name: mv.Spec.InstanceSet, Namespace: mv.Namespace}, set); err != nil {
 		if apierrors.IsNotFound(err) {
@@ -495,6 +502,16 @@ func (r *Reconciler) sourceTarget(ctx context.Context, st *state) (bool, error) 
 		case held && !sameEntry(snap, ep):
 			st.sourceLost = "the source's allowlist entry changed during the cutover (a person's stop): nothing more is sent"
 			return false, nil
+		case !held:
+			// After a restart: compare with the fingerprint recorded at the cutover gate.
+			_, rec, err := r.readLedger(ctx, st.mv)
+			if err != nil {
+				return false, err
+			}
+			if rec == nil || rec.EntryHash == "" || rec.EntryHash != entryHash(entryNote(ep)) {
+				st.sourceLost = "the source's allowlist entry differs from the one recorded at the cutover gate (or none was recorded) after an operator restart (a person's stop): nothing more is sent"
+				return false, nil
+			}
 		}
 	}
 	if bad != "" {
@@ -778,4 +795,21 @@ func (r *Reconciler) dropEntry(mv *sqlv1alpha1.SQLDatabaseMove) {
 	r.srcMu.Lock()
 	defer r.srcMu.Unlock()
 	delete(r.entries, mv.UID)
+}
+
+// CondOutsideGroup is True while REMOVE is recorded and no tail is: the source may be ONLINE and
+// writable outside its availability group, with no standby.
+const CondOutsideGroup = "SourceOutsideGroup"
+
+func outsideGroupAlarm(mv *sqlv1alpha1.SQLDatabaseMove, now time.Time) {
+	c := mv.Status.Cutover
+	if c != nil && c.RemoveSentAt != nil && c.Tail == nil {
+		setCond(mv, CondOutsideGroup, metav1.ConditionTrue, ReasonOutsideGroup, fmt.Sprintf(
+			"REMOVE DATABASE was sent at %s (%ds ago) and no tail-log backup is recorded: the source database may be ONLINE and writable on the old primary, OUTSIDE its availability group %s, with NO standby",
+			c.RemoveSentAt.UTC().Format(time.RFC3339), int64(now.Sub(c.RemoveSentAt.Time).Seconds()), mv.Spec.Source.AvailabilityGroup))
+		return
+	}
+	if cur := apimeta.FindStatusCondition(mv.Status.Conditions, CondOutsideGroup); cur != nil && cur.Status == metav1.ConditionTrue {
+		setCond(mv, CondOutsideGroup, metav1.ConditionFalse, "TailTaken", "the tail-log backup is recorded or the move ended")
+	}
 }

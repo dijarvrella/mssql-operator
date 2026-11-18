@@ -341,6 +341,34 @@ func (f *fakeSQL) ExecCapture(ctx context.Context, t Target, stmt string, timeou
 	return []TableCheck{{Table: "dbo.Orders", Rows: rows}}, nil
 }
 
+func (f *fakeSQL) MemberState(_ context.Context, t Target, db, family string) (*MemberState, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.readErr(t); err != nil {
+		return nil, err
+	}
+	x := f.host(t.Host)
+	d := x.dbs[db]
+	if d == nil {
+		return &MemberState{}, nil
+	}
+	ms := &MemberState{Exists: true, State: d.state, Group: d.group, Role: d.role}
+	for _, a := range d.applied {
+		if family == "" || a.FamilyGUID == family {
+			ms.RestoredLSN = maxLSN(ms.RestoredLSN, a.LastLSN)
+		}
+	}
+	for _, b := range x.history {
+		if family == "" || b.FamilyGUID == family {
+			ms.BackedUpLSN = maxLSN(ms.BackedUpLSN, b.LastLSN)
+		}
+	}
+	if d.state == stateRESTORING {
+		ms.RedoLSN = ms.RestoredLSN
+	}
+	return ms, nil
+}
+
 func (f *fakeSQL) GroupInfo(_ context.Context, t Target, ag string) (*GroupInfo, error) {
 	return &GroupInfo{Required: 1, Replicas: []ReplicaInfo{{Server: t.Host, Role: rolePRIMARY, SeedingMode: "AUTOMATIC"}, {Server: "old-secondary", Role: "SECONDARY", SeedingMode: "AUTOMATIC"}}}, nil
 }
@@ -534,6 +562,15 @@ func (f *fakeSQL) Exec(_ context.Context, t Target, dbName, stmt string, _ time.
 	case reRemove.MatchString(stmt):
 		m := reRemove.FindStringSubmatch(stmt)
 		if d := x.dbs[m[2]]; d != nil && d.group == m[1] {
+			if d.role == rolePRIMARY {
+				// Removing the database on a group's primary leaves every secondary copy RESTORING
+				// outside the group.
+				for h, other := range f.hosts {
+					if o := other.dbs[m[2]]; h != t.Host && o != nil && o.group == m[1] {
+						o.group, o.role, o.state = "", "", stateRESTORING
+					}
+				}
+			}
 			d.group, d.role = "", ""
 		} else {
 			return &SQLError{Number: 15151, Message: "not in group"}

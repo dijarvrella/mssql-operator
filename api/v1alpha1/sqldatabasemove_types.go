@@ -142,6 +142,12 @@ type MoveDecision struct {
 type MoveLostMember struct {
 	// +kubebuilder:validation:MinLength=1
 	Member string `json:"member"`
+	// StateID must quote status.wayBackObservations[].stateID when the member can be read (its
+	// copy exists in a state the move cannot prove harmless): the statement then answers that
+	// observation only, and a changed state needs a new statement. Not needed for a member that
+	// cannot be read.
+	// +optional
+	StateID string `json:"stateID,omitempty"`
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=200
 	By string `json:"by"`
@@ -513,6 +519,30 @@ type MoveSourceIdentity struct {
 	PinnedAt        metav1.Time `json:"pinnedAt"`
 }
 
+// MoveMemberObservation is one member as the way back saw it.
+type MoveMemberObservation struct {
+	Member string `json:"member"`
+	// Readable: the instance answered.
+	Readable bool `json:"readable"`
+	// +optional
+	State string `json:"state,omitempty"`
+	// +optional
+	Group string `json:"group,omitempty"`
+	// +optional
+	Role string `json:"role,omitempty"`
+	// Position is the highest LSN the instance reported for its copy.
+	// +optional
+	Position string `json:"position,omitempty"`
+	// StateID identifies this observation; a lost-member statement for a readable member quotes it.
+	// +optional
+	StateID string `json:"stateID,omitempty"`
+	// Proof says why the member holds nothing beyond what was shipped ("" = not proven).
+	// +optional
+	Proof string `json:"proof,omitempty"`
+	// +optional
+	Detail string `json:"detail,omitempty"`
+}
+
 // SQLDatabaseMoveStatus is the observed state.
 type SQLDatabaseMoveStatus struct {
 	// +optional
@@ -532,6 +562,10 @@ type SQLDatabaseMoveStatus struct {
 	// in its own batch and refuses on any difference.
 	// +optional
 	SourceIdentity *MoveSourceIdentity `json:"sourceIdentity,omitempty"`
+	// WayBackObservations are the members as the last pass of the way back saw them, with the
+	// proof (or why there is none) that each holds nothing beyond what was shipped to the source.
+	// +optional
+	WayBackObservations []MoveMemberObservation `json:"wayBackObservations,omitempty"`
 	// CutoverAttempt counts the cutover attempts that ended without touching the source; the
 	// operator's record compares against the current attempt.
 	// +optional

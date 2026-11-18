@@ -220,47 +220,105 @@ func TestR3WayBackFindsThePromotedMember(t *testing.T) {
 	}
 }
 
-// Round 3, A (the reproduced defect): the promoted member c dies. Nothing is recovered on the
-// source until a person declares c lost; the condition says the newest data may be only on c.
-func TestR3DeadPromotedMemberBlocksUntilDeclaredLost(t *testing.T) {
-	h := newHarness(t, nil)
-	h.cutOver()
-	h.promote()
-	h.fake.mu.Lock()
-	h.fake.failRead[ipC] = errors.New("node lost")
-	h.fake.mu.Unlock()
-	g := &sqlv1alpha1.SQLDatabaseGroup{ObjectMeta: metav1.ObjectMeta{Name: groupName, Namespace: h.ns}}
-	if err := k8sClient.Delete(context.Background(), g); err != nil {
-		t.Fatal(err)
-	}
-	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) {
-		mv.Spec.Rollback = sqlv1alpha1.MoveRollbackSpec{Requested: true, AllowSourceRecovery: true}
-	})
-	for range 5 {
-		h.step()
-	}
-	mv := h.get()
-	c := cond(mv, CondBlocked)
-	if mv.Status.Rollback != nil || c == nil || !strings.Contains(c.Message, "newest data may be only on c") ||
-		!strings.Contains(c.Message, "failover on the new tier") || !strings.Contains(c.Message, "lostMembers") {
-		t.Fatalf("rollback %+v condition %+v", mv.Status.Rollback, c)
-	}
-	for _, s := range sourceWrites(h.fake) {
-		if strings.HasPrefix(s, "RESTORE DATABASE") {
-			t.Fatal("the source was recovered while the promoted member could not be read")
+// Round 3/4, A: the promoted member c dies. Nothing is recovered on the source until a person
+// declares c lost; the condition says the newest data may be only on c. The three realistic
+// outcomes for c are modelled (its copy is never deleted to make a check pass): it stays dead, it
+// returns RESOLVING (the old role of an EXTERNAL group after a restart), it returns ONLINE as primary.
+func TestR3DeadPromotedMemberOutcomes(t *testing.T) {
+	setup := func(t *testing.T) *harness {
+		h := newHarness(t, nil)
+		h.cutOver()
+		h.promote()
+		h.fake.mu.Lock()
+		h.fake.failRead[ipC] = errors.New("node lost")
+		h.fake.mu.Unlock()
+		g := &sqlv1alpha1.SQLDatabaseGroup{ObjectMeta: metav1.ObjectMeta{Name: groupName, Namespace: h.ns}}
+		if err := k8sClient.Delete(context.Background(), g); err != nil {
+			t.Fatal(err)
 		}
+		h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) {
+			mv.Spec.Rollback = sqlv1alpha1.MoveRollbackSpec{Requested: true, AllowSourceRecovery: true}
+		})
+		for range 4 {
+			h.step()
+		}
+		mv := h.get()
+		c := cond(mv, CondBlocked)
+		if mv.Status.Rollback != nil || c == nil || !strings.Contains(c.Message, "c cannot be read") || !strings.Contains(c.Message, "lostMembers") {
+			t.Fatalf("rollback %+v condition %+v", mv.Status.Rollback, c)
+		}
+		for _, s := range sourceWrites(h.fake) {
+			if strings.HasPrefix(s, "RESTORE DATABASE") {
+				t.Fatal("the source was recovered while the promoted member could not be read")
+			}
+		}
+		// A person takes the secondaries a and b out of the group (SET HADR OFF): RESTORING, provable.
+		h.fake.mu.Lock()
+		for _, host := range []string{ipA, ipB} {
+			d := h.fake.host(host).dbs[tdb]
+			d.group, d.role, d.state = "", "", stateRESTORING
+		}
+		h.fake.mu.Unlock()
+		return h
 	}
-	// What the person asserts: c's copy is gone for good (the fake models the destroyed disk).
-	h.fake.mu.Lock()
-	delete(h.fake.host(ipC).dbs, tdb)
-	h.fake.mu.Unlock()
-	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) {
-		mv.Spec.Rollback.LostMembers = []sqlv1alpha1.MoveLostMember{{Member: "c", By: "wave owner", Reason: "node c destroyed by the provider, disk gone"}}
+	declare := func(h *harness, stateID string) {
+		h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) {
+			mv.Spec.Rollback.LostMembers = []sqlv1alpha1.MoveLostMember{{Member: "c", By: "wave owner", Reason: "node c destroyed by the provider, disk gone", StateID: stateID}}
+		})
+	}
+	t.Run("stays dead", func(t *testing.T) {
+		h := setup(t)
+		declare(h, "")
+		mv := h.until("rolled back on the person's statement", 20, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })
+		if !slices.Contains(mv.Status.Rollback.LostMembers, "c") || !strings.Contains(h.rec.all(), "MemberDeclaredLost") {
+			t.Fatalf("lost member not recorded: %+v", mv.Status.Rollback)
+		}
 	})
-	mv = h.until("rolled back on the person's statement", 20, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })
-	if !slices.Contains(mv.Status.Rollback.LostMembers, "c") || !strings.Contains(h.rec.all(), "MemberDeclaredLost") {
-		t.Fatalf("lost member not recorded: %+v", mv.Status.Rollback)
-	}
+	t.Run("returns RESOLVING", func(t *testing.T) {
+		h := setup(t)
+		h.fake.mu.Lock()
+		delete(h.fake.failRead, ipC)
+		h.fake.host(ipC).dbs[tdb].role = "RESOLVING" // ONLINE in the group, role not set by anyone
+		h.fake.mu.Unlock()
+		declare(h, "") // a statement made while it was dead does not cover the returned copy
+		for range 4 {
+			h.step()
+		}
+		mv := h.get()
+		var id string
+		for _, o := range mv.Status.WayBackObservations {
+			if o.Member == "c" {
+				id = o.StateID
+			}
+		}
+		if mv.Status.Phase == PhaseRolledBack || id == "" || !strings.Contains(cond(mv, CondBlocked).Message, "RESOLVING") {
+			t.Fatalf("a RESOLVING copy was not stopping the way back: phase %s observations %+v condition %+v", mv.Status.Phase, mv.Status.WayBackObservations, cond(mv, CondBlocked))
+		}
+		for _, s := range sourceWrites(h.fake) {
+			if strings.HasPrefix(s, "RESTORE DATABASE") {
+				t.Fatal("the source was recovered while a RESOLVING copy may hold newer writes")
+			}
+		}
+		declare(h, id)
+		mv = h.until("rolled back on a statement quoting the state", 20, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })
+		if !strings.Contains(h.rec.all(), "never started as a primary again") {
+			t.Fatal("the statement's wording for a readable copy was not used")
+		}
+	})
+	t.Run("returns ONLINE as primary", func(t *testing.T) {
+		h := setup(t)
+		h.fake.mu.Lock()
+		delete(h.fake.failRead, ipC)
+		h.fake.mu.Unlock()
+		want := h.fake.db(ipC).rows
+		mv := h.until("rolled back from c", 30, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })
+		if mv.Status.Rollback.NewTierPrimary != "c" {
+			t.Fatalf("the tail was not taken from the returned primary: %+v", mv.Status.Rollback)
+		}
+		if d := h.fake.db(srcHost); d.rows != want {
+			t.Fatalf("source has %d rows, want %d (c's writes)", d.rows, want)
+		}
+	})
 }
 
 // Round 2, finding 3: the recorded RECOVER target must be read not writable before the source is

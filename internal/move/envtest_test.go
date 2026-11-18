@@ -284,6 +284,9 @@ func (h *harness) invariant() {
 	defer h.fake.mu.Unlock()
 	var w []string
 	for _, host := range []string{srcHost, ipA, ipB, ipC} {
+		if h.fake.failRead[host] != nil {
+			continue // a dead instance: no client reaches its copy either
+		}
 		d := h.fake.host(host).dbs[tdb]
 		if d != nil && d.state == stateONLINE && (d.group == "" || d.role == rolePRIMARY) {
 			w = append(w, host)

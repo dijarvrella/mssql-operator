@@ -791,3 +791,33 @@ func (c TDS) GroupInfo(ctx context.Context, t Target, ag string) (*GroupInfo, er
 	}
 	return out, sanitize(rows.Err())
 }
+
+const memberStateSQL = `SET NOCOUNT ON; SET LOCK_TIMEOUT 5000;
+DECLARE @id int = DB_ID(@p1);
+SELECT CAST(CASE WHEN d.database_id IS NULL THEN 0 ELSE 1 END AS bit), ISNULL(d.state_desc, N''), ISNULL(ag.name, N''), ISNULL(ars.role_desc, N''),
+  ISNULL((SELECT CAST(MAX(bs.last_lsn) AS nvarchar(40)) FROM msdb.dbo.restorehistory rh JOIN msdb.dbo.backupset bs ON bs.backup_set_id = rh.backup_set_id
+     WHERE rh.destination_database_name = @p1 AND bs.family_guid = TRY_CONVERT(uniqueidentifier, @p2)), N''),
+  ISNULL((SELECT CAST(MAX(bs.last_lsn) AS nvarchar(40)) FROM msdb.dbo.backupset bs
+     WHERE bs.database_name = @p1 AND bs.family_guid = TRY_CONVERT(uniqueidentifier, @p2) AND bs.server_name = @@SERVERNAME), N''),
+  ISNULL((SELECT CAST(MAX(mf.redo_start_lsn) AS nvarchar(40)) FROM sys.master_files mf WHERE mf.database_id = @id), N'')
+FROM (SELECT 1 AS one) o
+LEFT JOIN sys.databases d ON d.database_id = @id
+LEFT JOIN sys.availability_databases_cluster adc ON adc.group_database_id = d.group_database_id
+LEFT JOIN sys.availability_groups ag ON ag.group_id = adc.group_id
+LEFT JOIN sys.dm_hadr_availability_replica_states ars ON ars.group_id = ag.group_id AND ars.is_local = 1;`
+
+// MemberState implements SQL.
+func (c TDS) MemberState(ctx context.Context, t Target, dbName, family string) (*MemberState, error) {
+	db, err := c.open(t, "", readTimeout)
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	m := &MemberState{}
+	if err := db.QueryRowContext(ctx, memberStateSQL, dbName, family).Scan(&m.Exists, &m.State, &m.Group, &m.Role, &m.RestoredLSN, &m.BackedUpLSN, &m.RedoLSN); err != nil {
+		return nil, sanitize(err)
+	}
+	return m, nil
+}

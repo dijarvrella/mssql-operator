@@ -18,6 +18,8 @@ package move
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -60,6 +62,18 @@ type ledgerRecord struct {
 	// Entry is the non-secret part of the allowlist entry held at the cutover gate (audit only;
 	// it is never used to connect).
 	Entry string `json:"entry,omitempty"`
+	// EntryHash fingerprints that entry (addresses, pins, production flag, Secret name): after an
+	// operator restart a valid but different entry is recognised as a person's stop.
+	EntryHash string `json:"entryHash,omitempty"`
+}
+
+// entryHash fingerprints the non-secret part of an allowlist entry.
+func entryHash(note string) string {
+	if note == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(note))
+	return hex.EncodeToString(sum[:])
 }
 
 func (l *ledgerRecord) touched() bool {
@@ -212,7 +226,7 @@ func (r *Reconciler) writeLedger(ctx context.Context, mv *sqlv1alpha1.SQLDatabas
 		}
 		merged.Notes = append(merged.Notes, fmt.Sprintf("attempt %d ended untouched", merged.Attempt))
 		merged.Attempt = now.Attempt
-		merged.PreferredPrimary, merged.Members, merged.Entry = "", nil, ""
+		merged.PreferredPrimary, merged.Members, merged.Entry, merged.EntryHash = "", nil, "", ""
 	}
 	if merged.PreferredPrimary == "" {
 		merged.PreferredPrimary = now.PreferredPrimary
@@ -232,8 +246,9 @@ func (r *Reconciler) writeLedger(ctx context.Context, mv *sqlv1alpha1.SQLDatabas
 			merged.LostMembers = append(merged.LostMembers, m)
 		}
 	}
-	if merged.Entry == "" && entry != "" {
-		merged.Entry = entry
+	if merged.Entry == "" && entry != "" && now.PreferredPrimary != "" {
+		// Recorded at the cutover gate (the first write of the attempt's facts).
+		merged.Entry, merged.EntryHash = entry, entryHash(entry)
 	}
 	raw, err := json.Marshal(merged)
 	if err != nil {

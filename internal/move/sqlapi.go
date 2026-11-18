@@ -82,6 +82,21 @@ type TableCheck struct {
 	Rows  int64
 }
 
+// MemberState is what a member's instance reports of its copy, for the proof the way back needs:
+// the state, the group membership and role, and every position the instance can tell.
+type MemberState struct {
+	Exists      bool
+	State       string // sys.databases.state_desc
+	Group       string // availability group ("" = none)
+	Role        string // the local replica's role in it (PRIMARY, SECONDARY, RESOLVING)
+	RestoredLSN string // highest last LSN restored onto the copy (msdb.restorehistory)
+	BackedUpLSN string // highest last LSN of a backup of the copy taken on this instance
+	RedoLSN     string // redo start LSN of a RESTORING copy (sys.master_files), "" when unknown
+}
+
+// Position is the highest position the instance reported ("" = none known).
+func (m *MemberState) Position() string { return maxLSN(m.RestoredLSN, m.BackedUpLSN, m.RedoLSN) }
+
 // GroupInfo is an availability group as its primary reports it.
 type GroupInfo struct {
 	Required int
@@ -120,6 +135,8 @@ type SQL interface {
 	// GroupInfo reads an availability group on its primary: REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT
 	// and every replica's seeding mode and role.
 	GroupInfo(ctx context.Context, t Target, ag string) (*GroupInfo, error)
+	// MemberState reads a member's copy of db (family family) for the way back's proof.
+	MemberState(ctx context.Context, t Target, db, family string) (*MemberState, error)
 	// Exec runs one statement in database db ("" = master) with the given timeout.
 	Exec(ctx context.Context, t Target, db, stmt string, timeout time.Duration) error
 	// LoginTest connects as t's login to db and reports db_owner membership.
