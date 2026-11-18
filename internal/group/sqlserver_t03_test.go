@@ -112,6 +112,12 @@ func higherLSN(k *sqltest.Case, planned, other *sqltest.Instance) *sqltest.Insta
 	lp := k.Env.Observe(planned, k.AG, k.Database).Local().LastHardened
 	lo := k.Env.Observe(other, k.AG, k.Database).Local().LastHardened
 	k.Note("promotion rule: own last_hardened_lsn %s=%s %s=%s", planned.Member, lp, other.Member, lo)
+	// ASSERTED (14.3 step 2): both secondaries report a readable own last_hardened_lsn after the
+	// primary is gone, so they can be compared.
+	if lp == "" || lp == "NULL" || lo == "" || lo == "NULL" {
+		k.Failf("ASSERTION: a secondary's own last_hardened_lsn is not readable after the primary was lost (%s=%q %s=%q)", planned.Member, lp, other.Member, lo)
+	}
+	k.Number("secondaries' own last_hardened_lsn equal when the target is chosen", "%v", lp == lo)
 	if lp != "NULL" && lo != "NULL" && lp != "" && lo != "" && CompareLSN(lo, lp) > 0 {
 		k.Note("%s is ahead of %s: it becomes the target", other.Member, planned.Member)
 		return other
@@ -207,6 +213,20 @@ func t03Variant(t *testing.T, e *sqltest.Env, id, ag, database, mode string, p *
 	} else {
 		pr := sqltest.ProbeWrite(target.Conn(), database, probeBase+600_000, 8*time.Second)
 		k.Number("write after the operator's follow-up (SET ROLE/guarded RESUME)", "%s", pr.String())
+		// ASSERTED (14.1 item 3): with REQUIRED 1 and three replicas, a promoted primary without a
+		// synchronized secondary refuses commits with msg 988.
+		if len(all) == 3 && !pr.OK {
+			has988 := false
+			for msg := range pr.Errors {
+				if strings.Contains(msg, "msg 988") {
+					has988 = true
+				}
+			}
+			if !has988 {
+				k.Failf("ASSERTION: the refused writes on the promoted primary did not carry msg 988: %v", pr.Errors)
+			}
+			k.Number("ASSERTED: refused writes on the new primary carry msg 988", "%v", has988)
+		}
 		if pr.OK {
 			firstWrite = followAt.Sub(forceAt) + pr.After
 		} else {
@@ -260,6 +280,10 @@ func t03Variant(t *testing.T, e *sqltest.Env, id, ag, database, mode string, p *
 	if firstWrite > 0 {
 		missing, unacked, err := sqltest.Missing(target.Conn(), database, beforeAcks)
 		k.Number("acknowledged writes (before FORCE) missing on the new primary", "%d of %d (%v)", len(missing), len(beforeAcks), sqltest.Describe(err))
+		// ASSERTED (14.3 step 2): the copy chosen by the LSN rule holds every acknowledged write.
+		if err == nil && len(missing) > 0 {
+			k.Failf("ASSERTION: %d acknowledged writes missing on the promoted copy %s", len(missing), target.Member)
+		}
 		k.Note("ledger on the new primary %s: %d acknowledged-before-FORCE ids missing %v; %d rows present that were never acknowledged", target.Member, len(missing), missing[:min(len(missing), 20)], unacked)
 	}
 

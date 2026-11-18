@@ -591,21 +591,33 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 	}
 	rec.observed = true
 
-	// T01: planned move to each other member in turn and back to the first. After each move every
-	// other replica must be SYNCHRONIZED and not suspended as the new primary sees it (the exit
-	// condition of 14.3). Known defect (#20, SQLOP-6): move.go leaves the replica that took no part
-	// in the move SUSPEND_FROM_PARTNER; that ends the test as XFAIL, and the test fails (XPASS) the
-	// day every move ends fully synchronized.
+	// T01: planned move to each other member in turn and back to the first. After each move:
+	// (1) the new primary must acknowledge a write within the T01 outage limit (15 s) of the move
+	//     starting; otherwise the test FAILS with full evidence (a write outage is not the known
+	//     defect);
+	// (2) every other replica must be SYNCHRONIZED and not suspended as the new primary sees it.
+	// Known defect (SQLOP-6 #20), XFAIL only on its exact signature: writes are acknowledged, EXACTLY
+	// one replica shows SUSPEND_FROM_PARTNER on the new primary while every other replica is
+	// SYNCHRONIZED, that replica's own row says is_suspended = 0, and the next move to it is refused.
+	// Anything else is a FAIL; a run where every move ends fully synchronized is XPASS (fails).
 	const knownIssue = "SQLOP-6 #20"
+	const outageLimit = 15 * time.Second
 	knownDefect := ""
-	allSynced := func(to string) (bool, string) {
-		var secs []*sqltest.Instance
+	evidence := func(what string, since time.Time) {
+		k.Step(what, ins...)
+		cur := get()
+		k.Note("operator status: phase %s primary %s generation %d transition %+v conditions %+v", cur.Status.Phase, cur.Status.Primary,
+			cur.Status.Generation, cur.Status.Transition, cur.Status.Conditions)
 		for _, in := range ins {
-			if in.Member != to {
-				secs = append(secs, in)
+			lines, errText := e.ErrorLog(in, since, database, ag)
+			if len(lines) > 30 {
+				lines = lines[len(lines)-30:]
+			}
+			k.Note("error log of %s since the move (%d lines, %s):", in.Member, len(lines), errText)
+			for _, l := range lines {
+				k.Note("    %s: %s", in.Member, l)
 			}
 		}
-		return synced(e, e.Member(to), ag, secs...)()
 	}
 	moveTo := func(to string) {
 		k.Note("---- planned move %s -> %s ----", get().Status.Primary, to)
@@ -635,13 +647,16 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 				return false, ""
 			}
 		}
-		if _, resumed, _ := sqltest.Poll(20*time.Second, ackAfter(end)); !resumed {
-			o := w.OutageIn(end, time.Now())
-			k.Step(fmt.Sprintf("move %s->%s reported Done, but the new primary accepts no writes", from, to), ins...)
-			// The same known defect (#20) as the suspended third replica: after the promotion no
-			// secondary was resynchronized, so REQUIRED 1 refuses every commit (msg 988).
-			knownDefect = fmt.Sprintf("after the move %s -> %s (controller: Done) the new primary accepted no write for 20 s: %v", from, to, o.ErrorCounts)
-			// HARNESS intervention, not the operator: the corrected follow-up, to show what is missing.
+		wait := time.Until(start.Add(outageLimit))
+		if wait < 5*time.Second {
+			wait = 5 * time.Second
+		}
+		if _, resumed, _ := sqltest.Poll(wait, ackAfter(end)); !resumed {
+			o := w.OutageIn(start, time.Now())
+			evidence(fmt.Sprintf("FAIL: move %s->%s reported Done, but the new primary acknowledged no write within %s of the move starting", from, to, outageLimit), start)
+			k.Failf("WRITE OUTAGE: after the planned move %s -> %s (controller: Done after %s) the new primary acknowledged no write within %s of the move starting: %v",
+				from, to, took.Round(time.Millisecond), outageLimit, o.ErrorCounts)
+			// Diagnostic only (the test has failed): does the corrected follow-up restore writes?
 			var secs []*sqltest.Instance
 			for _, in := range ins {
 				if in.Member != to {
@@ -651,20 +666,15 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 			fixAt := time.Now()
 			ok := resumeAll(k, e.Member(to), secs)
 			d, resumed, _ := sqltest.Poll(30*time.Second, ackAfter(fixAt))
-			k.Note("HARNESS (not the operator): unguarded RESUME on every secondary: resumed=%v; writes accepted again: %v after %s", ok, resumed, d.Round(time.Millisecond))
-			k.Number(fmt.Sprintf("move %s->%s: writes after the harness's corrected RESUME", from, to), "%v after %s", resumed, d.Round(time.Millisecond))
-			if !resumed {
-				k.Stop("the new primary still accepts no writes after the corrected RESUME")
-			}
-			k.Step(fmt.Sprintf("move %s->%s after the harness's corrected RESUME", from, to), ins...)
+			k.Note("diagnostic (harness, not the operator): corrected follow-up on every secondary: resumed=%v; writes accepted again: %v after %s", ok, resumed, d.Round(time.Millisecond))
+			k.Step(fmt.Sprintf("move %s->%s after the harness's diagnostic follow-up", from, to), ins...)
+			knownDefect = "" // a write outage is never the known defect
+			t.FailNow()
 		}
-		stalled := knownDefect != ""
 		time.Sleep(2 * time.Second) // writes resume on the new primary
 		o := w.OutageIn(start, end.Add(2*time.Second))
 		k.Number("move "+from+"->"+to+" duration", "%s", took.Round(time.Millisecond))
-		k.Number("move "+from+"->"+to+" write outage (writer, via EndpointSlice)", "%s (%d failed writes)", o.MaxGap.Round(time.Millisecond), o.Failed)
-		k.Note("move %s -> %s: %s; writer outage %s between %s and %s; failed writes %d: %v", from, to, took.Round(time.Millisecond),
-			o.MaxGap.Round(time.Millisecond), o.GapFrom.Format("15:04:05.000"), o.GapTo.Format("15:04:05.000"), o.Failed, o.ErrorCounts)
+		k.Number("move "+from+"->"+to+" write outage (writer, via EndpointSlice)", "%s (%d failed writes: %v)", o.MaxGap.Round(time.Millisecond), o.Failed, o.ErrorCounts)
 		for _, s := range rec.records() {
 			if s.At.After(start) && (s.Kind == kOffline || s.Kind == kForce || s.Kind == "SETROLE" || s.Kind == "RESUME") {
 				k.Number(fmt.Sprintf("move %s->%s %s on %s", from, to, s.Kind, s.Member), "%s %s", s.Took.Round(time.Millisecond), s.Err)
@@ -673,8 +683,8 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 				}
 			}
 		}
-		if o.MaxGap > 15*time.Second && !stalled {
-			k.Failf("write outage %s during move %s -> %s exceeds the T01 limit of 15 s", o.MaxGap, from, to)
+		if o.MaxGap > outageLimit {
+			k.Failf("write outage %s during move %s -> %s exceeds the T01 limit of %s", o.MaxGap, from, to, outageLimit)
 		}
 		missing, unacked, err := sqltest.Missing(e.Member(to).Conn(), database, w.Acks())
 		switch {
@@ -685,19 +695,63 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 		default:
 			k.Note("every one of %d acknowledged writes is on the new primary %s (%d more rows present that the client never saw acknowledged)", len(w.Acks()), to, unacked)
 		}
-		if _, ok, st := sqltest.Poll(30*time.Second, func() (bool, string) { return allSynced(to) }); !ok {
-			k.Step(fmt.Sprintf("move %s->%s: not every replica SYNCHRONIZED 30 s after Done", from, to), ins...)
-			v := e.Observe(e.Member(to), ag, database)
-			for _, r := range v.Rows {
-				if !r.IsLocal && (r.Suspended || r.SyncState != stateSYNCED) {
-					knownDefect = fmt.Sprintf("after the move %s -> %s (controller: Done) the new primary shows %s %s/%s suspended=%v %s (%s)",
-						from, to, r.Replica, r.Connected, r.SyncState, r.Suspended, r.SuspendReason, st)
-				}
-			}
-			if knownDefect == "" {
-				knownDefect = "not every replica SYNCHRONIZED after the move: " + st
+		var secs []*sqltest.Instance
+		for _, in := range ins {
+			if in.Member != to {
+				secs = append(secs, in)
 			}
 		}
+		if _, ok, _ := sqltest.Poll(30*time.Second, synced(e, e.Member(to), ag, secs...)); ok {
+			return
+		}
+		evidence(fmt.Sprintf("move %s->%s: not every replica SYNCHRONIZED 30 s after Done", from, to), start)
+		v := e.Observe(e.Member(to), ag, database)
+		var stuck []sqltest.ReplicaRow
+		for _, r := range v.Rows {
+			if !r.IsLocal && !(r.Connected == connCONNECTED && r.SyncState == stateSYNCED && !r.Suspended) {
+				stuck = append(stuck, r)
+			}
+		}
+		sig := len(stuck) == 1 && stuck[0].Suspended && stuck[0].SuspendReason == "SUSPEND_FROM_PARTNER"
+		own := sqltest.ReplicaRow{}
+		if sig {
+			own = e.Observe(e.Member(stuck[0].Replica), ag, database).Local()
+			sig = !own.Suspended
+		}
+		desc := []string{}
+		for _, r := range stuck {
+			desc = append(desc, fmt.Sprintf("%s %s/%s suspended=%v %s", r.Replica, r.Connected, r.SyncState, r.Suspended, r.SuspendReason))
+		}
+		if !sig {
+			k.Failf("after the move %s -> %s the replicas are not synchronized and this is NOT the known signature of %s: primary's view %v; own row of the first %+v",
+				from, to, knownIssue, desc, own)
+			t.FailNow()
+		}
+		k.Number("known defect: the stuck replica's own row", "is_suspended=%v sync=%s (primary's view: SUSPEND_FROM_PARTNER)", own.Suspended, own.SyncState)
+		// The rest of the signature: the next move to the stuck replica is refused.
+		next := stuck[0].Replica
+		cur2 := get()
+		cur2.Annotations[AnnotationMovePrimaryTo] = next
+		if err := k8sClient.Update(ctx, cur2); err != nil {
+			k.Stop("annotate: " + err.Error())
+		}
+		refused := ""
+		for range 20 {
+			if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+				k.Note("reconcile error: %v", err)
+			}
+			if c := cond(get(), CondMove); c != nil && c.Reason == "Refused" {
+				refused = c.Message
+				break
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+		if !strings.Contains(refused, "not a connected, SYNCHRONIZED") {
+			k.Failf("the next move to the stuck replica %s was not refused as expected (condition %q)", next, refused)
+			t.FailNow()
+		}
+		k.Number("known defect: next move to the stuck replica", "refused: %s", refused)
+		knownDefect = fmt.Sprintf("after the move %s -> %s (controller: Done, writes acknowledged) the new primary shows exactly one replica %s SUSPEND_FROM_PARTNER, its own row is_suspended=0, the next move to it is refused", from, to, desc[0])
 	}
 	for _, in := range append(append([]*sqltest.Instance(nil), ins[1:]...), ins[0]) {
 		moveTo(in.Member)
