@@ -351,7 +351,7 @@ Written up with measurements, sample sizes, what was not determined and proposed
 | Id | Severity | In one line |
 |---|---|---|
 | D1 | Medium | database names over 61 characters are accepted but SQL Server refuses the availability group name (msg 19544) |
-| D2 | Medium | the group phase stays Blocked after the Blocked condition clears |
+| D2 | Medium (fixed: SQLOP-5 join follow-up) | the group phase stayed Blocked after the Blocked condition cleared |
 | D3 | fixed on main eb3f8eb | JOIN failed after 5 s (per-read timeout in the operator's SQL client) |
 | D4 | Low | the operator logs none of its decisions or statements |
 | D5 | Low | SQL pods meet PodSecurity baseline, not restricted |

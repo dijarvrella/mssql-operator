@@ -4,12 +4,6 @@
 # the kind workflow fails. Remove a line when the defect is fixed.
 # Columns (tab separated):
 #   test-id  criterion  defect  max-value (or -)  required-signature (or -)  text
-T00	group kit-alpha phase Healthy	D2	-	blocked-false-synced	phase stays Blocked while the Blocked condition is False, the primary serves and every replica is SYNCHRONIZED
-T00	group kit-bravo-shop phase Healthy	D2	-	blocked-false-synced	phase stays Blocked while the Blocked condition is False, the primary serves and every replica is SYNCHRONIZED
-T00	group kit-charlie phase Healthy	D2	-	blocked-false-synced	phase stays Blocked while the Blocked condition is False, the primary serves and every replica is SYNCHRONIZED
-T00	group kit-delta-long-name-0123456789-0123456789-0123456789-012345 phase Healthy	D2	-	blocked-false-synced	phase stays Blocked while the Blocked condition is False, the primary serves and every replica is SYNCHRONIZED
-T00	group kit-echo phase Healthy	D2	-	blocked-false-synced	phase stays Blocked while the Blocked condition is False, the primary serves and every replica is SYNCHRONIZED
-T00	group kit-foxtrot phase Healthy	D2	-	blocked-false-synced	phase stays Blocked while the Blocked condition is False, the primary serves and every replica is SYNCHRONIZED
 N01	database name longer than 61 refused by validation	D1	-	createfailed-19544	the group is Valid and CREATE fails with SQL error 19544 (AG name over 64 for EXTERNAL)
 T03	other databases not interrupted	D7	12	closed	commits stall about SESSION_TIMEOUT (10 s) when a synchronous secondary disappears; bound: <= 12 s and writing again by the end
 T06	other databases not interrupted	D7	12	closed	commits stall about SESSION_TIMEOUT (10 s) when a synchronous secondary disappears; bound: <= 12 s and writing again by the end
