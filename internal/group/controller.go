@@ -18,6 +18,7 @@ package group
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -536,6 +537,7 @@ func (r *Reconciler) persistTransition(ctx context.Context, st *state, t *sqlv1a
 	next.Status.ForkLSN = st.g.Status.ForkLSN
 	next.Status.StaleDecisionID, next.Status.StaleDecision = st.g.Status.StaleDecisionID, st.g.Status.StaleDecision
 	next.Status.PrimaryHistory = slices.Clone(st.g.Status.PrimaryHistory)
+	next.Status.JoinAttempts = slices.Clone(st.g.Status.JoinAttempts) // a failed JOIN is recorded with the step
 	for _, c := range conds {
 		c.ObservedGeneration = st.g.Generation
 		apimeta.SetStatusCondition(&next.Status.Conditions, c)
@@ -550,6 +552,7 @@ func (r *Reconciler) persistTransition(ctx context.Context, st *state, t *sqlv1a
 		o.Status.ForkLSN = next.Status.ForkLSN
 		o.Status.StaleDecisionID, o.Status.StaleDecision = next.Status.StaleDecisionID, next.Status.StaleDecision
 		o.Status.PrimaryHistory = slices.Clone(next.Status.PrimaryHistory)
+		o.Status.JoinAttempts = slices.Clone(next.Status.JoinAttempts)
 		for _, c := range conds {
 			c.ObservedGeneration = st.g.Generation
 			apimeta.SetStatusCondition(&o.Status.Conditions, c)
@@ -1065,10 +1068,19 @@ func (r *Reconciler) joinFailed(ctx context.Context, st *state, m string, joinEr
 		return 0, false, nil
 	}
 	a := st.recordJoinFailure(m, joinErr, r.now())
-	// the slot taken for this attempt is released at once: no slot and no seed Lease through the
-	// backoff (seedingMembers gives a member with a failed JOIN no join grace)
-	if err := r.syncSeeding(ctx, st); err != nil {
+	// The failure record is saved FIRST (locked status write, with the Join transition cleared):
+	// whatever happens next, the next pass finds it and waits out the backoff (review of PR #38:
+	// with the slot release first, a Lease API error lost the record and the JOIN was sent again
+	// at once, one JOIN and one generation per pass).
+	if err := r.persistTransition(ctx, st, nil); err != nil {
 		return 0, true, err
+	}
+	// Then the slot taken for this attempt is released (no slot and no seed Lease through the
+	// backoff: seedingMembers gives a member with a failed JOIN no join grace). Its error is
+	// returned after the record is safe; the next pass releases the slot anyway.
+	var seedErr error
+	if err := r.syncSeeding(ctx, st); err != nil {
+		seedErr = fmt.Errorf("releasing the seeding slot of %s after a failed JOIN: %w", m, err)
 	}
 	primaryView := "no row on the primary"
 	if ri, ok := st.followerState(g.Status.Primary, m); ok {
@@ -1077,14 +1089,11 @@ func (r *Reconciler) joinFailed(ctx context.Context, st *state, m string, joinEr
 	msg := fmt.Sprintf("%s (attempt %d; Blocked from attempt %d on, retries continue); %s's own view: %s; the primary %s's view: %s",
 		joinMsg(m, a), a.Attempts, maxJoinAttempts, m, own, g.Status.Primary, primaryView)
 	if a.Attempts >= maxJoinAttempts {
-		if err := r.persistTransition(ctx, st, nil); err != nil {
-			return 0, true, err
-		}
 		_, e := r.block(st, "JoinFailed", msg)
-		return min(joinBackoff(a.Attempts), time.Minute), true, e
+		return min(joinBackoff(a.Attempts), time.Minute), true, errors.Join(e, seedErr)
 	}
 	setCond(g, CondJoinWaiting, metav1.ConditionTrue, "JoinRetrying", msg)
-	return joinBackoff(a.Attempts), true, r.persistTransition(ctx, st, nil)
+	return joinBackoff(a.Attempts), true, seedErr
 }
 
 // What a fresh read of a member says about its join.

@@ -119,15 +119,15 @@ func (h *harness) assertNoSeedHold(t *testing.T) {
 	if err := k8sClient.Get(context.Background(), types.NamespacedName{Name: SeedLeaseName(g), Namespace: h.ns}, &coordinationv1.Lease{}); !apierrors.IsNotFound(err) {
 		t.Fatalf("no seed Lease (log backups run): %v", err)
 	}
-	if n := h.slots("g", ""); n != 0 {
+	if n := h.slots(""); n != 0 {
 		t.Fatalf("no seeding slot held: %d", n)
 	}
 }
 
-// slots counts the seeding slot Leases the group holds (of one member when member != "").
-func (h *harness) slots(group, member string) int {
+// slots counts the seeding slot Leases group g holds (of one member when member != "").
+func (h *harness) slots(member string) int {
 	h.t.Helper()
-	labels := client.MatchingLabels{LabelGroup: group, labelSeedSlot: "true"}
+	labels := client.MatchingLabels{LabelGroup: "g", labelSeedSlot: "true"}
 	if member != "" {
 		labels[labelMember] = member
 	}
@@ -160,7 +160,7 @@ func TestGenuineSeedKeepsSlotAndLeasePastTheGrace(t *testing.T) {
 				t.Fatalf("the seed Lease is held past the join grace: %v", err)
 			}
 			for _, m := range []string{"a", "c"} {
-				if h.slots("g", m) != 1 {
+				if h.slots(m) != 1 {
 					t.Fatalf("%s keeps its seeding slot past the join grace", m)
 				}
 			}

@@ -118,6 +118,38 @@ func (r *Reconciler) seedingSlot(ctx context.Context, st *state, member string) 
 	return true, fmt.Sprintf("all %d seeding slots of member %s are taken (spec.seeding.maxConcurrentPerInstance=%d): %v", max, member, max, busy), nil
 }
 
+// ensureSlot creates a seeding slot of m for this group in the first free index, or one past the
+// limit (maxConcurrentPerInstance) when every slot is held: a seed that is already running is
+// counted, never stopped, and no other holder's slot is taken over. nil when it already holds one.
+func (r *Reconciler) ensureSlot(ctx context.Context, st *state, m string) (*coordinationv1.Lease, error) {
+	now := metav1.NewMicroTime(r.now())
+	dur := int32(SeedLeaseDuration / time.Second)
+	holder := st.g.Name
+	for i := 0; i <= maxSeeds(st.set); i++ {
+		name := SeedSlotLeaseName(st.set.Name, m, i)
+		l := &coordinationv1.Lease{}
+		err := r.reader().Get(ctx, types.NamespacedName{Name: name, Namespace: st.g.Namespace}, l)
+		switch {
+		case apierrors.IsNotFound(err):
+			l = &coordinationv1.Lease{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: st.g.Namespace,
+					Labels: map[string]string{LabelGroup: holder, labelMember: m, labelSeedSlot: "true"}},
+				Spec: coordinationv1.LeaseSpec{HolderIdentity: &holder, LeaseDurationSeconds: &dur, AcquireTime: &now, RenewTime: &now},
+			}
+			if err := r.Create(ctx, l); err == nil {
+				return l, nil
+			} else if !apierrors.IsAlreadyExists(err) {
+				return nil, err
+			}
+		case err != nil:
+			return nil, err
+		case l.Spec.HolderIdentity != nil && *l.Spec.HolderIdentity == holder:
+			return nil, nil
+		}
+	}
+	return nil, nil
+}
+
 func (r *Reconciler) leaseHeld(ctx context.Context, ns, name string) (bool, error) {
 	l := &coordinationv1.Lease{}
 	err := r.reader().Get(ctx, types.NamespacedName{Name: name, Namespace: ns}, l)
@@ -180,6 +212,18 @@ func (r *Reconciler) syncSeeding(ctx context.Context, st *state) error {
 		return nil
 	}
 	now := metav1.NewMicroTime(r.now())
+	// A member being seeded by the definition without a slot of this group (its JOIN errored, its
+	// slot was released, and the JOIN took effect a moment later) gets one again: it may exceed
+	// the limit by that one seed; another member's slot is never taken for it.
+	for m := range seeding {
+		if slots[m] == nil {
+			if l, err := r.ensureSlot(ctx, st, m); err != nil {
+				return err
+			} else if l != nil {
+				slots[m] = l
+			}
+		}
+	}
 	for m, l := range slots {
 		if seeding[m] {
 			l.Spec.RenewTime = &now

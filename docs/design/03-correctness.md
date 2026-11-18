@@ -399,6 +399,12 @@ runs 44219312407, 44223843697, 44225792820, 44231864816, 44233465469, 4423507716
   send (`AutomaticRemedyOff` with the replica, the primary's row, the suspend reason and the
   statement, plus an event; for a stale primary, `TwoPrimaries` with the same). The resync of a move
   the operator itself made (`--allow-planned-moves` on) is part of that move.
+  **Open (review of PR #38), to fix before `--allow-automatic-resync` is ever switched on:** the
+  two-primaries detection and the stale-primary rule (which member the recorded generation proves
+  legitimate, and the demotion of the other) still match the members' groups by NAME, not by
+  `group_id`. A member holding another group of the same name (an earlier CREATE) that reports
+  PRIMARY would be counted as a second primary of this group and could be taken for its stale primary.
+  The join path compares `group_id` since SQLOP-5 (`ForeignGroupSameName`); these two do not yet.
 - **What the operator does to a group by itself with all three flags off**
   (`--allow-planned-moves`, `--allow-automatic-resync`, `--allow-automatic-rejoin`): observe every
   member; publish (or withdraw) the client address; bootstrap the group around an adopted database

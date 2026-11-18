@@ -21,9 +21,18 @@ package group
 // and the operator blocked JoinFailed on the single error. A JOIN error is not fatal by itself.
 
 import (
+	"context"
+	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	coordinationv1 "k8s.io/api/coordination/v1"
+	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -217,5 +226,85 @@ func TestJoinErrorResolvingIsJoinedNotConnected(t *testing.T) {
 	}
 	if n := countOf(h.fake.kinds(ipA), kJoin); n != 1 {
 		t.Fatalf("no second JOIN on a member that is joined: %d", n)
+	}
+}
+
+// Review of PR #38 (delta): a Lease API error while releasing the slot after a failed JOIN must not
+// lose the failure record: the record is saved first, the next pass waits out the backoff, and
+// exactly one JOIN is sent meanwhile.
+func TestSlotReleaseErrorKeepsTheJoinFailure(t *testing.T) {
+	h := newHarness(t, "")
+	h.fake.addDB(ipB, stateONLINE)
+	h.fake.joinErrNotJoined[instanceset.PodName(h.set, "a")] = 1
+	var failLeases atomic.Bool
+	h.r.Client = interceptor.NewClient(k8sWatchClient, interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if _, ok := list.(*coordinationv1.LeaseList); ok && failLeases.Load() {
+				return errors.New("injected Lease API error")
+			}
+			return c.List(ctx, list, opts...)
+		},
+	})
+	h.fake.onExec = func(_, kind string) {
+		if kind == kJoin {
+			failLeases.Store(true) // from the JOIN on: syncSeeding in joinFailed fails
+		}
+	}
+	h.newGroup("g", "b", func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Spec.Placement.Members = []string{"a", "b"} })
+	var lastErr error
+	for range 10 {
+		_, lastErr = h.r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: "g", Namespace: h.ns}})
+		if countOf(h.fake.kinds(ipA), kJoin) == 1 {
+			break
+		}
+	}
+	if countOf(h.fake.kinds(ipA), kJoin) != 1 || lastErr == nil || !strings.Contains(lastErr.Error(), "injected Lease API error") {
+		t.Fatalf("setup: one failed JOIN, the slot release fails: joins %d, err %v", countOf(h.fake.kinds(ipA), kJoin), lastErr)
+	}
+	if a := h.group("g").Status.JoinAttempts; len(a) != 1 || a[0].Member != "a" || a[0].Attempts != 1 {
+		t.Fatalf("the failure record is saved although the slot release failed: %+v", a)
+	}
+	failLeases.Store(false)
+	h.fake.onExec = nil
+	h.reconcileN("g", 3) // frozen clock: within the 5 s backoff
+	if n := countOf(h.fake.kinds(ipA), kJoin); n != 1 {
+		t.Fatalf("the next passes wait out the backoff: %d JOINs", n)
+	}
+	h.assertNoSeedHold(t)
+}
+
+// Review of PR #38 (delta): a member whose JOIN errored (slot released) and took effect a moment
+// later is being seeded: it gets a seeding slot again, and the seed Lease.
+func TestErroredJoinThatTookEffectGetsItsSlotBack(t *testing.T) {
+	h := newHarness(t, "")
+	h.fake.addDB(ipB, stateONLINE)
+	h.fake.joinErrNotJoined[instanceset.PodName(h.set, "a")] = 1
+	h.newGroup("g", "b", func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Spec.Placement.Members = []string{"a", "b"} })
+	for range 10 {
+		h.reconcile("g")
+		if countOf(h.fake.kinds(ipA), kJoin) == 1 {
+			break
+		}
+	}
+	h.reconcile("g")
+	if h.slots("a") != 0 {
+		t.Fatalf("setup: the failed JOIN's slot is released")
+	}
+	// the JOIN takes effect a moment later (SQL Server finished it after returning the error):
+	// a is joined and being seeded
+	h.fake.seedDone = false
+	if err := h.fake.Exec(context.Background(), instanceset.Target{Host: ipA}, JoinSQL(AGName(h.group("g")))); err != nil {
+		t.Fatalf("setup: the JOIN takes effect: %v", err)
+	}
+	h.reconcileN("g", 2)
+	if h.slots("a") != 1 {
+		t.Fatalf("a being seeded gets its seeding slot back")
+	}
+	g := h.group("g")
+	if err := k8sClient.Get(context.Background(), types.NamespacedName{Name: SeedLeaseName(g), Namespace: h.ns}, &coordinationv1.Lease{}); err != nil {
+		t.Fatalf("the seed Lease is held while a is seeded: %v", err)
+	}
+	if n := countOf(h.fake.kinds(ipA), kJoin); n != 2 { // the injected one above and the operator's failed one
+		t.Fatalf("the operator sent no second JOIN: %d", n)
 	}
 }
