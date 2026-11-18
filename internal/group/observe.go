@@ -37,6 +37,7 @@ type DatabaseInfo struct {
 	Trustworthy   bool   // is_trustworthy_on
 	DBChaining    bool   // is_db_chaining_on (cross-database ownership chaining)
 	Owner         string // SUSER_SNAME(owner_sid)
+	SizeMB        int64  // data + log files (sys.master_files), MB
 }
 
 // ReplicaInfo is one replica of a group as seen by a member (all replicas on the primary; on a

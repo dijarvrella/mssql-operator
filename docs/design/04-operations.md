@@ -33,6 +33,29 @@ Refused (condition and Event, no action) when: target not promotable, a seeding 
 for the database, the group is Exposed, or another transition is in progress. Outside a maintenance window a
 human-initiated move is allowed (the human chose the time); automatic moves are not.
 
+As built (SQLOP-6): the move is OFFLINE + FORCE_FAILOVER (the non-forced FAILOVER was tested and
+rejected, 3.5), then step `Resynchronize` brings every other replica back with the ladder of 3.5.2
+(old primary first; SET ROLE, wait 5 s, RESUME, verify; rounds 5/10/20 s; then a guarded re-seed)
+and the move is Done only when the new primary shows every replica CONNECTED, SYNCHRONIZED and not
+suspended. The address is published once the new primary accepts writes (one secondary
+SYNCHRONIZED with REQUIRED 1); expected write outage about 1.5-6.5 s (3.5.2). Refused on Standard
+edition (section 7). What a person sees and does:
+
+| Condition | Meaning | What to do |
+|---|---|---|
+| PlannedMove `Resynchronizing` | promoted; the ladder is working | wait; the message lists each replica's rung |
+| PlannedMove `ResyncPending` | a replica is unreachable from the new primary for > 2 min | bring it back; the operator continues by itself |
+| Blocked `ResyncNeedsReseed` | the rounds did not resume a replica and the re-seed is not allowed (switch off, database above `spec.resync.reseedMaxSize`, manual seeding, or the primary not writable) | run the statements in the message (REMOVE REPLICA, drop that replica's copy, ADD REPLICA, JOIN), or raise the threshold |
+| Blocked `ResyncReseedStalled` | a re-seed sub-step did not take effect within 2 min (seeding: 3x the expected time + 5 min) | check the replica and the seeding (`sys.dm_hadr_automatic_seeding`) |
+| Blocked `TwoPrimaries` | two members report PRIMARY and the generation does not prove which one is legitimate (for example a FAILOVER run by hand) | follow the message: OFFLINE on the one that loses, about 20 s, SET ROLE, about 5 s, RESUME |
+
+Manual recovery, corrected: after a forced failover, on EVERY other member (also one that reports
+SECONDARY): `SET (ROLE = SECONDARY)`, wait about 5 s, then `ALTER DATABASE [db] SET HADR RESUME` on
+that member; RESUME alone, or right after SET ROLE, does nothing; SET ROLE is refused with 41104 for
+some seconds after OFFLINE (retry after about 20 s); done only when the new primary shows every
+replica CONNECTED, SYNCHRONIZED and not suspended (with REQUIRED 1 it refuses writes, msg 988, until
+one is).
+
 ## 4.3 Draining a member
 
 Trigger: `spec.members[].drain: true` or the preStop path (below).

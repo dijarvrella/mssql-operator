@@ -17,6 +17,7 @@ limitations under the License.
 package v1alpha1
 
 import (
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -124,6 +125,21 @@ type SQLDatabaseGroupSpec struct {
 	// +kubebuilder:validation:Pattern=`^[a-z][a-z0-9-]{0,30}$`
 	// +optional
 	ResourceClass string `json:"resourceClass,omitempty"`
+
+	// +optional
+	Resync GroupResyncSpec `json:"resync,omitempty"`
+}
+
+// GroupResyncSpec governs the last rung of the re-synchronization ladder after a planned move: a
+// replica that stays suspended or NOT SYNCHRONIZING on the new primary after RESUME and repeated
+// SET ROLE + RESUME is re-seeded (REMOVE REPLICA, its database copy dropped on that replica, ADD
+// REPLICA, JOIN, automatic seeding). This drops a secondary's copy, never the primary's.
+type GroupResyncSpec struct {
+	// ReseedMaxSize: re-seed automatically only while the database (data + log files on the
+	// primary) is at most this size. Unset = 10Gi; "0" = never automatically: the move then stays
+	// Blocked (ResyncNeedsReseed) and says what a person runs.
+	// +optional
+	ReseedMaxSize *resource.Quantity `json:"reseedMaxSize,omitempty"`
 }
 
 // TenantSecretRef names the Secret the operator writes in the tenant namespace.
@@ -214,7 +230,8 @@ type GroupReplicaStatus struct {
 	Joined bool `json:"joined,omitempty"`
 	// +optional
 	Connected bool `json:"connected,omitempty"`
-	// SynchronizationState of the replica's database (primary's view).
+	// SynchronizationState of the replica's database as the primary shows it; SUSPENDED when the
+	// primary shows it suspended (its own row may say otherwise).
 	// +optional
 	SynchronizationState string `json:"synchronizationState,omitempty"`
 	// Promotable: SYNCHRONIZED and connected while REQUIRED >= 1 was in effect at the last
@@ -255,6 +272,21 @@ type GroupTransition struct {
 	// Evidence records the hardened LSNs read before OFFLINE and before promotion.
 	// +optional
 	Evidence string `json:"evidence,omitempty"`
+	// Remedies is the re-synchronization ladder per replica after promotion.
+	// +optional
+	Remedies []ReplicaRemedy `json:"remedies,omitempty"`
+}
+
+// ReplicaRemedy is where one replica stands on the re-synchronization ladder.
+type ReplicaRemedy struct {
+	Member string `json:"member"`
+	// Rung: Resume, SetRoleResume, RejoinRemoveReplica, RejoinDropCopy, RejoinAddReplica,
+	// RejoinJoin, RejoinSeeding.
+	Rung string `json:"rung"`
+	// +optional
+	Attempts int32 `json:"attempts,omitempty"`
+	// +optional
+	RungStartedAt *metav1.Time `json:"rungStartedAt,omitempty"`
 }
 
 // SQLDatabaseGroupStatus is the observed state.

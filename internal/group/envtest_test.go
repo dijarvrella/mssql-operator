@@ -77,8 +77,6 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-const updRW = "READ_WRITE"
-
 const (
 	ipA = "10.2.0.11"
 	ipB = "10.2.0.12"
@@ -95,6 +93,9 @@ type harness struct {
 	now   time.Time
 	cache *SnapshotCache
 	rec   *recordingRecorder
+	// tick advances the clock after every reconcile (0 = a frozen clock); tests of the
+	// re-synchronization ladder set it so its rungs time out as they would in real time.
+	tick time.Duration
 }
 
 func newHarness(t *testing.T, edition sqlv1alpha1.SQLEdition) *harness {
@@ -142,6 +143,7 @@ func newHarness(t *testing.T, edition sqlv1alpha1.SQLEdition) *harness {
 	h.fake.add(ipA, instanceset.PodName(set, "a"))
 	h.fake.add(ipB, instanceset.PodName(set, "b"))
 	h.fake.add(ipC, instanceset.PodName(set, "c"))
+	h.fake.now = func() time.Time { return h.now }
 	h.cache = &SnapshotCache{Observer: h.fake, TTL: time.Nanosecond, Now: func() time.Time { return time.Now() }}
 	h.rec = &recordingRecorder{}
 	h.r = &Reconciler{Client: k8sClient, Snapshots: h.cache, Exec: h.fake, Query: h.fake, Recorder: h.rec, Now: func() time.Time { return h.now }}
@@ -166,6 +168,7 @@ func (h *harness) newGroup(name, preferred string, mutate func(*sqlv1alpha1.SQLD
 func (h *harness) reconcile(name string) ctrl.Result {
 	h.t.Helper()
 	res, err := h.r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: name, Namespace: h.ns}})
+	h.now = h.now.Add(h.tick)
 	if err != nil {
 		h.t.Fatalf("reconcile: %v", err)
 	}
@@ -292,7 +295,7 @@ func TestEnvAdoptionRefusals(t *testing.T) {
 	cases := map[string]func(h *harness){
 		"DatabaseMissing": func(h *harness) {},
 		"DatabaseNotOnline": func(h *harness) {
-			h.fake.addDB(ipB, "RESTORING")
+			h.fake.addDB(ipB, stateRESTORING)
 		},
 		"NotFullRecovery": func(h *harness) {
 			h.fake.addDB(ipB, stateONLINE)
@@ -342,7 +345,7 @@ func TestEnvStaleCopyOnJoinAndManualSeeding(t *testing.T) {
 	// Manual seeding: a RESTORING copy prepared by the migration is accepted, an ONLINE copy is not.
 	h := newHarness(t, "")
 	h.fake.addDB(ipB, stateONLINE)
-	h.fake.addDB(ipA, "RESTORING")
+	h.fake.addDB(ipA, stateRESTORING)
 	h.fake.addDB(ipC, stateONLINE)
 	h.newGroup("g", "b", func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Spec.Seeding.Mode = sqlv1alpha1.SeedingManual })
 	h.reconcileN("g", 3)
@@ -395,7 +398,7 @@ func TestEnvTwoPrimariesEmptiesEndpointAndActsOnNothing(t *testing.T) {
 	n := len(h.fake.all())
 	h.reconcileN("g", 3)
 	g := h.group("g")
-	if c := cond(g, CondBlocked); c == nil || c.Reason != "TwoPrimaries" {
+	if c := cond(g, CondBlocked); c == nil || c.Reason != reasonTwoPrimaries {
 		t.Fatalf("TwoPrimaries expected: %+v", c)
 	}
 	if a := addresses(h.slice("g")); len(a) != 0 {
@@ -502,13 +505,15 @@ func TestEnvPlannedMoveSwitchOffRefuses(t *testing.T) {
 	if len(h.fake.all()) != n {
 		t.Fatalf("no statement with planned moves disabled: %v", h.fake.all()[n:])
 	}
-	if c := cond(h.group("g"), CondMove); c == nil || c.Reason != "Refused" || !strings.Contains(c.Message, "plannedMoves=false") {
+	if c := cond(h.group("g"), CondMove); c == nil || c.Reason != reasonRefused || !strings.Contains(c.Message, "plannedMoves=false") {
 		t.Fatalf("refusal expected: %+v", c)
 	}
 }
 
 func TestEnvPlannedMoveSequence(t *testing.T) {
 	h := newHarness(t, "")
+	h.tick = 3 * time.Second  // the ladder's rungs time out in real time
+	h.r.StepsPerReconcile = 1 // observe each step of the move
 	h.fake.addDB(ipB, stateONLINE)
 	h.newGroup("g", "b", nil)
 	h.reconcileN("g", 8)
@@ -604,6 +609,7 @@ func TestEnvPlannedMoveAbortsWhenOfflineFails(t *testing.T) {
 
 func TestEnvCoordinator(t *testing.T) {
 	h := newHarness(t, "")
+	h.tick = 3 * time.Second // the ladder's rungs time out in real time
 	h.fake.addDB(ipB, stateONLINE)
 	h.newGroup("g", "b", nil)
 	h.reconcileN("g", 8)

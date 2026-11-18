@@ -152,12 +152,14 @@ sequenceDiagram
   Op->>Old: ALTER AVAILABILITY GROUP [ag] OFFLINE
   Op->>Old: verify role RESOLVING (group no longer PRIMARY)
   Op->>New: ALTER AVAILABILITY GROUP [ag] FORCE_FAILOVER_ALLOW_DATA_LOSS
-  Op->>Old: ALTER AVAILABILITY GROUP [ag] SET (ROLE = SECONDARY)
-  Op->>Old: ALTER DATABASE [db] SET HADR RESUME
-  Op->>Third: (3 replicas) SET (ROLE = SECONDARY) if RESOLVING, then SET HADR RESUME
-  Op->>New: wait ONLINE + READ_WRITE, record sequence_number
-  Op->>API: EndpointSlice endpoints = [c]
-  Op->>API: status primary=c, transition=null, sequenceNumber
+  Op->>API: status primary=c, step Resynchronize
+  Op->>Old: SET (ROLE = SECONDARY), then RESUME at once (works on the old primary)
+  Op->>Old: after 5 s: RESUME again (persisted wait, requeue)
+  Op->>New: read the primary's view until b is SYNCHRONIZED
+  Op->>API: EndpointSlice endpoints = [c] (c accepts writes: one secondary SYNCHRONIZED, REQUIRED 1)
+  Op->>Third: SET (ROLE = SECONDARY); wait 5 s (persisted); RESUME; verify on c; rounds 5/10/20 s; then guarded re-seed
+  Op->>New: exit condition: every replica CONNECTED, SYNCHRONIZED, not suspended on c
+  Op->>API: transition=null (Done)
 ```
 
 Notes:
@@ -178,6 +180,16 @@ Notes:
 - The non-forced `ALTER AVAILABILITY GROUP ... FAILOVER` is never sent. On EXTERNAL groups it promoted the
   target without demoting the old primary (incident 2026-10-01). v0.46 sends it from the preStop hook
   (`internal/controller/ag_helpers.go:94-96`) and from automatic failover (`sqlserveravailabilitygroup_controller.go:2639-2640`).
+  **Tested and rejected as a planned-move sequence (SQLOP-6, 2026-11-18).** On a fully SYNCHRONIZED,
+  healthy three-replica EXTERNAL group (REQUIRED 1, every row CONNECTED / SYNCHRONIZED / HEALTHY, every
+  member on the same sequence number) it once demoted the old primary cleanly (run 44231864816, case
+  TR4: all SYNCHRONIZED at once, first write after 90 ms) and once reproduced the 2026-10-01 incident
+  (run 44233465469, case RS-F1: returned ok in 140 ms and left two PRIMARY replicas, the old one still
+  READ_WRITE on the old sequence number, the target one epoch ahead, no write acknowledged on the
+  target within 30 s). The only difference was the group's history; nothing in the DMVs before the
+  statement told the two apart, so there is no precondition the operator could check. The operator
+  keeps the detection of two PRIMARY rows (each member's own row, plus the epoch in the high 32 bits
+  of `sequence_number`) and the recovery of 3.7, since a person can still run FAILOVER by hand.
 
 ### 3.5.1 As built (SQLOP-5): the promotion rule after OFFLINE, and its limits
 
@@ -211,6 +223,67 @@ it if the third replica is readable; with two replicas a drop makes the primary 
 byte-for-byte right after OFFLINE, and what the old primary reports when RESOLVING, is settled only by
 the first real run: the T01 test records every member's role, `last_hardened_lsn` and `end_of_log_lsn`
 (and the primary's view of each replica) at every step.
+
+Settled on real SQL Server (T01, run 44225792820, `14-real-sql-findings.md` 14.1): right after OFFLINE
+the old primary is RESOLVING and the three replicas' own `last_hardened_lsn` were equal, so the
+secondary-to-secondary comparison is meaningful; the old primary's `end_of_log_lsn` was **lower** than
+its `last_hardened_lsn`, which confirms it must stay evidence only. The candidates are the replicas the
+**primary** shows connected, SYNCHRONIZED and not suspended (never a replica's own row).
+
+### 3.5.2 As built (SQLOP-6): after the promotion, from real SQL Server
+
+Corrected from the real SQL Server findings (`docs/design/14-real-sql-findings.md`, SQLOP-8, PR #17;
+runs 44219312407, 44223843697, 44225792820, 44231864816, 44233465469):
+
+- **Every other replica is suspended after FORCE_FAILOVER**, as Microsoft's "Essential tasks after a
+  forced failover" says. The new primary shows each one `SUSPEND_FROM_PARTNER` while the replica's
+  own row says `is_suspended = 0`, so a RESUME guarded on the local flag never reached the third
+  replica (T01: the move was reported Done with the third replica suspended and the next move was
+  refused). `ResumeSQL` is now unguarded, and every decision about suspension or synchronization is
+  taken from the **primary's** rows (health, Protected, join completion, the coordinator's restart
+  answers, the candidates of the LSN comparison, status `synchronizationState` = SUSPENDED).
+- **What resumes a replica.** On the old primary (RESOLVING after OFFLINE) `SET (ROLE = SECONDARY)`
+  then RESUME back to back works. On a replica that stayed SECONDARY during the promotion, back to back
+  did nothing in 46 s (two runs), nor did waiting, RESUME alone, RESUME on the new primary or an
+  endpoint restart; `SET (ROLE = SECONDARY)`, a wait of about 5 s, then RESUME synchronized it in 5.6 s.
+  Re-seeding it (REMOVE REPLICA, drop its copy, ADD REPLICA, JOIN) always worked (15.8 s for 5 MB).
+- **The ladder** (`internal/group/ladder.go`), per replica, judged from the new primary's view after
+  each rung: SET ROLE; wait `ResumeWait` (5 s) as a persisted step with its own start time and a
+  requeue, never a sleep; RESUME; verify 5 s; rounds with waits 5, 10, 20 s; then a guarded re-seed:
+  only from a primary that is PRIMARY and accepts writes, only on a replica the primary reports not
+  synchronized (so never the last synchronized secondary), one replica at a time, after taking a
+  seeding slot of that member (no seed while the backup holds its Lease; the seed Lease is kept while
+  it seeds), only with automatic seeding and a database at most `spec.resync.reseedMaxSize` (default
+  10Gi; `0` = never). Otherwise the move stays in the named Blocked state `ResyncNeedsReseed` with the
+  database size, the expected seeding time and the statements a person runs. The REMOVE REPLICA is
+  preceded by a new generation. The drop runs only on a member observed not PRIMARY and drops the copy
+  only when it is not ONLINE.
+- **Exit condition.** The move is Done only when the new primary shows every other replica
+  CONNECTED, SYNCHRONIZED and not suspended. Until then it stays in step `Resynchronize`
+  (condition `Resynchronizing`, after 2 min with an unreachable replica `ResyncPending`), never Done
+  and never silently degraded.
+- **The old primary first.** With REQUIRED 1 the new primary refuses writes (msg 988) until one
+  secondary is SYNCHRONIZED. The old primary gets its SET ROLE and an immediate RESUME first (plus the
+  waited RESUME); the third replica starts its ladder only once the old primary is SYNCHRONIZED or
+  cannot be worked on, while clients are already back.
+- **The client address** is published for the new primary in the same reconcile in which its view
+  shows enough synchronized secondaries for REQUIRED (`acceptsWrites`) and exactly one member reports
+  PRIMARY; never before.
+- **One reconcile for the cheap steps.** Consecutive steps (withdraw, check, OFFLINE, LSN check,
+  FORCE, the old primary's SET ROLE + RESUME) run in one reconcile while each verification passes at
+  once on a fresh read; every step is still persisted (optimistic lock, generation) before its
+  statement. The 6.3 s outage measured in T01 was entirely "no address published" across 6 reconciles;
+  the statements themselves took 20-50 ms.
+
+**Expected write outage of a planned move after this change**: from the address withdrawal to the
+first write through the published address, about 1.5-6.5 s: the SQL statements (about 0.1 s), plus the
+time until the old primary is SYNCHRONIZED again after its SET ROLE + RESUME (OFFLINE to first write
+was 1.3-5.5 s on real SQL Server with this order), plus one requeue of at most 1-2 s to observe it and
+publish, plus the EndpointSlice propagation and the clients' reconnect (not measured; a cluster test).
+It is bounded by how fast ONE secondary resynchronizes; if the old primary does not resynchronize, the
+address stays withdrawn until the third replica's ladder synchronizes it (another 10-40 s) or the move
+blocks. [unverified on real SQL Server for the operator's controller with this change; T01 in the
+harness measures it.]
 
 ## 3.6 Unplanned failover sequence (primary member dead or unreachable)
 
@@ -263,11 +336,18 @@ REQUIRED 1 with the remaining secondary).
   (incident 2026-10-01). It arose from `FAILOVER` on the target while the old primary stayed PRIMARY.
 - This design never promotes while the old primary is PRIMARY and reachable: planned moves take it OFFLINE
   first (3.5); unplanned moves promote only when it is unreachable from operator and peers.
-- When an old primary comes back still PRIMARY (unplanned case), the operator: reads `sequence_number` on
-  both; if the returning replica's is lower than the generation holder's, issues `OFFLINE` on it (per-group,
-  PRIMARY -> RESOLVING, upstream lesson L13), then `SET (ROLE = SECONDARY)`, then `RESUME`. If the returning
-  replica's sequence number is **higher** or equal and it claims PRIMARY, the group goes Blocked: that state
-  cannot come from this design and a human looks.
+- When an old primary comes back still PRIMARY, the operator (as built, SQLOP-6, `internal/group/stale.go`)
+  acts only when the recorded generation proves which one is legitimate: exactly two members report
+  PRIMARY, one of them is the recorded primary (or, while a planned move is past its persisted Promote
+  step, the move's target), and the other's epoch (high 32 bits of `sequence_number`) is lower. Then:
+  generation + 1 and the address withdrawn, `OFFLINE` on the returned one (resent until it leaves
+  PRIMARY, 60 s bound), `SET (ROLE = SECONDARY)` retried while it is refused with 41104 (refused 2 s
+  after OFFLINE on real SQL Server, accepted 16 s after; bound 2 min), an immediate RESUME, then the
+  ladder of 3.5.2 (wait, RESUME, verify, rounds, guarded re-seed) until the legitimate primary shows it
+  SYNCHRONIZED. Otherwise (epoch higher or equal, unreadable, more than two PRIMARY rows, or a FAILOVER
+  a person ran by hand) the group stays Blocked (`TwoPrimaries`) with the address withdrawn, nothing
+  sent, both epochs in the message, and the manual text says what works (OFFLINE, about 20 s, SET ROLE,
+  about 5 s, RESUME; RESUME alone does nothing).
 - With U2, the returning replica is no longer a member; the operator runs `DROP AVAILABILITY GROUP [ag]` on it
   and handles the left-behind database copy (section 4.4, stale copy rule).
 - The HADR endpoint is never restarted on a member that holds a primary. v0.46 restarts endpoints on both

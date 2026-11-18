@@ -274,6 +274,35 @@ Carried forward to SQLOP-6 from the SQLOP-5 review (round 3):
 - The pre-promotion comparison should include every readable secondary, not only those SYNCHRONIZED
   at the check.
 
+**SQLOP-6 part 1 as built (2026-11-18), what moved** (from the real SQL Server findings,
+`14-real-sql-findings.md`, and the coordinator's later runs 44231864816, 44233465469):
+- Step 2 above changed: the planned sequence is `EmptyEndpoint, OldPrimaryOffline, Promote,
+  OldToSecondary, Resynchronize`, in `internal/group/move.go`, `offlineforce.go` and `ladder.go`.
+  "Resume / WaitWritable / SetEndpoint / Finish" became one step `Resynchronize` with a per-replica
+  ladder (`status.transition.remedies`): SET ROLE, a persisted wait (`ResumeWait` 5 s), RESUME,
+  verify; rounds 5/10/20 s; then a guarded re-seed (REMOVE REPLICA, drop the replica's copy, ADD
+  REPLICA, JOIN) under `spec.resync.reseedMaxSize` (default 10Gi). Done only when the new primary shows
+  every replica CONNECTED, SYNCHRONIZED and not suspended. The address is published when the new primary
+  accepts writes, not at the end. Consecutive cheap steps run in one reconcile, each persisted first.
+- Every decision about suspension and synchronization uses the primary's rows (`followerState`,
+  `secondaryStates`); status `synchronizationState` reports SUSPENDED; the coordinator's
+  `RestartComplete` needs connected and SYNCHRONIZED from the primary's view; the join path resumes a
+  suspended secondary with SET ROLE, a persisted wait (`StepJoinResume`), RESUME.
+- Step 5 (returning replica, 3.7) is built for the provable case only (`internal/group/stale.go`):
+  generation + epoch (high 32 bits of `sequence_number`) prove the legitimate primary; otherwise
+  `TwoPrimaries` stays Blocked.
+- The non-forced FAILOVER was tested as an alternative move sequence and rejected (3.5); nothing of it is
+  in the product code.
+- Standard edition: no REQUIRED statement, `Protected=False/EditionStandard`, planned moves refused
+  (group and coordinator), section 7.
+- Resource Governor client: the held session's per-read cap is the longest call on it (Exec 60 s) +
+  5 s = 65 s; Observe 15 s + 5 s; errors keep their class instead of "connection failed".
+- Still open for SQLOP-6 part 2: unplanned failover (3.6, U2 = REMOVE REPLICA for two replicas), the
+  fence agent, drain, rebalance. The join path resumes a stuck secondary without a bound or a re-seed
+  rung outside a move (it retries SET ROLE / wait / RESUME every pass).
+- For SQLOP-9 (do not build here): a RESTORE path runs for minutes to hours and needs its own context
+  bound and per-read cap; it must not reuse the group or Resource Governor `Exec` bound of 60 s.
+
 ## 9.7 SQLOP-7: logins
 
 Scope: section 6 in full: `internal/logins`, tenant Secret writer with the restricted RBAC, slots A/B and

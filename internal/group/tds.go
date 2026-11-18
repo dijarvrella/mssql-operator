@@ -43,7 +43,8 @@ SELECT d.name, d.state_desc, d.recovery_model_desc,
        CAST(CASE WHEN d.group_database_id IS NULL THEN 0 ELSE 1 END AS bit),
        ISNULL(CAST(DATABASEPROPERTYEX(d.name, 'Updateability') AS nvarchar(20)), N''),
        CAST(CASE WHEN rs.last_log_backup_lsn IS NULL THEN 0 ELSE 1 END AS bit),
-       d.is_trustworthy_on, d.is_db_chaining_on, ISNULL(SUSER_SNAME(d.owner_sid), N'')
+       d.is_trustworthy_on, d.is_db_chaining_on, ISNULL(SUSER_SNAME(d.owner_sid), N''),
+       ISNULL((SELECT SUM(CAST(mf.size AS bigint)) * 8 / 1024 FROM sys.master_files mf WHERE mf.database_id = d.database_id), 0)
 FROM sys.databases d
 LEFT JOIN sys.database_recovery_status rs ON rs.database_id = d.database_id
 WHERE d.database_id > 4;
@@ -196,7 +197,7 @@ func (p *Pool) Snapshot(ctx context.Context, t instanceset.Target) (*MemberSnaps
 	snap := &MemberSnapshot{Databases: map[string]DatabaseInfo{}, Groups: map[string]*GroupInfo{}, Taken: time.Now()}
 	for rows.Next() {
 		var d DatabaseInfo
-		if err := rows.Scan(&d.Name, &d.State, &d.RecoveryModel, &d.InGroup, &d.Updateability, &d.LogChain, &d.Trustworthy, &d.DBChaining, &d.Owner); err != nil {
+		if err := rows.Scan(&d.Name, &d.State, &d.RecoveryModel, &d.InGroup, &d.Updateability, &d.LogChain, &d.Trustworthy, &d.DBChaining, &d.Owner, &d.SizeMB); err != nil {
 			return nil, sanitize(err)
 		}
 		snap.Databases[d.Name] = d

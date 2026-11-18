@@ -73,7 +73,7 @@ func TestQuotingAndDefaultName(t *testing.T) {
 	if got := JoinRestoredDatabaseSQL("AG]x", "d'b"); !strings.Contains(got, "[AG]]x]") || !strings.Contains(got, "[d'b]") {
 		t.Errorf("quoting: %s", got)
 	}
-	if got := ResumeSQL("d'b"); !strings.Contains(got, "N'd''b'") {
+	if got := ResumeSQL("d'b"); got != "ALTER DATABASE [d'b] SET HADR RESUME;" {
 		t.Errorf("string quoting: %s", got)
 	}
 }

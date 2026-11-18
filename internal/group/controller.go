@@ -79,10 +79,15 @@ const reasonNotObserved = "NotObserved"
 // cleared by a later reconcile until exactly one member is observed PRIMARY.
 var stickyReasons = map[string]bool{
 	"PlannedMoveStalled":   true,
+	"StaleDemotionStalled": true,
 	"OldPrimaryUnobserved": true,
 	"TargetBehind":         true,
 	"NoPrimary":            true,
 }
+
+// StepJoinResume: SET (ROLE = SECONDARY) was sent to a suspended secondary; RESUME follows after
+// ResumeWait.
+const StepJoinResume = "ResumeAfterWait"
 
 // Transition kinds.
 const (
@@ -90,6 +95,14 @@ const (
 	KindJoin           = "Join"
 	KindRequiredChange = "RequiredChange"
 	KindPlannedMove    = "PlannedMove"
+)
+
+const (
+	reasonTwoPrimaries = "TwoPrimaries"
+	reasonRefused      = "Refused"
+	syncNOT            = "NOT SYNCHRONIZING"
+	stateRESTORING     = "RESTORING"
+	updRW              = "READ_WRITE"
 )
 
 const (
@@ -117,6 +130,9 @@ type Reconciler struct {
 	Now      func() time.Time
 	// AllowPlannedMoves is the operator flag --allow-planned-moves; without it no planned move runs.
 	AllowPlannedMoves bool
+	// StepsPerReconcile bounds the consecutive planned-move steps of one reconcile (0 = the default;
+	// tests set 1 to observe each step).
+	StepsPerReconcile int
 }
 
 // +kubebuilder:rbac:groups=sqlop.digitaldisruptors.tech,resources=sqldatabasegroups,verbs=get;list;watch;update;patch
@@ -146,6 +162,8 @@ type state struct {
 	adoption    []string
 	// pw is the sa password (from the set's Secret) for member connections; never logged.
 	pw string
+	// endpointPod overrides the EndpointSlice's pod reference (the new primary during a move).
+	endpointPod string
 }
 
 func (r *Reconciler) now() time.Time {
@@ -411,6 +429,7 @@ func (r *Reconciler) bump(ctx context.Context, st *state, t sqlv1alpha1.GroupTra
 	t.StepStartedAt = &now
 	next.Status.Generation = t.Generation
 	next.Status.Transition = t.DeepCopy()
+	next.Status.Primary, next.Status.PrimaryPod = st.g.Status.Primary, st.g.Status.PrimaryPod
 	if t.Kind == KindBootstrap {
 		// The name CREATE will use is fixed before the statement runs (CEL refuses edits from here).
 		next.Status.BootstrapAvailabilityGroupName = st.ag
@@ -421,6 +440,7 @@ func (r *Reconciler) bump(ctx context.Context, st *state, t sqlv1alpha1.GroupTra
 	for _, o := range []*sqlv1alpha1.SQLDatabaseGroup{st.orig, st.g} {
 		o.Status.Generation = t.Generation
 		o.Status.Transition = t.DeepCopy()
+		o.Status.Primary, o.Status.PrimaryPod = next.Status.Primary, next.Status.PrimaryPod
 		o.Status.BootstrapAvailabilityGroupName = next.Status.BootstrapAvailabilityGroupName
 		o.ResourceVersion = next.ResourceVersion
 	}
@@ -441,9 +461,9 @@ func (r *Reconciler) persistTransition(ctx context.Context, st *state, t *sqlv1a
 		}
 	}
 	next.Status.Transition = t
-	if t == nil {
-		next.Status.Primary, next.Status.PrimaryPod = st.g.Status.Primary, st.g.Status.PrimaryPod
-	}
+	// The primary is written with every step: a planned move records the new primary when it is
+	// observed PRIMARY (Resynchronize), not only at Done.
+	next.Status.Primary, next.Status.PrimaryPod = st.g.Status.Primary, st.g.Status.PrimaryPod
 	for _, c := range conds {
 		c.ObservedGeneration = st.g.Generation
 		apimeta.SetStatusCondition(&next.Status.Conditions, c)
@@ -521,10 +541,18 @@ func (r *Reconciler) drive(ctx context.Context, st *state) (time.Duration, error
 	} else {
 		g.Status.Phase = PhaseBlocked
 	}
+	if t := g.Status.Transition; t != nil && t.Kind == KindDemoteStale {
+		return r.continueDemoteStale(ctx, st)
+	}
 	if len(prims) > 1 {
-		// Two members claim PRIMARY: never route clients, never act. A person decides (design 3.7).
-		return r.block(st, "TwoPrimaries", fmt.Sprintf("members %s all report PRIMARY for %s; the client address is emptied and nothing is changed",
-			strings.Join(prims, ", "), st.ag))
+		// Two members claim PRIMARY: the client address is withdrawn. When the recorded generation
+		// proves which one is legitimate (the operator promoted it, under a higher epoch), the
+		// other is demoted with the sequence proven on real SQL Server; otherwise a person decides.
+		if stale, legit := st.stalePrimary(prims); stale != "" {
+			return r.startDemoteStale(ctx, st, stale, legit)
+		}
+		return r.block(st, reasonTwoPrimaries, fmt.Sprintf("members %s all report PRIMARY for %s; the client address is emptied and nothing is changed. %s",
+			strings.Join(prims, ", "), st.ag, stalePrimaryText(st, prims)))
 	}
 	if msg := st.acceptPrimary(prims); msg != "" {
 		return r.block(st, "PrimaryClaimedElsewhere", msg)
@@ -533,6 +561,14 @@ func (r *Reconciler) drive(ctx context.Context, st *state) (time.Duration, error
 	if t := g.Status.Transition; t != nil {
 		if t.Kind == KindPlannedMove {
 			return r.continueMove(ctx, st)
+		}
+		if t.Kind == KindJoin && t.Step == StepJoinResume {
+			// SET ROLE was sent to t.To; RESUME after the wait, then re-plan.
+			if age := r.stepAge(t); age < ResumeWait {
+				return ResumeWait - age, nil
+			}
+			_ = r.exec(ctx, st, t.To, ResumeSQL(g.Spec.DatabaseName))
+			return 2 * time.Second, r.persistTransition(ctx, st, nil)
 		}
 		// One-step transitions are idempotent: re-plan from what the members report.
 		if err := r.persistTransition(ctx, st, nil); err != nil {
@@ -649,7 +685,13 @@ func manualRecovery(st *state, preferred string) string {
 		pick = fmt.Sprintf("%s (the highest last_hardened_lsn the operator could read; verify on each member first)", target)
 	}
 	fmt.Fprintf(&b, "Manual recovery: on %s run %sALTER AVAILABILITY GROUP %s FORCE_FAILOVER_ALLOW_DATA_LOSS; "+
-		"then on every other member run %sALTER AVAILABILITY GROUP %s SET (ROLE = SECONDARY); ALTER DATABASE %s SET HADR RESUME. "+
+		"then on EVERY other member, also one that already reports SECONDARY, run %sALTER AVAILABILITY GROUP %s SET (ROLE = SECONDARY); "+
+		"wait about 5 s; then ALTER DATABASE %s SET HADR RESUME on that member (RESUME alone does nothing on a replica the new primary shows SUSPEND_FROM_PARTNER, "+
+		"and neither does RESUME sent right after SET ROLE; repeat with a longer wait if it stays suspended; if it never resumes, re-seed it: "+
+		"REMOVE REPLICA on the primary, drop its copy, ADD REPLICA, JOIN; "+
+		"SET ROLE is refused with 41104 for some seconds after OFFLINE: retry after about 20 s). "+
+		"Done only when the new primary shows every replica CONNECTED, SYNCHRONIZED and not suspended "+
+		"(with REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT = 1 it refuses writes, msg 988, until one is). "+
 		"Local last_hardened_lsn read now: %s",
 		pick, ctxSQL, quoteName(st.ag), ctxSQL, quoteName(st.ag), quoteName(st.g.Spec.DatabaseName), strings.Join(readings, ", "))
 	if len(unobserved) > 0 {
@@ -740,7 +782,7 @@ func (r *Reconciler) staleCopies(st *state, primary string) string {
 		if !ok {
 			continue
 		}
-		if seedingMode(st.g) == sqlv1alpha1.SeedingManual && db.State == "RESTORING" && !db.InGroup {
+		if seedingMode(st.g) == sqlv1alpha1.SeedingManual && db.State == stateRESTORING && !db.InGroup {
 			continue
 		}
 		found = append(found, fmt.Sprintf("%s (%s)", m, db.State))
@@ -764,17 +806,39 @@ func (r *Reconciler) joinNext(ctx context.Context, st *state) (time.Duration, bo
 		if _, ok := st.snaps[m]; !ok {
 			continue
 		}
-		switch roles[m] {
-		case roleRESOLVING:
-			if err := r.bump(ctx, st, sqlv1alpha1.GroupTransition{Kind: KindJoin, To: m, Step: "SetRoleSecondary"}); err != nil {
+		switch {
+		case roles[m] == roleRESOLVING || (roles[m] == roleSECONDARY && st.needsRemedy(g.Status.Primary, m)):
+			// A RESOLVING replica, or a SECONDARY the primary shows suspended / not synchronizing:
+			// SET (ROLE = SECONDARY), then an unguarded RESUME (RESUME alone does nothing on a
+			// replica the primary shows SUSPEND_FROM_PARTNER; SQLOP-8 findings 14.1).
+			if err := r.bump(ctx, st, sqlv1alpha1.GroupTransition{Kind: KindJoin, To: m, Step: "Resynchronize"}); err != nil {
 				return 0, true, err
 			}
 			if err := r.exec(ctx, st, m, SetRoleSecondarySQL(st.ag)); err != nil {
+				if strings.Contains(err.Error(), "41104") {
+					// Shortly after OFFLINE SET ROLE is refused with 41104 for some seconds (it worked
+					// 16 s after OFFLINE on real SQL Server): not final, retried.
+					setCond(g, CondJoinWaiting, metav1.ConditionTrue, "SetRoleRetry", "SET ROLE = SECONDARY on "+m+" refused for now (41104); retried")
+					return 5 * time.Second, true, r.persistTransition(ctx, st, nil)
+				}
 				d, e := r.block(st, "SetRoleFailed", "SET ROLE = SECONDARY on "+m+" failed: "+err.Error())
 				return d, true, e
 			}
-			return 2 * time.Second, true, r.persistTransition(ctx, st, nil)
-		case "":
+			// RESUME follows after ResumeWait, as a persisted step (drive, StepJoinResume): sent
+			// right after SET ROLE it does nothing on a replica the primary shows
+			// SUSPEND_FROM_PARTNER (runs 44233465469). A RESOLVING replica also gets one at once
+			// (back to back worked on a demoted old primary).
+			if roles[m] == roleRESOLVING {
+				_ = r.exec(ctx, st, m, ResumeSQL(g.Spec.DatabaseName))
+			}
+			t := *g.Status.Transition
+			t.Step = StepJoinResume
+			t.StepStartedAt = nil
+			setCond(g, CondJoinWaiting, metav1.ConditionTrue, "Resuming", fmt.Sprintf("SET ROLE = SECONDARY sent to %s; RESUME follows after %s", m, ResumeWait))
+			return ResumeWait, true, r.persistTransition(ctx, st, &t)
+		case roles[m] == roleSECONDARY:
+			continue
+		case roles[m] == "":
 			if !st.configured[m] {
 				continue // endpoint or peer certificates not in place yet (instance set)
 			}
@@ -883,6 +947,9 @@ func synchronized(ri ReplicaInfo) bool {
 // keeps it at 0 before (design 3.2: a new group is a single copy until a secondary has caught up).
 func (r *Reconciler) adjustRequired(ctx context.Context, st *state) (time.Duration, bool, error) {
 	g := st.g
+	if instanceset.Edition(st.set).IsStandard() {
+		return 0, false, nil // refused there (msg 41199): never sent; Protected says so
+	}
 	snap := st.snaps[g.Status.Primary]
 	if snap == nil || snap.Groups[st.ag] == nil {
 		return 0, false, nil
@@ -1003,6 +1070,13 @@ func (r *Reconciler) conflict(ctx context.Context, g *sqlv1alpha1.SQLDatabaseGro
 func (st *state) desiredEndpoint() (ip string, keep bool, reason, unobserved string) {
 	g := st.g
 	if t := g.Status.Transition; t != nil && t.Kind == KindPlannedMove {
+		// After promotion the new primary's address is published as soon as it accepts writes
+		// (with REQUIRED >= 1 it refuses them, msg 988, until a secondary is SYNCHRONIZED again),
+		// while the move still resynchronizes the remaining replicas.
+		if (t.Step == StepOldSecondary || t.Step == StepResync || t.Step == StepResume) && len(st.primaries()) == 1 && st.acceptsWrites(t.To) {
+			st.endpointPod = instanceset.PodName(st.set, t.To)
+			return st.targets[t.To].Host, false, "", ""
+		}
 		return "", false, "", ""
 	}
 	prims := st.primaries()
@@ -1035,10 +1109,35 @@ func (st *state) desiredEndpoint() (ip string, keep bool, reason, unobserved str
 		return "", false, "", ""
 	}
 	db, ok := snap.Databases[g.Spec.DatabaseName]
-	if !ok || db.State != stateONLINE || db.Updateability != "READ_WRITE" {
+	if !ok || db.State != stateONLINE || db.Updateability != updRW {
 		return "", false, "", ""
 	}
 	return st.targets[rec].Host, false, "", ""
+}
+
+// acceptsWrites: m is observed PRIMARY, its database ONLINE and READ_WRITE, and the commit rule can
+// be met: REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT on m is 0 or at most the number of replicas m
+// itself shows connected, SYNCHRONIZED and not suspended.
+func (st *state) acceptsWrites(m string) bool {
+	snap := st.snaps[m]
+	if snap == nil || snap.Groups[st.ag] == nil || snap.Groups[st.ag].LocalRole != rolePRIMARY {
+		return false
+	}
+	db, ok := snap.Databases[st.g.Spec.DatabaseName]
+	if !ok || db.State != stateONLINE || db.Updateability != updRW {
+		return false
+	}
+	req := snap.Groups[st.ag].Required
+	if req <= 0 {
+		return true
+	}
+	var synced int32
+	for _, o := range st.members {
+		if ri, ok := st.followerState(m, o); o != m && ok && synchronized(ri) {
+			synced++
+		}
+	}
+	return synced >= req
 }
 
 // syncEndpoint writes the EndpointSlice: one address or none, never two; kept unchanged only while
@@ -1082,13 +1181,17 @@ func (r *Reconciler) setEndpoint(ctx context.Context, st *state, ip string) erro
 	port := int32(SQLPort)
 	proto := corev1.ProtocolTCP
 	name := "mssql"
+	podName := g.Status.PrimaryPod
+	if st.endpointPod != "" {
+		podName = st.endpointPod
+	}
 	desired := []discoveryv1.Endpoint{}
 	if ip != "" {
 		ready := true
 		desired = append(desired, discoveryv1.Endpoint{
 			Addresses:  []string{ip},
 			Conditions: discoveryv1.EndpointConditions{Ready: &ready, Serving: &ready},
-			TargetRef:  &corev1.ObjectReference{Kind: "Pod", Namespace: g.Namespace, Name: g.Status.PrimaryPod},
+			TargetRef:  &corev1.ObjectReference{Kind: "Pod", Namespace: g.Namespace, Name: podName},
 		})
 	}
 	if !create && len(es.Endpoints) == len(desired) && (len(desired) == 0 || es.Endpoints[0].Addresses[0] == ip) {
@@ -1118,6 +1221,7 @@ func (r *Reconciler) setEndpoint(ctx context.Context, st *state, ip string) erro
 
 // summarize fills replicas, phase and conditions.
 func (r *Reconciler) summarize(st *state) {
+	standard := instanceset.Edition(st.set).IsStandard()
 	g := st.g
 	roles := st.localRoles()
 	sec := st.secondaryStates()
@@ -1140,8 +1244,13 @@ func (r *Reconciler) summarize(st *state) {
 				}
 			}
 		} else if ri, ok := sec[m]; ok {
+			// The primary's view decides (a replica's own row says not suspended while the
+			// primary shows it SUSPEND_FROM_PARTNER after a forced failover).
 			rs.Connected = ri.Connected == connCONNECTED
 			rs.SynchronizationState = ri.SyncState
+			if ri.Suspended {
+				rs.SynchronizationState = "SUSPENDED"
+			}
 			rs.LastHardenedLSN = ri.LastHardened
 			rs.Promotable = synchronized(ri) && g.Status.RequiredSynchronizedSecondaries >= 1
 			if !synchronized(ri) {
@@ -1171,7 +1280,7 @@ func (r *Reconciler) summarize(st *state) {
 		if g.Status.Phase != PhaseBootstrapping {
 			g.Status.Phase = PhasePending
 		}
-	} else if allSynced && g.Status.RequiredSynchronizedSecondaries == Required(g) {
+	} else if allSynced && (g.Status.RequiredSynchronizedSecondaries == Required(g) || standard) {
 		g.Status.Phase = PhaseHealthy
 	} else {
 		g.Status.Phase = PhaseSeeding
@@ -1181,7 +1290,9 @@ func (r *Reconciler) summarize(st *state) {
 	} else if apimeta.FindStatusCondition(g.Status.Conditions, CondReady) == nil || g.Status.Phase != PhasePending {
 		setCond(g, CondReady, metav1.ConditionFalse, "NoPrimaryAddress", "the client Service has no address")
 	}
-	if g.Status.RequiredSynchronizedSecondaries >= 1 && allSynced {
+	if standard {
+		setCond(g, CondProtected, metav1.ConditionFalse, "EditionStandard", StandardNoGuarantee)
+	} else if g.Status.RequiredSynchronizedSecondaries >= 1 && allSynced {
 		setCond(g, CondProtected, metav1.ConditionTrue, "Synchronized", fmt.Sprintf("REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT=%d, all secondaries SYNCHRONIZED", g.Status.RequiredSynchronizedSecondaries))
 	} else {
 		setCond(g, CondProtected, metav1.ConditionFalse, "NotProtected", fmt.Sprintf("REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT=%d; not every secondary is SYNCHRONIZED", g.Status.RequiredSynchronizedSecondaries))

@@ -30,6 +30,20 @@ licensed for production (`k8s/docs/pricing-and-licensing.md` section 2).
 | Licence | per core, ~3.75x Standard PAYG price (pricing doc 5.7) | per core, lower price; Standard limited to 32 cores / 256 GB buffer pool per instance on 2025 (pricing doc 5.1); the Azure Arc meter may cap at 24 cores (open, pricing doc 5.6) |
 | Switching later | Going down to Standard: same, plus reduce to 2 replicas first. | basic groups cannot be upgraded to advanced; each group must be dropped and re-created [verified: basic AG doc]. Per group: drop group on both replicas (primary stays ONLINE, standby goes RESTORING), restart instances with the new edition, re-create the group with `SEEDING_MODE = MANUAL`, join the RESTORING copy if its log chain is intact, otherwise re-seed. Seconds of write outage per database if the join works [estimate, untested]. |
 
+**Standard mode does not have the no-data-loss guarantee (SQLOP-8 finding, SQLOP-6 as built).** On
+Standard (Standard Developer, SQL Server 2025 RTM-CU11) every
+`REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT` statement is refused with msg 41199 ("not supported by
+this edition"; runs 44219312407, 44223843697, `docs/design/14-real-sql-findings.md` 14.1 item 5). The
+commit rule that the design's write fence (P4c) and the "planned move loses nothing" argument (3.5)
+rest on therefore does not exist on Standard: a planned move or a failover there can lose
+acknowledged writes. The operator does not claim the protection and does not pretend: on Standard it
+sends no REQUIRED statement (a group is Healthy when its replicas are SYNCHRONIZED), condition
+`Protected` is always False with reason `EditionStandard` and the plain message, planned moves are
+refused (the group's `PlannedMove` condition and the member-restart coordinator say why), whatever
+`spec.failover.plannedMoves` and `--allow-planned-moves` say. No Standard-specific fence is built. The
+table above (REQUIRED steady state 1, P4c) describes the design as it was assumed; it does not hold
+on Standard.
+
 **Configuration-only replica (Standard, not used).** Linux allows a third, data-less configuration-only
 replica in a basic group [verified: basic AG doc, HA doc]. Under Pacemaker it provides the third
 sequence-number vote. Here the operator's recorded generation and sequence number (P2, P3) do that job, and a

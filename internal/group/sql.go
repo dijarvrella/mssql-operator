@@ -94,10 +94,44 @@ func ForceFailoverSQL(agName string) string {
 	return externalCluster + fmt.Sprintf("ALTER AVAILABILITY GROUP %s FORCE_FAILOVER_ALLOW_DATA_LOSS;", quoteName(agName))
 }
 
-// ResumeSQL resumes data movement for the database on a secondary (after a forced failover).
+// ResumeSQL resumes data movement for the database on a secondary. Unguarded: after a forced
+// failover the new primary shows the other replicas SUSPEND_FROM_PARTNER while each replica's own
+// row says is_suspended = 0, so a guard on the local flag skips exactly the replicas that need it
+// (SQLOP-8 findings 14.1 item 2). RESUME on a database that is not suspended is accepted and changes
+// nothing; RESUME alone does not resume a replica the primary shows suspended: SetRoleSecondarySQL
+// first (Resynchronize).
 func ResumeSQL(database string) string {
-	return fmt.Sprintf("IF EXISTS (SELECT 1 FROM sys.dm_hadr_database_replica_states drs JOIN sys.databases d ON d.database_id = drs.database_id "+
-		"WHERE drs.is_local = 1 AND drs.is_suspended = 1 AND d.name = %s)\n    ALTER DATABASE %s SET HADR RESUME;", quoteString(database), quoteName(database))
+	return fmt.Sprintf("ALTER DATABASE %s SET HADR RESUME;", quoteName(database))
+}
+
+// RemoveReplicaSQL removes a replica from the group (on the primary): the first statement of the
+// re-seed rung.
+func RemoveReplicaSQL(agName, server string) string {
+	return externalCluster + fmt.Sprintf("ALTER AVAILABILITY GROUP %s REMOVE REPLICA ON %s;", quoteName(agName), quoteString(server))
+}
+
+// DropCopySQL removes the group and the database copy on a replica that was removed from the group.
+// It never drops a writable database: the copy is dropped only when it is not ONLINE (a removed
+// secondary's copy is RESTORING), and the controller sends it only to a member observed not PRIMARY.
+func DropCopySQL(agName, database string) string {
+	return fmt.Sprintf("IF EXISTS (SELECT 1 FROM sys.availability_groups WHERE name = %[1]s) DROP AVAILABILITY GROUP %[2]s;\n"+
+		"IF EXISTS (SELECT 1 FROM sys.databases WHERE name = %[3]s AND state_desc <> N'ONLINE') DROP DATABASE %[4]s;",
+		quoteString(agName), quoteName(agName), quoteString(database), quoteName(database))
+}
+
+// AddReplicaSQL adds a replica back to the group (on the primary), with the same options as CREATE.
+func AddReplicaSQL(agName string, seeding string, readable bool, r ReplicaDef) string {
+	allow := "NO"
+	if readable {
+		allow = "ALL"
+	}
+	seed := "AUTOMATIC"
+	if seeding == "Manual" {
+		seed = "MANUAL"
+	}
+	return externalCluster + fmt.Sprintf("ALTER AVAILABILITY GROUP %s ADD REPLICA ON %s WITH (ENDPOINT_URL = %s, AVAILABILITY_MODE = SYNCHRONOUS_COMMIT, "+
+		"FAILOVER_MODE = EXTERNAL, SEEDING_MODE = %s, SECONDARY_ROLE (ALLOW_CONNECTIONS = %s));",
+		quoteName(agName), quoteString(r.ServerName), quoteString(r.EndpointURL), seed, allow)
 }
 
 // DefaultAGName is AG_ plus the database name with every character outside [A-Za-z0-9_] replaced.

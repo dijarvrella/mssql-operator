@@ -121,9 +121,12 @@ func (c Coordinator) PrepareRestart(ctx context.Context, set *sqlv1alpha1.SQLIns
 	for _, g := range held {
 		names = append(names, g.Name)
 	}
-	if !set.Spec.Failover.PlannedMoves || !c.AllowPlannedMoves {
+	if !set.Spec.Failover.PlannedMoves || !c.AllowPlannedMoves || instanceset.Edition(set).IsStandard() {
 		why := "planned moves are disabled (spec.failover.plannedMoves=false)"
-		if set.Spec.Failover.PlannedMoves {
+		switch {
+		case instanceset.Edition(set).IsStandard():
+			why = StandardNoGuarantee
+		case set.Spec.Failover.PlannedMoves:
 			why = instanceset.PlannedMovesRefusedMessage
 		}
 		return false, fmt.Sprintf("member %s holds %d primary replica(s) (%s); %s; not restarting",
@@ -196,7 +199,7 @@ func (c Coordinator) RestartComplete(ctx context.Context, set *sqlv1alpha1.SQLIn
 		}
 		ok := false
 		for _, rs := range g.Status.Replicas {
-			if rs.Member == m.Name && rs.Joined && (rs.SynchronizationState == stateSYNCED || g.Status.Primary == m.Name) {
+			if rs.Member == m.Name && rs.Joined && ((rs.Connected && rs.SynchronizationState == stateSYNCED) || g.Status.Primary == m.Name) {
 				ok = true
 			}
 		}

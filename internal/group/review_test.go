@@ -109,6 +109,7 @@ func TestReviewMovePromotesTargetThatLostSync(t *testing.T) {
 // lower than the old primary's): never promoted, Blocked TargetBehind, sticky.
 func TestReviewTargetBehindAfterOfflineIsNotPromoted(t *testing.T) {
 	h := newHarness(t, "")
+	h.r.StepsPerReconcile = 1 // observe each step of the move
 	h.healthyMoveSetup()
 	h.reconcileN("g", 2) // start, then check + OFFLINE
 	if !slices.Contains(h.fake.kinds(ipB), kOffline) {
@@ -139,6 +140,7 @@ func TestReviewTargetBehindAfterOfflineIsNotPromoted(t *testing.T) {
 // B1: a third replica ahead of the target blocks the promotion too.
 func TestReviewThirdReplicaAheadBlocksPromotion(t *testing.T) {
 	h := newHarness(t, "")
+	h.r.StepsPerReconcile = 1 // observe each step of the move
 	h.healthyMoveSetup()
 	h.reconcileN("g", 2)
 	ag := AGName(h.group("g"))
@@ -157,6 +159,7 @@ func TestReviewThirdReplicaAheadBlocksPromotion(t *testing.T) {
 // with the manual statements; a person's FORCE lets the move finish.
 func TestReviewStalledPromoteStaysVisible(t *testing.T) {
 	h := newHarness(t, "")
+	h.tick = 3 * time.Second // the ladder's rungs time out in real time
 	h.healthyMoveSetup()
 	h.fake.failOn = "FORCE_FAILOVER"
 	h.reconcileN("g", 4)
@@ -193,6 +196,8 @@ func TestReviewStalledPromoteStaysVisible(t *testing.T) {
 // Blocked; nothing promoted.
 func TestReviewOldPrimaryUnreachableAfterOffline(t *testing.T) {
 	h := newHarness(t, "")
+	h.tick = 3 * time.Second  // the ladder's rungs time out in real time
+	h.r.StepsPerReconcile = 1 // observe each step of the move
 	h.healthyMoveSetup()
 	h.reconcileN("g", 2) // start + OFFLINE
 	h.down(ipB, true)
@@ -219,6 +224,7 @@ func TestReviewOldPrimaryUnreachableAfterOffline(t *testing.T) {
 // observed PRIMARY, the target is checked again and OFFLINE is sent; the move completes.
 func TestReviewResumeAfterRestartBeforeOfflineSent(t *testing.T) {
 	h := newHarness(t, "")
+	h.tick = 3 * time.Second // the ladder's rungs time out in real time
 	h.healthyMoveSetup()
 	h.reconcile("g") // start
 	g := h.group("g")
@@ -345,7 +351,7 @@ func TestReviewPlannedMovesNeedOperatorFlag(t *testing.T) {
 	if len(h.fake.all()) != n {
 		t.Fatalf("no statement without the flag: %v", h.fake.all()[n:])
 	}
-	if c := cond(h.group("g"), CondMove); c == nil || c.Reason != "Refused" || !strings.Contains(c.Message, "--allow-planned-moves") || !strings.Contains(c.Message, "T01") {
+	if c := cond(h.group("g"), CondMove); c == nil || c.Reason != reasonRefused || !strings.Contains(c.Message, "--allow-planned-moves") || !strings.Contains(c.Message, "T01") {
 		t.Fatalf("refusal pointing to T01 expected: %+v", c)
 	}
 	set := &sqlv1alpha1.SQLInstanceSet{}

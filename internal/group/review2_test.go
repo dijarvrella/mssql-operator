@@ -184,6 +184,7 @@ func TestRev2NoPrimaryOneUnobservedWording(t *testing.T) {
 // N3: TargetBehind (candidate a ahead of target c, all observed): the text names a, never c.
 func TestRev2TargetBehindWording(t *testing.T) {
 	h := newHarness(t, "")
+	h.r.StepsPerReconcile = 1 // observe each step of the move
 	h.healthyMoveSetup()
 	h.reconcileN("g", 2) // OFFLINE
 	ag := AGName(h.group("g"))
@@ -225,6 +226,8 @@ func TestRev2StalledWording(t *testing.T) {
 // N4: the old primary's own values are evidence only; NULL from it does not block the promotion.
 func TestRev2OldPrimaryNullLSNDoesNotStrand(t *testing.T) {
 	h := newHarness(t, "")
+	h.tick = 3e9              // 3 s: the ladder's rungs time out in real time
+	h.r.StepsPerReconcile = 1 // observe each step of the move
 	h.healthyMoveSetup()
 	h.reconcileN("g", 2) // OFFLINE: b RESOLVING
 	ag := AGName(h.group("g"))

@@ -168,6 +168,24 @@ spec:
                   like the tenant login (spec.login), so it applies only to groups with a login.
                 pattern: ^[a-z][a-z0-9-]{0,30}$
                 type: string
+              resync:
+                description: |-
+                  GroupResyncSpec governs the last rung of the re-synchronization ladder after a planned move: a
+                  replica that stays suspended or NOT SYNCHRONIZING on the new primary after RESUME and repeated
+                  SET ROLE + RESUME is re-seeded (REMOVE REPLICA, its database copy dropped on that replica, ADD
+                  REPLICA, JOIN, automatic seeding). This drops a secondary's copy, never the primary's.
+                properties:
+                  reseedMaxSize:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: |-
+                      ReseedMaxSize: re-seed automatically only while the database (data + log files on the
+                      primary) is at most this size. Unset = 10Gi; "0" = never automatically: the move then stays
+                      Blocked (ResyncNeedsReseed) and says what a person runs.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
+                type: object
               seeding:
                 description: GroupSeedingSpec configures seeding.
                 properties:
@@ -384,8 +402,9 @@ spec:
                     sequenceNumber:
                       type: string
                     synchronizationState:
-                      description: SynchronizationState of the replica's database
-                        (primary's view).
+                      description: |-
+                        SynchronizationState of the replica's database as the primary shows it; SUSPENDED when the
+                        primary shows it suspended (its own row may say otherwise).
                       type: string
                   required:
                   - member
@@ -430,6 +449,31 @@ spec:
                     type: string
                   reason:
                     type: string
+                  remedies:
+                    description: Remedies is the re-synchronization ladder per replica
+                      after promotion.
+                    items:
+                      description: ReplicaRemedy is where one replica stands on the
+                        re-synchronization ladder.
+                      properties:
+                        attempts:
+                          format: int32
+                          type: integer
+                        member:
+                          type: string
+                        rung:
+                          description: |-
+                            Rung: Resume, SetRoleResume, RejoinRemoveReplica, RejoinDropCopy, RejoinAddReplica,
+                            RejoinJoin, RejoinSeeding.
+                          type: string
+                        rungStartedAt:
+                          format: date-time
+                          type: string
+                      required:
+                      - member
+                      - rung
+                      type: object
+                    type: array
                   startedAt:
                     format: date-time
                     type: string
