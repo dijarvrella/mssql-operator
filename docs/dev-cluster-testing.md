@@ -217,3 +217,16 @@ kit namespaces are touched. A dedicated node pool is removed by the owner in the
 ## Defects found when the operator first ran on Kubernetes
 
 (filled from the kind runs; see the PR for the run links)
+
+Known before the kind run, from the first real SQL Server runs (SQLOP-8, PR #17), and what the kit
+does with them:
+
+- A planned move reports Done while the third replica is left NOT SYNCHRONIZING: T01 and LG01 check
+  after every move that every replica is SYNCHRONIZED and connected from the primary's view.
+- A client saw about 6 s of outage through the per-database address in a three-replica move: T01's
+  limit stays the design's 15 s; T03P records the time from promotion to the first acknowledged write.
+- With REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT = 1 a new primary refuses writes (msg 988) until a
+  secondary is synchronized: counted in the client-seen outage.
+- JOIN takes 8-13 s, and the operator's SQL client had a 5 s read timeout that failed any longer
+  statement (fix in a separate PR): groups stuck with a JoinFailed reason on the kind run are that
+  known defect, not a new one.
