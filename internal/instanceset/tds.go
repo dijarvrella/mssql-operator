@@ -50,7 +50,9 @@ func (TDSClient) open(t Target) (*sql.DB, error) {
 	q.Set("database", "master")
 	q.Set("encrypt", "true")
 	q.Set("TrustServerCertificate", "true")
-	q.Set("connection timeout", "5")
+	// No "connection timeout": go-mssqldb applies it to every read on the connection, so it failed
+	// any statement running longer than 5 s ("i/o timeout", SQLOP-8 real-SQL run). Every call is
+	// bounded by its context instead; "dial timeout" bounds the TCP connect.
 	q.Set("dial timeout", "3")
 	q.Set("app name", "mssql-operator")
 	u.RawQuery = q.Encode()
