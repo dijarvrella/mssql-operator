@@ -110,15 +110,43 @@ jobs:
         run: |
           docker run -d --restart=always -p 127.0.0.1:5001:5000 --network bridge --name kind-registry "$REGISTRY_IMAGE"
 
-      - name: Build and push the operator and sqlkit images
+      # buildx on the host network so it can push to the local registry; layer cache shared with
+      # the ci and image workflows (gha cache).
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          driver-opts: network=host
+
+      - name: Build and push the operator image
+        id: op
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: localhost:5001/mssql-operator:kind
+          cache-from: type=gha
+          cache-to: type=gha,mode=min
+
+      - name: Build and push the sqlkit image
+        id: kit
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: test/devcluster/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: localhost:5001/sqlop-devkit:kind
+          cache-from: type=gha,scope=sqlkit
+          cache-to: type=gha,scope=sqlkit,mode=min
+
+      - name: Image references
+        env:
+          OP_DIGEST: ${{ steps.op.outputs.digest }}
+          KIT_DIGEST: ${{ steps.kit.outputs.digest }}
         run: |
-          docker build -q -t localhost:5001/mssql-operator:kind .
-          docker build -q -f test/devcluster/Dockerfile -t localhost:5001/sqlop-devkit:kind .
-          for i in mssql-operator sqlop-devkit; do docker push -q "localhost:5001/$i:kind"; done
-          op=$(docker inspect -f '{{index .RepoDigests 0}}' localhost:5001/mssql-operator:kind)
-          kit=$(docker inspect -f '{{index .RepoDigests 0}}' localhost:5001/sqlop-devkit:kind)
-          echo "OPERATOR_IMAGE=$op" >> "$GITHUB_ENV"; echo "KIT_IMAGE=$kit" >> "$GITHUB_ENV"
-          echo "operator $op"; echo "sqlkit $kit"
+          echo "OPERATOR_IMAGE=localhost:5001/mssql-operator@$OP_DIGEST" >> "$GITHUB_ENV"
+          echo "KIT_IMAGE=localhost:5001/sqlop-devkit@$KIT_DIGEST" >> "$GITHUB_ENV"
+          echo "operator localhost:5001/mssql-operator@$OP_DIGEST"; echo "sqlkit localhost:5001/sqlop-devkit@$KIT_DIGEST"
 
       - name: SQL Server images into the local registry (pulled once from mcr)
         run: |
