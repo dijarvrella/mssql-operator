@@ -356,7 +356,6 @@ func (r *Reconciler) newTierQuiet(ctx context.Context, st *state) (string, error
 	return "", nil
 }
 
-
 // sourceRecoveryBatch builds the guarded batch in the reconcile (never in a statement's goroutine).
 func sourceRecoveryBatch(st *state, guard, stmt string) (string, error) {
 	if !st.mv.Spec.Rollback.AllowSourceRecovery {
