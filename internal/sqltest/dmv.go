@@ -101,14 +101,18 @@ func (e *Env) Observe(in *Instance, ag, database string) MemberView {
 	}
 	defer func() { _ = rows.Close() }()
 	var n int
-	if rows.Next() {
+	for rows.Next() { // one row; the loop drains the result set before the next one is read
 		if err := rows.Scan(&n, &v.Sequence, &v.Required, &v.LocalRole, &v.DBState, &v.Updateability); err != nil {
 			v.Err = Describe(err)
 			return v
 		}
 	}
 	v.GroupPresent = n > 0
-	if rows.NextResultSet() {
+	if !rows.NextResultSet() {
+		v.Err = "the replica result set is missing: " + Describe(rows.Err())
+		return v
+	}
+	{
 		for rows.Next() {
 			var r ReplicaRow
 			if err := rows.Scan(&r.Server, &r.IsLocal, &r.Role, &r.OpState, &r.Connected, &r.Health, &r.SyncState,

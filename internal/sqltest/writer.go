@@ -20,7 +20,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"sort"
+	"slices"
 	"sync"
 	"time"
 )
@@ -239,7 +239,7 @@ func Missing(c Conn, database string, acks []Ack) (missing []int64, unacked int,
 			unacked++
 		}
 	}
-	sort.Slice(missing, func(i, j int) bool { return missing[i] < missing[j] })
+	slices.Sort(missing)
 	return missing, unacked, rows.Err()
 }
 

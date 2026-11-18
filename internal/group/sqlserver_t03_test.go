@@ -98,6 +98,7 @@ func t03Variant(t *testing.T, e *sqltest.Env, id, ag, database, mode string, p *
 	k.Note("old primary %s, mode: %s", p.Member, mode)
 	w := sqltest.NewWriter(database, probeBase, func() (sqltest.Conn, bool) { return p.Conn(), true })
 	w.Start()
+	defer w.Stop()
 	time.Sleep(2 * time.Second)
 	k.Step("before the fault", all...)
 

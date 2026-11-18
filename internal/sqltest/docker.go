@@ -105,7 +105,8 @@ func isShortID(s string) bool {
 
 // Connect re-attaches the instance to the peer network with the aliases it had.
 func (in *Instance) Connect() error {
-	args := []string{"network", "connect"}
+	args := make([]string, 0, 4+2*len(in.aliases))
+	args = append(args, "network", "connect")
 	for _, a := range in.aliases {
 		args = append(args, "--alias", a)
 	}
