@@ -239,8 +239,10 @@ jobs:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          key: go-${{ runner.os }}-${{ hashFiles('go.sum') }}
-          restore-keys: go-${{ runner.os }}-
+          key: go-v2-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          # v2: the key go-<os>-<go.sum> stayed reserved by the save the old 2-minute limit cut
+          # (run 44316473878: "Unable to reserve cache ... another job may be creating this cache").
+          restore-keys: go-v2-${{ runner.os }}-
 
       - name: Go cache restore failed - build without it
         if: ${{ steps.gocache.outcome == 'failure' }}
@@ -311,7 +313,7 @@ jobs:
           path: |
             ~/go/pkg/mod
             ~/.cache/go-build
-          key: go-${{ runner.os }}-${{ hashFiles('go.sum') }}
+          key: go-v2-${{ runner.os }}-${{ hashFiles('go.sum') }}
 
       - name: Save the tool binaries
         if: ${{ steps.toolcache.outputs.cache-hit != 'true' }}
