@@ -67,10 +67,21 @@
 | T28 | Basic group on EXTERNAL with StandardDeveloper: CREATE, JOIN, OFFLINE, FORCE_FAILOVER, SET ROLE, REQUIRED 0/1 | S | every statement works as section 3 assumes |
 | T-MIG | Migration rehearsal with a real backup chain copy: pre-seed, cutover, write, rollback with reverse log shipping, cutover again | E/S | zero lost rows; stop <= 10 min |
 
-T01 status (SQLOP-5): the statement sequence is implemented and tested against a simulator; a real
-two-replica run on local containers is written (`internal/group/sqlserver_integration_test.go`,
-`TestSQLServerTwoReplicaJoinAndPlannedMove`) but was not run on the 16 GB workstation (memory). It
-remains open.
+T01 status (SQLOP-5): the statement sequence is implemented and tested against a simulator.
+
+Status after SQLOP-8 (real SQL Server 2025 17.0.5065.9 in the `sql-integration` workflow; evidence
+and run links in [14-real-sql-findings.md](14-real-sql-findings.md)). These are the SQL-level parts
+on single-host containers, not the cluster runs of 10.1:
+
+| ID | Covered in CI by | Status |
+|---|---|---|
+| T01 | `TestSQLServerOperatorBootstrapJoinMove` (the real controller against envtest, three replicas, writer through the EndpointSlice) | statements work, nothing lost (outage 5.4-6.4 s, all of it the address withdrawal); **fails the exit condition**: the third replica is left suspended and the next move is refused. Expected failure tracked in SQLOP-6 #20 |
+| T03 | `TestSQLServerT03ThreeReplicas`, `TestSQLServerT03TwoReplicas` (kill, network cut, prompt demotion) | observed: E needs the post-promotion resync step (msg 988 until a secondary resumes); S/two replicas need REMOVE REPLICA (msg 983 until then). Measured times in 14.3 |
+| T04 | T03 variant b (SIGKILL, container restarts in place) | observed: returns RESOLVING, never PRIMARY |
+| T05 | `TestSQLServerTraps/paused-primary` (docker pause 20 s, no promotion) | observed: writes 4.4 s after thaw; promotion while frozen is in the boundary matrix |
+| T11, T14 | T03 variant c (old primary cut from its peers, still reachable by the harness) | observed: isolated old primary acknowledges nothing after the promotion |
+| T26 | `TestSQLServerTraps/non-forced-failover-epoch-trap`, `TestSQLServerResyncAfterMove` RS-F, `TestSQLServerFailoverBoundary` | reproduced with a plain FAILOVER (two PRIMARY replicas, epoch apart); recovery ladder recorded |
+| T28 | `TestSQLServerT28BasicGroupStandard` | CREATE BASIC on EXTERNAL, JOIN, OFFLINE, FORCE_FAILOVER, SET ROLE work; **REQUIRED refused (41199)**: Standard mode as designed does not work |
 
 ## 10.4 Order
 
