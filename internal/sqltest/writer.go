@@ -107,7 +107,7 @@ func (w *Writer) once() bool {
 		if w.db != nil {
 			_ = w.db.Close()
 		}
-		db, err := Open(c, w.Database)
+		db, err := OpenCap(c, w.Database, 5*time.Second)
 		if err != nil {
 			w.fail(id, Describe(err))
 			return false
@@ -268,7 +268,7 @@ func ProbeWrite(c Conn, database string, base int64, within time.Duration) Probe
 	for {
 		res.Attempts++
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		err := Exec(ctx, c, database, fmt.Sprintf("INSERT dbo.ledger (id) VALUES (%d);", base+int64(res.Attempts)))
+		err := execCap(ctx, c, database, fmt.Sprintf("INSERT dbo.ledger (id) VALUES (%d);", base+int64(res.Attempts)), 3*time.Second)
 		cancel()
 		if err == nil {
 			res.OK, res.After = true, time.Since(start)
