@@ -78,9 +78,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The Enterprise cases are split over two runners so a full run stays near 20 minutes:
+        # The Enterprise cases are split over four runners so a full run stays near 20 minutes:
         # "core" (instance set, single replica, operator-driven T01, tenant logins, traps, Resource
-        # Governor) and "t03" (promotion after loss of the primary, three and two replicas).
+        # Governor), the two T03 sets (promotion after loss of the primary, three and two replicas)
+        # and "resync" (what brings the third replica back after a move).
         include:
           - edition: EnterpriseDeveloper
             instances: 3
@@ -90,8 +91,20 @@ jobs:
             rg: true
           - edition: EnterpriseDeveloper
             instances: 3
-            part: t03
-            tests: 'TestSQLServerT03'
+            part: t03-three
+            tests: 'TestSQLServerT03ThreeReplicas'
+            instanceset: false
+            rg: false
+          - edition: EnterpriseDeveloper
+            instances: 3
+            part: t03-two
+            tests: 'TestSQLServerT03TwoReplicas'
+            instanceset: false
+            rg: false
+          - edition: EnterpriseDeveloper
+            instances: 3
+            part: resync
+            tests: 'TestSQLServerResyncAfterMove'
             instanceset: false
             rg: false
           - edition: StandardDeveloper
@@ -179,6 +192,11 @@ jobs:
       - name: Start the SQL Server containers
         run: |
           docker network create "$SQLOP_ITEST_PEER_NETWORK" >/dev/null
+          # A volume mounted at the same path in every SQL container, so BACKUP TO DISK on one
+          # instance and RESTORE FROM DISK on another work (database-move tests).
+          docker volume create sqlop-shared >/dev/null
+          docker run --rm --user root --entrypoint chown -v sqlop-shared:/s "$IMAGE" 10001:0 /s
+          echo "SQLOP_ITEST_SHARED_PATH=/var/opt/mssql/shared" >> "$GITHUB_ENV"
           # Container name = host name = @@SERVERNAME = the pod name the operator derives
           # (sqlop-<set>-<member>-0); the alias is the endpoint URL host the operator writes.
           # Member a is also published on 127.0.0.1:14333 for the single-instance tests that read
@@ -192,6 +210,7 @@ jobs:
             docker run -d --name "$name" --hostname "$name" $publish \
               --network "$SQLOP_ITEST_PEER_NETWORK" --network-alias "$alias" \
               --memory "${CONTAINER_MEMORY_MB}m" --env-file "$RUNNER_TEMP/sa.env" \
+              -v sqlop-shared:/var/opt/mssql/shared \
               -e ACCEPT_EULA=Y -e MSSQL_PID="$SQLOP_ITEST_EDITION" -e MSSQL_ENABLE_HADR=1 \
               -e MSSQL_MEMORY_LIMIT_MB=2048 -e MSSQL_AGENT_ENABLED=false \
               "$IMAGE" >/dev/null
@@ -235,6 +254,7 @@ jobs:
             old="sqlop-old-0"
             docker run -d --name "$old" --hostname "$old" -p 127.0.0.1:14334:1433 \
               --network "$SQLOP_ITEST_PEER_NETWORK" --memory "${CONTAINER_MEMORY_MB}m" --env-file "$RUNNER_TEMP/sa.env" \
+              -v sqlop-shared:/var/opt/mssql/shared \
               -e ACCEPT_EULA=Y -e MSSQL_PID=EnterpriseDeveloper -e MSSQL_ENABLE_HADR=1 -e MSSQL_MEMORY_LIMIT_MB=2048 \
               "$IMAGE" >/dev/null
             docker network connect "$SQLOP_ITEST_CONTROL_NETWORK" "$old"

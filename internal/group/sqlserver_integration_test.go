@@ -257,6 +257,14 @@ func TestSQLServerSingleReplicaGroup(t *testing.T) {
 	p := &Pool{}
 	ctx := context.Background()
 
+	// The shared volume of the workflow: a backup written by one instance is readable by another.
+	if shared := os.Getenv("SQLOP_ITEST_SHARED_PATH"); shared != "" && len(e.Instances) > 1 {
+		file := shared + "/" + database + ".shared.bak"
+		errB := k.Run(a, "BACKUP DATABASE to the shared volume", fmt.Sprintf("BACKUP DATABASE [%s] TO DISK = N'%s' WITH INIT, FORMAT, COPY_ONLY;", database, file))
+		errV := k.Run(e.Instances[1], "RESTORE VERIFYONLY from the shared volume on another instance", fmt.Sprintf("RESTORE VERIFYONLY FROM DISK = N'%s';", file))
+		k.Number("shared backup volume "+shared, "backup on a: %s; verify on b: %s", sqltest.Describe(errB), sqltest.Describe(errV))
+	}
+
 	s, err := p.Snapshot(ctx, tgt(a))
 	if err != nil {
 		k.Stop("snapshot (SnapshotSQL) failed: " + err.Error())
