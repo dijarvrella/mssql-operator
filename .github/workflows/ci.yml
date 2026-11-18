@@ -114,8 +114,47 @@ jobs:
       - name: Lint
         run: make lint
 
+      # 20 min per package instead of go test's 10: main's internal/group tests take 460-515 s on the
+      # one-CPU runner and timed out under load (run 44291115066). -json feeds a summary that prints
+      # the output as go test would (package lines, failed tests' output) and the ten slowest tests.
       - name: Unit tests
-        run: make test
+        run: |
+          cat > "$RUNNER_TEMP/gotest-summary.py" <<'PY'
+          import json, os, sys
+          buf, slow = {}, []
+          for line in sys.stdin:
+              try:
+                  e = json.loads(line)
+              except ValueError:
+                  sys.stdout.write(line)
+                  continue
+              if not isinstance(e, dict) or "Action" not in e:
+                  sys.stdout.write(line)
+                  continue
+              key, act = (e.get("Package", ""), e.get("Test")), e["Action"]
+              if act == "output":
+                  if key[1]:
+                      buf.setdefault(key, []).append(e.get("Output", ""))
+                  else:
+                      sys.stdout.write(e.get("Output", ""))
+              elif act in ("pass", "fail", "skip") and key[1]:
+                  out = buf.pop(key, [])
+                  if act == "fail":
+                      sys.stdout.write("".join(out))
+                  if act != "skip" and "/" not in key[1]:
+                      slow.append((e.get("Elapsed", 0.0), key[0].rsplit("/", 1)[-1] + "." + key[1], act))
+              sys.stdout.flush()
+          for out in buf.values():  # a test still running when its package timed out
+              sys.stdout.write("".join(out))
+          slow.sort(reverse=True)
+          lines = [f"{el:8.1f}s  {name}  {act}" for el, name, act in slow[:10]]
+          print("\nTen slowest tests:\n" + "\n".join(lines))
+          if os.environ.get("GITHUB_STEP_SUMMARY"):
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
+                  f.write("### Ten slowest unit tests\n\n```\n" + "\n".join(lines) + "\n```\n")
+          PY
+          set -o pipefail
+          make test GO_TEST_ARGS="-timeout 20m -json" 2>&1 | python3 -u "$RUNNER_TEMP/gotest-summary.py"
 
       # The real-SQL tests (internal/group, instanceset, rg) build only with the tag sqlserver and run
       # in sql-integration.yml; vet them here so a broken test file fails the ordinary CI.
