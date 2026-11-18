@@ -54,14 +54,14 @@ jobs:
           go-version-file: go.mod
           cache: false
 
-      # Every cache restore is bounded (2 minutes, and the download itself gives up after 2) and is
-      # the only step with continue-on-error: a stalled or failed restore is a cache miss, whatever
+      # Every cache restore is bounded (2 minutes, and the download itself gives up after 2) and,
+      # with the cache saves at the end of the job, the only step with continue-on-error: a stalled or failed restore is a cache miss, whatever
       # it may have half-extracted is removed, and the job builds without the cache. The stalled-
       # restore path itself has never been exercised: the only run since (44308599067) had a cold
       # Go cache (a 1-second miss) and a tool-cache hit.
       - name: Restore the Go module and build cache
         id: gocache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         timeout-minutes: 2
         continue-on-error: true
         env:
@@ -84,7 +84,7 @@ jobs:
       # and the envtest Kubernetes binaries; all versions are pinned in the Makefile.
       - name: Cache tool binaries
         id: toolcache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         timeout-minutes: 2
         continue-on-error: true
         env:
@@ -213,6 +213,32 @@ jobs:
 
       - name: Build
         run: make build
+
+      # The caches are saved by their own steps: with the restore and the save in one actions/cache
+      # step, the 2-minute limit of the restore also cut the save (run 44308599067: "Post Restore the
+      # Go module and build cache has timed out after 2 minutes"), so the 650 MB Go cache was never
+      # stored and every run built cold. A save runs only when the job succeeded (a half-built
+      # cache is never stored) and has 5 minutes and continue-on-error like the
+      # restores: a cache that is not stored is not a failure of the code under test.
+      - name: Save the Go module and build cache
+        if: ${{ steps.gocache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 5
+        continue-on-error: true
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: go-${{ runner.os }}-${{ hashFiles('go.sum') }}
+
+      - name: Save the tool binaries
+        if: ${{ steps.toolcache.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        timeout-minutes: 5
+        continue-on-error: true
+        with:
+          path: bin
+          key: tools-${{ runner.os }}-${{ hashFiles('Makefile', '.custom-gcl.yml', 'go.mod') }}
 
   # Build the operator image without pushing, so a broken Dockerfile or a base image that no longer
   # resolves is caught before merge. Runs in parallel with "check"; reuses the layer cache of the
