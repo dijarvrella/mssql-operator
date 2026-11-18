@@ -88,7 +88,7 @@ func (e *Env) Observe(in *Instance, ag, database string) MemberView {
 	v := MemberView{Member: in.Member, At: time.Now().UTC()}
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
-	db, err := Open(in.Conn(), "master")
+	db, err := OpenCap(in.Conn(), "master", 8*time.Second)
 	if err != nil {
 		v.Err = Describe(err)
 		return v
@@ -210,7 +210,7 @@ var (
 func (e *Env) Seeding(in *Instance, ag string) (auto, phys []SeedingRow, errText string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	defer cancel()
-	db, err := Open(in.Conn(), "master")
+	db, err := OpenCap(in.Conn(), "master", 8*time.Second)
 	if err != nil {
 		return nil, nil, Describe(err)
 	}

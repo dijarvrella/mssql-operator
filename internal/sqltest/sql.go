@@ -30,16 +30,21 @@ import (
 	mssql "github.com/microsoft/go-mssqldb"
 )
 
-// Open returns a connection pool to one database of an instance with short timeouts.
-func Open(c Conn, database string) (*sql.DB, error) {
+// Open returns a connection pool to one database of an instance with a per-read cap of 100 s,
+// above the longest statement the tests send (REMOVE REPLICA took 60 s). go-mssqldb applies
+// "connection timeout" to every read; it is also the only thing that ends the login to an
+// instance that accepts the connection and never answers (docker pause), because the context does
+// not end the login phase.
+func Open(c Conn, database string) (*sql.DB, error) { return OpenCap(c, database, 100*time.Second) }
+
+// OpenCap is Open with its own per-read cap (short for observations of possibly frozen members).
+func OpenCap(c Conn, database string, readCap time.Duration) (*sql.DB, error) {
 	u := &url.URL{Scheme: "sqlserver", User: url.UserPassword(c.User, c.Password), Host: net.JoinHostPort(c.Host, strconv.Itoa(c.Port))}
 	q := url.Values{}
 	q.Set("database", database)
 	q.Set("encrypt", "true")
 	q.Set("TrustServerCertificate", "true")
-	// No "connection timeout": go-mssqldb applies it to every read of the connection, so it would
-	// cut statements that run longer (JOIN, OFFLINE, CREATE DATABASE). Callers bound each call
-	// with a context instead.
+	q.Set("connection timeout", strconv.Itoa(int(readCap/time.Second)))
 	q.Set("dial timeout", "2")
 	q.Set("app name", "sqlop-itest")
 	u.RawQuery = q.Encode()
@@ -57,9 +62,19 @@ func Exec(ctx context.Context, c Conn, database, batch string) error {
 	return err
 }
 
+func execCap(ctx context.Context, c Conn, database, batch string, readCap time.Duration) error {
+	db, err := OpenCap(c, database, readCap)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = db.Close() }()
+	_, err = db.ExecContext(ctx, batch)
+	return err
+}
+
 // QueryRow runs a single-row query on a fresh connection.
 func QueryRow(ctx context.Context, c Conn, database, q string, dest ...any) error {
-	db, err := Open(c, database)
+	db, err := OpenCap(c, database, 30*time.Second)
 	if err != nil {
 		return err
 	}
