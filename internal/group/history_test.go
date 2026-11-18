@@ -103,32 +103,30 @@ func TestOnlyTheSentPromotionExplainsOneEpoch(t *testing.T) {
 // explain it; the history is lost.
 func TestFailoverAndBackDuringBlockedMove(t *testing.T) {
 	h := newHarness(t, "")
-	h.tick = 3 * time.Second
+	h.r.StepsPerReconcile = 1 // observe each step of the move
 	ag := h.healthyThree()
 	h.setPlannedMoves()
 	h.annotate(AnnotationMovePrimaryTo, "c")
-	b := h.fake.byHost[ipB]
-	for range 20 {
-		h.reconcile("g")
-		if tr := h.group("g").Status.Transition; tr != nil && tr.Step == StepOffline {
-			break
-		}
-	}
+	h.reconcileN("g", 2) // start + OFFLINE
 	if tr := h.group("g").Status.Transition; tr == nil || tr.Step != StepOffline {
 		t.Fatalf("setup: OFFLINE recorded: %+v", tr)
 	}
-	b.down = true
-	h.reconcileN("g", 30)
+	h.down(ipB, true)
+	h.now = h.now.Add(10 * offlineTimeout)
+	h.reconcileN("g", 5)
 	g := h.group("g")
-	if c := cond(g, CondBlocked); g.Status.Transition == nil || c == nil || c.Status != metav1.ConditionTrue {
-		t.Fatalf("setup: the move sits Blocked with its transition: %+v %+v", g.Status.Transition, c)
+	if !blocked(g, "OldPrimaryUnobserved") || g.Status.Transition == nil {
+		t.Fatalf("setup: the move sits Blocked with its transition: %+v %+v", g.Status.Transition, cond(g, CondBlocked))
 	}
 	if !g.Status.PrimaryHistoryKnown {
 		t.Fatalf("setup: the history is still known: %q", g.Status.PrimaryHistoryLost)
 	}
+	b := h.fake.byHost[ipB]
+	h.fake.mu.Lock()
 	b.down = false
 	b.ags[ag].role = rolePRIMARY
 	b.ags[ag].seq += 2 << 32 // b -> a (epoch +1) and back a -> b (epoch +1) by hand
+	h.fake.mu.Unlock()
 	h.reconcile("g")
 	g = h.group("g")
 	if g.Status.PrimaryHistoryKnown || g.Status.PrimaryHistoryLost == "" {
