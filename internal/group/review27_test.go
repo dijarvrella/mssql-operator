@@ -91,7 +91,7 @@ func TestSuspendReasonDecides(t *testing.T) {
 		ri := st.snaps["b"].Groups[st.ag].Replicas[pod]
 		ri.Suspended, ri.SyncState, ri.SuspendReason = true, syncNOT, reason
 		st.snaps["b"].Groups[st.ag].Replicas[pod] = ri
-		if got, _ := st.replicaCase("b", "a", ""); got != want {
+		if got, _ := st.replicaCase("b", "a", "", false); got != want {
 			t.Fatalf("reason %q: case %d, want %d", reason, got, want)
 		}
 	}

@@ -390,6 +390,24 @@ spec:
                   userCheckedSequence:
                     type: string
                 type: object
+              memberJoins:
+                description: |-
+                  MemberJoins records when the operator last sent JOIN for each member (the start of its current
+                  incarnation in the group): an automatic seeding row that started before it is not this
+                  incarnation's seeding.
+                items:
+                  description: MemberJoin is when the operator last joined a member.
+                  properties:
+                    at:
+                      format: date-time
+                      type: string
+                    member:
+                      type: string
+                  required:
+                  - at
+                  - member
+                  type: object
+                type: array
               observedGeneration:
                 format: int64
                 type: integer

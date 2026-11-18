@@ -293,7 +293,7 @@ const (
 
 // replicaCase classifies m from the primary's rows. oldPrimary (during a move) is eligible while
 // RESOLVING even if the new primary does not show it connected yet.
-func (st *state) replicaCase(primary, m, oldPrimary string) (int, ReplicaInfo) {
+func (st *state) replicaCase(primary, m, oldPrimary string, distrustSeeding bool) (int, ReplicaInfo) {
 	ri, seen := st.followerState(primary, m)
 	if seen && synchronized(ri) {
 		return rcSynced, ri
@@ -302,8 +302,15 @@ func (st *state) replicaCase(primary, m, oldPrimary string) (int, ReplicaInfo) {
 		return rcUnobserved, ri
 	}
 	role := st.localRoles()[m]
-	if ps := st.snaps[primary]; ps != nil && ps.Groups[st.ag] != nil && ps.Groups[st.ag].SeedingTo[instanceset.PodName(st.set, m)] {
-		return rcSeeding, ri
+	if st.seedingNow(primary, m) {
+		// After the operator's own promotion, a replica the primary shows suspended with
+		// SUSPEND_FROM_PARTNER (or the move's RESOLVING old primary) is not left alone on a
+		// seeding belief beyond distrustSeedingAfter (run 44284994153): it is not being seeded.
+		partner := ri.Suspended && ri.SuspendReason == suspendFromPartner && ri.Connected == connCONNECTED
+		believe := !distrustSeeding || (!partner && (role != roleRESOLVING || m != oldPrimary))
+		if believe {
+			return rcSeeding, ri
+		}
 	}
 	if own := st.snaps[m].Groups[st.ag]; own != nil {
 		if l := own.Local(); l.DBState == stateRECOVERING {
@@ -334,7 +341,7 @@ func (st *state) replicaCase(primary, m, oldPrimary string) (int, ReplicaInfo) {
 // ladder advances each replica by at most one rung per pass, oldPrimary first (during a move);
 // status.resync is saved before every statement. auto=false (a flag off) sends nothing: it reports
 // what it would send.
-func (r *Reconciler) ladder(ctx context.Context, st *state, primary, oldPrimary string, auto bool) (*ladderResult, error) {
+func (r *Reconciler) ladder(ctx context.Context, st *state, primary, oldPrimary string, auto, distrustSeeding bool) (*ladderResult, error) {
 	lr := &ladderResult{}
 	order := []string{}
 	if oldPrimary != "" && oldPrimary != primary && contains(st.members, oldPrimary) {
@@ -358,7 +365,11 @@ func (r *Reconciler) ladder(ctx context.Context, st *state, primary, oldPrimary 
 			}
 			continue
 		}
-		rc, ri := st.replicaCase(primary, m, oldPrimary)
+		rc, ri := st.replicaCase(primary, m, oldPrimary, distrustSeeding)
+		if rc != rcSeeding && st.seedingNow(primary, m) {
+			lr.notes = append(lr.notes, fmt.Sprintf("%s: an open seeding row on %s is ignored: %s shows it %s after the operator's own promotion (no seeding runs to a suspended replica)",
+				m, primary, primary, ri.view()))
+		}
 		switch rc {
 		case rcSynced:
 			if idx >= 0 {
@@ -774,6 +785,12 @@ func (r *Reconciler) rounds(ctx context.Context, st *state, primary, m string, l
 	return nil
 }
 
+// distrustSeedingAfter: after the operator's own promotion, an open seeding row toward a replica the
+// new primary shows SUSPEND_FROM_PARTNER (or the move's RESOLVING old primary) is believed for at
+// most this long, then the gated SET ROLE / RESUME path runs (run 44284994153: two minutes with
+// nothing sent, then WritesRefused).
+const distrustSeedingAfter = 10 * time.Second
+
 // awaitBound bounds one wait for the end of recovery and the primary's suspension.
 const awaitBound = 2 * time.Minute
 
@@ -866,7 +883,7 @@ func (r *Reconciler) startRejoin(ctx context.Context, st *state, primary string,
 		lr.needM(m, "ResyncNeedsRejoin", fmt.Sprintf("%s; %s does not accept writes now (no synchronized secondary for REQUIRED), and a replica is rejoined only from a writable primary; %s", stuck, primary, manual))
 		return nil
 	}
-	if rc, _ := st.replicaCase(primary, m, ""); rc == rcSynced || !st.detachable(m) {
+	if rc, _ := st.replicaCase(primary, m, "", false); rc == rcSynced || !st.detachable(m) {
 		lr.notes = append(lr.notes, m+": rejoin not started (synchronized again, not observed, or not SECONDARY / RESOLVING)")
 		return nil
 	}
@@ -1029,6 +1046,7 @@ func (r *Reconciler) rejoinStep(ctx context.Context, st *state, primary string, 
 		if err := advance(RungRejoinJoin, true); err != nil {
 			return err
 		}
+		st.recordJoin(m, r.now())
 		lr.notes = append(lr.notes, m+": JOIN"+errNote(lr.exec(ctx, r, st, m, JoinSQL(st.ag))))
 	case RungRejoinJoin:
 		if ms == nil || ms.Groups[st.ag] == nil {
@@ -1420,7 +1438,9 @@ func (r *Reconciler) resync(ctx context.Context, st *state, t *sqlv1alpha1.Group
 	lr := &ladderResult{}
 	if st.resyncExit(to) != "" {
 		var err error
-		if lr, err = r.ladder(ctx, st, to, from, true); err != nil { // the move's own resync
+		// the move's own resync; after distrustSeedingAfter an open seeding row toward a replica the
+		// new primary shows suspended is not believed (run 44284994153)
+		if lr, err = r.ladder(ctx, st, to, from, true, age > distrustSeedingAfter); err != nil {
 			return 0, err
 		}
 		if lr.sent {
@@ -1544,7 +1564,7 @@ func (r *Reconciler) resyncSteady(ctx context.Context, st *state) (time.Duration
 	if st.localRoles()[prim] != rolePRIMARY {
 		return 0, false, nil
 	}
-	lr, err := r.ladder(ctx, st, prim, "", r.AllowAutomaticResync)
+	lr, err := r.ladder(ctx, st, prim, "", r.AllowAutomaticResync, false)
 	if err != nil {
 		return 0, true, err
 	}

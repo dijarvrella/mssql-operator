@@ -64,7 +64,8 @@ FROM sys.availability_groups ag
 JOIN sys.availability_replicas ar ON ar.group_id = ag.group_id
 LEFT JOIN sys.dm_hadr_availability_replica_states ars ON ars.replica_id = ar.replica_id
 LEFT JOIN sys.dm_hadr_database_replica_states drs ON drs.replica_id = ar.replica_id;
-SELECT ag.name, ar.replica_server_name
+SELECT ag.name, ar.replica_server_name, ISNULL(s.current_state, N''),
+       CONVERT(nvarchar(30), DATEADD(minute, DATEDIFF(minute, GETDATE(), GETUTCDATE()), s.start_time), 126)
 FROM sys.dm_hadr_automatic_seeding s
 JOIN sys.availability_groups ag ON ag.group_id = s.ag_id
 JOIN sys.availability_replicas ar ON ar.replica_id = s.ag_remote_replica_id
@@ -316,8 +317,9 @@ func (p *Pool) Snapshot(ctx context.Context, t instanceset.Target) (*MemberSnaps
 func readSeeding(rows *sql.Rows, snap *MemberSnapshot) error {
 	if rows.NextResultSet() {
 		for rows.Next() {
-			var ag, server string
-			if err := rows.Scan(&ag, &server); err != nil {
+			var ag, server, state string
+			var start sql.NullString
+			if err := rows.Scan(&ag, &server, &state, &start); err != nil {
 				return sanitize(err)
 			}
 			if g, ok := snap.Groups[ag]; ok {
@@ -325,6 +327,11 @@ func readSeeding(rows *sql.Rows, snap *MemberSnapshot) error {
 					g.SeedingTo = map[string]bool{}
 				}
 				g.SeedingTo[server] = true
+				if g.Seeding == nil {
+					g.Seeding = map[string]SeedingInfo{}
+				}
+				at, _ := time.Parse("2006-01-02T15:04:05.999", start.String)
+				g.Seeding[server] = SeedingInfo{State: state, StartUTC: at}
 			}
 		}
 	}

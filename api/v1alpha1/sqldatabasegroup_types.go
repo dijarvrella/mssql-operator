@@ -325,6 +325,12 @@ type GroupTransition struct {
 	Observations []string `json:"observations,omitempty"`
 }
 
+// MemberJoin is when the operator last joined a member.
+type MemberJoin struct {
+	Member string      `json:"member"`
+	At     metav1.Time `json:"at"`
+}
+
 // PrimaryRecord is one member's time as primary.
 type PrimaryRecord struct {
 	Member string `json:"member"`
@@ -461,6 +467,11 @@ type SQLDatabaseGroupStatus struct {
 	// were primary; read as "fork unknown" unless primaryHistory records their fork.
 	// +optional
 	FormerPrimaries []string `json:"formerPrimaries,omitempty"`
+	// MemberJoins records when the operator last sent JOIN for each member (the start of its current
+	// incarnation in the group): an automatic seeding row that started before it is not this
+	// incarnation's seeding.
+	// +optional
+	MemberJoins []MemberJoin `json:"memberJoins,omitempty"`
 	// PrimaryHistory records, per member that was primary, the epoch and the position at which it
 	// stopped being primary (its fork; "" = unknown): filled at bootstrap / adoption, at a planned
 	// move's promotion, at a stale-primary demotion and from observation (a primary change or an epoch

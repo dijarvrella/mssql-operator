@@ -138,14 +138,13 @@ func (st *state) seedingMembers(slots map[string]*coordinationv1.Lease, now time
 	if snap == nil || snap.Groups[st.ag] == nil {
 		return nil, false
 	}
-	gi := snap.Groups[st.ag]
 	sec := st.secondaryStates()
 	out := map[string]bool{}
 	for _, m := range st.members {
 		if m == st.g.Status.Primary {
 			continue
 		}
-		if gi.SeedingTo[instanceset.PodName(st.set, m)] {
+		if st.seedingNow(st.g.Status.Primary, m) {
 			out[m] = true
 			continue
 		}
@@ -231,4 +230,48 @@ func (r *Reconciler) syncSeedLease(ctx context.Context, st *state, seeding bool)
 	l.Spec.RenewTime = &now
 	l.Spec.LeaseDurationSeconds = &dur
 	return r.Update(ctx, l)
+}
+
+// seedingStates are the sys.dm_hadr_automatic_seeding current_state values of a seeding that is
+// actually running (data being transferred); an open row in another state (CHECK_IF_SEEDING_NEEDED,
+// WAIT_FOR_RESTART, PENDING, ...) is not.
+var seedingStates = map[string]bool{"SEEDING": true}
+
+// seedingNow: the primary has a seeding IN PROGRESS toward member m's CURRENT incarnation in the
+// group: an open row in a running state that started after the operator last joined m (1 min of
+// clock slack). Run 44284994153: an open row is not proof (after FORCE the new primary kept open
+// seeding rows toward the old secondaries while it showed them SUSPEND_FROM_PARTNER).
+func (st *state) seedingNow(primary, m string) bool {
+	ps := st.snaps[primary]
+	if ps == nil || ps.Groups[st.ag] == nil {
+		return false
+	}
+	row, ok := ps.Groups[st.ag].Seeding[instanceset.PodName(st.set, m)]
+	if !ok || !seedingStates[row.State] {
+		return false
+	}
+	if j := st.lastJoin(m); j != nil && !row.StartUTC.IsZero() && row.StartUTC.Before(j.At.Add(-time.Minute)) {
+		return false // a row of an earlier incarnation
+	}
+	return true
+}
+
+// lastJoin is when the operator last joined m (nil when it never did, e.g. a group adopted by an
+// earlier version).
+func (st *state) lastJoin(m string) *sqlv1alpha1.MemberJoin {
+	for i := range st.g.Status.MemberJoins {
+		if st.g.Status.MemberJoins[i].Member == m {
+			return &st.g.Status.MemberJoins[i]
+		}
+	}
+	return nil
+}
+
+// recordJoin records that the operator joins m now (its new incarnation in the group).
+func (st *state) recordJoin(m string, now time.Time) {
+	if j := st.lastJoin(m); j != nil {
+		j.At = metav1.NewTime(now)
+		return
+	}
+	st.g.Status.MemberJoins = append(st.g.Status.MemberJoins, sqlv1alpha1.MemberJoin{Member: m, At: metav1.NewTime(now)})
 }

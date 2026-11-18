@@ -934,6 +934,7 @@ func (r *Reconciler) joinNext(ctx context.Context, st *state) (time.Duration, bo
 			if err := r.bump(ctx, st, sqlv1alpha1.GroupTransition{Kind: KindJoin, To: m, Step: "Join"}); err != nil {
 				return 0, true, err
 			}
+			st.recordJoin(m, r.now())
 			if err := r.exec(ctx, st, m, JoinSQL(st.ag)); err != nil {
 				d, e := r.block(st, "JoinFailed", "JOIN on "+m+" failed: "+err.Error())
 				return d, true, e

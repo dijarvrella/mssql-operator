@@ -58,3 +58,51 @@ func TestStaleSeedingRowAfterForceDoesNotStallTheMove(t *testing.T) {
 		})
 	}
 }
+
+// Unit: "seeding" means a running seeding toward the member's CURRENT incarnation: an open row in a
+// running state that started after the operator last joined it; a row in another state, or one from
+// before the last join, is not.
+func TestSeedingNowIsTheCurrentIncarnation(t *testing.T) {
+	st := unitState(t) // b is the primary
+	joined := time.Date(2026, 11, 18, 10, 0, 0, 0, time.UTC)
+	st.recordJoin("a", joined)
+	gi := st.snaps["b"].Groups[st.ag]
+	pod := func(m string) string { return podOf(st, m) }
+	for _, c := range []struct {
+		name string
+		row  *SeedingInfo
+		want bool
+	}{
+		{"no row", nil, false},
+		{"running, after the join", &SeedingInfo{State: "SEEDING", StartUTC: joined.Add(time.Second)}, true},
+		{"waiting state", &SeedingInfo{State: "CHECK_IF_SEEDING_NEEDED", StartUTC: joined.Add(time.Second)}, false},
+		{"running, an earlier incarnation", &SeedingInfo{State: "SEEDING", StartUTC: joined.Add(-time.Hour)}, false},
+	} {
+		gi.Seeding = map[string]SeedingInfo{}
+		if c.row != nil {
+			gi.Seeding[pod("a")] = *c.row
+		}
+		if got := st.seedingNow("b", "a"); got != c.want {
+			t.Errorf("%s: %v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// Unit: after the operator's own promotion, a seeding belief is not kept beyond the distrust bound
+// for a replica the primary shows SUSPEND_FROM_PARTNER, nor for the move's RESOLVING old primary.
+func TestSeedingBeliefIsDistrustedAfterOwnPromotion(t *testing.T) {
+	st := unitState(t)
+	gi := st.snaps["b"].Groups[st.ag]
+	gi.Seeding = map[string]SeedingInfo{podOf(st, "c"): {State: "SEEDING", StartUTC: time.Now()}}
+	ri := gi.Replicas[podOf(st, "c")]
+	ri.Suspended, ri.SuspendReason, ri.SyncState = true, suspendFromPartner, syncNOT
+	gi.Replicas[podOf(st, "c")] = ri
+	if rc, _ := st.replicaCase("b", "c", "a", false); rc != rcSeeding {
+		t.Fatalf("within the bound the belief holds: %d", rc)
+	}
+	if rc, _ := st.replicaCase("b", "c", "a", true); rc != rcSuspended {
+		t.Fatalf("after the bound a SUSPEND_FROM_PARTNER replica goes to the gated path: %d", rc)
+	}
+}
+
+func podOf(st *state, m string) string { return st.snaps[m].Groups[st.ag].Local().Server }
