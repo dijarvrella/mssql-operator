@@ -518,7 +518,7 @@ func (r *Reconciler) hardenedProof(ctx context.Context, st *state, m, pos string
 			rd.Role, rd.Group, rd.LSN, rd.At.UTC().Format(time.RFC3339), rm.SentAt.UTC().Format(time.RFC3339))
 	case rm.DoneAt == nil:
 		return "", "this move's REMOVE on " + rm.Primary + " is not recorded done"
-	case rd.PrimarySync != "SYNCHRONIZED" || rd.PrimarySuspended:
+	case rd.PrimarySync != synchronized || rd.PrimarySuspended:
 		return "", fmt.Sprintf("at the reading the primary showed it %q, suspended %v: a reading proves something only from a SYNCHRONIZED, not suspended secondary", rd.PrimarySync, rd.PrimarySuspended)
 	case slices.Contains(rb.GroupFormerPrimaries, m):
 		return "", "the group's status lists it as a former primary: it may hold another fork's log at lower positions"

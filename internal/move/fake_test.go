@@ -356,7 +356,7 @@ func (f *fakeSQL) PrimaryView(_ context.Context, t Target, ag, db string) (map[s
 		if d == nil || d.group != ag {
 			continue
 		}
-		v := ReplicaView{SyncState: "SYNCHRONIZED"}
+		v := ReplicaView{SyncState: synchronized}
 		if o, ok := f.view[host]; ok {
 			v = o
 		}

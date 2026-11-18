@@ -42,10 +42,7 @@ import (
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 )
 
-const (
-	r5Group      = "oms-skoolkraft-ag"
-	synchronized = "SYNCHRONIZED"
-)
+const r5Group = "oms-skoolkraft-ag"
 
 type r5env struct {
 	t   *testing.T

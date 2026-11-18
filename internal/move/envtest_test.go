@@ -361,9 +361,9 @@ func (h *harness) groupHealthy() {
 	h.fake.mu.Unlock()
 	g.Status.Phase, g.Status.Primary, g.Status.EndpointTarget = group.PhaseHealthy, "b", ipB
 	g.Status.Replicas = []sqlv1alpha1.GroupReplicaStatus{
-		{Member: "a", Joined: true, SynchronizationState: "SYNCHRONIZED"},
+		{Member: "a", Joined: true, SynchronizationState: synchronized},
 		{Member: "b", Joined: true, Role: rolePRIMARY},
-		{Member: "c", Joined: true, SynchronizationState: "SYNCHRONIZED"},
+		{Member: "c", Joined: true, SynchronizationState: synchronized},
 	}
 	for _, c := range []string{group.CondReady, group.CondProtected, group.CondLogins} {
 		apimeta.SetStatusCondition(&g.Status.Conditions, metav1.Condition{Type: c, Status: metav1.ConditionTrue, Reason: "Test", Message: "test"})
@@ -855,7 +855,7 @@ func TestRollbackAfterRecoveryShipsLogBack(t *testing.T) {
 			// The secondaries left RESTORING by that REMOVE are proven by the hardened positions the
 			// move read and recorded before it, not by what their instances report.
 			rb := h.get().Status.Rollback
-			if len(rb.HardenedReadings) != 2 || rb.NewGroupRemoval == nil || rb.NewGroupRemoval.DoneAt == nil || rb.HardenedReadings[0].PrimarySync != "SYNCHRONIZED" {
+			if len(rb.HardenedReadings) != 2 || rb.NewGroupRemoval == nil || rb.NewGroupRemoval.DoneAt == nil || rb.HardenedReadings[0].PrimarySync != synchronized {
 				t.Fatalf("readings %+v removal %+v", rb.HardenedReadings, rb.NewGroupRemoval)
 			}
 			if _, rec, _ := h.r.readLedger(context.Background(), h.get()); rec == nil || len(rec.Hardened) != 2 || rec.Removal == nil {

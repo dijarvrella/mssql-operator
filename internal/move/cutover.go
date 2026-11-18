@@ -912,7 +912,7 @@ func groupReady(g *sqlv1alpha1.SQLDatabaseGroup, members []string) string {
 	}
 	joined := map[string]bool{}
 	for _, rs := range g.Status.Replicas {
-		joined[rs.Member] = rs.Joined && (rs.Member == g.Status.Primary || rs.SynchronizationState == "SYNCHRONIZED")
+		joined[rs.Member] = rs.Joined && (rs.Member == g.Status.Primary || rs.SynchronizationState == synchronized)
 	}
 	for _, m := range members {
 		if !joined[m] {

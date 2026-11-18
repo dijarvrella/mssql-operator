@@ -37,6 +37,8 @@ const stateONLINE = "ONLINE"
 const (
 	rolePRIMARY   = "PRIMARY"
 	roleSECONDARY = "SECONDARY"
+	// synchronized is the synchronization_state_desc of a SYNCHRONIZED replica.
+	synchronized = "SYNCHRONIZED"
 )
 
 // IdentityError: the source no longer is the pinned instance or database. Nothing is sent to it.
