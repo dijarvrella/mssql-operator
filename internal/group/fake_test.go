@@ -519,6 +519,8 @@ func (c *fakeCluster) execRoles(m *fakeMember, k, batch string) error {
 				}
 			}
 		}
+	case kTimeout:
+		return c.execTimeout(m, batch)
 	case kFailover:
 		ag := reAG.FindStringSubmatch(batch)[1]
 		a := m.ags[ag]
@@ -627,18 +629,6 @@ func (c *fakeCluster) execReseed(m *fakeMember, k, batch string) error {
 		}
 		c.restored[m.server][db] = b.last
 		c.restoredFiles[m.server] = append(c.restoredFiles[m.server], b.path)
-	case kTimeout:
-		ag := reAG.FindStringSubmatch(batch)[1]
-		if a := m.ags[ag]; a == nil || a.role != rolePRIMARY {
-			return errors.New("sql error 41190: MODIFY REPLICA is supported only on the primary replica")
-		}
-		for _, mm := range reModifyTimeout.FindAllStringSubmatch(batch, -1) {
-			n, _ := strconv.Atoi(mm[2])
-			if n < 5 {
-				return errors.New("sql error 41138: SESSION_TIMEOUT below the minimum of 5 seconds")
-			}
-			c.setTimeout(ag, mm[1], int32(n))
-		}
 	case kModify:
 		delete(c.manualSeed, reAdd.FindStringSubmatch(strings.Replace(batch, "MODIFY REPLICA", "ADD REPLICA", 1))[1])
 	case kDropCopy:
@@ -653,6 +643,23 @@ func (c *fakeCluster) execReseed(m *fakeMember, k, batch string) error {
 				}
 			}
 		}
+	}
+	return nil
+}
+
+// execTimeout applies MODIFY REPLICA ... WITH (SESSION_TIMEOUT = n): on the primary only, at
+// least 5 seconds.
+func (c *fakeCluster) execTimeout(m *fakeMember, batch string) error {
+	ag := reAG.FindStringSubmatch(batch)[1]
+	if a := m.ags[ag]; a == nil || a.role != rolePRIMARY {
+		return errors.New("sql error 41190: MODIFY REPLICA is supported only on the primary replica")
+	}
+	for _, mm := range reModifyTimeout.FindAllStringSubmatch(batch, -1) {
+		n, _ := strconv.Atoi(mm[2])
+		if n < 5 {
+			return errors.New("sql error 41138: SESSION_TIMEOUT below the minimum of 5 seconds")
+		}
+		c.setTimeout(ag, mm[1], int32(n))
 	}
 	return nil
 }
