@@ -337,11 +337,14 @@ def classify(msg, level):
 
 
 def cmd_oldop(a):
-    actions = []
+    actions, seen = [], set()
     for line in open(a.log, encoding="utf-8", errors="replace"):
         line = line.rstrip("\n")
         if not line or line.startswith("#"):
             continue
+        if line in seen:  # a stream that reconnected may repeat lines; count each once
+            continue
+        seen.add(line)
         ts, _, rest = line.partition(" ")
         pod = ""
         if rest.startswith("[pod/"):
@@ -395,7 +398,7 @@ def cmd_oldop(a):
 
 PITR_COLS = ["backup_set_uuid", "family_guid", "type", "is_copy_only", "first_lsn", "last_lsn", "checkpoint_lsn",
              "database_backup_lsn", "differential_base_lsn", "start_local", "finish_local", "tz_offset_min",
-             "family_seq", "device", "server"]
+             "family_seq", "device", "server", "differential_base_guid"]
 
 
 def _parse_local(s, off_min):
@@ -423,6 +426,7 @@ def load_backupsets(path):
                 "uuid": u, "family": d["family_guid"].lower(), "type": d["type"], "copy_only": d["is_copy_only"] == "1",
                 "first": int(d["first_lsn"]), "last": int(d["last_lsn"]), "ckpt": int(d["checkpoint_lsn"]),
                 "dbbase": int(d["database_backup_lsn"] or 0), "diffbase": int(d["differential_base_lsn"] or 0),
+                "diffbase_guid": (d["differential_base_guid"] or "").strip().lower(),
                 "start": _parse_local(d["start_local"], off), "finish": _parse_local(d["finish_local"], off),
                 "devices": {}, "servers": set()}
         b["devices"][int(d["family_seq"])] = d["device"]
@@ -444,12 +448,17 @@ def chain_for(sets, stopat, family=None, allow_copy_only=False):
         return [], [f"no full backup of family {family} finished before {stopat.isoformat()}"]
     full = max(fulls, key=lambda b: b["finish"])
     chain = [full]
-    diffs = [b for b in fam if b["type"] == "I" and b["diffbase"] == full["ckpt"] and b["finish"] <= stopat]
+    # A differential belongs to the full whose backup_set_uuid is its differential_base_guid (the
+    # documented link); the LSN match is only a fallback for history without the guid.
+    diffs = [b for b in fam if b["type"] == "I" and b["finish"] <= stopat and
+             (b["diffbase_guid"] == full["uuid"] if b["diffbase_guid"] else b["diffbase"] == full["ckpt"])]
     base = full
     if diffs:
         base = max(diffs, key=lambda b: b["finish"])
         chain.append(base)
-    logs = sorted((b for b in fam if b["type"] == "L"), key=lambda b: (b["first"], b["last"]))
+    # Copy-only log backups are not part of the log chain (they do not truncate it, and the next
+    # regular log backup starts where the previous regular one ended), so they are left out.
+    logs = sorted((b for b in fam if b["type"] == "L" and not b["copy_only"]), key=lambda b: (b["first"], b["last"]))
     need = base["last"]
     problems = []
     if base["finish"] >= stopat:

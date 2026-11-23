@@ -229,6 +229,158 @@ rh_remote_sql() {
   rh_remote "$ns" "$pod" "$c" "$RH_REMOTE_PRE$script" rh-remote "${REHEARSAL_SQL_USER:-sa}" "$@"
 }
 
+# rh_children PID: the direct children of PID (pgrep, else /proc).
+rh_children() {
+  if command -v pgrep >/dev/null 2>&1; then
+    pgrep -P "$1" 2>/dev/null || true
+    return 0
+  fi
+  local s pid ppid
+  for s in /proc/[0-9]*/stat; do
+    read -r pid _ _ ppid _ <"$s" 2>/dev/null || continue
+    [ "$ppid" != "$1" ] || printf '%s\n' "$pid"
+  done
+}
+
+# rh_kill_tree PID: TERM PID and every descendant (deepest first). A background pipeline or a
+# function run with & leaves kubectl as a grandchild; killing only $! would leave it hanging.
+rh_kill_tree() {
+  local c
+  [ -n "${1:-}" ] || return 0
+  for c in $(rh_children "$1"); do rh_kill_tree "$c"; done
+  kill "$1" 2>/dev/null || true
+}
+
+# --- detached loops in a runner pod (probe-writer run, stop-probe sql) --------------------------------
+# The loop runs in the runner under setsid/nohup with stdin, stdout and stderr detached from the kubectl
+# session. It writes only to its log file RLOG in the runner, records its pid in RLOG.pid, stops at its
+# deadline or as soon as RLOG.stop exists, and on exit appends "# ended_ms=..." and creates RLOG.done.
+# A stalled or broken kubectl stream therefore neither stalls nor ends the measurement, and stopping
+# does not depend on the stream: the local side only follows the file (display) and fetches it at the end.
+# shellcheck disable=SC2016 # expanded in the pod
+RH_DETACH_PRE='RH_RLOG=$1; shift
+echo "$$" >"$RH_RLOG.pid"
+trap '"'"'printf "# ended_ms=%s\n" "$(now_ms)" >>"$RH_RLOG"; : >"$RH_RLOG.done"'"'"' EXIT
+rh_stopped() { [ -e "$RH_RLOG.stop" ]; }
+'
+# shellcheck disable=SC2016 # expanded in the pod
+RH_RUNNER_ALIVE='r=$1
+alive() {
+  local p
+  p=$(cat "$r.pid" 2>/dev/null) || return 1
+  [ -n "$p" ] && [ ! -e "$r.done" ] && kill -0 "$p" 2>/dev/null &&
+    ! grep -q "^[0-9]* ([^)]*) Z" "/proc/$p/stat" 2>/dev/null
+}
+'
+
+# rh_runner_start NS POD CONTAINER RLOG LOOP ARGS...: start LOOP detached in the runner. LOOP sees
+# RH_REMOTE_PRE's functions, RH_RLOG and rh_stopped, and ARGS as $1...; it must write to "$RH_RLOG" only.
+rh_runner_start() {
+  local ns="$1" pod="$2" c="$3" rlog="$4" loop="$5" start
+  shift 5
+  # shellcheck disable=SC2016 # expanded in the pod
+  start='r=$1; shift
+[ ! -e "$r" ] || { echo "rehearsal: $r exists in the runner; pick a new run id" >&2; exit 96; }
+: >"$r" || exit 96
+L=
+IFS= read -r -d "" L <<'"'"'RH_LOOP_EOF'"'"' || true
+'"$RH_REMOTE_PRE$RH_DETACH_PRE$loop"'
+RH_LOOP_EOF
+if command -v setsid >/dev/null 2>&1; then
+  setsid nohup bash -c "$L" rh-loop "$RH_U" "$r" "$@" </dev/null >/dev/null 2>>"$r.err" &
+else
+  nohup bash -c "$L" rh-loop "$RH_U" "$r" "$@" </dev/null >/dev/null 2>>"$r.err" &
+fi
+i=0
+while [ ! -s "$r.pid" ] && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i + 1)); done
+[ -s "$r.pid" ] || { echo "rehearsal: the loop did not start" >&2; cat "$r.err" >&2; exit 95; }
+echo "started pid $(cat "$r.pid")"'
+  rh_remote_sql "$ns" "$pod" "$c" "$start" "$rlog" "$@"
+}
+
+# rh_runner_exec NS POD CONTAINER SCRIPT ARGS...: a short script in the runner (no credentials).
+rh_runner_exec() {
+  local ns="$1" pod="$2" c="$3" s="$4"
+  shift 4
+  rh_k -n "$ns" exec "$pod" ${c:+-c "$c"} -- bash -c "$s" rh-runner "$@"
+}
+
+# rh_runner_status NS POD CONTAINER RLOG: prints alive, ended, or nothing when the runner is unreachable.
+rh_runner_status() {
+  # shellcheck disable=SC2016 # expanded in the pod
+  rh_runner_exec "$1" "$2" "$3" "$RH_RUNNER_ALIVE"'if alive; then echo alive; else echo ended; fi' "$4" 2>/dev/null |
+    grep -E -x 'alive|ended' | tail -1
+}
+
+# rh_runner_stop NS POD CONTAINER RLOG WAIT_S: create RLOG.stop and wait until the loop has ended.
+rh_runner_stop() {
+  local i=0 st
+  # shellcheck disable=SC2016 # expanded in the pod
+  rh_runner_exec "$1" "$2" "$3" 'touch "$1.stop"' "$4" >/dev/null 2>&1 ||
+    rh_log "could not create the stop file in $1/$2 (the loop still ends at its deadline)"
+  while [ "$i" -lt "$5" ]; do
+    st=$(rh_runner_status "$1" "$2" "$3" "$4")
+    [ "$st" != ended ] || return 0
+    sleep 1
+    i=$((i + 1))
+  done
+  rh_log "the loop in $1/$2 has not confirmed its end after $5 s"
+  return 1
+}
+
+# rh_runner_fetch NS POD CONTAINER RLOG OUT: copy the runner's log to OUT (atomically).
+rh_runner_fetch() {
+  local tmp="$5.fetch.$$"
+  if RH_REQUEST_TIMEOUT=120s rh_k -n "$1" exec "$2" ${3:+-c "$3"} -- cat "$4" >"$tmp"; then
+    mv -f "$tmp" "$5"
+  else
+    rm -f "$tmp"
+    return 1
+  fi
+}
+
+# rh_runner_follow NS POD CONTAINER RLOG DEADLINE_MS SINK...: show the runner's log as it grows,
+# piped into SINK, until the loop ends (0), DEADLINE_MS passes (1) or RH_INTERRUPTED is set by the
+# caller's trap (130). A broken or hung stream is killed and reconnected; it never affects the loop.
+RH_INTERRUPTED=0
+rh_runner_follow() {
+  local ns="$1" pod="$2" c="$3" r="$4" deadline="$5" from=+1 fp st
+  shift 5
+  # shellcheck disable=SC2016 # expanded in the pod
+  local follow='from=$2
+tail -n "$from" -f "$r" & t=$!
+while alive; do sleep 1; done
+sleep 1; kill "$t" 2>/dev/null; wait "$t" 2>/dev/null'
+  while :; do
+    (rh_k_stream -n "$ns" exec "$pod" ${c:+-c "$c"} -- bash -c "$RH_RUNNER_ALIVE$follow" rh-follow "$r" "$from" | "$@") &
+    fp=$!
+    while kill -0 "$fp" 2>/dev/null && [ "$RH_INTERRUPTED" = 0 ] && [ "$(rh_now_ms)" -lt "$deadline" ]; do sleep 1; done
+    rh_kill_tree "$fp"
+    wait "$fp" 2>/dev/null
+    [ "$RH_INTERRUPTED" = 0 ] || return 130
+    if [ "$(rh_now_ms)" -ge "$deadline" ]; then
+      rh_log "the follow deadline passed; the loop in $ns/$pod has a deadline of its own"
+      return 1
+    fi
+    st=$(rh_runner_status "$ns" "$pod" "$c" "$r")
+    [ "$st" != ended ] || return 0
+    if [ "$st" = alive ]; then rh_log "the stream from $ns/$pod ended while the loop runs on; reconnecting"
+    else rh_log "cannot reach $ns/$pod; retrying (the loop keeps running there)"; fi
+    from=0
+    sleep 2
+  done
+}
+
+# Durations of the runner loops: default and hard cap (a loop never runs without a deadline).
+RH_DEFAULT_DURATION=3600
+RH_MAX_DURATION=21600
+rh_duration() { # rh_duration VALUE: validated duration in seconds (empty = default)
+  local d="${1:-$RH_DEFAULT_DURATION}"
+  rh_posint --duration "$d"
+  [ "$d" -le "$RH_MAX_DURATION" ] || rh_die "--duration above $RH_MAX_DURATION s (6 h) is not allowed"
+  printf '%s' "$d"
+}
+
 # rh_sql NS POD CONTAINER HOST DB QUERY [SEPARATOR]: one sqlcmd call in the pod; rows on stdout,
 # no headers, columns separated by SEPARATOR (default |). Queries start with SET NOCOUNT ON.
 rh_sql() {

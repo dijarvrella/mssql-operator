@@ -12,12 +12,16 @@
 #   probe-writer.sh setup  --host H --db D                         create dbo.sqlop_probe (dev write)
 #   probe-writer.sh run    --host H --db D --runner ns/pod[:c] --run-id ID [--duration S] [--interval-ms 200]
 #                                                                 insert loop (dev write)
-#   probe-writer.sh fetch  --runner ns/pod[:c] --run-id ID --db D  copy the runner's own copy of the log
+#   probe-writer.sh stop   --runner ns/pod[:c] --run-id ID --db D  stop a running loop, fetch its log
+#   probe-writer.sh fetch  --runner ns/pod[:c] --run-id ID --db D  copy the runner's log to the local log
 #   probe-writer.sh verify --host H --db D --run-id ID [--log FILE] [--runner ns/pod[:c]]   (read-only)
 #
 # The runner is a pod with bash and sqlcmd in a namespace allowed to reach the host on 1433 (the
-# database's probe namespace). It must not be a SQL member the test cuts or kills. The loop also
-# writes its log to /tmp in the runner, so `fetch` recovers it if the kubectl stream breaks.
+# database's probe namespace). It must not be a SQL member the test cuts or kills. The loop runs
+# detached in the runner (setsid/nohup) and writes only to its log file there; nothing ties it to the
+# kubectl session. It always has a deadline (--duration, default 3600 s, at most 21600 s) and also
+# stops when `stop` is run (or on Ctrl-C of `run`). `run` only follows the file for display, and at
+# the end fetches the runner's file as the local log (the streamed copy is <log>.stream).
 # setup and run write to dev SQL: they refuse unless REHEARSAL_ALLOW_WRITES=yes-dev.
 # Env: REHEARSAL_PROBE_LOGIN_TIMEOUT (5 s), REHEARSAL_PROBE_QUERY_TIMEOUT (30 s; a write blocked by a
 # stall waits this long), REHEARSAL_RUNNER_TMP (/tmp, where the runner keeps its copy of the log).
@@ -28,7 +32,7 @@ RH_TOOL=probe-writer
 
 cmd="${1:-}"
 [ $# -eq 0 ] || shift
-host="" db="" runner="" run_id="" duration=0 interval=200 log=""
+host="" db="" runner="" run_id="" duration="" interval=200 log=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --host) rh_need_val "$@"; host=$2; shift 2 ;;
@@ -42,15 +46,15 @@ while [ $# -gt 0 ]; do
   esac
 done
 case "$cmd" in
-  setup | run | fetch | verify) ;;
-  -h | --help | '') sed -n '2,27p' "$0"; exit 0 ;;
-  *) rh_die "unknown command '$cmd' (setup, run, fetch, verify)" ;;
+  setup | run | stop | fetch | verify) ;;
+  -h | --help | '') sed -n '2,30p' "$0"; exit 0 ;;
+  *) rh_die "unknown command '$cmd' (setup, run, stop, fetch, verify)" ;;
 esac
 [ -n "$db" ] || rh_die "--db is required"
 rh_check_name db "$db"
 [ "$cmd" = setup ] || { [ -n "$run_id" ] || rh_die "--run-id is required"; rh_check_name run "$run_id"; }
-[ "$cmd" = fetch ] || [ -n "$host" ] || rh_die "--host is required"
-[ "$duration" = 0 ] || rh_posint --duration "$duration"
+[ "$cmd" = fetch ] || [ "$cmd" = stop ] || [ -n "$host" ] || rh_die "--host is required"
+duration=$(rh_duration "$duration") || exit 2
 rh_posint --interval-ms "$interval"
 [ "$interval" -ge 100 ] || rh_die "--interval-ms below 100 is not allowed"
 
@@ -95,18 +99,17 @@ case "$cmd" in
     rh_require_writes
     pick_runner
     [ ! -e "$log" ] || rh_die "$log exists; pick a new --run-id"
-    end=0
-    [ "$duration" = 0 ] || end=$(($(rh_now_ms) + duration * 1000))
-    # In the runner: $1 host $2 db $3 run id $4 interval $5 end (0 = until stopped) $6 remote log
-    # $7 login timeout $8 query timeout (s). A write blocked by a stall is held until it commits or
-    # times out, so the gap between acknowledgements measures the stall.
-    # Statement per attempt: its own BEGIN TRAN..COMMIT; the ACK row is selected after COMMIT.
+    qt="${REHEARSAL_PROBE_QUERY_TIMEOUT:-30}"
+    end=$(($(rh_now_ms) + duration * 1000))
+    # In the runner (detached, see rh_runner_start): $1 host $2 db $3 run id $4 interval $5 end (epoch
+    # ms) $6 login timeout $7 query timeout (s). A write blocked by a stall is held until it commits or
+    # times out, so the gap between acknowledgements measures the stall. Each attempt is its own
+    # BEGIN TRAN..COMMIT; the ACK row is selected after COMMIT. Lines go to the runner's file only.
     # shellcheck disable=SC2016 # expanded in the pod
-    LOOP='h=$1 d=$2 run=$3 iv=$4 end=$5 rlog=$6 lt=$7 qt=$8
-[ ! -e "$rlog" ] || { echo "rehearsal: $rlog exists in the runner" >&2; exit 96; }
+    LOOP='h=$1 d=$2 run=$3 iv=$4 end=$5 lt=$6 qt=$7
 seq=0 next=$(now_ms)
-printf "# run=%s db=%s host=%s interval_ms=%s started_ms=%s\n" "$run" "$d" "$h" "$iv" "$next" | tee -a "$rlog"
-while [ "$end" = 0 ] || [ "$(now_ms)" -lt "$end" ]; do
+printf "# run=%s db=%s host=%s interval_ms=%s started_ms=%s end_ms=%s\n" "$run" "$d" "$h" "$iv" "$next" "$end" >>"$RH_RLOG"
+while [ "$(now_ms)" -lt "$end" ] && ! rh_stopped; do
   seq=$((seq + 1)); t0=$(now_ms)
   q="SET NOCOUNT ON; SET XACT_ABORT ON; DECLARE @t0 datetime2(7) = SYSUTCDATETIME();
 BEGIN TRAN; INSERT dbo.sqlop_probe (run_id, seq, client_ms) VALUES ('"'"'$run'"'"', $seq, $t0); COMMIT;
@@ -118,24 +121,40 @@ SELECT '"'"'ACK'"'"', DATEDIFF_BIG(MICROSECOND, @t0, SYSUTCDATETIME()), CONVERT(
   else
     line="E $seq $t0 $t1 $rc $(printf "%s" "$o" | tr "\n" " " | cut -c1-200)"
   fi
-  printf "%s\n" "$line" >>"$rlog"; printf "%s\n" "$line"
+  printf "%s\n" "$line" >>"$RH_RLOG"
   next=$((next + iv)); [ "$next" -gt "$(now_ms)" ] || next=$(now_ms)
   sleep_to "$next"
-done'
-    rh_log "writing to $db through $host every $interval ms from $RH_P_NS/$RH_P_POD (run $run_id) -> $log"
-    rh_log "stop with Ctrl-C; then: $0 verify --host $host --db $db --run-id $run_id"
-    rh_remote_sql "$RH_P_NS" "$RH_P_POD" "$RH_P_C" "$LOOP" "$host" "$db" "$run_id" "$interval" "$end" "$remote_log" \
-      "${REHEARSAL_PROBE_LOGIN_TIMEOUT:-5}" "${REHEARSAL_PROBE_QUERY_TIMEOUT:-30}" |
-      tee -a "$log" | awk '$1 == "E" { print "error: " $0 > "/dev/stderr" }'
+done
+rh_stopped && printf "# stopped by the stop file\n" >>"$RH_RLOG"'
+    rh_runner_start "$RH_P_NS" "$RH_P_POD" "$RH_P_C" "$remote_log" "$LOOP" "$host" "$db" "$run_id" "$interval" "$end" \
+      "${REHEARSAL_PROBE_LOGIN_TIMEOUT:-5}" "$qt" >/dev/null || rh_die "could not start the probe loop in $RH_P_NS/$RH_P_POD"
+    rh_log "writing to $db through $host every $interval ms from $RH_P_NS/$RH_P_POD for $duration s (run $run_id) -> $log"
+    rh_log "the loop runs detached in the runner; stop it early with Ctrl-C here or: $0 stop --runner $runner --run-id $run_id --db $db"
+    probe_sink() { tee -a "$log.stream" | awk '$1 == "E" { print "error: " $0 > "/dev/stderr" }'; }
+    trap 'RH_INTERRUPTED=1' INT TERM
+    rh_runner_follow "$RH_P_NS" "$RH_P_POD" "$RH_P_C" "$remote_log" $((end + qt * 1000 + 20000)) probe_sink
+    frc=$?
+    if [ "$frc" != 0 ]; then
+      rh_log "stopping the loop in $RH_P_NS/$RH_P_POD"
+      rh_runner_stop "$RH_P_NS" "$RH_P_POD" "$RH_P_C" "$remote_log" $((qt + 15)) || true
+    fi
+    rh_runner_fetch "$RH_P_NS" "$RH_P_POD" "$RH_P_C" "$remote_log" "$log" ||
+      rh_die "could not fetch $remote_log from $RH_P_NS/$RH_P_POD; retry with: $0 fetch --runner $runner --run-id $run_id --db $db"
+    rh_log "log fetched from the runner -> $log; next: $0 verify --host $host --db $db --run-id $run_id"
+    [ "$frc" != 130 ] || exit 130
+    ;;
+
+  stop)
+    pick_runner
+    rh_runner_stop "$RH_P_NS" "$RH_P_POD" "$RH_P_C" "$remote_log" $((${REHEARSAL_PROBE_QUERY_TIMEOUT:-30} + 15)) ||
+      rh_die "the loop did not confirm its end; it still stops at its deadline"
+    rh_runner_fetch "$RH_P_NS" "$RH_P_POD" "$RH_P_C" "$remote_log" "$log" || rh_die "cannot read $remote_log in $RH_P_NS/$RH_P_POD"
+    rh_log "stopped; the runner's log -> $log"
     ;;
 
   fetch)
     pick_runner
-    tmp="$log.fetch"
-    rh_k_stream -n "$RH_P_NS" exec "$RH_P_POD" ${RH_P_C:+-c "$RH_P_C"} -- cat "$remote_log" >"$tmp" ||
-      rh_die "cannot read $remote_log in $RH_P_NS/$RH_P_POD"
-    [ ! -e "$log" ] || mv "$log" "$log.stream"
-    mv "$tmp" "$log"
+    rh_runner_fetch "$RH_P_NS" "$RH_P_POD" "$RH_P_C" "$remote_log" "$log" || rh_die "cannot read $remote_log in $RH_P_NS/$RH_P_POD"
     rh_log "fetched the runner's log -> $log (the streamed copy, if any, is $log.stream)"
     ;;
 

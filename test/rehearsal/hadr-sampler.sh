@@ -8,8 +8,12 @@
 #   hadr-sampler.sh --duration SECONDS [--interval-ms 500] [--tier old|new|all] [--pod ns/pod[:c]]...
 #                   [--out DIR]
 #
-# The loop runs inside the pod, so a pod-level network cut (5022 or all ports) does not stop it;
-# a node-level cut drops the kubectl stream. The tool then reconnects and writes a GAP row.
+# The loop runs inside the pod, so a pod-level network cut (5022 or all ports) does not stop it.
+# A node-level cut usually leaves the kubectl stream hanging rather than closed: when no row has
+# arrived for REHEARSAL_HADR_STALE_MS (default 10 x interval, at least 15 s) the stream is killed, a
+# GAP row is written and the tool reconnects. Every stream is killed at the end time plus
+# REHEARSAL_HADR_GRACE_MS (10 s), so the tool ends on time; Ctrl-C stops all streams and still prints
+# the summary.
 # Cost: one sqlcmd process per sample per pod (about 20-40 ms of CPU).
 set -uo pipefail
 RH_TOOL=hadr-sampler
@@ -34,6 +38,11 @@ rh_posint --interval-ms "$interval"
 [ "$interval" -ge 200 ] || rh_die "--interval-ms below 200 is not allowed (CPU on 2-vCPU dev nodes)"
 [ "${#RH_TARGET_ARGS[@]}" -gt 0 ] && [ "$tier" = all ] && tier=""
 [ -z "$tier" ] || RH_TARGET_ARGS+=(--tier "$tier")
+
+STALE_MS="${REHEARSAL_HADR_STALE_MS:-$((interval * 10 > 15000 ? interval * 10 : 15000))}"
+GRACE_MS="${REHEARSAL_HADR_GRACE_MS:-10000}"
+rh_posint REHEARSAL_HADR_STALE_MS "$STALE_MS"
+rh_posint REHEARSAL_HADR_GRACE_MS "$GRACE_MS"
 
 rh_guard
 [ -n "$outdir" ] || outdir="$(rh_outdir hadr)/$(rh_ts)"
@@ -77,19 +86,39 @@ done'
 
 HEADER="sample_ms,pod,ag,replica,is_local,role,connected_state,replica_health,database,db_sync_state,db_sync_health,log_send_queue_kb,log_send_rate_kbs,redo_queue_kb,redo_rate_kbs,is_suspended,suspend_reason,last_commit_time,secondary_lag_s"
 
+fsize() { wc -c <"$1" 2>/dev/null | tr -d ' '; }
+
 sample_pod() { # sample_pod NS POD CONTAINER END_MS FILE
-  local ns="$1" pod="$2" c="$3" end="$4" f="$5" now
+  local ns="$1" pod="$2" c="$3" end="$4" f="$5" now sp="" size last_size last_change why
+  trap 'rh_kill_tree "$sp"; exit 0' TERM
   printf '%s\n' "$HEADER" >"$f"
   while :; do
     now=$(rh_now_ms)
     [ "$now" -lt "$end" ] || break
-    rh_remote_sql "$ns" "$pod" "$c" "$LOOP" "$end" "$interval" "$Q" 2>>"$f.stderr" |
+    # The stream in its own subshell, so the whole pipeline (kubectl included) can be killed.
+    (rh_remote_sql "$ns" "$pod" "$c" "$LOOP" "$end" "$interval" "$Q" 2>>"$f.stderr" |
       awk -F'|' -v OFS=, -v pod="$pod" '
-        $2 == "ERROR" { gsub(/,/, ";"); print $1, pod, "ERROR", $3; next }
-        NF >= 18 { r = $1 OFS pod; for (i = 2; i <= NF; i++) { gsub(/,/, ";", $i); r = r OFS $i }; print r; fflush() }' >>"$f"
+        $2 == "ERROR" { gsub(/,/, ";"); print $1, pod, "ERROR", $3; fflush(); next }
+        NF >= 18 { r = $1 OFS pod; for (i = 2; i <= NF; i++) { gsub(/,/, ";", $i); r = r OFS $i }; print r; fflush() }' >>"$f") &
+    sp=$!
+    last_size=$(fsize "$f")
+    last_change=$now
+    why=""
+    while kill -0 "$sp" 2>/dev/null; do
+      sleep 0.5
+      now=$(rh_now_ms)
+      size=$(fsize "$f")
+      if [ "$size" != "$last_size" ]; then last_size=$size; last_change=$now; fi
+      if [ "$now" -ge $((end + GRACE_MS)) ]; then why="stream still open after the end time"; break; fi
+      if [ $((now - last_change)) -ge "$STALE_MS" ]; then why="no rows for $((now - last_change)) ms; stream killed"; break; fi
+    done
+    [ -z "$why" ] || rh_kill_tree "$sp"
+    wait "$sp" 2>/dev/null
+    sp=""
     now=$(rh_now_ms)
     [ "$now" -lt "$end" ] || break
-    printf '%s,%s,GAP,stream ended; reconnecting\n' "$now" "$pod" >>"$f"
+    printf '%s,%s,GAP,%s; reconnecting\n' "$now" "$pod" "${why:-stream ended}" >>"$f"
+    rh_log "$ns/$pod: ${why:-stream ended}; reconnecting"
     sleep 2
   done
 }
@@ -106,7 +135,18 @@ while read -r -u 3 ns pod c; do
   rh_log "sampling $ns/$pod every ${interval} ms for ${duration} s -> $f"
 done 3<<<"$targets"
 
-# Ctrl-C reaches every process of the foreground group; the loops in the pods end at END on their own.
+# Background jobs of a script ignore SIGINT, so Ctrl-C (or TERM) is caught here: every stream is
+# killed, the partial CSVs are summarised, and the loops in the pods end at END on their own.
+interrupted=0
+trap 'interrupted=1' INT TERM
 wait "${pids[@]}"
+if [ "$interrupted" = 1 ]; then
+  rh_log "interrupted; stopping the streams"
+  for p in "${pids[@]}"; do rh_kill_tree "$p"; done
+  wait
+fi
 for f in "${files[@]}"; do [ -s "$f.stderr" ] || rm -f "$f.stderr"; done
 "$RH_PY" "$RH_LIB/analyze.py" hadr --interval-ms "$interval" "${files[@]}"
+rc=$?
+[ "$interrupted" = 0 ] || exit 130
+exit "$rc"

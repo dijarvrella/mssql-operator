@@ -9,7 +9,7 @@ Nothing here is applied by CI or by the operator; a person runs these by hand du
 
 | Tool | What it measures | Writes to dev SQL? |
 |---|---|---|
-| `probe-writer.sh` | a row every 200 ms per database through a host; writes lost (must be 0), write stall, commit latency p50/p99, errors, which server answered | `setup`, `run`: yes. `verify`, `fetch`: no |
+| `probe-writer.sh` | a row every 200 ms per database through a host; writes lost (must be 0), write stall, commit latency p50/p99, errors, which server answered | `setup`, `run`: yes. `stop`, `verify`, `fetch`: no |
 | `stop-probe.sh` | a DB-reading request every second (SQL from a runner pod, or the app over HTTP); each outage from the first failed read to the first good read | no |
 | `primaries.sh` | the primary of every group and the a/b/c count of primaries per node, both tiers; databases in no group | no |
 | `hadr-sampler.sh` | every 500 ms on each member: connected_state, role, health, per database sync state, send/redo queue, suspension, lag; CSV per pod | no |
@@ -38,6 +38,10 @@ changed. SQL hosts must also be cluster-internal names (`service[.namespace[.svc
 `pod.service.namespace.svc...`, a 10.x address or localhost) and not on `lib/deny-hosts.txt`. Database
 names, run ids and logins are checked against a strict character set before they go into SQL text. The
 read-only tools check their own statements for write keywords before sending them.
+
+`stop-probe.sh http` is the one tool that sends requests from this machine (curl), so the cluster guard
+cannot vouch for where a name resolves; it accepts only `<tenant>.test.<company domain>` hosts and
+refuses cluster-internal names and addresses.
 
 Writes: `probe-writer.sh setup|run` and `pitr-check.sh run` refuse unless `REHEARSAL_ALLOW_WRITES=yes-dev`,
 which is set only after the owner's go for that phase (plan decision D2, OQ-07).
@@ -96,6 +100,7 @@ summaries to SQLOP-18's phase notes (`_work/sqlop-18/measurements/<phase>.md`).
 ```
 probe-writer.sh setup  --host H --db D                                        # dbo.sqlop_probe (dev write)
 probe-writer.sh run    --host H --db D --runner ns/pod --run-id ID [--duration S] [--interval-ms 200]
+probe-writer.sh stop   --runner ns/pod --run-id ID --db D
 probe-writer.sh fetch  --runner ns/pod --run-id ID --db D
 probe-writer.sh verify --host H --db D --run-id ID [--log FILE] [--runner ns/pod]
 ```
@@ -104,8 +109,15 @@ Each attempt is a new connection, `BEGIN TRAN; INSERT (run_id, seq, client_ms); 
 `SELECT 'ACK', <commit microseconds>, @@SERVERNAME`. An attempt is acknowledged only when the ACK row came
 back. A write blocked by a stall waits until it commits or times out (`REHEARSAL_PROBE_QUERY_TIMEOUT`,
 default 30 s; login `REHEARSAL_PROBE_LOGIN_TIMEOUT`, 5 s), so the longest gap between acknowledgements is
-the write stall. The loop runs in the runner and also keeps its log there (`fetch` recovers it when the
-kubectl stream broke). `verify` reads the ids present and reports:
+the write stall.
+
+The loop runs **detached** in the runner (setsid/nohup, no stdin/stdout tie to the kubectl session) and
+writes only to its file there (`$REHEARSAL_RUNNER_TMP`, default `/tmp`, `sqlop-probe-<run>-<db>.log`), so
+a stalled or broken kubectl stream can neither stall the inserts nor end the measurement. It always has a
+deadline: `--duration` (default 3600 s, at most 21600 s). It stops early when `probe-writer.sh stop` creates
+its stop file, or when `run` gets Ctrl-C/TERM (which runs the same stop). `run` follows the file for display
+(reconnecting if the stream breaks; the streamed copy is `<log>.stream`) and at the end fetches the runner's
+file as the local log; `fetch` does the same by hand. `verify` reads the ids present and reports:
 
 - **WRITES LOST**: acknowledged ids missing from the table. Must be 0; exit 1 otherwise.
 - unacked but stored: an error was reported but the row committed (ambiguous commit; not a loss).
@@ -119,7 +131,8 @@ The synthetic databases get `dbo.sqlop_probe` from their create script; `setup` 
 ### stop-probe.sh
 
 ```
-stop-probe.sh sql  --host H --db D --runner ns/pod [--query "SELECT ..."] [--duration S]
+stop-probe.sh sql  --host H --db D --runner ns/pod [--run-id ID] [--query "SELECT ..."] [--duration S]
+stop-probe.sh stop --runner ns/pod --run-id ID
 stop-probe.sh http --url https://<tenant>.test.<company domain>/<read API> [--expect-status 200]
                    [--expect-text TEXT] [--header-file FILE] [--duration S]
 stop-probe.sh summary --log FILE
@@ -128,9 +141,11 @@ stop-probe.sh summary --log FILE
 One read per second. The customer-stop number of a cutover is the outage window of the HTTP probe against
 a request that reads the database (a login or a read API, not the site root), from the Git commit that
 stops the tenant to the first good read after the start. HTTP hosts must be under the dev tenants' test
-subdomain or cluster-internal. `--header-file` (0600) carries a session cookie or token; its content is
-never printed. The SQL mode's default query reads the database's own catalog (`sys.tables`), so it fails
-while the database is not online and readable; `--query` must be read-only.
+subdomain (see Guards). `--header-file` (0600) carries a session cookie or token; its content is never
+printed. The SQL mode's default query reads the database's own catalog (`sys.tables`), so it fails while
+the database is not online and readable; `--query` must be read-only. The SQL loop runs detached in the
+runner like the probe writer's (deadline, stop file, fetched at the end). `--duration` defaults to 3600 s
+(at most 21600 s); Ctrl-C ends either mode early and still prints the summary.
 
 ### primaries.sh
 
@@ -151,8 +166,11 @@ hadr-sampler.sh --duration S [--interval-ms 500] [--tier old|new|all] [--pod ns/
 
 A loop in each SQL pod samples its own instance every 500 ms (one sqlcmd call per sample, 2 s login and
 3 s query timeouts, so a hung instance shows as failed samples, not as a stopped sampler). A pod-level
-network cut does not stop it; a node-level cut drops the kubectl stream, and the tool reconnects and writes
-a `GAP` row. One CSV per pod (`sample_ms,pod,ag,replica,is_local,role,connected_state,replica_health,
+network cut does not stop it. A node-level cut usually leaves the kubectl stream hanging (not closed): when
+no row has arrived for `REHEARSAL_HADR_STALE_MS` (default 10 x interval, at least 15 s) the stream is
+killed, a `GAP` row is written and the tool reconnects. Every stream is killed at the end time plus
+`REHEARSAL_HADR_GRACE_MS` (10 s), so the tool ends on time, and Ctrl-C stops all streams and still prints
+the summary (exit 130). One CSV per pod (`sample_ms,pod,ag,replica,is_local,role,connected_state,replica_health,
 database,db_sync_state,db_sync_health,log_send_queue_kb,log_send_rate_kbs,redo_queue_kb,redo_rate_kbs,
 is_suspended,suspend_reason,last_commit_time,secondary_lag_s`); the summary gives per replica and database
 the longest DISCONNECTED and not-SYNCHRONIZED stretch, peak queues and lag, and the longest sampling gap.
@@ -169,7 +187,9 @@ CPU from metrics), `ag.csv` (oms-ag's `primaryReplica` and Failover condition, o
 `log.txt` (operator log without the `Reconciling` lines; a line that mentions a password is withheld) and
 `actions.csv`. Categories: `reseat`, `endpoint_restart`, `endpoint_restart_deferred`, `failover`,
 `primary_notready`, `offline_resolving`, `join_or_role`, `repair`, `error`, `other`; `_failed` when logged
-at error level. They follow the old operator's own messages ("Detected NOT SYNCHRONIZING secondary;
+at error level. When the log stream reconnects to the same pod it goes on with `--since-time` from the last
+captured line and drops lines already captured, so a broken stream does not double the counts. They
+follow the old operator's own messages ("Detected NOT SYNCHRONIZING secondary;
 re-seating ...", "Restarting HADR endpoint on primary ...", "Msg 41104; pod in RESOLVING ...",
 "Primary NotReady threshold exceeded; selecting failover target", ...).
 
@@ -195,7 +215,10 @@ chain starts on the old tier and goes on on the new one), keeps the newest famil
 non-copy-only full before the stop time, the newest differential on it, and the unbroken log chain to the
 first log that starts after the stop time. A gap or a missing piece is reported (exit 1). The script
 restores into `sqlop_pitr_*` with MOVE clauses from `msdb.dbo.backupfile` and `STOPAT` on every log.
-`run` (dev write) executes it on one member, which needs the S3 credential for the dev bucket URLs; then
+A differential belongs to the full whose `backup_set_uuid` is its `differential_base_guid` (the LSN match
+is only a fallback); copy-only log backups are left out of the log chain. `run` accepts only what `plan`
+writes (comments, `SET NOCOUNT ON;`, the exact existence check, and one RESTORE into the scratch database
+per line with no other statement or write keyword); anything else is refused. `run` (dev write) executes it on one member, which needs the S3 credential for the dev bucket URLs; then
 compares per probe run the rows in the copy with the live rows whose `server_ts` is at or before the stop
 time (within `--tolerance`, default 1, since a row's timestamp is set just before its commit); then drops
 the copy. Times are UTC; `run` refuses an instance that is not on UTC.
@@ -210,16 +233,23 @@ every database:
 
 | Database | Data | Write shape | Why |
 |---|---|---|---|
-| OMS_DevSynthA | 5 GB | steady high: 40 inserts + 40 updates every 200 ms | bigger than the buffer pool: a new primary reads from disk; constant log send to two secondaries |
-| OMS_DevSynthB | 4 GB | bursty high: 20 inserts/s and an 80,000-row update every 30 s | send/redo queue spikes; a cut during a burst shows the catch-up |
-| ECPuller_K8s_Dev | 2 GB | queue: insert, take, delete, history | ECP-shaped log churn on a small hot table |
-| OMS_DevSmall1 | 1 GB | light; six full-text catalogs | the pilot move proves the per-catalog CONTAINS probe before the tenant |
+| OMS_DevSynthA | 5 GB | steady high: every 200 ms 40 inserts, 40 deletes of the oldest rows, 40 updates | bigger than the buffer pool: a new primary reads from disk; constant log send to two secondaries |
+| OMS_DevSynthB | 4 GB | bursty high: 20 inserts + 20 deletes per second and an 80,000-row update every 60 s | send/redo queue spikes; a cut during a burst shows the catch-up |
+| ECPuller_K8s_Dev | 2 GB | queue: insert, take, delete; history gains and loses the same number of rows | ECP-shaped log churn on a small hot table |
+| OMS_DevSmall1 | 1 GB | light (one insert, one delete, one single-row update per second); six full-text catalogs | the pilot move proves the per-catalog CONTAINS probe before the tenant |
 | OMS_DevSmall2 | 1 GB | light | the sixth group of the 2/2/2 spread |
 | OMS_DevStandalone | 1 GB | light, in no group, own full + log chain | the no-group move, like production's test and `*_next` databases |
 
-With the tenant database (about 28 GB data + 4 GB log) every member holds about 46 GB. SynthA and SynthB
-together do not fit one 3.5 GB instance's buffer pool, which is what makes the spread measurable; the two
-heavy writers and the ECP-shaped database go on three different members. sqlcmd variables
+Every shape is steady-state in size (each tick deletes as many rows as it inserts), so the data files stay
+at their presized size however long the load runs. Footprint per member, from the first minute: about
+21.8 GB of synthetic files (16.1 GB data presized at 1.15x the fill, 5.75 GB log) plus the tenant database
+(about 28 GB data + 4 GB log), about **54 GB of the old tier's 80 GiB (86 GB) volumes**; `SUMMARY.txt`
+shows the numbers per database. What grows is the log: the load writes an estimated 7 GB/h of log in
+all (SynthA about 1.6, SynthB 2-4, ECPuller about 1.4 GB/h; measure it in the first phase). Run
+`07-logbackup.sql` for every database **every 15 minutes** while the load runs (the largest interval is
+then about 1 GB, inside the presized 2 GB logs), or scale the load Deployments to 0 between phases.
+SynthA and SynthB together do not fit one 3.5 GB instance's buffer pool, which is what makes the spread
+measurable; the two heavy writers and the ECP-shaped database go on three different members. sqlcmd variables
 (`BACKUP_URL`, `BACKUP_TS`, `AG_NAME`, `LOAD_PASSWORD`) come from the environment at run time and are
 never written into the files.
 
@@ -234,8 +264,13 @@ never written into the files.
 helpers, the Python files parse, and `hack/test-offline.sh`, which runs a copy of the tools against a stub
 kubectl and a stub sqlcmd: every guard refusal (other context, two clusters, production-named context,
 deny-listed API host, production UID, unknown UID), the host deny list, the write gate, every tool end to
-end (including a probe run with one lost write that `verify` must catch and one ambiguous commit), the
-analysis on `testdata/`, the generators, and that the password reaches neither argv nor an output file.
+end (including a probe run with one lost write that `verify` must catch and one ambiguous commit), `stop`
+and Ctrl-C/TERM of the detached probe loop, HTTP mode (accepted and refused hosts), the sampler with a hung
+stream (stale kill, GAP row, reconnect; ending on time; TERM), the watcher with a stream that breaks and
+repeats lines, `pitr-check.sh run` with a stub restore and tampered scripts, the PITR differential-guid and
+copy-only-log cases, the analysis on `testdata/`, the generators (steady-state ticks), and that the
+password reaches neither argv nor an output file. The generated SQL and manifests are not run against SQL
+Server or validated against the CRD schema in CI.
 
 ## Limits
 

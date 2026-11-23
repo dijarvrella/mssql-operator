@@ -47,9 +47,11 @@ AG_RES=$(rh_k api-resources -o name 2>/dev/null | grep -E '^sqlserveravailabilit
 start_s=$(date +%s)
 end_s=$((start_s + duration))
 
-follow_logs() { # reconnects (new pod after a restart) until the end
-  local pod since kp
+follow_logs() { # reconnects (same pod after a broken stream, new pod after a restart) until the end
+  local pod since kp last
+  local -a sincearg
   [ "$RH_GUARD_DONE" = 1 ] || rh_die "internal: log stream before the guard"
+  : >>"$outdir/log.txt"
   while [ "$(date +%s)" -lt "$end_s" ]; do
     pod=$(rh_k -n "$NS" get pods -l "$SEL" --field-selector=status.phase=Running -o jsonpath='{.items[0].metadata.name}' 2>/dev/null)
     if [ -z "$pod" ]; then
@@ -57,15 +59,26 @@ follow_logs() { # reconnects (new pod after a restart) until the end
       sleep 2
       continue
     fi
-    since=$(($(date +%s) - start_s + 1))
+    # A pod seen before: go on from its last captured line (--since-time has second precision on the
+    # API side, so lines already captured are dropped by the awk below). A new pod: from the start.
+    last=$(awk -v p="[pod/$pod]" '$2 == p { t = $1 } END { print t }' "$outdir/log.txt")
+    if [ -n "$last" ]; then
+      sincearg=(--since-time="$last")
+    else
+      since=$(($(date +%s) - start_s + 1))
+      sincearg=(--since="${since}s")
+    fi
     # kubectl itself in the background (not a function: a subshell would survive the kill);
     # the guard ran above (rh_guard), and the kubeconfig and context are the guarded ones.
     kubectl --kubeconfig "$RH_KUBECONFIG" --context "$RH_CONTEXT" -n "$NS" logs -f "$pod" --all-containers \
-      --timestamps --since="${since}s" > >(awk -v pod="[pod/$pod]" '
+      --timestamps "${sincearg[@]}" > >(awk -v pod="[pod/$pod]" -v seenf="$outdir/log.txt" '
+        BEGIN { while ((getline l < seenf) > 0) seen[l] = 1; close(seenf) }
         /Reconciling SQLServerAvailabilityGroup/ { next }
         { ts = $1; line = substr($0, length($1) + 2)
           if (tolower(line) ~ /passw|pwd=/) line = "[line withheld: it mentions a password]"
-          print ts, pod, line; fflush() }' >>"$outdir/log.txt") 2>&1 &
+          out = ts " " pod " " line
+          if (out in seen) next
+          seen[out] = 1; print out; fflush() }' >>"$outdir/log.txt") 2>&1 &
     kp=$!
     while kill -0 "$kp" 2>/dev/null && [ "$(date +%s)" -lt "$end_s" ]; do sleep 1; done
     kill "$kp" 2>/dev/null

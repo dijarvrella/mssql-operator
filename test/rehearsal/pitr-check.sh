@@ -65,7 +65,8 @@ SELECT CONVERT(varchar(36), b.backup_set_uuid), CONVERT(varchar(36), b.family_gu
        CONVERT(varchar(40), b.checkpoint_lsn), ISNULL(CONVERT(varchar(40), b.database_backup_lsn), '0'),
        ISNULL(CONVERT(varchar(40), b.differential_base_lsn), '0'), CONVERT(varchar(23), b.backup_start_date, 126),
        CONVERT(varchar(23), b.backup_finish_date, 126), DATEDIFF(MINUTE, SYSUTCDATETIME(), SYSDATETIME()),
-       m.family_sequence_number, REPLACE(m.physical_device_name, '|', '%7C'), CONVERT(sysname, @@SERVERNAME)
+       m.family_sequence_number, REPLACE(m.physical_device_name, '|', '%7C'), CONVERT(sysname, @@SERVERNAME),
+       ISNULL(CONVERT(varchar(36), b.differential_base_guid), '')
 FROM msdb.dbo.backupset AS b
 JOIN msdb.dbo.backupmediafamily AS m ON m.media_set_id = b.media_set_id
 WHERE b.database_name = N'$db' AND b.type IN ('D', 'I', 'L') AND b.backup_finish_date IS NOT NULL
@@ -105,9 +106,18 @@ rh_require_writes
 [ -n "$on" ] && [ -n "$sqlfile" ] && [ -n "$source_host" ] || rh_die "run needs --on, --sql and --source-host"
 [ -r "$sqlfile" ] || rh_die "cannot read $sqlfile"
 grep -q -F "[$scratch]" "$sqlfile" || rh_die "$sqlfile does not restore into [$scratch]"
-if grep -v -E '^(--|SET NOCOUNT ON;|IF DB_ID\(|RESTORE (DATABASE|LOG) \['"$scratch"'\] |$)' "$sqlfile" | grep -q .; then
-  rh_die "$sqlfile holds statements other than RESTORE into [$scratch]; regenerate it with plan"
-fi
+# Only what `plan` writes: comments, SET NOCOUNT ON, the exact existence check, and single RESTORE
+# statements into the scratch database (one statement per line, no other keyword that changes anything).
+bad=$(awk -v s="$scratch" -v q="'" '
+  /^--/ || /^$/ { next }
+  $0 == "SET NOCOUNT ON;" { next }
+  $0 == "IF DB_ID(N" q s q ") IS NOT NULL THROW 50000, " q "scratch database already exists" q ", 1;" { next }
+  index($0, "RESTORE DATABASE [" s "] ") == 1 || index($0, "RESTORE LOG [" s "] ") == 1 {
+    if (substr($0, length($0)) == ";" && index(substr($0, 1, length($0) - 1), ";") == 0 &&
+        toupper($0) !~ /(^|[^A-Z0-9_])(DROP|ALTER|EXEC|EXECUTE|CREATE|INSERT|UPDATE|DELETE|MERGE|TRUNCATE|SHUTDOWN|KILL|GRANT|REVOKE|DENY|DBCC|RECONFIGURE|BACKUP|OPENROWSET|OPENQUERY|XP_[A-Z0-9_]*|SP_[A-Z0-9_]*)([^A-Z0-9_]|$)/) next
+  }
+  { print NR ": " substr($0, 1, 120) }' "$sqlfile")
+[ -z "$bad" ] || rh_die "$sqlfile holds statements other than RESTORE into [$scratch] (regenerate it with plan): $(printf '%s' "$bad" | head -3 | tr '\n' ' ')"
 rh_check_host "$source_host"
 rh_pod_spec "$on"
 exists=$(rh_sql "$RH_P_NS" "$RH_P_POD" "$RH_P_C" localhost master \
