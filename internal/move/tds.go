@@ -524,13 +524,17 @@ func asString(v any) string {
 	}
 }
 
+// spaceSQL reads, in one result set, the default data and log directories and, for every database
+// file, its path, the mount point of its volume and the volume's free bytes. On SQL Server on Linux
+// (2025 RTM-CU11 in CI, 17.0.5005.3 on the dev cluster's PVC) sys.dm_os_volume_stats returns
+// volume_mount_point, volume_id and file_system_type as NULL; only total_bytes and available_bytes
+// are set. The directory of a file is therefore the reliable key, the mount point a fallback.
 const spaceSQL = `SET NOCOUNT ON;
-SELECT CAST(SERVERPROPERTY('InstanceDefaultDataPath') AS nvarchar(260)), CAST(SERVERPROPERTY('InstanceDefaultLogPath') AS nvarchar(260));
-SELECT DISTINCT vs.volume_mount_point, CAST(vs.available_bytes AS bigint)
-FROM sys.master_files mf CROSS APPLY sys.dm_os_volume_stats(mf.database_id, mf.file_id) vs WHERE mf.database_id <= 4;`
+SELECT CAST(SERVERPROPERTY('InstanceDefaultDataPath') AS nvarchar(260)), CAST(SERVERPROPERTY('InstanceDefaultLogPath') AS nvarchar(260)),
+  CAST(mf.physical_name AS nvarchar(260)), CAST(vs.volume_mount_point AS nvarchar(260)), CAST(vs.available_bytes AS bigint)
+FROM sys.master_files mf CROSS APPLY sys.dm_os_volume_stats(mf.database_id, mf.file_id) vs;`
 
-// Space implements SQL: free bytes of the volumes holding the default data and log directories
-// (longest volume mount point that prefixes the directory).
+// Space implements SQL: free bytes of the volumes holding the default data and log directories.
 func (c TDS) Space(ctx context.Context, t Target) (*Space, error) {
 	db, err := c.open(t, "", readTimeout)
 	if err != nil {
@@ -544,42 +548,78 @@ func (c TDS) Space(ctx context.Context, t Target) (*Space, error) {
 		return nil, sanitize(err)
 	}
 	defer func() { _ = rows.Close() }()
-	s := &Space{}
-	if rows.Next() {
-		if err := rows.Scan(&s.DataDir, &s.LogDir); err != nil {
+	var dataDir, logDir sql.NullString
+	var vols []volumeFile
+	for rows.Next() {
+		var v volumeFile
+		var mount sql.NullString
+		if err := rows.Scan(&dataDir, &logDir, &v.Path, &mount, &v.Free); err != nil {
 			return nil, sanitize(err)
 		}
+		v.Mount = mount.String
+		vols = append(vols, v)
 	}
-	type vol struct {
-		mount string
-		free  int64
+	if err := rows.Err(); err != nil {
+		return nil, sanitize(err)
 	}
-	var vols []vol
-	if rows.NextResultSet() {
-		for rows.Next() {
-			var v vol
-			if err := rows.Scan(&v.mount, &v.free); err != nil {
-				return nil, sanitize(err)
-			}
-			vols = append(vols, v)
-		}
+	return pickSpace(dataDir.String, logDir.String, vols)
+}
+
+// volumeFile is one database file with the volume it lives on (Mount "" = not reported).
+type volumeFile struct {
+	Path  string
+	Mount string
+	Free  int64
+}
+
+// fileDir returns the directory of a file path with its trailing separator, lower-cased, for comparison.
+func fileDir(p string) string {
+	if i := strings.LastIndexAny(p, `/\`); i >= 0 {
+		return strings.ToLower(p[:i+1])
 	}
+	return ""
+}
+
+func withSep(dir string) string {
+	if dir != "" && !strings.HasSuffix(dir, "/") && !strings.HasSuffix(dir, `\`) {
+		dir += "/"
+	}
+	return strings.ToLower(dir)
+}
+
+// pickSpace finds the free bytes of the volumes holding dataDir and logDir: from the files that lie
+// directly in the directory (the lowest free value among them), else from the longest reported mount
+// point that prefixes the directory. SameVolume is true unless both volumes' mount points are known
+// and differ: one combined budget is the conservative reading when the volumes cannot be told apart.
+func pickSpace(dataDir, logDir string, vols []volumeFile) (*Space, error) {
 	pick := func(dir string) (string, int64) {
-		best, free := "", int64(-1)
+		want := withSep(dir)
+		if want == "" {
+			return "", -1
+		}
+		mount, free := "", int64(-1)
 		for _, v := range vols {
-			if strings.HasPrefix(dir, v.mount) && len(v.mount) > len(best) {
-				best, free = v.mount, v.free
+			if fileDir(v.Path) == want && (free < 0 || v.Free < free) {
+				mount, free = v.Mount, v.Free
 			}
 		}
-		return best, free
+		if free >= 0 {
+			return mount, free
+		}
+		for _, v := range vols {
+			if v.Mount != "" && strings.HasPrefix(want, strings.ToLower(v.Mount)) && len(v.Mount) > len(mount) {
+				mount, free = v.Mount, v.Free
+			}
+		}
+		return mount, free
 	}
-	dv, df := pick(s.DataDir)
-	lv, lf := pick(s.LogDir)
+	dv, df := pick(dataDir)
+	lv, lf := pick(logDir)
 	if df < 0 || lf < 0 {
-		return nil, errors.New("free space of the data or log directory could not be determined")
+		return nil, fmt.Errorf("free space of the data directory %q or the log directory %q could not be determined (%d database files read)", dataDir, logDir, len(vols))
 	}
-	s.DataFree, s.LogFree, s.SameVolume = df, lf, dv == lv
-	return s, sanitize(rows.Err())
+	same := withSep(dataDir) == withSep(logDir) || dv == "" || lv == "" || strings.EqualFold(dv, lv)
+	return &Space{DataDir: dataDir, LogDir: logDir, DataFree: df, LogFree: lf, SameVolume: same}, nil
 }
 
 // tableRowsSQL reads row counts from metadata only (sys.dm_db_partition_stats: heap or clustered

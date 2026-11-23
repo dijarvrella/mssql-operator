@@ -209,3 +209,41 @@ func TestRunnerOneJobPerKey(t *testing.T) {
 	}
 	t.Fatal("job never finished")
 }
+
+// SQL Server on Linux reports volume_mount_point as NULL (seen on 2025 RTM-CU11 in CI, run
+// 45251683867, and on the dev cluster's 17.0.5005.3): the free space comes from the files that lie
+// in the default directories.
+func TestPickSpace(t *testing.T) {
+	linux := []volumeFile{
+		{Path: "/var/opt/mssql/data/master.mdf", Free: 50 << 30},
+		{Path: "/var/opt/mssql/data/mastlog.ldf", Free: 50 << 30},
+		{Path: "/var/opt/mssql/data/OMS_X.mdf", Free: 49 << 30},
+	}
+	sp, err := pickSpace("/var/opt/mssql/data/", "/var/opt/mssql/data/", linux)
+	if err != nil || sp.DataFree != 49<<30 || sp.LogFree != 49<<30 || !sp.SameVolume {
+		t.Fatalf("linux, NULL mount points: %+v %v", sp, err)
+	}
+	// No file in the log directory and no mount point: not determined.
+	if _, err := pickSpace("/var/opt/mssql/data/", "/var/opt/mssql/log/", linux); err == nil {
+		t.Error("a directory without files and without a mount point must not be guessed")
+	}
+	// Windows: mount points reported, separate log volume, no file in the data directory.
+	win := []volumeFile{
+		{Path: `C:\Program Files\MSSQL\DATA\master.mdf`, Mount: `C:\`, Free: 10 << 30},
+		{Path: `L:\Logs\OMS_X_log.ldf`, Mount: `L:\`, Free: 3 << 30},
+		{Path: `D:\Data\OMS_X.mdf`, Mount: `D:\`, Free: 80 << 30},
+	}
+	sp, err = pickSpace(`D:\Data\`, `L:\Logs\`, win)
+	if err != nil || sp.DataFree != 80<<30 || sp.LogFree != 3<<30 || sp.SameVolume {
+		t.Fatalf("windows, files in the directories: %+v %v", sp, err)
+	}
+	sp, err = pickSpace(`D:\Data2\`, `L:\Other\`, win)
+	if err != nil || sp.DataFree != 80<<30 || sp.LogFree != 3<<30 || sp.SameVolume {
+		t.Fatalf("windows, mount point fallback: %+v %v", sp, err)
+	}
+	// Different directories whose volumes cannot be told apart: one combined budget.
+	sp, err = pickSpace("/data/", "/log/", []volumeFile{{Path: "/data/a.mdf", Free: 5 << 30}, {Path: "/log/a.ldf", Free: 6 << 30}})
+	if err != nil || !sp.SameVolume {
+		t.Fatalf("unknown volumes: %+v %v", sp, err)
+	}
+}
