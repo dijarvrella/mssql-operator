@@ -114,6 +114,8 @@ tenant moves.
 | [12-network-isolation.md](12-network-isolation.md) | Network isolation (owner addition 2026-11-17) |
 | [13-deployment-notes.md](13-deployment-notes.md) | Before the first apply, never prune, storage reclaim (SQLOP-5) |
 | [15-resource-governor.md](15-resource-governor.md) | Resource Governor in the operator; the GOV-130 hotfix on the old tier (SQLOP-14) |
+| [16-dev-cluster-findings.md](16-dev-cluster-findings.md) | Findings from the first runs on Kubernetes (SQLOP-15) |
+| [17-dev-rehearsal.md](17-dev-rehearsal.md) | Rehearsing the production migration on the dev cluster, new tier beside the old pair (SQLOP-18) |
 
 ## Conventions
 
