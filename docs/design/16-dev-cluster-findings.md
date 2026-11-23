@@ -93,21 +93,36 @@ the error class (timeout, refused, reset, TLS) in the message.
   each.
 - **Not determined:** the smallest sizes at which the failure tests still give meaningful numbers
   (seeding speed, commit latency under load).
-- **Decided 2026-11-23 by the owner (OQ-06, confirmed in OQ-08), implemented in SQLOP-18:** the
-  operator honours the size the user writes, and each member can have its own size. The proposal
-  above it (an `--allow-small-members` flag with `spec.memory.smallMember`) was not taken.
+- **Decided 2026-11-23 by the owner, implemented in SQLOP-18.** OQ-06 (add three dev nodes?), answer
+  verbatim: "sounds stupid that operator doesn’t allow you to set your own spec of memory per node
+  etc." OQ-08 (confirm a reading of that answer), answer verbatim: "no but if I define a cluster just
+  because operator manages it shouldn’t try to overwrite those values and bring new nodes etc. to make
+  it match. it should honor the predefined cpu/memory specs". OQ-08 did not confirm the reading as
+  written; the rule taken from it: the CPU/memory the user defines are taken as given; the operator
+  never rewrites them, never refuses them with its own sizing rules and never asks for new or bigger
+  nodes; it refuses only a value SQL Server itself cannot start with or a spec that cannot be
+  scheduled (a request above its limit); the old fixed rules (13 GiB minimum, 8 GiB gap, CPU requests
+  = limits) are at most an informational status line, never an action; no new dev nodes. Each member
+  can have its own size. The proposal above (an `--allow-small-members` flag with
+  `spec.memory.smallMember`) was not taken.
   - **Refused (spec Invalid, nothing created or changed)** only where SQL Server cannot run:
     `memoryLimitMB < 2048`; `maxServerMemoryMB < 1024`; `maxServerMemoryMB > memoryLimitMB`; a
     container memory limit that is missing or less than `memoryLimitMB + 512 MiB`; a request above
     its limit. The CRD refuses the first three (on `spec.memory` and on every
-    `spec.members[].memory`); the controller's validation checks all of them on each member's
-    effective size.
+    `spec.members[].memory`); the controller's validation checks all of them on the set-wide
+    default (even when every member overrides it) and on each member's effective size.
   - **Recommended (accepted, reported):** requests = limits for cpu and memory (Guaranteed QoS),
     `limits.memory >= memoryLimitMB + 4096 MiB`, `maxServerMemoryMB <= memoryLimitMB - 8192`. A
     member below any of them sets condition `SizingBelowRecommended=True`; the reason lists
     `member:Rule` pairs (rules `GuaranteedQoS`, `ResourcesSet`, `ContainerHeadroom`,
     `MaxServerMemoryGap`, for example `a:GuaranteedQoS,a:ContainerHeadroom`), the message has the
     numbers, and a Warning event `SizingBelowRecommended` is emitted when the findings change.
+    Nothing else follows from it. Limits without requests count as Guaranteed (the API server
+    defaults a container's missing requests to its limits).
+  - **The operator never writes the size:** no mutating webhook for SQLInstanceSet, no defaulting
+    code, no CRD default on `resources`, `memory` or `members[]`; the controller updates the set
+    object only to add or remove its finalizer and otherwise patches `status`. It has no RBAC on
+    Node objects.
   - **Per member:** `spec.members[].resources` and `spec.members[].memory` override `spec.resources`
     and `spec.memory` for that member, each as a whole block. The member's StatefulSet carries its
     effective resources; its mssql.conf (`memory.memorylimitmb`) comes from the ConfigMap key
@@ -118,8 +133,10 @@ the error class (timeout, refused, reset, TLS) in the message.
     template change. A set without overrides keeps its pod templates byte for byte (no restart on
     upgrade).
   - Production keeps its Guaranteed sizing and gets `SizingBelowRecommended=False`.
-  - Dev size (deploy/dev/tier): requests 400m / 6Gi, limits 1500m / 6Gi, memorylimitmb 4608, max
-    server memory 3584, on the three existing r3-16 dev nodes (OQ-06: no new nodes).
+  - Dev size (deploy/dev/tier), the old pair's defined spec: memory requests = limits = 6Gi,
+    memorylimitmb 4608, max server memory 3584, CPU limit 1 with CPU request 400m (to schedule beside
+    the old pods); members pinned by `kubernetes.io/hostname` to the three existing r3-16 dev SQL nodes
+    (a 87af57, b e835dd, c 49e2e3) with toleration `workload=sql-ag:NoSchedule`. No new nodes.
   - Tests: `TestValidateSizingHardRefusals`, `TestSizingWarnings`, `TestEffectiveSizePrecedence`,
     `TestBuilderPerMemberEffectiveSize` (unit), `TestEnvMemberSizeOverride` and the CRD cases of
     `TestEnvSchemaValidation` (envtest).

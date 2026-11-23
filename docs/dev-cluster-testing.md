@@ -98,10 +98,11 @@ cluster. The kind run's findings are in "Defects found".
 2. **Dedicated node pool of three nodes, or existing nodes.**
    - Before SQLOP-18 every SQL pod had to be Guaranteed 2 CPU / 13 GiB (see "Sizing"), which no
      existing node had free, so a dedicated pool was needed.
-   - Decided 2026-11-23 (OQ-06/OQ-08, SQLOP-18): no new nodes. The operator now honours the size
-     written in the spec (refusing only what SQL Server cannot run) and each member can have its own
-     size; the dev tier runs Burstable 400m / 6Gi (limits 1500m / 6Gi) members on the three existing
-     r3-16 dev nodes, pinned by `kubernetes.io/hostname`.
+   - Decided 2026-11-23 (OQ-06/OQ-08, SQLOP-18, quoted under "Sizing"): no new nodes. The operator takes
+     the size written in the spec as given (refusing only what SQL Server cannot start with or what
+     cannot be scheduled) and each member can have its own size; the dev tier runs members of 6Gi
+     memory (requests = limits), CPU request 400m / limit 1, on the three existing r3-16 dev nodes,
+     pinned by `kubernetes.io/hostname`.
 3. **How the operator image pull secret is provided.** The operator and sqlkit images are private on
    GHCR. Options: (a) a fine-grained, read-only `read:packages` token of a bot account, passed to
    `install.sh --ghcr-user ... --ghcr-token-file ...` (stored only in the kit namespaces, removed by
@@ -145,35 +146,61 @@ Every command ran with `kubectl --context kubernetes-admin@ddlab-dev --request-t
 | Priority classes | OVH defaults (resource-guaranteed 1e9, resource-burstable 9e8, ...) exist but are not assigned automatically | `k get priorityclass`, pods' priorityClassName |
 | Own rights | the kubeconfig user is in `system:masters` (can do everything): the kit must protect itself (preflight) | `k auth whoami`, `k auth can-i '*' '*' -A` |
 
-**Footprint the kit needs there:** each SQL pod requests 400m / 6Gi (deploy/dev/tier, limits 1500m /
+**Footprint the kit needs there:** each SQL pod requests 400m / 6Gi (deploy/dev/tier, limits 1 CPU /
 6Gi), three 20 GiB csi-cinder-high-speed-gen2 volumes, and about 250m CPU / 200 Mi of kit pods. Before
 SQLOP-18 it was a new pool of three nodes of at least ~14 GiB allocatable (2 CPU / 13 GiB Guaranteed
 per SQL pod). `deploy/dev/small-members` (2 CPU / 3 GiB Guaranteed) fits a d2-8 node.
 
 ## Sizing
 
-Decided 2026-11-23 by the owner (OQ-06, confirmed in OQ-08; SQLOP-18, design/16-dev-cluster-findings.md
-D6): the operator honours the size written in the spec. It refuses (phase `Invalid`, nothing created
-or changed) only what SQL Server cannot run:
+**Owner decision, 2026-11-23 (SQLOP-18), verbatim.** OQ-06 asked whether to add three dev nodes because
+the operator refused a SQL copy under 13 GiB. Answer (20:05Z): "sounds stupid that operator doesn’t allow
+you to set your own spec of memory per node etc." OQ-08 then asked the owner to confirm a reading of that
+answer ("Yes, that is what I meant" / "Only lower the minimum, keep the other rules" / "Something else").
+Answer (21:14Z): "no but if I define a cluster just because operator manages it shouldn’t try to overwrite
+those values and bring new nodes etc. to make it match. it should honor the predefined cpu/memory specs".
+OQ-08 did not confirm the reading as it was written; its answer is the rule:
 
-- `memoryLimitMB < 2048`, `maxServerMemoryMB < 1024`, `maxServerMemoryMB > memoryLimitMB` (CRD and
-  controller);
-- a container memory limit that is missing or less than `memoryLimitMB + 512 MiB`, and a request
-  above its limit (controller).
+- the CPU and memory the user defines (`spec.resources`, `spec.memory`, `spec.members[].resources`,
+  `spec.members[].memory`) are taken as given: the operator never rewrites them, never refuses them with
+  its own sizing rules, and never asks for new or bigger nodes;
+- it refuses only a value SQL Server itself cannot start with, or a spec that cannot be scheduled (a
+  request above its limit);
+- the old fixed rules (13 GiB minimum, 8 GiB gap, CPU requests = limits) are no longer rules; they are
+  at most an informational status line (condition `SizingBelowRecommended`), never an action;
+- no new dev nodes.
 
-The former rules are recommendations: requests = limits (Guaranteed QoS),
-`limits.memory >= memoryLimitMB + 4096 MiB` and `maxServerMemoryMB <= memoryLimitMB - 8192`. A member
-below one of them is accepted and reported with condition `SizingBelowRecommended=True` (reason
-`member:Rule,...`, for example `a:GuaranteedQoS,a:ContainerHeadroom,a:MaxServerMemoryGap`) and a
-Warning event. These margins are still right for production (238 GiB pods).
+What the operator does (phase `Invalid`, nothing created or changed, only for these):
+
+- `memoryLimitMB < 2048` (SQL Server does not start below 2000 MB), `maxServerMemoryMB < 1024`,
+  `maxServerMemoryMB > memoryLimitMB` (CRD and controller);
+- a request above its limit (the pod cannot be created), and a container memory limit that is missing
+  or less than `memoryLimitMB + 512 MiB` (controller).
+
+These are checked on the set-wide default (`spec.resources` with `spec.memory`) even when every member
+overrides it, and on every member's effective size. The former rules are reported, not enforced:
+requests = limits (Guaranteed QoS), `limits.memory >= memoryLimitMB + 4096 MiB` and
+`maxServerMemoryMB <= memoryLimitMB - 8192`. A member below one of them is accepted and reported with
+condition `SizingBelowRecommended=True` (reason `member:Rule,...`, for example
+`a:GuaranteedQoS,a:ContainerHeadroom,a:MaxServerMemoryGap`) and a Warning event; nothing else follows
+from it. Limits without requests count as Guaranteed (the API server sets a container's missing
+requests to its limits). These margins are still right for production (238 GiB pods).
+
+The operator never writes the size fields: there is no mutating webhook for SQLInstanceSet (the only
+webhooks are the validating ones of the legacy kinds in `config/legacy`, off by default), no defaulting
+code, and no CRD default on `resources`, `memory` or `members[]`; the controller writes the set only to
+add or remove its finalizer (`internal/instanceset/controller.go`, the object as read) and otherwise
+patches `status`. It has no RBAC on Node objects and never asks for nodes.
 
 Each member can have its own size: `spec.members[].resources` and `spec.members[].memory` replace
 `spec.resources` / `spec.memory` for that member (each as a whole block). Changing one member's size
 restarts only that member, through the staged rollout.
 
-The dev tier (`deploy/dev/tier/instanceset.yaml`) uses the planned dev size: requests cpu 400m /
-memory 6Gi, limits cpu 1500m / memory 6Gi, `memoryLimitMB 4608`, `maxServerMemoryMB 3584`
-(`SizingBelowRecommended=True` on all three members). `deploy/dev/small-members` is 2 CPU / 3 GiB
+The dev tier (`deploy/dev/tier/instanceset.yaml`) uses the old pair's defined spec: memory requests =
+limits = 6Gi, `memoryLimitMB 4608`, `maxServerMemoryMB 3584`, CPU limit 1 with CPU request 400m so it
+schedules beside the old pods (`SizingBelowRecommended=True` on all three members, informational). Its
+members are pinned by `kubernetes.io/hostname` to the three existing dev SQL nodes
+(`sql-ag-r3-16-node-87af57` a, `-e835dd` b, `-49e2e3` c) with the toleration `workload=sql-ag:NoSchedule`. `deploy/dev/small-members` is 2 CPU / 3 GiB
 Guaranteed, memorylimitmb 2048, max server memory 1536, for 4 vCPU / 8 GB nodes. The kind variants
 keep 13 GiB with max server memory 1024 MB (the runner has ~7.6 GB).
 
@@ -184,9 +211,11 @@ the decisions above.
 
 1. Write the dev-only kubeconfig (see "Safety rules") and create the marker once:
    `kubectl --kubeconfig <file> --context <ctx> -n kube-public create configmap sqlop-devkit-allowed --from-literal=allowed=true`.
-   Label the three member nodes and (dedicated pool) taint them:
-   `kubectl --kubeconfig <file> --context <ctx> label node <node> sqlop.digitaldisruptors.tech/member=a` (b, c) and
-   `kubectl --kubeconfig <file> --context <ctx> taint node <node> sqlop.digitaldisruptors.tech/dev=true:NoSchedule`.
+   The base variant pins the members to the three oms-dev SQL nodes by `kubernetes.io/hostname` and
+   tolerates their taint `workload=sql-ag:NoSchedule`: no node is labelled or tainted (install.sh checks
+   each member's nodeSelector from the kit change of PR #42 on; before it, it checks the member labels).
+   On another cluster (existing-nodes, small-members), label one node per member:
+   `kubectl --kubeconfig <file> --context <ctx> label node <node> sqlop.digitaldisruptors.tech/member=a` (b, c).
 2. Pick the operator image digest from the image workflow's job summary on main, and the sqlkit
    image (`docker build -f test/devcluster/Dockerfile .` and push to a registry the cluster can read;
    the kind workflow builds it from the commit).

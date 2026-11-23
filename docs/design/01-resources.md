@@ -151,12 +151,15 @@ status:
 
 Rules enforced by validation (CEL in the CRD, plus controller checks):
 - `members` has exactly 3 entries, names immutable.
-- Sizing (decided 2026-11-23, OQ-06/OQ-08, SQLOP-18), checked on every member's effective size
+- Sizing (owner decision 2026-11-23, OQ-06/OQ-08 quoted in [16-dev-cluster-findings.md](16-dev-cluster-findings.md)
+  D6, SQLOP-18: the user's CPU/memory are taken as given and never rewritten), checked on the set-wide
+  default (even when every member overrides it) and on every member's effective size
   (`spec.members[].resources` / `.memory` when set, else `spec.resources` / `spec.memory`):
   - refused: `memoryLimitMB < 2048`, `maxServerMemoryMB < 1024`, `maxServerMemoryMB > memoryLimitMB`,
     `limits.memory` missing or `< memoryLimitMB + 512 MiB`, a request above its limit;
   - recommended (condition `SizingBelowRecommended=True` and a Warning event when not met):
-    `requests == limits` (Guaranteed QoS), `limits.memory >= memoryLimitMB + 4096 MiB`,
+    `requests == limits` (Guaranteed QoS; limits without requests count as equal, the API server
+    defaults them), `limits.memory >= memoryLimitMB + 4096 MiB`,
     `maxServerMemoryMB <= memoryLimitMB - 8192`. Today's live numbers meet them (221184 / 237568 /
     238Gi, `topology.txt`, `cr.txt`).
 - `edition` changes are rejected (an edition change is a new set plus moves; basic groups cannot be
