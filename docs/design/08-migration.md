@@ -479,8 +479,8 @@ it (`status.wayBackObservations`):
 | no copy by name or family, but this move saw a copy there before | blocks: SQL Server does not see a detached copy (`sp_detach_db`, or files left on disk); a person confirms the copy is gone by declaring it lost quoting its `stateID` |
 | another database on the member has the source's backup family (a renamed copy), with or without a copy by name | blocks as a renamed copy; brought to a provable state or declared lost quoting its `stateID` |
 | the member this rollback took the new-tier tail from WITH NORECOVERY, RESTORING at that tail | proven |
-| RESTORING, in no group, and this move itself recorded its hardened position while it was a SECONDARY in the new group that the primary showed SYNCHRONIZED and not suspended, not listed as a former primary by the group's status, immediately before the move's own REMOVE on the primary; that REMOVE recorded done (or, after a restart between the REMOVE and its record, at the next observation of the database out of the group, marked inferred); reading and REMOVE in the operator's record; the reading and the position the instance reports now not beyond the position the source holds after shipping; that position includes the new-tier tail taken from the same primary after the REMOVE | proven [unverified on real SQL Server, see below] |
-| "never recovered" (rounds 6, 7): a RECOVER was recorded, the move was to create the group itself (`group.create` true) and never recorded creating it; each copy is the one the move's full restore built (database_id, create_date and database_guid unchanged since recorded; never recorded = no proof); the RECOVER target's copy is RESTORING in no group and its msdb restore history since its chain started is exactly the restores this move sent and saw succeed (count and a digest of type, first and last LSN of each, kept in status and the operator's record), none WITH RECOVERY or without a backup set, no backup of the database taken there since, no availability group of the move's name on it; the member's own copy meets the same for its restores | proven: no copy was ever ONLINE, so none holds log the source does not have [unverified on real SQL Server, see below]. A deviation on a member (an unknown restore, a recovery, a group, a backup taken there, a history that cannot be read) puts that member back to the strict rule; a deviation on the RECOVER target puts every member back |
+| RESTORING, in no group, and this move itself recorded its hardened position while it was a SECONDARY in the new group that the primary showed SYNCHRONIZED and not suspended, not listed as a former primary by the group's status, immediately before the move's own REMOVE on the primary; that REMOVE recorded done (or, after a restart between the REMOVE and its record, at the next observation of the database out of the group, marked inferred); reading and REMOVE in the operator's record; the reading and the position the instance reports now not beyond the position the source holds after shipping; that position includes the new-tier tail taken from the same primary after the REMOVE | proven [observed on real SQL Server once, see below] |
+| "never recovered" (rounds 6, 7): a RECOVER was recorded, the move was to create the group itself (`group.create` true) and never recorded creating it; each copy is the one the move's full restore built (database_id, create_date and database_guid unchanged since recorded; never recorded = no proof); the RECOVER target's copy is RESTORING in no group and its msdb restore history since its chain started is exactly the restores this move sent and saw succeed (count and a digest of type, first and last LSN of each, kept in status and the operator's record), none WITH RECOVERY or without a backup set, no backup of the database taken there since, no availability group of the move's name on it; the member's own copy meets the same for its restores | proven: no copy was ever ONLINE, so none holds log the source does not have [the msdb question observed on real SQL Server, see below; the rule's own path not yet run there]. A deviation on a member (an unknown restore, a recovery, a group, a backup taken there, a history that cannot be read) puts that member back to the strict rule; a deviation on the RECOVER target puts every member back |
 | RESTORING, in no group, without such a recording (taken out of its group by a person, `SET HADR OFF` or a REMOVE the move did not send; or position unknown or beyond) | blocks: readable and declarable, not proven; a person declares it lost quoting its `stateID` |
 | ONLINE and PRIMARY, or ONLINE in no group (writable), exactly one such member | the tail is taken from it (`BACKUP LOG ... WITH NORECOVERY`), after checking that no other member reports a higher position; a member reporting higher blocks, and the condition says that the readings are of different kinds (the writable copy's position comes only from its own backups and restores, `redo_start_lsn` is NULL while ONLINE, so it under-reports) and what a person can check (`sys.dm_db_log_stats(...).log_end_lsn` on the writable copy against the others) |
 | two or more writable | blocks: a person looks first |
@@ -503,7 +503,39 @@ afterwards. A failover to the member and back in the seconds between the reading
 the reading itself; the REMOVE only succeeds on the replica that is primary then, and the tail taken from it covers
 what the secondaries hardened.
 
-[unverified on real SQL Server: "never recovered"] The questions T-MIG must answer, recorded by `TestSQLServerMove`
+**Observed on real SQL Server (SQLOP-18).** `TestSQLServerMove` ran for the first time in the
+sql-integration part `move-disk` (SQL Server 2025 RTM-CU11 17.0.5065.9, EnterpriseDeveloper, three containers,
+member c as the old tier, backups TO DISK; run [45258357259](https://github.com/squiderp/mssql-operator/actions/runs/45258357259), both cases PASS). One run, not a
+repetition study. What it showed:
+
+- T-MIG-6, "never recovered": msdb records **no row at all** for a `RESTORE DATABASE ... WITH RECOVERY` that reads
+  no backup set. On the recovered target b, `msdb.dbo.restorehistory` since its chain started held exactly the five
+  restores the move sent (full, differential, three logs: all `recovery = 0`, all with a backup set), the move's own
+  count (5) and digest matched, and no backup had been taken there; the recovery itself left nothing. So the history
+  check alone cannot tell a recovered copy from a never-recovered one: the rule rests on the copy being RESTORING
+  (a recovered copy left ONLINE is not RESTORING) and, for a copy made RESTORING again, on the extra restore or the
+  `BACKUP LOG ... WITH NORECOVERY` that needs (counted in "backups taken there"). The text above already said so
+  for this outcome. The "never recovered" path of the way back itself (RECOVER failed before any group) was not
+  exercised: the no-group case recovers the source by the after-the-tail path.
+- T-MIG-5, proof by the move's own reading: the reading recorded for secondary a immediately before the move's
+  REMOVE on b was `last_hardened_lsn` 45000000133600001, SECONDARY, primary view SYNCHRONIZED, not suspended. After
+  the REMOVE, a reported RESTORING in no group, last restore 45000000112800001 (the old tier's tail), no backups,
+  `redo_start_lsn` 45000000133600001 (equal to the recorded hardened LSN) and no hardened LSN (no longer in a
+  group); the new-tier tail taken from b afterwards ended at 45000000140800001. So the removal on the new primary
+  left the secondary copy RESTORING outside the group, its `redo_start_lsn` matched the recorded reading, and the
+  reading was below the shipped tail: the proof held and the source was recovered with every acknowledged row
+  (497 of 497).
+- For about 20 s after that REMOVE the way back read a as **ONLINE in no group** (position 45000000112800001,
+  `redo_start_lsn` 45000000112800001) before it turned RESTORING. The move blocked (`NewTierNotQuiet`) for that time
+  and went on by itself once a read RESTORING. A secondary's database reads ONLINE in `sys.databases` while it is in
+  a group; until it has processed the removal it is not a writable copy, but it reads like one. Not tested: a
+  member that stays in that state.
+- `sys.database_recovery_status.family_guid` for a RESTORING copy: not read separately by this run (no renamed copy
+  was present; "other copies" was empty on a). Still unverified.
+
+Questions as they stood before the run (kept for the record):
+
+[asked before SQLOP-18: "never recovered"] The questions T-MIG must answer, recorded by `TestSQLServerMove`
 (in-group case, log line `OBSERVATION T-MIG-6`, read on the recovered target): does msdb record a
 `RESTORE DATABASE ... WITH RECOVERY` that reads no backup set (a `restorehistory` row with `recovery = 1` and no
 backup set, or no row at all), and what distinguishes a copy that was recovered and restored again (the extra
@@ -511,7 +543,7 @@ restore rows; a `BACKUP LOG ... WITH NORECOVERY` taken there). If the recovery l
 made RESTORING again is still caught by the extra restore or the backup it needs; a copy recovered and left ONLINE
 is not RESTORING and is not proven by this rule.
 
-[unverified on real SQL Server: proof by the move's own reading] The question T-MIG must answer, recorded by
+[asked before SQLOP-18: proof by the move's own reading] The question T-MIG must answer, recorded by
 `TestSQLServerMove` (in-group case, log line `OBSERVATION T-MIG-5`): for a secondary of the new group, what
 `sys.dm_hadr_database_replica_states.last_hardened_lsn` (own replica) reports immediately before `REMOVE DATABASE`
 on the primary, and what `sys.master_files.redo_start_lsn`, the restore history (`msdb.dbo.restorehistory`) and
@@ -520,15 +552,27 @@ new-tier tail. Also unverified: that the removal on the new primary leaves every
 group (Microsoft documentation; modelled so in the fake), and that `sys.database_recovery_status.family_guid` is set
 for a RESTORING copy (if it is NULL, a renamed RESTORING copy is seen only through the msdb restore history).
 
-**Unverified (G8), each with the test that settles it:** that `last_log_backup_lsn` is set right after `RESTORE
-... WITH RECOVERY` so the group's `NoLogChain` check passes (`TestSQLServerMove`, both cases); that a restored
-backup keeps its `backup_set_uuid` in the target's msdb, which lets the differential be chosen
-(`TestSQLServerMove` pre-seed log: a full, a differential, then logs); that `REMOVE DATABASE` on an EXTERNAL
-group needs no session context (`TestSQLServerMove` in-group case, on the old-tier instance);
-that `percent_complete` moves during the redo phase (a long restore in the scale test T27; the watchdog cancels after
-15 minutes without progress); that restored copies join without seeding (`TestSQLServerMove`, group Healthy);
-that `sys.dm_db_partition_stats` counts equal exact counts on our tenants (T-MIG); Standard edition (the group
-never reports Protected: the move test skips it).
+**G8 checks, as observed in run [45258357259](https://github.com/squiderp/mssql-operator/actions/runs/45258357259) (one run, TO DISK):** `last_log_backup_lsn` after
+`RESTORE ... WITH RECOVERY` is enough for the group's `NoLogChain` check (the group created around the recovered
+copy reached the cutover's Done 14 s after the Group step; `TestSQLServerMove` in-group case); a restored backup keeps
+what lets the differential be chosen (pre-seed restored full, then the differential, then only the logs after it,
+both cases); `REMOVE DATABASE` on an EXTERNAL group runs without session context (the in-group case removed
+OMS_MoveT1 from OLDT_AG on the old-tier instance, member c, with the move's plain statement); restored copies join without
+seeding (Manual seeding; secondary a was SYNCHRONIZED in the new group before the REMOVE). **Still unverified:**
+that `percent_complete` moves during the redo phase (a long restore in the scale test T27; the watchdog cancels
+after 15 minutes without progress); that `sys.dm_db_partition_stats` counts equal exact counts on our tenants
+(T-MIG); `BACKUP/RESTORE ... TO/FROM URL` and chain discovery under an S3 prefix (the CI run uses DISK; the device
+clause is the only difference in the code); Standard edition (the group never reports Protected: the move test
+skips it).
+
+**Defects the first real run found (fixed in SQLOP-18).** The fake SQL client of the envtest tests never runs
+`TDS`, so two defects in it stopped every move before its first restore: (1) free space was matched against
+`sys.dm_os_volume_stats.volume_mount_point`, which SQL Server on Linux returns as NULL (CI image, and the dev
+cluster's 17.0.5005.3 on its PVC, read-only check): no member ever started a restore (run 45251683867); free space is
+now taken from the files in the default directories. (2) `TargetDatabase` read one row of its first result set and
+then asked for the next set, which go-mssqldb reports only after the first set is read to its end (the same driver
+behaviour as SQLOP-14 #10 in `internal/rg`): the restore history was never read and every member restored the full
+backup again in a loop (run 45255015285).
 
 Not built: continuous reverse shipping, an automatic rejoin of OMS_AG's old secondary, the platform
 items of 9.9 (backup CronJobs for groups, exporter, alerts, chart values), and a metric for the stop.
