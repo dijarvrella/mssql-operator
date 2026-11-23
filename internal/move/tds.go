@@ -446,6 +446,12 @@ func (c TDS) TargetDatabase(ctx context.Context, t Target, dbName, family string
 		}
 		out.NowUTC, out.CreatedUTC = parseUTC(now), parseUTC(created)
 	}
+	// Drain the first set (one row): go-mssqldb reports the next result set only once Next has read
+	// to the end of the current one (as in internal/rg). Reading one row and calling NextResultSet
+	// found no second set on the real instances (run 45255015285): Applied stayed nil, and every
+	// member restored the full backup again and again.
+	for rows.Next() {
+	}
 	if rows.NextResultSet() && rows.Next() {
 		a := &Applied{}
 		var devices string
