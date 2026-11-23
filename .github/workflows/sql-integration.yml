@@ -163,7 +163,7 @@ jobs:
             {"part":"remedy-rate-2","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerRemedyRate$/^wait-(3|5|10)s$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"disk":4,"timeout":24},
             {"part":"remedy-race","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerRemedyRace$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"disk":4,"timeout":25},
             {"part":"stale-primary","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServer(StalePrimaryWait|LargeRejoin)$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"disk":8,"timeout":20},
-            {"part":"move-disk","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"pkg":"move","tests":"^TestSQLServerMove$","instanceset":"","rg":false,"envtest":true,"host":false,"longname":false,"disk":4,"timeout":40},
+            {"part":"move-disk","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"pkg":"move","tests":"^TestSQLServerMove$","instanceset":"","rg":false,"envtest":true,"host":false,"longname":false,"disk":4,"timeout":20},
             {"part":"failover-boundary","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerFailoverBoundary$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"disk":4,"timeout":30}
           ]'
           pick() { printf '%s' "$catalogue" | jq -c "$1"; }
@@ -601,7 +601,8 @@ jobs:
       # and an envtest API server. Without the old_tier input member c plays the old tier and a, b are
       # the targets (the 8000 MB engine of the cluster runners fits three instances). Backups go TO
       # DISK on the shared volume. The OBSERVATION T-MIG-* lines answer the open questions of design
-      # 8.13; they are copied to the job summary.
+      # 8.13; they are copied to the job summary. Timeout 20: the test took 96 s and the job 3.5 min in
+      # run 45258357259 (image pull, three starts, envtest).
       - name: Database moves
         if: ${{ !cancelled() && matrix.pkg == 'move' }}
         working-directory: internal/move
