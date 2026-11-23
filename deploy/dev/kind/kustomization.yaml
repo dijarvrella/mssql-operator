@@ -1,8 +1,10 @@
 # The dev kit on the kind cluster of .github/workflows/devcluster-kind.yml (GitHub-hosted runner,
-# 2 CPU / ~7.6 GB). The members keep the smallest sizing main accepts (13 GiB Guaranteed): the
-# workflow gives each kind node a fake /proc/meminfo of 32 GiB so the requests schedule, and SQL
-# Server stays near 1-1.5 GiB each because max server memory is 1024 MB. CPU 1 per member (the
-# runner has 2). Storage: kind's local-path class.
+# 2 CPU / ~7.6 GB). The members keep the sizing this workflow was proven with (13 GiB Guaranteed,
+# memorylimitmb 9216, max server memory 1024 MB; the base now has the smaller dev size of SQLOP-18,
+# whose 3584 MB max server memory per member would not fit this runner): the workflow gives each
+# kind node a fake /proc/meminfo of 32 GiB so the requests schedule, and SQL Server stays near
+# 1-1.5 GiB each because max server memory is 1024 MB. CPU 1 per member (the runner has 2).
+# Storage: kind's local-path class.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
@@ -15,6 +17,9 @@ patches:
       value:
         requests: {cpu: "1", memory: 13Gi}
         limits: {cpu: "1", memory: 13Gi}
+    - op: replace
+      path: /spec/memory
+      value: {memoryLimitMB: 9216, maxServerMemoryMB: 1024}
     - op: replace
       path: /spec/storage/storageClassName
       value: standard

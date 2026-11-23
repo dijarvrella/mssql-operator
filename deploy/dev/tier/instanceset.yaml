@@ -1,9 +1,11 @@
-# Dev SQLInstanceSet. Sizing: the SMALLEST that main's validation accepts (see
-# docs/dev-cluster-testing.md, "Sizing"): maxServerMemoryMB >= 1024 (CRD minimum) and
-# <= memoryLimitMB - 8192, so memoryLimitMB >= 9216, and limits.memory >= memoryLimitMB + 4096 MiB,
-# so every member needs a Guaranteed 13 GiB. SQL Server itself stays near 1.0-1.5 GiB resident
-# because max server memory caps the buffer pool at 1 GiB. The smaller 3 GiB member of
-# deploy/dev/small-members needs the validation change listed in the doc.
+# Dev SQLInstanceSet. Sizing: the planned dev size decided 2026-11-23 (OQ-06/OQ-08, SQLOP-18),
+# sized for r3-16 nodes (2 vCPU / 16 GB, ~13.45 GiB and 1840m allocatable) that may also hold
+# another tier's member: Burstable 400m / 6Gi requested, limits 1500m / 6Gi, memory.memorylimitmb
+# 4608 (1.5 GiB below the container limit; at least 512 MiB is required) and max server memory 3584.
+# The operator accepts it and reports SizingBelowRecommended=True (Burstable QoS, less than 4096 MiB
+# container headroom, less than 8192 MB between max server memory and memorylimitmb); see
+# docs/dev-cluster-testing.md, "Sizing". A member can have its own size with spec.members[].resources
+# and spec.members[].memory.
 apiVersion: sqlop.digitaldisruptors.tech/v1alpha1
 kind: SQLInstanceSet
 metadata:
@@ -28,11 +30,11 @@ spec:
   tolerations:
   - {key: sqlop.digitaldisruptors.tech/dev, operator: Equal, value: "true", effect: NoSchedule}
   resources:
-    requests: {cpu: "2", memory: 13Gi}
-    limits: {cpu: "2", memory: 13Gi}
+    requests: {cpu: 400m, memory: 6Gi}
+    limits: {cpu: 1500m, memory: 6Gi}
   memory:
-    memoryLimitMB: 9216
-    maxServerMemoryMB: 1024
+    memoryLimitMB: 4608
+    maxServerMemoryMB: 3584
   sqlConfig:
     maxDegreeOfParallelism: 2
     costThresholdForParallelism: 50

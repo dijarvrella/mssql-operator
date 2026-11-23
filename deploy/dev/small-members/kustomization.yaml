@@ -1,9 +1,9 @@
-# PROPOSAL, REFUSED BY THE OPERATOR ON MAIN TODAY (phase Invalid): members of 2 CPU / 3 GiB that fit
-# a 4 vCPU / 8 GB node (d2-8, about 5.8 GiB allocatable) and leave it usable. SQL Server needs at
-# least 2000 MB of memory (memory.memorylimitmb 2048); max server memory 1536 MB leaves ~500 MB for
-# the rest of sqlservr inside the limit, and 1 GiB between memorylimitmb and the container limit.
-# It needs the dev-only switch proposed in docs/design/16-dev-cluster-findings.md (D6): operator flag
-# --allow-small-members (default off) and spec.memory.smallMember; field names are a proposal.
+# Members of 2 CPU / 3 GiB Guaranteed that fit a 4 vCPU / 8 GB node (d2-8, about 5.8 GiB
+# allocatable) and leave it usable. SQL Server needs at least 2000 MB of memory (memory.memorylimitmb
+# 2048); max server memory 1536 MB leaves ~500 MB for the rest of sqlservr inside memorylimitmb, and
+# 1 GiB lies between memorylimitmb and the container limit (at least 512 MiB is required). Refused
+# before SQLOP-18; accepted since 2026-11-23 (OQ-06/OQ-08) with SizingBelowRecommended=True
+# (less than the recommended 4096 MiB / 8192 MB margins).
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:

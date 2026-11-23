@@ -2493,6 +2493,34 @@ spec:
                       description: Drain asks the operator to move every primary off
                         this member (SQLOP-6).
                       type: boolean
+                    memory:
+                      description: |-
+                        Memory overrides spec.memory for this member (memory.memorylimitmb in its mssql.conf and its
+                        sp_configure 'max server memory (MB)'). The member's effective memory is this block when it is
+                        set (as a whole), else spec.memory. A memoryLimitMB change restarts only this member.
+                      properties:
+                        maxServerMemoryMB:
+                          description: |-
+                            MaxServerMemoryMB is applied with sp_configure 'max server memory (MB)'. At least 1024 and
+                            at most memoryLimitMB; memoryLimitMB - 8192 or less is recommended.
+                          format: int64
+                          minimum: 1024
+                          type: integer
+                        memoryLimitMB:
+                          description: |-
+                            MemoryLimitMB is written to mssql.conf as memory.memorylimitmb (what SQL Server treats as
+                            physical memory). SQL Server needs at least 2048. The container memory limit must be at least
+                            512 MiB above it; 4096 MiB is recommended.
+                          format: int64
+                          minimum: 2048
+                          type: integer
+                      required:
+                      - maxServerMemoryMB
+                      - memoryLimitMB
+                      type: object
+                      x-kubernetes-validations:
+                      - message: maxServerMemoryMB must be at most memoryLimitMB
+                        rule: self.maxServerMemoryMB <= self.memoryLimitMB
                     name:
                       description: 'Name of the member (a, b, c). Permanent: it is
                         part of the pod, PVC and replica names.'
@@ -2505,6 +2533,68 @@ spec:
                         NodeSelector that pins this member's pod to its node,
                         for example {sqlop.digitaldisruptors.tech/member: a}.
                       minProperties: 1
+                      type: object
+                    resources:
+                      description: |-
+                        Resources overrides spec.resources for this member's SQL container. The member's effective
+                        resources are this block when it is set (as a whole, not field by field), else spec.resources.
+                        Changing it restarts only this member, through the staged rollout.
+                      properties:
+                        claims:
+                          description: |-
+                            Claims lists the names of resources, defined in spec.resourceClaims,
+                            that are used by this container.
+
+                            This field depends on the
+                            DynamicResourceAllocation feature gate.
+
+                            This field is immutable. It can only be set for containers.
+                          items:
+                            description: ResourceClaim references one entry in PodSpec.ResourceClaims.
+                            properties:
+                              name:
+                                description: |-
+                                  Name must match the name of one entry in pod.spec.resourceClaims of
+                                  the Pod where this field is used. It makes that resource available
+                                  inside a container.
+                                type: string
+                              request:
+                                description: |-
+                                  Request is the name chosen for a request in the referenced claim.
+                                  If empty, everything from the claim is made available, otherwise
+                                  only the result of this request.
+                                type: string
+                            required:
+                            - name
+                            type: object
+                          type: array
+                          x-kubernetes-list-map-keys:
+                          - name
+                          x-kubernetes-list-type: map
+                        limits:
+                          additionalProperties:
+                            anyOf:
+                            - type: integer
+                            - type: string
+                            pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                            x-kubernetes-int-or-string: true
+                          description: |-
+                            Limits describes the maximum amount of compute resources allowed.
+                            More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                          type: object
+                        requests:
+                          additionalProperties:
+                            anyOf:
+                            - type: integer
+                            - type: string
+                            pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                            x-kubernetes-int-or-string: true
+                          description: |-
+                            Requests describes the minimum amount of compute resources required.
+                            If Requests is omitted for a container, it defaults to Limits if that is explicitly specified,
+                            otherwise to an implementation-defined value. Requests cannot exceed Limits.
+                            More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                          type: object
                       type: object
                   required:
                   - name
@@ -2519,19 +2609,22 @@ spec:
                 - message: member names are permanent
                   rule: self.map(m, m.name) == oldSelf.map(m, m.name)
               memory:
-                description: InstanceMemorySpec sets the memory SQL Server sees and
-                  uses.
+                description: |-
+                  Memory of SQL Server: the default of every member
+                  (spec.members[].memory overrides it per member).
                 properties:
                   maxServerMemoryMB:
-                    description: MaxServerMemoryMB is applied with sp_configure 'max
-                      server memory (MB)' on every member.
+                    description: |-
+                      MaxServerMemoryMB is applied with sp_configure 'max server memory (MB)'. At least 1024 and
+                      at most memoryLimitMB; memoryLimitMB - 8192 or less is recommended.
                     format: int64
                     minimum: 1024
                     type: integer
                   memoryLimitMB:
                     description: |-
                       MemoryLimitMB is written to mssql.conf as memory.memorylimitmb (what SQL Server treats as
-                      physical memory). Must be at least 4 GiB below the container memory limit.
+                      physical memory). SQL Server needs at least 2048. The container memory limit must be at least
+                      512 MiB above it; 4096 MiB is recommended.
                     format: int64
                     minimum: 2048
                     type: integer
@@ -2540,8 +2633,8 @@ spec:
                 - memoryLimitMB
                 type: object
                 x-kubernetes-validations:
-                - message: maxServerMemoryMB must be at most memoryLimitMB - 8192
-                  rule: self.maxServerMemoryMB <= self.memoryLimitMB - 8192
+                - message: maxServerMemoryMB must be at most memoryLimitMB
+                  rule: self.maxServerMemoryMB <= self.memoryLimitMB
               mssqlConf:
                 additionalProperties:
                   type: string
@@ -2899,8 +2992,11 @@ spec:
                 - message: defaultClass must name a class
                   rule: self.classes.exists(c, c.name == self.defaultClass)
               resources:
-                description: Resources of the SQL container; requests must equal limits
-                  (Guaranteed QoS).
+                description: |-
+                  Resources of the SQL container: the default of every member (spec.members[].resources
+                  overrides it per member). limits.memory is required. A request above its limit is refused;
+                  requests equal to limits (Guaranteed QoS) are recommended, not required: Burstable members
+                  are accepted with condition SizingBelowRecommended=True.
                 properties:
                   claims:
                     description: |-

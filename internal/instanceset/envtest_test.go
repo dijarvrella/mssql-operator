@@ -346,13 +346,22 @@ func TestEnvSchemaValidation(t *testing.T) {
 	bad := map[string]func(s *sqlv1alpha1.SQLInstanceSet){
 		"image by tag":       func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Image = "ghcr.io/x/y:latest" },
 		"eula":               func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.AcceptEULA = false },
-		"max server memory":  func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Memory.MaxServerMemoryMB = 237568 },
+		"max server memory":  func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Memory.MaxServerMemoryMB = 237569 },
 		"two members":        func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Members = s.Spec.Members[:2] },
 		"duplicate members":  func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Members[1].Name = "a" },
 		"unknown edition":    func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Edition = "Developer" },
 		"member without pin": func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Members[0].NodeSelector = nil },
 		"reclaim Delete": func(s *sqlv1alpha1.SQLInstanceSet) {
 			s.Spec.Storage.ReclaimPolicy = corev1.PersistentVolumeReclaimDelete
+		},
+		"memory limit below 2048": func(s *sqlv1alpha1.SQLInstanceSet) {
+			s.Spec.Memory = sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 2047, MaxServerMemoryMB: 1024}
+		},
+		"member max server memory": func(s *sqlv1alpha1.SQLInstanceSet) {
+			s.Spec.Members[1].Memory = &sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 4608, MaxServerMemoryMB: 4609}
+		},
+		"member memory limit below 2048": func(s *sqlv1alpha1.SQLInstanceSet) {
+			s.Spec.Members[1].Memory = &sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 2000, MaxServerMemoryMB: 1024}
 		},
 	}
 	for name, mutate := range bad {
@@ -376,7 +385,7 @@ func TestEnvSchemaValidation(t *testing.T) {
 func TestEnvInvalidSpecChangesNothing(t *testing.T) {
 	h := newHarness(t)
 	set := h.fresh()
-	set.Spec.Resources.Requests[corev1.ResourceCPU] = resource.MustParse("30")
+	set.Spec.Resources.Requests[corev1.ResourceCPU] = resource.MustParse("40") // above the 31 limit
 	if err := k8sClient.Update(context.Background(), set); err != nil {
 		t.Fatal(err)
 	}
@@ -1615,5 +1624,95 @@ func TestEnvPlannedMovesNeedOperatorFlag(t *testing.T) {
 	h.reconcile()
 	if c := apimeta.FindStatusCondition(h.fresh().Status.Conditions, CondPlannedMoves); c == nil || c.Status != metav1.ConditionTrue {
 		t.Fatalf("allowed with the flag: %+v", c)
+	}
+}
+
+// SQLOP-18: a member's own size is applied to that member only (only its StatefulSet template
+// changes, so only it is restarted by the staged rollout), and a size below the recommendations is
+// accepted and reported with SizingBelowRecommended and one Warning event.
+func TestEnvMemberSizeOverride(t *testing.T) {
+	h := newHarness(t)
+	rec := &countingRecorder{reasons: map[string]int{}}
+	h.r.Recorder = rec
+	ctx := context.Background()
+	h.startAllMembers()
+	set := h.fresh()
+	if c := apimeta.FindStatusCondition(set.Status.Conditions, CondSizingBelowRecommended); c == nil || c.Status != metav1.ConditionFalse {
+		t.Fatalf("SizingBelowRecommended=False expected for the production-sized fixture: %+v", c)
+	}
+	versions := map[string]string{}
+	for _, m := range []string{"a", "b", "c"} {
+		sts := &appsv1.StatefulSet{}
+		if err := h.get(StatefulSetName(h.set, m), sts); err != nil {
+			t.Fatal(err)
+		}
+		versions[m] = sts.ResourceVersion
+	}
+
+	set.Spec.Members[1].Resources = &corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("400m"), corev1.ResourceMemory: resource.MustParse("6Gi")},
+		Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1500m"), corev1.ResourceMemory: resource.MustParse("6Gi")},
+	}
+	set.Spec.Members[1].Memory = &sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 4608, MaxServerMemoryMB: 3584}
+	if err := k8sClient.Update(ctx, set); err != nil {
+		t.Fatal(err)
+	}
+	for range 3 {
+		h.reconcile()
+	}
+	set = h.fresh()
+	if c := apimeta.FindStatusCondition(set.Status.Conditions, CondValid); c == nil || c.Status != metav1.ConditionTrue {
+		t.Fatalf("a Burstable 6Gi member must be accepted: %+v", c)
+	}
+	c := apimeta.FindStatusCondition(set.Status.Conditions, CondSizingBelowRecommended)
+	if c == nil || c.Status != metav1.ConditionTrue ||
+		c.Reason != "b:"+RuleGuaranteedQoS+",b:"+RuleContainerHeadroom+",b:"+RuleMaxServerMemory ||
+		!strings.Contains(c.Message, "member b: ") {
+		t.Fatalf("SizingBelowRecommended for member b expected: %+v", c)
+	}
+	if rec.reasons[CondSizingBelowRecommended] != 1 {
+		t.Fatalf("one SizingBelowRecommended event expected, got %d", rec.reasons[CondSizingBelowRecommended])
+	}
+	for _, m := range []string{"a", "c"} {
+		sts := &appsv1.StatefulSet{}
+		if err := h.get(StatefulSetName(h.set, m), sts); err != nil {
+			t.Fatal(err)
+		}
+		if sts.ResourceVersion != versions[m] {
+			t.Fatalf("member %s: another member's size must not touch its StatefulSet", m)
+		}
+	}
+	stsB := &appsv1.StatefulSet{}
+	if err := h.get(StatefulSetName(h.set, "b"), stsB); err != nil {
+		t.Fatal(err)
+	}
+	cb := stsB.Spec.Template.Spec.Containers[0]
+	if stsB.ResourceVersion == versions["b"] || cb.Resources.Limits.Memory().String() != "6Gi" || cb.Resources.Requests.Cpu().String() != "400m" {
+		t.Fatalf("member b template must carry its own size: %v", cb.Resources)
+	}
+	cm := &corev1.ConfigMap{}
+	if err := h.get(ConfigMapName(h.set), cm); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(cm.Data[MemberConfigMapKey("b")], "memorylimitmb = 4608") ||
+		!strings.Contains(cm.Data[ConfigMapKeyDefault], "memorylimitmb = 237568") {
+		t.Fatalf("configmap keys: %v", cm.Data)
+	}
+	// The member's own max server memory reaches sp_configure on b (re-applied for the new
+	// generation without a restart), the default stays on a and c.
+	for ip, want := range map[string]int64{"10.2.0.11": 221184, "10.2.0.12": 3584, "10.2.0.13": 221184} {
+		if v := h.sql.configs[ip]["max server memory (MB)"]; v != want {
+			t.Fatalf("%s: max server memory %d, want %d", ip, v, want)
+		}
+	}
+
+	// Back to the default: the condition clears.
+	set.Spec.Members[1].Resources, set.Spec.Members[1].Memory = nil, nil
+	if err := k8sClient.Update(ctx, set); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	if c := apimeta.FindStatusCondition(h.fresh().Status.Conditions, CondSizingBelowRecommended); c == nil || c.Status != metav1.ConditionFalse {
+		t.Fatalf("SizingBelowRecommended must clear: %+v", c)
 	}
 }

@@ -60,6 +60,10 @@ const (
 	CondAdoptionRequired     = "AdoptionRequired"
 	CondRolloutBlocked       = "RolloutBlocked"
 	CondPlannedMoves         = "PlannedMovesAllowed"
+
+	// CondSizingBelowRecommended is True when a member's effective size is accepted but below a
+	// recommended rule (Burstable QoS, small memory margins); its reason names each member and rule.
+	CondSizingBelowRecommended = "SizingBelowRecommended"
 )
 
 // PlannedMovesRefusedMessage explains why spec.failover.plannedMoves=true is not acted on.
@@ -182,6 +186,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return r.finish(ctx, st, 0)
 	}
 	r.setCondition(set, CondValid, metav1.ConditionTrue, "SpecValid", "")
+	r.reportSizing(set)
 	switch {
 	case set.Spec.Failover.PlannedMoves && !r.AllowPlannedMoves:
 		r.setCondition(set, CondPlannedMoves, metav1.ConditionFalse, "RefusedWithoutFlag", PlannedMovesRefusedMessage)
@@ -263,6 +268,33 @@ func (r *Reconciler) event(set *sqlv1alpha1.SQLInstanceSet, typ, reason, msg str
 	if r.Recorder != nil {
 		r.Recorder.Eventf(set, nil, typ, reason, "Reconcile", "%s", msg)
 	}
+}
+
+// reportSizing sets SizingBelowRecommended from the members' effective sizes and emits a Warning
+// event when the set of findings changes. The reason lists member:Rule pairs (for example
+// "a:GuaranteedQoS,a:ContainerHeadroom"); the message has the numbers.
+func (r *Reconciler) reportSizing(set *sqlv1alpha1.SQLInstanceSet) {
+	warnings := SizingWarnings(set)
+	if len(warnings) == 0 {
+		r.setCondition(set, CondSizingBelowRecommended, metav1.ConditionFalse, "AtOrAboveRecommended",
+			"every member meets the recommended sizing")
+		return
+	}
+	reasons := make([]string, 0, len(warnings))
+	msgs := make([]string, 0, len(warnings))
+	for _, w := range warnings {
+		reasons = append(reasons, w.Member+":"+w.Rule)
+		msgs = append(msgs, w.Message)
+	}
+	reason, msg := strings.Join(reasons, ","), strings.Join(msgs, "; ")
+	if len(reason) > 1024 {
+		reason = "BelowRecommended"
+	}
+	prev := apimeta.FindStatusCondition(set.Status.Conditions, CondSizingBelowRecommended)
+	if prev == nil || prev.Status != metav1.ConditionTrue || prev.Message != msg {
+		r.event(set, corev1.EventTypeWarning, CondSizingBelowRecommended, msg)
+	}
+	r.setCondition(set, CondSizingBelowRecommended, metav1.ConditionTrue, reason, msg)
 }
 
 func (r *Reconciler) setCondition(set *sqlv1alpha1.SQLInstanceSet, typ string, status metav1.ConditionStatus, reason, msg string) {
@@ -632,9 +664,14 @@ func (r *Reconciler) secretValue(ctx context.Context, ns, name, key string) (str
 	return string(v), nil
 }
 
-// desiredSPConfigure maps the spec to sp_configure option names.
-func desiredSPConfigure(set *sqlv1alpha1.SQLInstanceSet) map[string]int64 {
-	v := map[string]int64{"max server memory (MB)": set.Spec.Memory.MaxServerMemoryMB}
+// desiredSPConfigure maps the spec to sp_configure option names for one member; max server
+// memory is the member's effective value (spec.members[].memory, else spec.memory).
+func desiredSPConfigure(set *sqlv1alpha1.SQLInstanceSet, member string) map[string]int64 {
+	mem := set.Spec.Memory
+	if m, ok := memberByName(set, member); ok {
+		mem = EffectiveMemory(set, m)
+	}
+	v := map[string]int64{"max server memory (MB)": mem.MaxServerMemoryMB}
 	c := set.Spec.SQLConfig
 	if c.MaxDegreeOfParallelism != nil {
 		v["max degree of parallelism"] = int64(*c.MaxDegreeOfParallelism)
@@ -973,7 +1010,7 @@ func (r *Reconciler) configureMember(ctx context.Context, set *sqlv1alpha1.SQLIn
 	peers := peerCerts(set, member, acc.certs)
 	res, err := ConfigureMember(ctx, r.SQL, t, MemberConfig{
 		Member: member, SetName: set.Name, MasterKeyPassword: acc.dmk, EndpointPort: EndpointPort(set),
-		CertValidity: validity, SPConfigure: desiredSPConfigure(set), PeerCerts: peers,
+		CertValidity: validity, SPConfigure: desiredSPConfigure(set, member), PeerCerts: peers,
 		Credential: acc.credential, AppliedCredentialHash: ms.CredentialHash,
 		Primaries: info.Primaries, Replicas: info.Replicas, EndpointFenced: endpointFenced(set, member),
 		EndpointRepairAllowed: acc.repairAllowed(set, member),

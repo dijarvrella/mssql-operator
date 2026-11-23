@@ -183,11 +183,12 @@ func TestValidate(t *testing.T) {
 		t.Fatalf("valid set rejected: %v", p)
 	}
 	cases := map[string]func(s *sqlv1alpha1.SQLInstanceSet){
-		"requests != limits": func(s *sqlv1alpha1.SQLInstanceSet) {
-			s.Spec.Resources.Requests[corev1.ResourceCPU] = resource.MustParse("30")
+		"cpu request above its limit": func(s *sqlv1alpha1.SQLInstanceSet) {
+			s.Spec.Resources.Requests[corev1.ResourceCPU] = resource.MustParse("32")
 		},
-		"memoryLimitMB too close to the limit": func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Memory.MemoryLimitMB = 243000 },
-		"maxServerMemory too high":             func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Memory.MaxServerMemoryMB = 237000 },
+		// 238Gi = 243712 MiB; 243300 + 512 > 243712.
+		"memoryLimitMB within 512 MiB of the limit": func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Memory.MemoryLimitMB = 243300 },
+		"maxServerMemory above memoryLimitMB":       func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Memory.MaxServerMemoryMB = 237569 },
 		"reserved conf key": func(s *sqlv1alpha1.SQLInstanceSet) {
 			s.Spec.MSSQLConf = map[string]string{"memory.memorylimitmb": "1"}
 		},
@@ -811,7 +812,7 @@ func TestRemoteDACOnlyWhenAsked(t *testing.T) {
 			}
 		}
 	}
-	if _, ok := desiredSPConfigure(set)["remote admin connections"]; ok {
+	if _, ok := desiredSPConfigure(set, "a")["remote admin connections"]; ok {
 		t.Fatalf("remote admin connections untouched without remoteDAC")
 	}
 	set.Spec.ResourceGovernor = &sqlv1alpha1.ResourceGovernorSpec{RemoteDAC: true}
@@ -827,7 +828,306 @@ func TestRemoteDACOnlyWhenAsked(t *testing.T) {
 			}
 		}
 	}
-	if !found || desiredSPConfigure(set)["remote admin connections"] != 1 {
+	if !found || desiredSPConfigure(set, "a")["remote admin connections"] != 1 {
 		t.Fatalf("remoteDAC: port and setting expected")
+	}
+}
+
+// sizedSet is the planned dev size (2026-11-23): Burstable 400m/6Gi requests, 1500m/6Gi limits,
+// memoryLimitMB 4608, maxServerMemoryMB 3584. Accepted, with every member below the recommendations.
+func sizedSet() *sqlv1alpha1.SQLInstanceSet {
+	set := newTestSet("sqlop")
+	set.Spec.Resources = corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("400m"), corev1.ResourceMemory: resource.MustParse("6Gi")},
+		Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1500m"), corev1.ResourceMemory: resource.MustParse("6Gi")},
+	}
+	set.Spec.Memory = sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 4608, MaxServerMemoryMB: 3584}
+	return set
+}
+
+func warningRules(ws []SizingWarning) map[string]bool {
+	out := map[string]bool{}
+	for _, w := range ws {
+		out[w.Member+":"+w.Rule] = true
+	}
+	return out
+}
+
+// SQLOP-18: only what SQL Server cannot run is refused; each refusal is tested at its boundary.
+func TestValidateSizingHardRefusals(t *testing.T) {
+	if p := Validate(sizedSet()); len(p) != 0 {
+		t.Fatalf("the planned dev size must be accepted: %v", p)
+	}
+	cases := map[string]struct {
+		mutate func(s *sqlv1alpha1.SQLInstanceSet)
+		want   string
+	}{
+		"memoryLimitMB below 2048": {func(s *sqlv1alpha1.SQLInstanceSet) {
+			s.Spec.Memory = sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 2047, MaxServerMemoryMB: 1024}
+		}, "below 2048"},
+		"maxServerMemoryMB below 1024": {func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Memory.MaxServerMemoryMB = 1023 }, "below 1024"},
+		"maxServerMemoryMB above memoryLimitMB": {func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Memory.MaxServerMemoryMB = 4609 },
+			"must be at most memoryLimitMB"},
+		"container limit within 512 MiB": {func(s *sqlv1alpha1.SQLInstanceSet) {
+			// 6Gi = 6144 MiB; 5633 + 512 = 6145.
+			s.Spec.Memory.MemoryLimitMB = 5633
+		}, "must be at least memoryLimitMB (5633) + 512 MiB"},
+		"no memory limit": {func(s *sqlv1alpha1.SQLInstanceSet) { delete(s.Spec.Resources.Limits, corev1.ResourceMemory) },
+			"limits.memory must be set"},
+		"memory request above limit": {func(s *sqlv1alpha1.SQLInstanceSet) {
+			s.Spec.Resources.Requests[corev1.ResourceMemory] = resource.MustParse("7Gi")
+		}, "requests.memory (7Gi) is above its limit"},
+		"cpu request above limit": {func(s *sqlv1alpha1.SQLInstanceSet) {
+			s.Spec.Resources.Requests[corev1.ResourceCPU] = resource.MustParse("2")
+		}, "requests.cpu (2) is above its limit"},
+		"member override below 2048": {func(s *sqlv1alpha1.SQLInstanceSet) {
+			s.Spec.Members[1].Memory = &sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 1024, MaxServerMemoryMB: 1024}
+		}, "member b: spec.members[1].memory.memoryLimitMB (1024)"},
+		"member resources override with request above limit": {func(s *sqlv1alpha1.SQLInstanceSet) {
+			r := s.Spec.Resources.DeepCopy()
+			r.Requests[corev1.ResourceMemory] = resource.MustParse("8Gi")
+			s.Spec.Members[2].Resources = r
+		}, "member c: spec.members[2].resources.requests.memory"},
+		"member resources override too small for the default memory": {func(s *sqlv1alpha1.SQLInstanceSet) {
+			s.Spec.Members[0].Resources = &corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("4Gi")},
+				Limits:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("4Gi")},
+			}
+		}, "member a: spec.members[0].resources.limits.memory (4Gi) must be at least memoryLimitMB (4608)"},
+	}
+	for name, c := range cases {
+		s := sizedSet()
+		c.mutate(s)
+		p := Validate(s)
+		if len(p) == 0 || !strings.Contains(strings.Join(p, "; "), c.want) {
+			t.Errorf("%s: want a problem containing %q, got %v", name, c.want, p)
+		}
+	}
+	// Exactly at each boundary is accepted.
+	s := sizedSet()
+	s.Spec.Memory = sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 5632, MaxServerMemoryMB: 5632} // 5632 + 512 = 6144
+	if p := Validate(s); len(p) != 0 {
+		t.Fatalf("limit = memoryLimitMB + 512 MiB and maxServerMemory = memoryLimitMB must be accepted: %v", p)
+	}
+	s = sizedSet()
+	s.Spec.Resources.Limits[corev1.ResourceMemory] = resource.MustParse("2560Mi")
+	s.Spec.Resources.Requests[corev1.ResourceMemory] = resource.MustParse("2560Mi")
+	s.Spec.Memory = sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 2048, MaxServerMemoryMB: 1024}
+	if p := Validate(s); len(p) != 0 {
+		t.Fatalf("the smallest member SQL Server runs with must be accepted: %v", p)
+	}
+	// A shared default is reported once, not once per member.
+	s = sizedSet()
+	s.Spec.Memory.MaxServerMemoryMB = 9000
+	if p := Validate(s); len(p) != 1 {
+		t.Fatalf("one problem for the shared default expected, got %v", p)
+	}
+	// Burstable QoS, missing cpu and small margins are not refusals.
+	s = sizedSet()
+	delete(s.Spec.Resources.Requests, corev1.ResourceCPU)
+	delete(s.Spec.Resources.Limits, corev1.ResourceCPU)
+	if p := Validate(s); len(p) != 0 {
+		t.Fatalf("missing cpu is a recommendation, not a refusal: %v", p)
+	}
+}
+
+// SQLOP-18: the old rules are warnings, per member, on the member's effective size.
+func TestSizingWarnings(t *testing.T) {
+	if w := SizingWarnings(newTestSet("sqlop")); len(w) != 0 {
+		t.Fatalf("the production-sized fixture meets every recommendation: %+v", w)
+	}
+	got := warningRules(SizingWarnings(sizedSet()))
+	for _, m := range []string{"a", "b", "c"} {
+		for _, rule := range []string{RuleGuaranteedQoS, RuleContainerHeadroom, RuleMaxServerMemory} {
+			if !got[m+":"+rule] {
+				t.Errorf("planned dev size: want %s:%s, got %v", m, rule, got)
+			}
+		}
+		if got[m+":"+RuleResourcesSet] {
+			t.Errorf("cpu and memory are both set: %v", got)
+		}
+	}
+
+	// Each rule alone, starting from the fixture that meets them all.
+	cases := map[string]struct {
+		mutate func(s *sqlv1alpha1.SQLInstanceSet)
+		want   []string
+	}{
+		"burstable": {func(s *sqlv1alpha1.SQLInstanceSet) {
+			s.Spec.Resources.Requests[corev1.ResourceCPU] = resource.MustParse("16")
+		}, []string{RuleGuaranteedQoS}},
+		"no cpu": {func(s *sqlv1alpha1.SQLInstanceSet) {
+			delete(s.Spec.Resources.Requests, corev1.ResourceCPU)
+			delete(s.Spec.Resources.Limits, corev1.ResourceCPU)
+		}, []string{RuleResourcesSet, RuleGuaranteedQoS}},
+		"container headroom under 4096": {func(s *sqlv1alpha1.SQLInstanceSet) {
+			s.Spec.Memory.MemoryLimitMB = 239617 // 243712 - 4095
+		}, []string{RuleContainerHeadroom}},
+		"max server memory gap under 8192": {func(s *sqlv1alpha1.SQLInstanceSet) {
+			s.Spec.Memory.MaxServerMemoryMB = 229377 // 237568 - 8191
+		}, []string{RuleMaxServerMemory}},
+	}
+	for name, c := range cases {
+		s := newTestSet("sqlop")
+		c.mutate(s)
+		if p := Validate(s); len(p) != 0 {
+			t.Fatalf("%s: a recommendation must not be refused: %v", name, p)
+		}
+		ws := SizingWarnings(s)
+		got := warningRules(ws)
+		if len(ws) != 3*len(c.want) {
+			t.Errorf("%s: want %v on every member, got %+v", name, c.want, ws)
+		}
+		for _, m := range []string{"a", "b", "c"} {
+			for _, rule := range c.want {
+				if !got[m+":"+rule] {
+					t.Errorf("%s: want %s:%s, got %v", name, m, rule, got)
+				}
+			}
+		}
+	}
+	// Exactly at the recommended margins: no warning.
+	s := newTestSet("sqlop")
+	s.Spec.Memory = sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 239616, MaxServerMemoryMB: 239616 - 8192}
+	if w := SizingWarnings(s); len(w) != 0 {
+		t.Fatalf("at the recommended margins: %+v", w)
+	}
+
+	// Per member: only the member whose effective size is below is reported.
+	s = newTestSet("sqlop")
+	small := sizedSet()
+	s.Spec.Members[1].Resources = small.Spec.Resources.DeepCopy()
+	s.Spec.Members[1].Memory = &small.Spec.Memory
+	ws := SizingWarnings(s)
+	for _, w := range ws {
+		if w.Member != "b" || !strings.HasPrefix(w.Message, "member b: ") {
+			t.Fatalf("only member b is below the recommendations: %+v", ws)
+		}
+	}
+	if len(ws) != 3 {
+		t.Fatalf("member b: three rules expected, got %+v", ws)
+	}
+}
+
+// SQLOP-18: a member override wins over the set default, as a whole block; without one the
+// member uses the default.
+func TestEffectiveSizePrecedence(t *testing.T) {
+	set := newTestSet("sqlop")
+	a := set.Spec.Members[0]
+	if r := EffectiveResources(set, a); r.Limits.Memory().String() != "238Gi" {
+		t.Fatalf("default resources expected, got %v", r)
+	}
+	if m := EffectiveMemory(set, a); m != set.Spec.Memory {
+		t.Fatalf("default memory expected, got %+v", m)
+	}
+	over := corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("6Gi")}}
+	a.Resources = &over
+	a.Memory = &sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 4608, MaxServerMemoryMB: 3584}
+	r := EffectiveResources(set, a)
+	if r.Limits.Memory().String() != "6Gi" || len(r.Requests) != 0 || r.Limits.Cpu().String() != "0" {
+		t.Fatalf("the override replaces the default as a whole: %v", r)
+	}
+	if m := EffectiveMemory(set, a); m.MemoryLimitMB != 4608 || m.MaxServerMemoryMB != 3584 {
+		t.Fatalf("memory override expected, got %+v", m)
+	}
+	// The returned resources are a copy: changing them never changes the spec.
+	r.Limits[corev1.ResourceMemory] = resource.MustParse("1Gi")
+	if a.Resources.Limits.Memory().String() != "6Gi" {
+		t.Fatalf("EffectiveResources must return a copy")
+	}
+	set.Spec.Members[0] = a
+	if v := desiredSPConfigure(set, "a")["max server memory (MB)"]; v != 3584 {
+		t.Fatalf("member a sp_configure max server memory %d, want 3584", v)
+	}
+	if v := desiredSPConfigure(set, "b")["max server memory (MB)"]; v != 221184 {
+		t.Fatalf("member b sp_configure max server memory %d, want the default 221184", v)
+	}
+}
+
+func confVolume(sts *appsv1.StatefulSet) *corev1.ConfigMapVolumeSource {
+	for _, v := range sts.Spec.Template.Spec.Volumes {
+		if v.Name == "mssql-conf" {
+			return v.ConfigMap
+		}
+	}
+	return nil
+}
+
+// SQLOP-18: the builder gives each member its effective size; an override changes only that
+// member's template, so the staged rollout restarts only that member.
+func TestBuilderPerMemberEffectiveSize(t *testing.T) {
+	base := newTestSet("sqlop")
+	before := map[string]string{}
+	for _, m := range base.Spec.Members {
+		sts := BuildStatefulSet(base, m)
+		before[m.Name] = sts.Annotations[AnnotationTemplateHash]
+		if v := confVolume(sts); v == nil || len(v.Items) != 0 {
+			t.Fatalf("without overrides every member mounts the default key: %+v", v)
+		}
+	}
+	cm := BuildConfigMap(base)
+	for _, m := range []string{"a", "b", "c"} {
+		if cm.Data[MemberConfigMapKey(m)] != cm.Data[ConfigMapKeyDefault] {
+			t.Fatalf("member key %s must hold the default conf when there is no override", m)
+		}
+	}
+
+	set := newTestSet("sqlop")
+	small := sizedSet()
+	set.Spec.Members[1].Resources = small.Spec.Resources.DeepCopy()
+	set.Spec.Members[1].Memory = &small.Spec.Memory
+	for _, m := range set.Spec.Members {
+		sts := BuildStatefulSet(set, m)
+		c := sts.Spec.Template.Spec.Containers[0]
+		v := confVolume(sts)
+		if m.Name != "b" {
+			if sts.Annotations[AnnotationTemplateHash] != before[m.Name] {
+				t.Fatalf("member %s: another member's override must not change its template", m.Name)
+			}
+			if c.Resources.Limits.Memory().String() != "238Gi" || len(v.Items) != 0 {
+				t.Fatalf("member %s keeps the default size: %v %+v", m.Name, c.Resources, v)
+			}
+			continue
+		}
+		if sts.Annotations[AnnotationTemplateHash] == before["b"] {
+			t.Fatalf("member b's override must change its template (and so restart it)")
+		}
+		if c.Resources.Requests.Cpu().String() != "400m" || c.Resources.Limits.Cpu().String() != "1500m" ||
+			c.Resources.Requests.Memory().String() != "6Gi" || c.Resources.Limits.Memory().String() != "6Gi" {
+			t.Fatalf("member b resources %v", c.Resources)
+		}
+		if len(v.Items) != 1 || v.Items[0].Key != MemberConfigMapKey("b") || v.Items[0].Path != "mssql.conf" {
+			t.Fatalf("member b mounts its own mssql.conf: %+v", v)
+		}
+		if sts.Spec.Template.Annotations[AnnotationConfigHash] != hashOf(MemberMSSQLConf(set, m)) {
+			t.Fatalf("member b config hash must follow its own mssql.conf")
+		}
+	}
+	cm = BuildConfigMap(set)
+	if !strings.Contains(cm.Data[MemberConfigMapKey("b")], "memorylimitmb = 4608") {
+		t.Fatalf("member b conf:\n%s", cm.Data[MemberConfigMapKey("b")])
+	}
+	for _, k := range []string{ConfigMapKeyDefault, MemberConfigMapKey("a"), MemberConfigMapKey("c")} {
+		if !strings.Contains(cm.Data[k], "memorylimitmb = 237568") {
+			t.Fatalf("%s keeps the default memorylimitmb:\n%s", k, cm.Data[k])
+		}
+	}
+
+	// A resources-only override changes the container but mounts the default conf.
+	set = newTestSet("sqlop")
+	set.Spec.Members[2].Resources = small.Spec.Resources.DeepCopy()
+	sts := BuildStatefulSet(set, set.Spec.Members[2])
+	if v := confVolume(sts); len(v.Items) != 0 {
+		t.Fatalf("a resources-only override keeps the default conf key: %+v", v)
+	}
+	if sts.Spec.Template.Spec.Containers[0].Resources.Limits.Cpu().String() != "1500m" {
+		t.Fatalf("member c resources override not applied")
+	}
+	// A memory override equal to the default is no change at all.
+	set = newTestSet("sqlop")
+	same := set.Spec.Memory
+	set.Spec.Members[0].Memory = &same
+	if BuildStatefulSet(set, set.Spec.Members[0]).Annotations[AnnotationTemplateHash] != before["a"] {
+		t.Fatalf("an override equal to the default must not restart the member")
 	}
 }

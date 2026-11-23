@@ -55,14 +55,17 @@ spec:
     nodeSelector: {sqlop.digitaldisruptors.tech/member: b}
   - name: c
     nodeSelector: {sqlop.digitaldisruptors.tech/member: c}
+    # optional per-member size (SQLOP-18): each block replaces the set default for this member only
+    # resources: {requests: {...}, limits: {...}}
+    # memory: {memoryLimitMB: ..., maxServerMemoryMB: ...}
   tolerations:
   - {key: workload, operator: Equal, value: sqlop, effect: NoSchedule}
-  resources:                        # Guaranteed QoS: requests == limits (validated)
+  resources:                        # default of every member; Guaranteed (requests == limits) recommended
     requests: {cpu: "31", memory: 238Gi}
     limits:   {cpu: "31", memory: 238Gi}
   memory:
-    memoryLimitMB: 237568           # mssql.conf memory.memorylimitmb; must be <= limits.memory - 4 GiB
-    maxServerMemoryMB: 221184       # sp_configure; must be <= memoryLimitMB - 8192
+    memoryLimitMB: 237568           # mssql.conf memory.memorylimitmb; >= 2048, <= limits.memory - 512 MiB (4 GiB recommended)
+    maxServerMemoryMB: 221184       # sp_configure; >= 1024, <= memoryLimitMB (memoryLimitMB - 8192 recommended)
   sqlConfig:                        # applied with sp_configure on every instance, drift corrected
     maxDegreeOfParallelism: 2
     costThresholdForParallelism: 50
@@ -148,9 +151,14 @@ status:
 
 Rules enforced by validation (CEL in the CRD, plus controller checks):
 - `members` has exactly 3 entries, names immutable.
-- `resources.requests == resources.limits`.
-- `memory.maxServerMemoryMB <= memory.memoryLimitMB - 8192` and `memoryLimitMB * 1MiB < limits.memory`.
-  Today's live numbers satisfy this (221184 / 237568 / 238Gi, `topology.txt`, `cr.txt`).
+- Sizing (decided 2026-11-23, OQ-06/OQ-08, SQLOP-18), checked on every member's effective size
+  (`spec.members[].resources` / `.memory` when set, else `spec.resources` / `spec.memory`):
+  - refused: `memoryLimitMB < 2048`, `maxServerMemoryMB < 1024`, `maxServerMemoryMB > memoryLimitMB`,
+    `limits.memory` missing or `< memoryLimitMB + 512 MiB`, a request above its limit;
+  - recommended (condition `SizingBelowRecommended=True` and a Warning event when not met):
+    `requests == limits` (Guaranteed QoS), `limits.memory >= memoryLimitMB + 4096 MiB`,
+    `maxServerMemoryMB <= memoryLimitMB - 8192`. Today's live numbers meet them (221184 / 237568 /
+    238Gi, `topology.txt`, `cr.txt`).
 - `edition` changes are rejected (an edition change is a new set plus moves; basic groups cannot be
   upgraded in place, see [07-editions.md](07-editions.md)).
 - `image` must contain `@sha256:`.

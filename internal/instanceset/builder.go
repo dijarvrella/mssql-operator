@@ -51,9 +51,25 @@ const mssqlFSGroup int64 = 10001
 // drain handshake in preStop).
 const terminationGracePeriod int64 = 600
 
-// MSSQLConf renders mssql.conf. The operator always sets hadr.hadrenabled and
-// memory.memorylimitmb; validation refuses those keys in spec.mssqlConf.
+// MSSQLConf renders the set's default mssql.conf (spec.memory). The operator always sets
+// hadr.hadrenabled and memory.memorylimitmb; validation refuses those keys in spec.mssqlConf.
 func MSSQLConf(set *sqlv1alpha1.SQLInstanceSet) string {
+	return renderMSSQLConf(set, set.Spec.Memory)
+}
+
+// MemberMSSQLConf renders one member's mssql.conf, with its effective memory.memorylimitmb.
+func MemberMSSQLConf(set *sqlv1alpha1.SQLInstanceSet, member sqlv1alpha1.InstanceSetMember) string {
+	return renderMSSQLConf(set, EffectiveMemory(set, member))
+}
+
+// ConfigMapKeyDefault holds the default mssql.conf in the set's ConfigMap.
+const ConfigMapKeyDefault = "mssql.conf"
+
+// MemberConfigMapKey holds one member's mssql.conf in the set's ConfigMap. It is written for every
+// member at all times (members are permanent), so a pod that mounts it never finds it missing.
+func MemberConfigMapKey(member string) string { return "mssql-" + member + ".conf" }
+
+func renderMSSQLConf(set *sqlv1alpha1.SQLInstanceSet, mem sqlv1alpha1.InstanceMemorySpec) string {
 	conf := map[string]string{}
 	maps.Copy(conf, set.Spec.MSSQLConf)
 	if _, ok := conf["telemetry.customerfeedback"]; !ok {
@@ -61,7 +77,7 @@ func MSSQLConf(set *sqlv1alpha1.SQLInstanceSet) string {
 		conf["telemetry.customerfeedback"] = "false"
 	}
 	conf["hadr.hadrenabled"] = "1"
-	conf["memory.memorylimitmb"] = fmt.Sprintf("%d", set.Spec.Memory.MemoryLimitMB)
+	conf["memory.memorylimitmb"] = fmt.Sprintf("%d", mem.MemoryLimitMB)
 
 	sections := map[string][]string{}
 	var toplevel []string
@@ -106,16 +122,33 @@ func hashOf(v any) string {
 	return hex.EncodeToString(sum[:])[:16]
 }
 
-// BuildConfigMap renders the mssql.conf ConfigMap shared by all members.
+// BuildConfigMap renders the mssql.conf ConfigMap shared by all members: the default mssql.conf
+// and one key per member with that member's effective mssql.conf. A member whose mssql.conf equals
+// the default mounts the default key (so sets without overrides keep their pod template); a member
+// with its own memory size mounts its own key.
 func BuildConfigMap(set *sqlv1alpha1.SQLInstanceSet) *corev1.ConfigMap {
+	data := map[string]string{ConfigMapKeyDefault: MSSQLConf(set)}
+	for _, m := range set.Spec.Members {
+		data[MemberConfigMapKey(m.Name)] = MemberMSSQLConf(set, m)
+	}
 	return &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      ConfigMapName(set),
 			Namespace: set.Namespace,
 			Labels:    SetLabels(set),
 		},
-		Data: map[string]string{"mssql.conf": MSSQLConf(set)},
+		Data: data,
 	}
+}
+
+// memberConfVolume is the mssql-conf volume of one member: the default key, or the member's own
+// key when its mssql.conf differs from the default.
+func memberConfVolume(set *sqlv1alpha1.SQLInstanceSet, member sqlv1alpha1.InstanceSetMember) corev1.VolumeSource {
+	src := &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: ConfigMapName(set)}}
+	if MemberMSSQLConf(set, member) != MSSQLConf(set) {
+		src.Items = []corev1.KeyToPath{{Key: MemberConfigMapKey(member.Name), Path: ConfigMapKeyDefault}}
+	}
+	return corev1.VolumeSource{ConfigMap: src}
 }
 
 // BuildHeadlessService gives each member pod a stable DNS name for the endpoint URL.
@@ -176,7 +209,9 @@ func Edition(set *sqlv1alpha1.SQLInstanceSet) sqlv1alpha1.SQLEdition {
 
 // BuildStatefulSet builds the single-pod StatefulSet of one member. It has no owner reference,
 // uses the OnDelete update strategy (only the operator restarts a SQL pod, one member at a
-// time) and keeps the PVC when the StatefulSet is deleted or scaled.
+// time) and keeps the PVC when the StatefulSet is deleted or scaled. The container resources and
+// mssql.conf are the member's effective size, so a member override changes only that member's
+// template (and so only that member is restarted by the staged rollout).
 func BuildStatefulSet(set *sqlv1alpha1.SQLInstanceSet, member sqlv1alpha1.InstanceSetMember) *appsv1.StatefulSet {
 	podLabels := MemberLabels(set, member.Name)
 	podLabels["app.kubernetes.io/managed-by"] = ManagedBy
@@ -211,7 +246,7 @@ func BuildStatefulSet(set *sqlv1alpha1.SQLInstanceSet, member sqlv1alpha1.Instan
 	template := corev1.PodTemplateSpec{
 		ObjectMeta: metav1.ObjectMeta{
 			Labels:      podLabels,
-			Annotations: map[string]string{AnnotationConfigHash: hashOf(MSSQLConf(set))},
+			Annotations: map[string]string{AnnotationConfigHash: hashOf(MemberMSSQLConf(set, member))},
 		},
 		Spec: corev1.PodSpec{
 			SecurityContext:               &corev1.PodSecurityContext{FSGroup: &fsGroup},
@@ -231,7 +266,7 @@ func BuildStatefulSet(set *sqlv1alpha1.SQLInstanceSet, member sqlv1alpha1.Instan
 				Name:      ContainerName,
 				Image:     set.Spec.Image,
 				Env:       env,
-				Resources: set.Spec.Resources,
+				Resources: EffectiveResources(set, member),
 				Ports: []corev1.ContainerPort{
 					{Name: "mssql", ContainerPort: SQLPort, Protocol: corev1.ProtocolTCP},
 					{Name: "hadr", ContainerPort: endpointPort, Protocol: corev1.ProtocolTCP},
@@ -246,10 +281,8 @@ func BuildStatefulSet(set *sqlv1alpha1.SQLInstanceSet, member sqlv1alpha1.Instan
 				ReadinessProbe: execProbe(10, 5, 3),
 			}},
 			Volumes: []corev1.Volume{{
-				Name: "mssql-conf",
-				VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
-					LocalObjectReference: corev1.LocalObjectReference{Name: ConfigMapName(set)},
-				}},
+				Name:         "mssql-conf",
+				VolumeSource: memberConfVolume(set, member),
 			}},
 		},
 	}

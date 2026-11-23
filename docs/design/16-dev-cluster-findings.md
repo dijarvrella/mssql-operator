@@ -84,27 +84,45 @@ the error class (timeout, refused, reset, TLS) in the message.
   RuntimeDefault` on the pod and `allowPrivilegeEscalation: false`, `capabilities: {drop: [ALL]}` on
   the container; verify on a restricted namespace in the SQLOP-8 harness.
 
-## D6: the smallest member the operator accepts is 2 CPU / 13 GiB Guaranteed
+## D6: the smallest member the operator accepts was 2 CPU / 13 GiB Guaranteed
 
-- **Measured (from the code):** `maxServerMemoryMB >= 1024`, `maxServerMemoryMB <= memoryLimitMB -
-  8192`, `limits.memory >= memoryLimitMB + 4096 MiB`, requests = limits: smallest member 13 GiB.
-  No node of the candidate dev cluster (d2-8, 5.77 GiB allocatable) can host one. The kind run
-  needed a faked node memory size (32 GiB) to schedule the members; real use was ~1.1 GB each.
+- **Measured (from the code, before SQLOP-18):** `maxServerMemoryMB >= 1024`, `maxServerMemoryMB <=
+  memoryLimitMB - 8192`, `limits.memory >= memoryLimitMB + 4096 MiB`, requests = limits: smallest
+  member 13 GiB. No node of the candidate dev cluster (d2-8, 5.77 GiB allocatable) can host one. The
+  kind run needed a faked node memory size (32 GiB) to schedule the members; real use was ~1.1 GB
+  each.
 - **Not determined:** the smallest sizes at which the failure tests still give meaningful numbers
-  (seeding speed, commit latency under load); the kit's proposal is 2 CPU / 3 GiB, memorylimitmb
-  2048, max server memory 1536.
-- **Proposed fix (not implemented here): an operator flag `--allow-small-members`, default off.**
-  - Without the flag nothing changes: the current margins (4096 MB headroom, 8192 MB between
-    memorylimitmb and max server memory) apply to every set.
-  - With the flag, a set may ask for small margins explicitly with
-    `spec.memory.smallMember: true`; the validation then requires memorylimitmb >= 2048 (SQL
-    Server's minimum), headroom >= 512 MB and max server memory <= memorylimitmb - 512.
-  - A set with `smallMember: true` on an operator WITHOUT the flag is Invalid (nothing created or
-    changed), so production (no flag in any production manifest) cannot pick it up by accident.
-  - Every set that uses it carries condition `SmallMembers=True` (reason `DevOnly`) and a Warning
-    event on every reconcile that changes it; the kit's report prints it. Only `deploy/dev` sets
-    the flag (a separate patch like planned-moves), never `config/default`.
-  - Test: envtest for the three combinations (flag/no flag x smallMember/not).
+  (seeding speed, commit latency under load).
+- **Decided 2026-11-23 by the owner (OQ-06, confirmed in OQ-08), implemented in SQLOP-18:** the
+  operator honours the size the user writes, and each member can have its own size. The proposal
+  above it (an `--allow-small-members` flag with `spec.memory.smallMember`) was not taken.
+  - **Refused (spec Invalid, nothing created or changed)** only where SQL Server cannot run:
+    `memoryLimitMB < 2048`; `maxServerMemoryMB < 1024`; `maxServerMemoryMB > memoryLimitMB`; a
+    container memory limit that is missing or less than `memoryLimitMB + 512 MiB`; a request above
+    its limit. The CRD refuses the first three (on `spec.memory` and on every
+    `spec.members[].memory`); the controller's validation checks all of them on each member's
+    effective size.
+  - **Recommended (accepted, reported):** requests = limits for cpu and memory (Guaranteed QoS),
+    `limits.memory >= memoryLimitMB + 4096 MiB`, `maxServerMemoryMB <= memoryLimitMB - 8192`. A
+    member below any of them sets condition `SizingBelowRecommended=True`; the reason lists
+    `member:Rule` pairs (rules `GuaranteedQoS`, `ResourcesSet`, `ContainerHeadroom`,
+    `MaxServerMemoryGap`, for example `a:GuaranteedQoS,a:ContainerHeadroom`), the message has the
+    numbers, and a Warning event `SizingBelowRecommended` is emitted when the findings change.
+  - **Per member:** `spec.members[].resources` and `spec.members[].memory` override `spec.resources`
+    and `spec.memory` for that member, each as a whole block. The member's StatefulSet carries its
+    effective resources; its mssql.conf (`memory.memorylimitmb`) comes from the ConfigMap key
+    `mssql-<member>.conf` when it differs from the default (`mssql.conf`), and `sp_configure 'max
+    server memory (MB)'` gets its effective value (re-applied for the new generation, no restart).
+    A size change alters only that member's pod template, so the staged rollout restarts only that
+    member, one member at a time behind the health gate and the group coordinator, as for any
+    template change. A set without overrides keeps its pod templates byte for byte (no restart on
+    upgrade).
+  - Production keeps its Guaranteed sizing and gets `SizingBelowRecommended=False`.
+  - Dev size (deploy/dev/tier): requests 400m / 6Gi, limits 1500m / 6Gi, memorylimitmb 4608, max
+    server memory 3584, on the three existing r3-16 dev nodes (OQ-06: no new nodes).
+  - Tests: `TestValidateSizingHardRefusals`, `TestSizingWarnings`, `TestEffectiveSizePrecedence`,
+    `TestBuilderPerMemberEffectiveSize` (unit), `TestEnvMemberSizeOverride` and the CRD cases of
+    `TestEnvSchemaValidation` (envtest).
 
 ## D7: commits stall for about the session timeout when a synchronous secondary disappears
 

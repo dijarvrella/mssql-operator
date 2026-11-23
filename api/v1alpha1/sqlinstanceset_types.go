@@ -54,17 +54,35 @@ type InstanceSetMember struct {
 	// Drain asks the operator to move every primary off this member (SQLOP-6).
 	// +optional
 	Drain bool `json:"drain,omitempty"`
+
+	// Resources overrides spec.resources for this member's SQL container. The member's effective
+	// resources are this block when it is set (as a whole, not field by field), else spec.resources.
+	// Changing it restarts only this member, through the staged rollout.
+	// +optional
+	Resources *corev1.ResourceRequirements `json:"resources,omitempty"`
+
+	// Memory overrides spec.memory for this member (memory.memorylimitmb in its mssql.conf and its
+	// sp_configure 'max server memory (MB)'). The member's effective memory is this block when it is
+	// set (as a whole), else spec.memory. A memoryLimitMB change restarts only this member.
+	// +optional
+	Memory *InstanceMemorySpec `json:"memory,omitempty"`
 }
 
-// InstanceMemorySpec sets the memory SQL Server sees and uses.
-// +kubebuilder:validation:XValidation:rule="self.maxServerMemoryMB <= self.memoryLimitMB - 8192",message="maxServerMemoryMB must be at most memoryLimitMB - 8192"
+// InstanceMemorySpec sets the memory SQL Server sees and uses. Only what SQL Server cannot run is
+// refused (decided 2026-11-23, OQ-06/OQ-08): memoryLimitMB below 2048, maxServerMemoryMB below 1024
+// or above memoryLimitMB, and a container memory limit less than memoryLimitMB + 512 MiB. Below the
+// recommended margins (container limit >= memoryLimitMB + 4096 MiB, maxServerMemoryMB <=
+// memoryLimitMB - 8192) the set is accepted with condition SizingBelowRecommended=True.
+// +kubebuilder:validation:XValidation:rule="self.maxServerMemoryMB <= self.memoryLimitMB",message="maxServerMemoryMB must be at most memoryLimitMB"
 type InstanceMemorySpec struct {
 	// MemoryLimitMB is written to mssql.conf as memory.memorylimitmb (what SQL Server treats as
-	// physical memory). Must be at least 4 GiB below the container memory limit.
+	// physical memory). SQL Server needs at least 2048. The container memory limit must be at least
+	// 512 MiB above it; 4096 MiB is recommended.
 	// +kubebuilder:validation:Minimum=2048
 	MemoryLimitMB int64 `json:"memoryLimitMB"`
 
-	// MaxServerMemoryMB is applied with sp_configure 'max server memory (MB)' on every member.
+	// MaxServerMemoryMB is applied with sp_configure 'max server memory (MB)'. At least 1024 and
+	// at most memoryLimitMB; memoryLimitMB - 8192 or less is recommended.
 	// +kubebuilder:validation:Minimum=1024
 	MaxServerMemoryMB int64 `json:"maxServerMemoryMB"`
 }
@@ -267,9 +285,14 @@ type SQLInstanceSetSpec struct {
 	// +optional
 	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
 
-	// Resources of the SQL container; requests must equal limits (Guaranteed QoS).
+	// Resources of the SQL container: the default of every member (spec.members[].resources
+	// overrides it per member). limits.memory is required. A request above its limit is refused;
+	// requests equal to limits (Guaranteed QoS) are recommended, not required: Burstable members
+	// are accepted with condition SizingBelowRecommended=True.
 	Resources corev1.ResourceRequirements `json:"resources"`
 
+	// Memory of SQL Server: the default of every member
+	// (spec.members[].memory overrides it per member).
 	Memory InstanceMemorySpec `json:"memory"`
 
 	// +optional

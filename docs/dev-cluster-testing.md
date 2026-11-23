@@ -96,14 +96,12 @@ cluster. The kind run's findings are in "Defects found".
    33 namespaces of other workloads). Facts below. Alternative: a separate small MKS cluster used only
    for this (no shared workloads, simplest teardown: delete the cluster).
 2. **Dedicated node pool of three nodes, or existing nodes.**
-   - With main as it is: every SQL pod is Guaranteed 2 CPU / 13 GiB (the smallest the operator
-     accepts, see "Sizing"). No existing node has that free (each has 5.8 GiB allocatable). So: a
-     dedicated pool of three nodes with at least ~14 GiB allocatable each. b3-16 (16 GB) is borderline
-     and unverified (allocatable not known before the pool exists); b3-32 / b2-30 certainly fit.
-     Tainted `sqlop.digitaldisruptors.tech/dev=true:NoSchedule` so nothing else lands there.
-   - After the validation change proposed in "Hooks the operator needs" (small members of 2 CPU /
-     3 GiB, overlay `deploy/dev/small-members`): a dedicated pool of three d2-8 nodes is enough.
-     Existing nodes still do not work: only one core node has 3 GiB of requests free today.
+   - Before SQLOP-18 every SQL pod had to be Guaranteed 2 CPU / 13 GiB (see "Sizing"), which no
+     existing node had free, so a dedicated pool was needed.
+   - Decided 2026-11-23 (OQ-06/OQ-08, SQLOP-18): no new nodes. The operator now honours the size
+     written in the spec (refusing only what SQL Server cannot run) and each member can have its own
+     size; the dev tier runs Burstable 400m / 6Gi (limits 1500m / 6Gi) members on the three existing
+     r3-16 dev nodes, pinned by `kubernetes.io/hostname`.
 3. **How the operator image pull secret is provided.** The operator and sqlkit images are private on
    GHCR. Options: (a) a fine-grained, read-only `read:packages` token of a bot account, passed to
    `install.sh --ghcr-user ... --ghcr-token-file ...` (stored only in the kit namespaces, removed by
@@ -147,25 +145,37 @@ Every command ran with `kubectl --context kubernetes-admin@ddlab-dev --request-t
 | Priority classes | OVH defaults (resource-guaranteed 1e9, resource-burstable 9e8, ...) exist but are not assigned automatically | `k get priorityclass`, pods' priorityClassName |
 | Own rights | the kubeconfig user is in `system:masters` (can do everything): the kit must protect itself (preflight) | `k auth whoami`, `k auth can-i '*' '*' -A` |
 
-**Footprint the kit needs there (main as it is):** a new pool of three nodes of at least ~14 GiB
-allocatable (each SQL pod 2 CPU / 13 GiB Guaranteed + DaemonSets 352m / 210 Mi), three 20 GiB
-csi-cinder-high-speed-gen2 volumes, and about 250m CPU / 200 Mi of kit pods on existing nodes. With
-the small-members change: three d2-8 nodes (2 CPU / 3 GiB each for SQL, the rest free).
+**Footprint the kit needs there:** each SQL pod requests 400m / 6Gi (deploy/dev/tier, limits 1500m /
+6Gi), three 20 GiB csi-cinder-high-speed-gen2 volumes, and about 250m CPU / 200 Mi of kit pods. Before
+SQLOP-18 it was a new pool of three nodes of at least ~14 GiB allocatable (2 CPU / 13 GiB Guaranteed
+per SQL pod). `deploy/dev/small-members` (2 CPU / 3 GiB Guaranteed) fits a d2-8 node.
 
 ## Sizing
 
-Main's validation (`internal/instanceset/validate.go`, CRD rules) requires:
-`maxServerMemoryMB >= 1024`, `maxServerMemoryMB <= memoryLimitMB - 8192` and
-`limits.memory >= memoryLimitMB + 4096 MiB`, with requests equal to limits. The smallest accepted
-member is therefore `memoryLimitMB 9216`, `maxServerMemoryMB 1024`, Guaranteed **13 GiB**. These
-margins are right for production (238 GiB pods) and impossible for a dev node of 8 GB.
+Decided 2026-11-23 by the owner (OQ-06, confirmed in OQ-08; SQLOP-18, design/16-dev-cluster-findings.md
+D6): the operator honours the size written in the spec. It refuses (phase `Invalid`, nothing created
+or changed) only what SQL Server cannot run:
 
-SQL Server needs at least 2000 MB of memory (memory.memorylimitmb >= 2048) and runs comfortably for
-these tests with a 1-1.5 GiB buffer pool. The kit's proposal for 4 vCPU / 8 GB nodes
-(`deploy/dev/small-members`): 2 CPU / 3 GiB Guaranteed, memorylimitmb 2048, max server memory 1536,
-leaving ~1.8 CPU and ~2.7 GiB of the node for DaemonSets and the kubelet. It needs the dev-only switch proposed in design/16-dev-cluster-findings.md (D6: operator flag
-`--allow-small-members`, default off, plus `spec.memory.smallMember`). Until then the operator marks
-that set `Invalid`.
+- `memoryLimitMB < 2048`, `maxServerMemoryMB < 1024`, `maxServerMemoryMB > memoryLimitMB` (CRD and
+  controller);
+- a container memory limit that is missing or less than `memoryLimitMB + 512 MiB`, and a request
+  above its limit (controller).
+
+The former rules are recommendations: requests = limits (Guaranteed QoS),
+`limits.memory >= memoryLimitMB + 4096 MiB` and `maxServerMemoryMB <= memoryLimitMB - 8192`. A member
+below one of them is accepted and reported with condition `SizingBelowRecommended=True` (reason
+`member:Rule,...`, for example `a:GuaranteedQoS,a:ContainerHeadroom,a:MaxServerMemoryGap`) and a
+Warning event. These margins are still right for production (238 GiB pods).
+
+Each member can have its own size: `spec.members[].resources` and `spec.members[].memory` replace
+`spec.resources` / `spec.memory` for that member (each as a whole block). Changing one member's size
+restarts only that member, through the staged rollout.
+
+The dev tier (`deploy/dev/tier/instanceset.yaml`) uses the planned dev size: requests cpu 400m /
+memory 6Gi, limits cpu 1500m / memory 6Gi, `memoryLimitMB 4608`, `maxServerMemoryMB 3584`
+(`SizingBelowRecommended=True` on all three members). `deploy/dev/small-members` is 2 CPU / 3 GiB
+Guaranteed, memorylimitmb 2048, max server memory 1536, for 4 vCPU / 8 GB nodes. The kind variants
+keep 13 GiB with max server memory 1024 MB (the runner has ~7.6 GB).
 
 ## Install sequence
 
@@ -279,7 +289,7 @@ header (full run 90 min measured, 120-150 min with every test; one test about 20
   at max server memory 1024 MB + kubelet) ~1.1 GB, the control plane ~0.85 GB. So three members fit
   next to kind with ~3.5 GB to spare; the instance set requires exactly three, so there is no
   two-member fallback to fall back to.
-- The members request the smallest Guaranteed memory main accepts (13 GiB). The workers get a
+- The members request 13 GiB Guaranteed (the smallest main accepted before SQLOP-18). The workers get a
   `/proc/meminfo` reporting 32 GiB (kind extraMounts) so the scheduler places them; real use stays
   near 1.1 GB each.
 - Install: 7 minutes (set Ready 103 s after apply including the SQL image pull from the local
@@ -333,9 +343,9 @@ real-SQL harness, not by this kit.
 
 ## Hooks the operator needs (listed, not added in SQLOP-15)
 
-- Sizing: a dev-only `--allow-small-members` operator flag (default off, visible as a condition on
-  every set that uses it) so a 3 GiB member is valid on dev only; proposal in
-  design/16-dev-cluster-findings.md, D6.
+- Sizing: done differently in SQLOP-18 (owner decision 2026-11-23): no flag; the operator honours
+  the written size, refuses only what SQL Server cannot run and reports the rest with
+  `SizingBelowRecommended` (see "Sizing" and design/16-dev-cluster-findings.md, D6).
 - `SQLOP_FAULT_AT=<step>` fault points (design T08) so a leader kill can be placed at each step.
 - A SQL statement audit log (design 10.2 criterion 5: "never sends non-forced FAILOVER").
 - A signal for unplanned failover being available (the kit looks for a `FenceAgent` condition on the
@@ -355,7 +365,7 @@ Written up with measurements, sample sizes, what was not determined and proposed
 | D3 | fixed on main eb3f8eb | JOIN failed after 5 s (per-read timeout in the operator's SQL client) |
 | D4 | Low | the operator logs none of its decisions or statements |
 | D5 | Low | SQL pods meet PodSecurity baseline, not restricted |
-| D6 | Medium (testability) | the smallest accepted member is 2 CPU / 13 GiB; proposal: `--allow-small-members` |
+| D6 | Medium (testability; fixed: SQLOP-18) | the smallest accepted member was 2 CPU / 13 GiB; now only what SQL Server cannot run is refused, the rest is `SizingBelowRecommended` |
 | D7 | design claim contradicted (n = 20, kind only) | commits stall ~10 s (session timeout) when a synchronous secondary disappears |
 | D8 | Medium | after the documented manual recovery a secondary stayed NOT SYNCHRONIZING |
 | D9 | Medium (n = 4, kind only) | writes resumed 50-90 s after a cut HADR link came back |

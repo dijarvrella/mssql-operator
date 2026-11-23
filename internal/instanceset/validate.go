@@ -31,37 +31,173 @@ import (
 // reservedConfKeys are rendered by the operator and may not be set in spec.mssqlConf.
 var reservedConfKeys = map[string]bool{"hadr.hadrenabled": true, "memory.memorylimitmb": true}
 
-// headroom between memory.memorylimitmb and the container memory limit.
-const memoryHeadroomMB = 4096
+// Sizing limits. The hard ones are what SQL Server cannot run with; the recommended ones are the
+// margins the operator used to require (before 2026-11-23, OQ-06/OQ-08) and are now reported with
+// condition SizingBelowRecommended instead of refused.
+const (
+	// MinMemoryLimitMB is SQL Server's minimum memory (memory.memorylimitmb); the CRD has it too.
+	MinMemoryLimitMB = 2048
+	// MinMaxServerMemoryMB is the lowest accepted max server memory; the CRD has it too.
+	MinMaxServerMemoryMB = 1024
+	// MinContainerHeadroomMB: the container memory limit must be at least this far above
+	// memory.memorylimitmb (memory SQL Server uses outside its limit, and the rest of the container).
+	MinContainerHeadroomMB = 512
+	// RecommendedContainerHeadroomMB is the recommended distance between memory.memorylimitmb and
+	// the container memory limit.
+	RecommendedContainerHeadroomMB = 4096
+	// RecommendedMaxServerMemoryGapMB is the recommended distance between max server memory and
+	// memory.memorylimitmb (memory SQL Server uses outside the buffer pool).
+	RecommendedMaxServerMemoryGapMB = 8192
+)
+
+// Sizing rules named in condition SizingBelowRecommended.
+const (
+	RuleGuaranteedQoS     = "GuaranteedQoS"
+	RuleResourcesSet      = "ResourcesSet"
+	RuleContainerHeadroom = "ContainerHeadroom"
+	RuleMaxServerMemory   = "MaxServerMemoryGap"
+)
+
+// EffectiveResources is the member's resources: its override when set, else spec.resources.
+func EffectiveResources(set *sqlv1alpha1.SQLInstanceSet, member sqlv1alpha1.InstanceSetMember) corev1.ResourceRequirements {
+	if member.Resources != nil {
+		return *member.Resources.DeepCopy()
+	}
+	return *set.Spec.Resources.DeepCopy()
+}
+
+// EffectiveMemory is the member's memory settings: its override when set, else spec.memory.
+func EffectiveMemory(set *sqlv1alpha1.SQLInstanceSet, member sqlv1alpha1.InstanceSetMember) sqlv1alpha1.InstanceMemorySpec {
+	if member.Memory != nil {
+		return *member.Memory
+	}
+	return set.Spec.Memory
+}
+
+// memberByName returns the named member of the set.
+func memberByName(set *sqlv1alpha1.SQLInstanceSet, name string) (sqlv1alpha1.InstanceSetMember, bool) {
+	for _, m := range set.Spec.Members {
+		if m.Name == name {
+			return m, true
+		}
+	}
+	return sqlv1alpha1.InstanceSetMember{}, false
+}
+
+func mib(mb int64) *resource.Quantity { return resource.NewQuantity(mb*1024*1024, resource.BinarySI) }
+
+// sizingProblems returns the hard refusals for one size (a member's effective size). resWhere and
+// memWhere name the fields in the messages, for example "member a: spec.members[0].resources".
+func sizingProblems(res corev1.ResourceRequirements, mem sqlv1alpha1.InstanceMemorySpec, resWhere, memWhere string) []string {
+	var problems []string
+	add := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
+	if mem.MemoryLimitMB < MinMemoryLimitMB {
+		add("%s.memoryLimitMB (%d) is below %d, the minimum SQL Server runs with", memWhere, mem.MemoryLimitMB, MinMemoryLimitMB)
+	}
+	if mem.MaxServerMemoryMB < MinMaxServerMemoryMB {
+		add("%s.maxServerMemoryMB (%d) is below %d", memWhere, mem.MaxServerMemoryMB, MinMaxServerMemoryMB)
+	}
+	if mem.MaxServerMemoryMB > mem.MemoryLimitMB {
+		add("%s.maxServerMemoryMB (%d) must be at most memoryLimitMB (%d)", memWhere, mem.MaxServerMemoryMB, mem.MemoryLimitMB)
+	}
+	for _, name := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory} {
+		req, hasReq := res.Requests[name]
+		lim, hasLim := res.Limits[name]
+		if hasReq && hasLim && req.Cmp(lim) > 0 {
+			add("%s.requests.%s (%s) is above its limit (%s)", resWhere, name, req.String(), lim.String())
+		}
+	}
+	lim, ok := res.Limits[corev1.ResourceMemory]
+	if !ok {
+		add("%s.limits.memory must be set (it must be at least memoryLimitMB + %d MiB)", resWhere, MinContainerHeadroomMB)
+	} else if lim.Cmp(*mib(mem.MemoryLimitMB+MinContainerHeadroomMB)) < 0 {
+		add("%s.limits.memory (%s) must be at least memoryLimitMB (%d) + %d MiB", resWhere, lim.String(), mem.MemoryLimitMB, MinContainerHeadroomMB)
+	}
+	return problems
+}
+
+// validateSizing checks every member's effective size. Members without any override share the
+// set default, which is then checked (and reported) once.
+func validateSizing(set *sqlv1alpha1.SQLInstanceSet) []string {
+	problems := make([]string, 0, len(set.Spec.Members))
+	defaultChecked := false
+	for i, m := range set.Spec.Members {
+		if m.Resources == nil && m.Memory == nil {
+			if !defaultChecked {
+				problems = append(problems, sizingProblems(set.Spec.Resources, set.Spec.Memory, "spec.resources", "spec.memory")...)
+				defaultChecked = true
+			}
+			continue
+		}
+		resWhere, memWhere := "spec.resources", "spec.memory"
+		if m.Resources != nil {
+			resWhere = fmt.Sprintf("spec.members[%d].resources", i)
+		}
+		if m.Memory != nil {
+			memWhere = fmt.Sprintf("spec.members[%d].memory", i)
+		}
+		prefix := fmt.Sprintf("member %s: ", m.Name)
+		problems = append(problems, sizingProblems(EffectiveResources(set, m), EffectiveMemory(set, m), prefix+resWhere, prefix+memWhere)...)
+	}
+	return problems
+}
+
+// SizingWarning is one member below a recommended sizing rule: accepted, reported with condition
+// SizingBelowRecommended and an event.
+type SizingWarning struct {
+	Member  string
+	Rule    string
+	Message string
+}
+
+// SizingWarnings returns, for every member's effective size, the recommended rules it does not meet.
+func SizingWarnings(set *sqlv1alpha1.SQLInstanceSet) []SizingWarning {
+	var out []SizingWarning
+	for _, m := range set.Spec.Members {
+		res, mem := EffectiveResources(set, m), EffectiveMemory(set, m)
+		warn := func(rule, format string, args ...any) {
+			out = append(out, SizingWarning{Member: m.Name, Rule: rule, Message: fmt.Sprintf("member %s: ", m.Name) + fmt.Sprintf(format, args...)})
+		}
+		var missing []string
+		guaranteed := true
+		for _, name := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory} {
+			req, hasReq := res.Requests[name]
+			lim, hasLim := res.Limits[name]
+			if !hasReq || !hasLim {
+				missing = append(missing, string(name))
+				guaranteed = false
+				continue
+			}
+			if req.Cmp(lim) != 0 {
+				guaranteed = false
+			}
+		}
+		if len(missing) > 0 {
+			warn(RuleResourcesSet, "requests and limits should both set %s", strings.Join(missing, " and "))
+		}
+		if !guaranteed {
+			warn(RuleGuaranteedQoS, "requests below limits (Burstable QoS): the pod is evicted before Guaranteed pods under node memory pressure; requests = limits is recommended")
+		}
+		if lim, ok := res.Limits[corev1.ResourceMemory]; ok && lim.Cmp(*mib(mem.MemoryLimitMB+RecommendedContainerHeadroomMB)) < 0 {
+			warn(RuleContainerHeadroom, "limits.memory (%s) is less than memoryLimitMB (%d) + %d MiB recommended",
+				lim.String(), mem.MemoryLimitMB, RecommendedContainerHeadroomMB)
+		}
+		if mem.MaxServerMemoryMB > mem.MemoryLimitMB-RecommendedMaxServerMemoryGapMB {
+			warn(RuleMaxServerMemory, "maxServerMemoryMB (%d) is above memoryLimitMB - %d (%d) recommended",
+				mem.MaxServerMemoryMB, RecommendedMaxServerMemoryGapMB, mem.MemoryLimitMB-RecommendedMaxServerMemoryGapMB)
+		}
+	}
+	return out
+}
 
 // Validate checks the rules that the CRD schema cannot express. A set that fails validation is
-// not acted on: no child object is created or changed.
+// not acted on: no child object is created or changed. Sizing is refused only where SQL Server
+// cannot run (see sizingProblems); the recommended margins are SizingWarnings.
 func Validate(set *sqlv1alpha1.SQLInstanceSet) []string {
 	var problems []string
 	add := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
 
-	res := set.Spec.Resources
-	for _, name := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory} {
-		req, hasReq := res.Requests[name]
-		lim, hasLim := res.Limits[name]
-		if !hasReq || !hasLim {
-			add("resources.requests and resources.limits must both set %s", name)
-			continue
-		}
-		if req.Cmp(lim) != 0 {
-			add("resources.requests.%s must equal resources.limits.%s (Guaranteed QoS)", name, name)
-		}
-	}
-	if lim, ok := res.Limits[corev1.ResourceMemory]; ok {
-		need := resource.NewQuantity((set.Spec.Memory.MemoryLimitMB+memoryHeadroomMB)*1024*1024, resource.BinarySI)
-		if lim.Cmp(*need) < 0 {
-			add("memory.memoryLimitMB (%d) must be at least %d MB below resources.limits.memory (%s)",
-				set.Spec.Memory.MemoryLimitMB, memoryHeadroomMB, lim.String())
-		}
-	}
-	if set.Spec.Memory.MaxServerMemoryMB > set.Spec.Memory.MemoryLimitMB-8192 {
-		add("memory.maxServerMemoryMB must be at most memoryLimitMB - 8192")
-	}
+	problems = append(problems, validateSizing(set)...)
 	if set.Spec.Storage.Size.IsZero() {
 		add("storage.size must be set")
 	}
