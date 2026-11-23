@@ -1650,8 +1650,8 @@ func TestEnvMemberSizeOverride(t *testing.T) {
 	}
 
 	set.Spec.Members[1].Resources = &corev1.ResourceRequirements{
-		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("400m"), corev1.ResourceMemory: resource.MustParse("6Gi")},
-		Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1500m"), corev1.ResourceMemory: resource.MustParse("6Gi")},
+		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(devCPURequest), corev1.ResourceMemory: resource.MustParse(devMemory)},
+		Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(devCPULimit), corev1.ResourceMemory: resource.MustParse(devMemory)},
 	}
 	set.Spec.Members[1].Memory = &sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 4608, MaxServerMemoryMB: 3584}
 	if err := k8sClient.Update(ctx, set); err != nil {
@@ -1687,7 +1687,7 @@ func TestEnvMemberSizeOverride(t *testing.T) {
 		t.Fatal(err)
 	}
 	cb := stsB.Spec.Template.Spec.Containers[0]
-	if stsB.ResourceVersion == versions["b"] || cb.Resources.Limits.Memory().String() != "6Gi" || cb.Resources.Requests.Cpu().String() != "400m" {
+	if stsB.ResourceVersion == versions["b"] || cb.Resources.Limits.Memory().String() != devMemory || cb.Resources.Requests.Cpu().String() != devCPURequest {
 		t.Fatalf("member b template must carry its own size: %v", cb.Resources)
 	}
 	cm := &corev1.ConfigMap{}

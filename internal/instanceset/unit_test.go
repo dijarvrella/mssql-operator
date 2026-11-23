@@ -88,7 +88,7 @@ func TestBuildStatefulSetPinnedOnDeleteNoOwner(t *testing.T) {
 		if v, _ := envValue(c, "MSSQL_ENABLE_HADR"); v != "1" {
 			t.Fatalf("hadr env %s", v)
 		}
-		if c.Resources.Limits.Memory().String() != "238Gi" {
+		if c.Resources.Limits.Memory().String() != fixtureMemoryLimit {
 			t.Fatalf("resources %v", c.Resources)
 		}
 		if c.LivenessProbe != nil {
@@ -833,13 +833,22 @@ func TestRemoteDACOnlyWhenAsked(t *testing.T) {
 	}
 }
 
+// Memory sizes used by the sizing tests: newTestSet's container memory limit and the planned dev
+// member's memory request and limit (SQLOP-18).
+const (
+	fixtureMemoryLimit = "238Gi"
+	devMemory          = "6Gi"
+	devCPURequest      = "400m"
+	devCPULimit        = "1500m"
+)
+
 // sizedSet is the planned dev size (2026-11-23): Burstable 400m/6Gi requests, 1500m/6Gi limits,
 // memoryLimitMB 4608, maxServerMemoryMB 3584. Accepted, with every member below the recommendations.
 func sizedSet() *sqlv1alpha1.SQLInstanceSet {
 	set := newTestSet("sqlop")
 	set.Spec.Resources = corev1.ResourceRequirements{
-		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("400m"), corev1.ResourceMemory: resource.MustParse("6Gi")},
-		Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("1500m"), corev1.ResourceMemory: resource.MustParse("6Gi")},
+		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(devCPURequest), corev1.ResourceMemory: resource.MustParse(devMemory)},
+		Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(devCPULimit), corev1.ResourceMemory: resource.MustParse(devMemory)},
 	}
 	set.Spec.Memory = sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 4608, MaxServerMemoryMB: 3584}
 	return set
@@ -988,7 +997,7 @@ func TestSizingWarnings(t *testing.T) {
 	}
 	// Exactly at the recommended margins: no warning.
 	s := newTestSet("sqlop")
-	s.Spec.Memory = sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 239616, MaxServerMemoryMB: 239616 - 8192}
+	s.Spec.Memory = sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 239616, MaxServerMemoryMB: 231424} // 239616 - 8192
 	if w := SizingWarnings(s); len(w) != 0 {
 		t.Fatalf("at the recommended margins: %+v", w)
 	}
@@ -1014,17 +1023,17 @@ func TestSizingWarnings(t *testing.T) {
 func TestEffectiveSizePrecedence(t *testing.T) {
 	set := newTestSet("sqlop")
 	a := set.Spec.Members[0]
-	if r := EffectiveResources(set, a); r.Limits.Memory().String() != "238Gi" {
+	if r := EffectiveResources(set, a); r.Limits.Memory().String() != fixtureMemoryLimit {
 		t.Fatalf("default resources expected, got %v", r)
 	}
 	if m := EffectiveMemory(set, a); m != set.Spec.Memory {
 		t.Fatalf("default memory expected, got %+v", m)
 	}
-	over := corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("6Gi")}}
+	over := corev1.ResourceRequirements{Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse(devMemory)}}
 	a.Resources = &over
 	a.Memory = &sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 4608, MaxServerMemoryMB: 3584}
 	r := EffectiveResources(set, a)
-	if r.Limits.Memory().String() != "6Gi" || len(r.Requests) != 0 || r.Limits.Cpu().String() != "0" {
+	if r.Limits.Memory().String() != devMemory || len(r.Requests) != 0 || r.Limits.Cpu().String() != "0" {
 		t.Fatalf("the override replaces the default as a whole: %v", r)
 	}
 	if m := EffectiveMemory(set, a); m.MemoryLimitMB != 4608 || m.MaxServerMemoryMB != 3584 {
@@ -1032,7 +1041,7 @@ func TestEffectiveSizePrecedence(t *testing.T) {
 	}
 	// The returned resources are a copy: changing them never changes the spec.
 	r.Limits[corev1.ResourceMemory] = resource.MustParse("1Gi")
-	if a.Resources.Limits.Memory().String() != "6Gi" {
+	if a.Resources.Limits.Memory().String() != devMemory {
 		t.Fatalf("EffectiveResources must return a copy")
 	}
 	set.Spec.Members[0] = a
@@ -1084,7 +1093,7 @@ func TestBuilderPerMemberEffectiveSize(t *testing.T) {
 			if sts.Annotations[AnnotationTemplateHash] != before[m.Name] {
 				t.Fatalf("member %s: another member's override must not change its template", m.Name)
 			}
-			if c.Resources.Limits.Memory().String() != "238Gi" || len(v.Items) != 0 {
+			if c.Resources.Limits.Memory().String() != fixtureMemoryLimit || len(v.Items) != 0 {
 				t.Fatalf("member %s keeps the default size: %v %+v", m.Name, c.Resources, v)
 			}
 			continue
@@ -1092,8 +1101,8 @@ func TestBuilderPerMemberEffectiveSize(t *testing.T) {
 		if sts.Annotations[AnnotationTemplateHash] == before["b"] {
 			t.Fatalf("member b's override must change its template (and so restart it)")
 		}
-		if c.Resources.Requests.Cpu().String() != "400m" || c.Resources.Limits.Cpu().String() != "1500m" ||
-			c.Resources.Requests.Memory().String() != "6Gi" || c.Resources.Limits.Memory().String() != "6Gi" {
+		if c.Resources.Requests.Cpu().String() != devCPURequest || c.Resources.Limits.Cpu().String() != devCPULimit ||
+			c.Resources.Requests.Memory().String() != devMemory || c.Resources.Limits.Memory().String() != devMemory {
 			t.Fatalf("member b resources %v", c.Resources)
 		}
 		if len(v.Items) != 1 || v.Items[0].Key != MemberConfigMapKey("b") || v.Items[0].Path != "mssql.conf" {
@@ -1120,7 +1129,7 @@ func TestBuilderPerMemberEffectiveSize(t *testing.T) {
 	if v := confVolume(sts); len(v.Items) != 0 {
 		t.Fatalf("a resources-only override keeps the default conf key: %+v", v)
 	}
-	if sts.Spec.Template.Spec.Containers[0].Resources.Limits.Cpu().String() != "1500m" {
+	if sts.Spec.Template.Spec.Containers[0].Resources.Limits.Cpu().String() != devCPULimit {
 		t.Fatalf("member c resources override not applied")
 	}
 	// A memory override equal to the default is no change at all.

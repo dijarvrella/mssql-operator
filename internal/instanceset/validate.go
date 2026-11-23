@@ -108,9 +108,10 @@ func sizingProblems(res corev1.ResourceRequirements, mem sqlv1alpha1.InstanceMem
 		}
 	}
 	lim, ok := res.Limits[corev1.ResourceMemory]
+	minLimit := mib(mem.MemoryLimitMB + MinContainerHeadroomMB)
 	if !ok {
 		add("%s.limits.memory must be set (it must be at least memoryLimitMB + %d MiB)", resWhere, MinContainerHeadroomMB)
-	} else if lim.Cmp(*mib(mem.MemoryLimitMB+MinContainerHeadroomMB)) < 0 {
+	} else if lim.Cmp(*minLimit) < 0 {
 		add("%s.limits.memory (%s) must be at least memoryLimitMB (%d) + %d MiB", resWhere, lim.String(), mem.MemoryLimitMB, MinContainerHeadroomMB)
 	}
 	return problems
@@ -156,7 +157,8 @@ func SizingWarnings(set *sqlv1alpha1.SQLInstanceSet) []SizingWarning {
 	for _, m := range set.Spec.Members {
 		res, mem := EffectiveResources(set, m), EffectiveMemory(set, m)
 		warn := func(rule, format string, args ...any) {
-			out = append(out, SizingWarning{Member: m.Name, Rule: rule, Message: fmt.Sprintf("member %s: ", m.Name) + fmt.Sprintf(format, args...)})
+			msg := fmt.Sprintf("member %s: %s", m.Name, fmt.Sprintf(format, args...))
+			out = append(out, SizingWarning{Member: m.Name, Rule: rule, Message: msg})
 		}
 		var missing []string
 		guaranteed := true
@@ -178,7 +180,8 @@ func SizingWarnings(set *sqlv1alpha1.SQLInstanceSet) []SizingWarning {
 		if !guaranteed {
 			warn(RuleGuaranteedQoS, "requests below limits (Burstable QoS): the pod is evicted before Guaranteed pods under node memory pressure; requests = limits is recommended")
 		}
-		if lim, ok := res.Limits[corev1.ResourceMemory]; ok && lim.Cmp(*mib(mem.MemoryLimitMB+RecommendedContainerHeadroomMB)) < 0 {
+		recLimit := mib(mem.MemoryLimitMB + RecommendedContainerHeadroomMB)
+		if lim, ok := res.Limits[corev1.ResourceMemory]; ok && lim.Cmp(*recLimit) < 0 {
 			warn(RuleContainerHeadroom, "limits.memory (%s) is less than memoryLimitMB (%d) + %d MiB recommended",
 				lim.String(), mem.MemoryLimitMB, RecommendedContainerHeadroomMB)
 		}
