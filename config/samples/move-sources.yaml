@@ -1,6 +1,9 @@
 # The operator's source allowlist for SQLDatabaseMove (flag --move-sources-file). Mount it into the
 # operator Deployment from a ConfigMap in sqlop-system that only cluster admins write. Without it the
 # move controller has no source access. Not part of the default installer.
+#
+# This sample is the DEV entry (cluster oms-dev-us-east-va, SQLOP-18 rehearsal, issue #39). The
+# operator refuses an entry that does not state `production` (internal/move/sources.go ParseSources).
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -12,8 +15,22 @@ data:
     - name: oms-ag
       host: oms-ag-listener.sql-ag.svc.cluster.local
       port: 1433
+      # The two instances of OMS_AG, read only, for the backup history of either replica. The old tier's
+      # headless Service in namespace sql-ag is `oms-ag-headless` (there is no Service named `oms-ag`), so
+      # the per-pod names are <pod>.oms-ag-headless.sql-ag.svc.cluster.local. Port 1433 when none is given.
       historyHosts:
-      - oms-ag-0.oms-ag.sql-ag.svc.cluster.local
-      - oms-ag-1.oms-ag.sql-ag.svc.cluster.local
+      - oms-ag-0.oms-ag-headless.sql-ag.svc.cluster.local
+      - oms-ag-1.oms-ag-headless.sql-ag.svc.cluster.local
       credentialsSecret: {namespace: sqlop, name: sqlop-legacy-sa}
+      # Required, true or false. false (dev): the entry may run without certificate pins. Dev's old tier
+      # has no persistent certificate (its mssql.conf sets no network.tlscert, so SQL Server makes a new
+      # self-signed certificate at every start) and cannot be pinned.
+      # true (production): certificateSHA256 for the listener AND historyCertificateSHA256 for every
+      # history host are required, which needs a persistent certificate on the old instances first;
+      # without them the operator refuses the file. A production entry is written for production only,
+      # never copied from this dev sample.
+      production: false
       # certificateSHA256: <64 hex: SHA-256 of the old tier's DER server certificate>
+      # historyCertificateSHA256:
+      #   oms-ag-0.oms-ag-headless.sql-ag.svc.cluster.local: <64 hex>
+      #   oms-ag-1.oms-ag-headless.sql-ag.svc.cluster.local: <64 hex>
