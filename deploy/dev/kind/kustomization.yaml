@@ -4,7 +4,8 @@
 # whose 3584 MB max server memory per member would not fit this runner): the workflow gives each
 # kind node a fake /proc/meminfo of 32 GiB so the requests schedule, and SQL Server stays near
 # 1-1.5 GiB each because max server memory is 1024 MB. CPU 1 per member (the runner has 2).
-# Storage: kind's local-path class.
+# Storage: kind's local-path class. Members by label (the workflow labels one kind node per member)
+# instead of the base's oms-dev hostname pins, and without the base's workload=sql-ag toleration.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
@@ -12,6 +13,14 @@ resources:
 patches:
 - target: {kind: SQLInstanceSet, name: dev}
   patch: |-
+    - op: replace
+      path: /spec/members
+      value:
+      - {name: a, nodeSelector: {sqlop.digitaldisruptors.tech/member: a}}
+      - {name: b, nodeSelector: {sqlop.digitaldisruptors.tech/member: b}}
+      - {name: c, nodeSelector: {sqlop.digitaldisruptors.tech/member: c}}
+    - op: remove
+      path: /spec/tolerations
     - op: replace
       path: /spec/resources
       value:

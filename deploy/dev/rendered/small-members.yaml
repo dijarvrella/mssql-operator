@@ -4297,8 +4297,3 @@ spec:
     reclaimPolicy: Retain
     size: 20Gi
     storageClassName: csi-cinder-high-speed-gen2
-  tolerations:
-  - effect: NoSchedule
-    key: sqlop.digitaldisruptors.tech/dev
-    operator: Equal
-    value: "true"

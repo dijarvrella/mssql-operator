@@ -1,11 +1,19 @@
-# Dev SQLInstanceSet. Sizing: the planned dev size decided 2026-11-23 (OQ-06/OQ-08, SQLOP-18),
-# sized for r3-16 nodes (2 vCPU / 16 GB, ~13.45 GiB and 1840m allocatable) that may also hold
-# another tier's member: Burstable 400m / 6Gi requested, limits 1500m / 6Gi, memory.memorylimitmb
-# 4608 (1.5 GiB below the container limit; at least 512 MiB is required) and max server memory 3584.
-# The operator accepts it and reports SizingBelowRecommended=True (Burstable QoS, less than 4096 MiB
-# container headroom, less than 8192 MB between max server memory and memorylimitmb); see
-# docs/dev-cluster-testing.md, "Sizing". A member can have its own size with spec.members[].resources
-# and spec.members[].memory.
+# Dev SQLInstanceSet, for the dev cluster oms-dev-us-east-va (SQLOP-18). Owner decisions OQ-06/OQ-08
+# (2026-11-23, quoted in docs/dev-cluster-testing.md "Sizing"): no new dev nodes, and the operator takes
+# the CPU/memory written here as given.
+# Placement: the three EXISTING r3-16 SQL nodes (2 vCPU / 16 GB; about 1840m CPU and 13.45 GiB
+# allocatable), beside the old OMS_AG pair, pinned by kubernetes.io/hostname, tolerating the pool's taint
+# workload=sql-ag:NoSchedule:
+#   a -> sql-ag-r3-16-node-87af57, b -> sql-ag-r3-16-node-e835dd (holds oms-ag-0),
+#   c -> sql-ag-r3-16-node-49e2e3 (holds oms-ag-1).
+# A node that OVH recreates gets a new name: update the names here. Other clusters use the
+# existing-nodes, small-members or kind variants (member labels sqlop.digitaldisruptors.tech/member=a|b|c).
+# Size: the old pair's defined spec. Memory requests = limits = 6Gi, memory.memorylimitmb 4608, max server
+# memory 3584; CPU limit 1 with CPU request 400m so it schedules beside the old pods (Burstable). The
+# operator accepts it as written and reports SizingBelowRecommended=True (an informational condition:
+# Burstable QoS, less than 4096 MiB container headroom, less than 8192 MB between max server memory and
+# memorylimitmb); it never changes these values. A member can have its own size with
+# spec.members[].resources and spec.members[].memory.
 apiVersion: sqlop.digitaldisruptors.tech/v1alpha1
 kind: SQLInstanceSet
 metadata:
@@ -17,21 +25,20 @@ spec:
   # mcr.microsoft.com/mssql/server:2025-latest (= 2025-CU11-ubuntu-24.04) on 2026-11-18.
   image: mcr.microsoft.com/mssql/server@sha256:05644dad1266ca3d445d1e8f6d2ebb9a6a03df9a39376e0f7b48917356dca9d9
   saPasswordSecretRef: {name: sqlop-dev-sa, key: password}
-  # The tester labels one node per member: kubectl label node <node> sqlop.digitaldisruptors.tech/member=a (b, c).
   members:
   - name: a
-    nodeSelector: {sqlop.digitaldisruptors.tech/member: a}
+    nodeSelector: {kubernetes.io/hostname: sql-ag-r3-16-node-87af57}
   - name: b
-    nodeSelector: {sqlop.digitaldisruptors.tech/member: b}
+    nodeSelector: {kubernetes.io/hostname: sql-ag-r3-16-node-e835dd}
   - name: c
-    nodeSelector: {sqlop.digitaldisruptors.tech/member: c}
-  # Dedicated pool: its nodes carry the taint sqlop.digitaldisruptors.tech/dev=true:NoSchedule so nothing else
-  # lands there. The existing-nodes overlay removes this toleration.
+    nodeSelector: {kubernetes.io/hostname: sql-ag-r3-16-node-49e2e3}
+  # The dev SQL pool's taint. The existing-nodes, small-members and kind variants replace members and
+  # remove this toleration.
   tolerations:
-  - {key: sqlop.digitaldisruptors.tech/dev, operator: Equal, value: "true", effect: NoSchedule}
+  - {key: workload, operator: Equal, value: sql-ag, effect: NoSchedule}
   resources:
     requests: {cpu: 400m, memory: 6Gi}
-    limits: {cpu: 1500m, memory: 6Gi}
+    limits: {cpu: "1", memory: 6Gi}
   memory:
     memoryLimitMB: 4608
     maxServerMemoryMB: 3584

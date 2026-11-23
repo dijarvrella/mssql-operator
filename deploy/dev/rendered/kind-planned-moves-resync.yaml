@@ -4297,8 +4297,3 @@ spec:
     reclaimPolicy: Retain
     size: 4Gi
     storageClassName: standard
-  tolerations:
-  - effect: NoSchedule
-    key: sqlop.digitaldisruptors.tech/dev
-    operator: Equal
-    value: "true"

@@ -1,6 +1,7 @@
-# Variant: SQL members on three existing nodes (no dedicated pool, no taint). The tester still labels
-# one node per member (sqlop.digitaldisruptors.tech/member=a|b|c). The members' requests must fit
-# the free allocatable of those nodes: see docs/dev-cluster-testing.md "Footprint".
+# Variant for another cluster: SQL members on three existing nodes chosen by label (no taint). The
+# tester labels one node per member (sqlop.digitaldisruptors.tech/member=a|b|c); this replaces the base's
+# oms-dev hostname pins and removes its workload=sql-ag toleration. The members' requests must fit the
+# free allocatable of those nodes: see docs/dev-cluster-testing.md "Footprint".
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
@@ -8,5 +9,11 @@ resources:
 patches:
 - target: {kind: SQLInstanceSet, name: dev}
   patch: |-
+    - op: replace
+      path: /spec/members
+      value:
+      - {name: a, nodeSelector: {sqlop.digitaldisruptors.tech/member: a}}
+      - {name: b, nodeSelector: {sqlop.digitaldisruptors.tech/member: b}}
+      - {name: c, nodeSelector: {sqlop.digitaldisruptors.tech/member: c}}
     - op: remove
       path: /spec/tolerations

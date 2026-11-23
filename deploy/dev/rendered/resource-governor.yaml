@@ -4261,13 +4261,13 @@ spec:
   members:
   - name: a
     nodeSelector:
-      sqlop.digitaldisruptors.tech/member: a
+      kubernetes.io/hostname: sql-ag-r3-16-node-87af57
   - name: b
     nodeSelector:
-      sqlop.digitaldisruptors.tech/member: b
+      kubernetes.io/hostname: sql-ag-r3-16-node-e835dd
   - name: c
     nodeSelector:
-      sqlop.digitaldisruptors.tech/member: c
+      kubernetes.io/hostname: sql-ag-r3-16-node-49e2e3
   memory:
     maxServerMemoryMB: 3584
     memoryLimitMB: 4608
@@ -4300,7 +4300,7 @@ spec:
       requestsAtOnce: false
   resources:
     limits:
-      cpu: 1500m
+      cpu: "1"
       memory: 6Gi
     requests:
       cpu: 400m
@@ -4317,6 +4317,6 @@ spec:
     storageClassName: csi-cinder-high-speed-gen2
   tolerations:
   - effect: NoSchedule
-    key: sqlop.digitaldisruptors.tech/dev
+    key: workload
     operator: Equal
-    value: "true"
+    value: sql-ag
