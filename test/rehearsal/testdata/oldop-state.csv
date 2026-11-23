@@ -1,0 +1,4 @@
+ts,pod,ready,restarts,last_reason,last_finished,mem_mi,cpu_m
+2026-11-19T20:58:00Z,oldop-0,true,0,,,36,3
+2026-11-19T21:00:00Z,oldop-0,true,0,,,58,40
+2026-11-19T21:01:00Z,oldop-0,true,1,OOMKilled,2026-11-19T21:00:30Z,21,2

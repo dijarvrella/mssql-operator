@@ -146,11 +146,12 @@ jobs:
           echo "$RUNNER_TEMP/kit-tools" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/kit-tools/shellcheck" --version 2>/dev/null | sed -n 2p || shellcheck --version | sed -n 2p
 
-      - name: Dev cluster kit (rendered manifests current and valid, scripts lint)
+      - name: Dev cluster kit and rehearsal tools (rendered manifests current and valid, scripts lint, offline tests)
         run: |
           make dev-render-check
           make dev-kit-lint
           make dev-kit-test
+          make rehearsal-check
           go install github.com/yannh/kubeconform/cmd/kubeconform@v0.7.0
           PATH="$(go env GOPATH)/bin:$PATH" test/devcluster/hack/validate-rendered.sh
 

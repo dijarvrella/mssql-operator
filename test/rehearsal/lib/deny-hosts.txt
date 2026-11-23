@@ -1,0 +1,18 @@
+# SQL and HTTP hosts the rehearsal tools refuse, as extended regular expressions matched against the
+# lower-case host name (no scheme, no port). This list is a second line of defence only: the
+# production cluster uses the same in-cluster names as dev (oms-ag-listener.sql-ag...), so the real
+# guard is the kube context and the cluster's kube-system UID (lib/allow-clusters.sha256).
+# Legacy Windows fleet and anything named like production:
+(^|[^a-z0-9])prod0?[0-9]([^0-9]|$)
+oms-prod
+prod-us-east
+(^|[.-])prod([.-]|$)
+production
+# Private ranges that are not the dev cluster's pod/service networks (the legacy fleet is reached
+# over a VPN in 172.16.0.0/12; dev pods and services are in 10.0.0.0/8):
+^172\.(1[6-9]|2[0-9]|3[01])\.
+^192\.168\.
+# Public production tenant sites: one label under the company domains. Dev tenants live one level
+# deeper, under the "test" subdomain, and are not matched here.
+^[a-z0-9-]+\.squiderp\.net$
+^[a-z0-9-]+\.orderio\.net$

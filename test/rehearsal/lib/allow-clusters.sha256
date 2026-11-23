@@ -1,0 +1,7 @@
+# Clusters the rehearsal tools may use, as SHA-256 of the cluster's kube-system namespace UID.
+# A cluster not listed here is refused, whatever its name or address. Production is never listed;
+# it is on ../devcluster/deny-servers.sha256, which is checked first.
+# Add one (owner decision) with:
+#   printf '%s' "$(kubectl --kubeconfig <file> --context <ctx> get ns kube-system -o jsonpath='{.metadata.uid}')" | shasum -a 256
+# oms-dev-us-east-va (context kubernetes-admin@oms-dev-us-east-va), read 2026-11-23
+uid 13d5373bb48ef96c935f9aacf707f0f13595ff036f62c65d7acccb982cc59ed9

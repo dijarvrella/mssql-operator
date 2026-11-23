@@ -206,6 +206,19 @@ dev-kit-lint: ## shellcheck the kit scripts and vet sqlkit.
 		{ echo "scripts call kubectl only with --context (through k() or the preflight)"; exit 1; }
 	go vet ./test/devcluster/...
 
+.PHONY: rehearsal-check
+rehearsal-check: ## shellcheck and offline test of the SQLOP-18 rehearsal tools (test/rehearsal; no cluster).
+	cd test/rehearsal && shellcheck -S warning -x -P .:lib *.sh lib/*.sh hack/*.sh
+	@! grep -n -E 'use-context|current-context' test/rehearsal/*.sh test/rehearsal/lib/*.sh || \
+		{ echo "the rehearsal tools must not use or change the current context"; exit 1; }
+	@# kubectl only through rh_k / rh_k_stream, or with the guarded kubeconfig and context on the same line.
+	@! grep -n -E '(^|[^_a-zA-Z-])kubectl ' test/rehearsal/*.sh | grep -v -E '^[^:]+:[0-9]+: *#' | \
+		grep -v -F -- '--kubeconfig "$$RH_KUBECONFIG" --context "$$RH_CONTEXT"' || \
+		{ echo "rehearsal tools call kubectl only through rh_k/rh_k_stream (after the guard)"; exit 1; }
+	python3 -c 'import ast, sys; [ast.parse(open(f).read(), f) for f in sys.argv[1:]]' \
+		test/rehearsal/lib/analyze.py test/rehearsal/gen/synth.py test/rehearsal/gen/scale.py
+	bash test/rehearsal/hack/test-offline.sh
+
 ##@ Deployment
 
 ifndef ignore-not-found

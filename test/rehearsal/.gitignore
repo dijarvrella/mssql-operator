@@ -1,0 +1,3 @@
+# measurement output of the tools (default REHEARSAL_OUT); attach results to the work item instead
+/out/
+__pycache__/

@@ -1,0 +1,13 @@
+# old-operator log lines in the watcher's format (shortened from dev, 2026-11-19; fields trimmed)
+2026-11-19T20:31:35.448681462Z [pod/oldop-0] {"level":"info","ts":"2026-11-19T20:31:35Z","msg":"JOIN command succeeded on secondary (awaiting role transition)","name":"oms-ag"}
+2026-11-19T20:58:24.430423252Z [pod/oldop-0] {"level":"info","ts":"2026-11-19T20:58:24Z","msg":"Detected NOT SYNCHRONIZING secondary; re-seating with SET(ROLE=SECONDARY)","name":"oms-ag"}
+2026-11-19T20:58:24.688546683Z [pod/oldop-0] {"level":"error","ts":"2026-11-19T20:58:24Z","msg":"Could not re-seat NOT SYNCHRONIZING replica","name":"oms-ag","error":"Msg 41104"}
+2026-11-19T20:58:50.162475055Z [pod/oldop-0] {"level":"info","ts":"2026-11-19T20:58:50Z","msg":"Re-seated NOT SYNCHRONIZING replica","name":"oms-ag"}
+2026-11-19T20:59:34.365192101Z [pod/oldop-0] {"level":"info","ts":"2026-11-19T20:59:34Z","msg":"Primary pod NotReady; starting failover threshold timer","name":"oms-ag"}
+2026-11-19T21:00:05.534799211Z [pod/oldop-0] {"level":"info","ts":"2026-11-19T21:00:05Z","msg":"Primary NotReady threshold exceeded; selecting failover target","name":"oms-ag"}
+2026-11-19T21:00:06.142497221Z [pod/oldop-0] {"level":"info","ts":"2026-11-19T21:00:06Z","msg":"Automatic unplanned failover succeeded","name":"oms-ag"}
+2026-11-19T21:00:45.094353807Z [pod/oldop-0] {"level":"info","ts":"2026-11-19T21:00:45Z","msg":"Msg 41104; pod in RESOLVING - issuing ALTER AG OFFLINE + bilateral endpoint restart","name":"oms-ag"}
+2026-11-19T21:00:52.653503121Z [pod/oldop-0] {"level":"info","ts":"2026-11-19T21:00:52Z","msg":"Restarting HADR endpoint on primary to clear bilateral transport state","name":"oms-ag"}
+2026-11-19T21:46:26.296865993Z [pod/oldop-0] {"level":"info","ts":"2026-11-19T21:46:26Z","msg":"Bilateral restart deferred by backoff","name":"oms-ag"}
+2026-11-19T21:47:00.000000000Z [pod/oldop-0] {"level":"info","ts":"2026-11-19T21:47:00Z","msg":"Reconciling SQLServerAvailabilityGroup","name":"oms-ag"}
+2026-11-19T21:48:00.000000000Z [pod/oldop-0] [line withheld: it mentions a password]
