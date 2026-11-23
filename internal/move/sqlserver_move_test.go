@@ -46,6 +46,7 @@ package move
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -499,6 +500,15 @@ func (m *mover) drive(what string, timeout time.Duration, every func(), done fun
 		if b := cond(cur, CondBlocked); b != nil && b.Status == metav1.ConditionTrue {
 			label += " blocked " + b.Reason + ": " + b.Message
 		}
+		if rc := cond(cur, CondReadyForCutover); rc != nil && rc.Status != metav1.ConditionTrue {
+			label += " | ready: " + rc.Reason + ": " + rc.Message
+		}
+		if v := cond(cur, CondValid); v != nil && v.Status != metav1.ConditionTrue {
+			label += " | invalid: " + v.Reason + ": " + v.Message
+		}
+		for _, ms := range cur.Status.Members {
+			label += fmt.Sprintf(" | %s %s db=%s running=%q msg=%q", ms.Member, ms.State, ms.DatabaseState, ms.Running, ms.Message)
+		}
 		if label != m.last {
 			m.t.Logf("%s [%s]: %s", what, time.Since(start).Round(time.Second), label)
 			m.last = label
@@ -507,6 +517,9 @@ func (m *mover) drive(what string, timeout time.Duration, every func(), done fun
 			return
 		}
 		if time.Since(start) > timeout {
+			if b, err := json.MarshalIndent(cur.Status, "", "  "); err == nil {
+				m.t.Logf("%s: status at the timeout:\n%s", what, b)
+			}
 			m.t.Fatalf("%s: not done after %s; %s", what, timeout, label)
 		}
 		if every != nil {
