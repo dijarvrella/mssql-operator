@@ -8,14 +8,14 @@
 # about 480m CPU and 7.1 GiB free. A node that OVH recreates gets a new name: update the names here (a known
 # limitation on dev; production uses one-node pools with member labels).
 #
-# Size: the SQLOP-18 sizing contract's planned dev size per member (the same for all three, so it is
-# written as the set-wide default): requests 400m / 6Gi, limits 1500m / 6Gi, memoryLimitMB 4608,
-# maxServerMemoryMB 3584 (the same SQL limit as the old pair). It is Burstable, not Guaranteed, and below
-# the headroom main recommends. An operator and CRD WITH the sizing contract accept it and report the
-# condition SizingBelowRecommended. Main today refuses it twice: the CRD rule "maxServerMemoryMB <=
-# memoryLimitMB - 8192" fails the apply, and the operator's validation (Guaranteed QoS, limit >=
-# memoryLimitMB + 4096 MiB) would set phase Invalid. Install this variant only with an operator and CRDs
-# built with the sizing contract.
+# Size: the old pair's defined spec (owner decision 2026-11-23, OQ-06/OQ-08, quoted in
+# docs/design/17-dev-rehearsal.md): memory requests = limits = 6Gi, memoryLimitMB 4608, maxServerMemoryMB
+# 3584 (the same SQL limit as the old pair), CPU limit 1 with CPU request 400m so it schedules beside the
+# old pods. The operator takes it as written and never changes it; it reports the informational condition
+# SizingBelowRecommended=True (Burstable QoS, less than the recommended headroom) and nothing else. The
+# base variant holds the same placement and size since the sizing change; this variant states them again
+# so it stays pinned to oms-dev whatever the base becomes. Install it only with an operator and CRDs built
+# with the sizing change (main before it refuses this size).
 #
 # The kit's tier and the rehearsal's new tier (namespace sqlop, in squiderp/k8s clusters/dev) need the
 # same room on these nodes: run one of them at a time, never both.
@@ -43,7 +43,7 @@ patches:
       path: /spec/resources
       value:
         requests: {cpu: 400m, memory: 6Gi}
-        limits: {cpu: 1500m, memory: 6Gi}
+        limits: {cpu: "1", memory: 6Gi}
     - op: replace
       path: /spec/memory
       value: {memoryLimitMB: 4608, maxServerMemoryMB: 3584}

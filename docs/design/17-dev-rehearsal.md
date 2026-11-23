@@ -6,8 +6,8 @@ reports on the migration path, the dev cluster, the dev kit and the production d
 then changed by the owner's answers OQ-06, OQ-07 and OQ-08 of 2026-11-23 (section "Owner decisions").
 
 **What changed since the first plan, in one paragraph.** The first plan asked for three new r3-32 nodes for the new
-tier (D1 option A). The owner rejected new nodes and asked instead that the operator let the user set the memory and
-CPU of each member. The new three-member tier therefore runs on the **three existing r3-16 SQL nodes of the dev
+tier (D1 option A). The owner rejected new nodes and asked instead that the operator take the memory and CPU the
+user defines as given (OQ-06 and OQ-08, quoted verbatim in "Owner decisions"). The new three-member tier therefore runs on the **three existing r3-16 SQL nodes of the dev
 cluster, beside the old OMS_AG pair**, at a size the operator accepts after the sizing change below. The dev
 infrastructure is not changed (the infra pull request for the three pools was closed unmerged). The owner also
 approved the dev test data, the dev-only backups with a dev-only S3 key, the privileged network-cut pods and the kit
@@ -48,9 +48,11 @@ All three carry the label and taint `workload=sql-ag` (`NoSchedule`). Members ar
 `nodeSelector: {kubernetes.io/hostname: <node>}` and tolerate `workload=sql-ag:NoSchedule`. No member label is put on
 a node and no node is added.
 
-**Size of each member (planned dev size).** requests `cpu 400m`, `memory 6Gi`; limits `cpu 1500m`, `memory 6Gi`;
-`memory.memoryLimitMB 4608`, `memory.maxServerMemoryMB 3584` (the same SQL memory limit as the old pair). On
-`e835dd` and `49e2e3` that leaves about 80m CPU and 1.1 GiB of requests free; on `87af57` about 980m and 7.2 GiB.
+**Size of each member: the old pair's defined spec.** Memory requests = limits = `6Gi`;
+`memory.memoryLimitMB 4608`, `memory.maxServerMemoryMB 3584` (the same SQL memory limit as the old pair); CPU limit
+`1` (as the old pair) with CPU request `400m` so the member schedules beside the old pod (the old pod already
+requests 1 CPU of the node's 1840m). On `e835dd` and `49e2e3` that leaves about 80m CPU and 1.1 GiB of requests free;
+on `87af57` about 980m and 7.2 GiB. No new or bigger nodes.
 
 **Sizing contract (operator change, built in a sibling SQLOP-18 branch).** Main today accepts only Guaranteed
 members with `limits.memory >= memoryLimitMB + 4096 MiB` and `maxServerMemoryMB <= memoryLimitMB - 8192`, so the
@@ -58,11 +60,16 @@ smallest member is 13 GiB and nothing fits beside the old pair. After the change
 - `spec.resources` and `spec.memory` stay the set-wide default. Each member may override them with
   `spec.members[].resources` (`corev1.ResourceRequirements`) and `spec.members[].memory` (`InstanceMemorySpec`). A
   member's effective size is its override, otherwise the set default.
-- The operator honours what the user writes. It refuses only what SQL Server cannot run: `memoryLimitMB < 2048`;
-  `maxServerMemoryMB < 1024`; `maxServerMemoryMB > memoryLimitMB`; a container memory limit that is not above
-  `memoryLimitMB` by at least 512 MiB; a resources block with a request above its limit.
-- Today's fixed rules (Guaranteed QoS, 4096 MiB headroom, 8192 MiB below the SQL limit) become recommendations: a
-  member under them sets the condition `SizingBelowRecommended` (True, with a reason naming the member and the rule).
+- The operator takes what the user writes as given (owner rule, "Owner decisions" D1): it never rewrites the size
+  fields (no mutating webhook, no defaulting code, no CRD default on them; the controller updates the set object
+  only for its finalizer and otherwise patches status) and never asks for nodes. It refuses only what SQL Server
+  cannot start with or what cannot be scheduled: `memoryLimitMB < 2048`; `maxServerMemoryMB < 1024`;
+  `maxServerMemoryMB > memoryLimitMB`; a request above its limit; and, as built, a container memory limit that is
+  missing or less than `memoryLimitMB + 512 MiB`. The set-wide default is checked even when every member overrides it.
+- Today's fixed rules (13 GiB minimum, Guaranteed QoS / CPU requests = limits, 4096 MiB headroom, 8192 MiB below the
+  SQL limit) are no longer rules: a member under them sets the informational condition `SizingBelowRecommended`
+  (True, with a reason naming the member and the rule) and nothing else happens. Limits without requests count as
+  Guaranteed (the API server defaults the requests to the limits).
 
 The dev kit's variant for this cluster (`deploy/dev/oms-dev`) and the k8s manifest of the new tier use the planned
 dev size. Main's operator and CRDs refuse that size until the sizing change is merged and deployed.
@@ -73,9 +80,13 @@ dev size. Main's operator and CRDs refuse that size until the sizing change is m
   (and a failover of OMS_AG voids every open move). The old-pair baseline (Phase 2) is therefore taken before the
   new tier exists, and new-tier node cuts aim first at `87af57` (member a, no old-tier pod). One extra cut on a
   shared node measures the effect on both tiers at once.
-- **CPU contention.** On `e835dd` and `49e2e3` the member requests 400m and may burst to 1500m, the old replica
-  holds 1 CPU, and the node has 2 vCPU. The two SQL Servers compete for the same cores under load, and the
-  member is Burstable, not Guaranteed.
+- **CPU contention.** On `e835dd` and `49e2e3` the member requests 400m and may burst to its limit of 1 CPU, the
+  old replica holds 1 CPU, and the node has 2 vCPU (1840m allocatable). Together the two SQL Servers can ask for
+  the whole node, so they compete for the same cores under load; the member is Burstable, not Guaranteed, and the
+  old pod (requests = limits) keeps its CPU first.
+- **Memory.** The member's 6Gi plus the old replica's 6Gi is 12 GiB of the node's 13.45 GiB allocatable: no room for
+  a second member, a bigger member, or a third SQL pod on the two shared nodes. Under node memory pressure the
+  Burstable member is evicted before the Guaranteed old pod.
 - **Slower and noisier timings.** Seeding, redo, catch-up after a cut and the scale test are slower than on
   production's r3-256 nodes. Durations measured here are an upper bound and a comparison between runs, not a
   production estimate. Write-loss and correctness results are unaffected.
@@ -118,7 +129,7 @@ dev size. Main's operator and CRDs refuse that size until the sizing change is m
 | | Production (described only) | Dev rehearsal |
 |---|---|---|
 | Old tier | OMS_AG, 2 x r3-256, 83 DBs + 13 standalone | OMS_AG on 2 of the 3 r3-16 SQL nodes, 1 real + 5 synthetic DBs, 1 standalone synthetic DB |
-| New tier | 3 new r3-256 nodes beside the old pool, one-node pools with member labels | the same 3 r3-16 nodes, shared with the old pair, pinned by hostname, 400m-1500m CPU / 6 GiB per member |
+| New tier | 3 new r3-256 nodes beside the old pool, one-node pools with member labels | the same 3 r3-16 nodes, shared with the old pair, pinned by hostname, 400m-1 CPU / 6 GiB per member |
 | Edition | Enterprise (`EnterpriseCore`) | `EnterpriseDeveloper`; the production manifest is checked by server-side dry run |
 | SQL image | FTS image, same build as OMS_AG | the same FTS digest (17.0.5005.3, CU9) |
 | Spread | from a re-measured placement | 2/2/2 from the same placement script and weights |
@@ -396,9 +407,18 @@ False on every production member.
 
 ## Owner decisions
 
-**D1. Room for the new tier on dev. Decided 2026-11-23 (OQ-06, OQ-08): no new nodes; the operator honours the size
-the user writes per member; the new tier runs on the three existing r3-16 SQL nodes beside the old pair.** The
-infra pull request for three r3-32 pools was closed unmerged. Consequences: section "Where it runs".
+**D1. Room for the new tier on dev. Decided 2026-11-23 (OQ-06, OQ-08).** OQ-06 asked whether to add three dev
+nodes because the operator refused a SQL copy under 13 GiB. Answer (20:05Z), verbatim: "sounds stupid that operator
+doesn’t allow you to set your own spec of memory per node etc." OQ-08 asked the owner to confirm a reading of that
+answer. Answer (21:14Z), verbatim: "no but if I define a cluster just because operator manages it shouldn’t try to
+overwrite those values and bring new nodes etc. to make it match. it should honor the predefined cpu/memory specs".
+OQ-08 did not confirm the reading as written; the rule taken from it: the CPU/memory the user defines are taken as
+given; the operator never rewrites them, never refuses them with its own sizing rules and never asks for new or
+bigger nodes; it refuses only a value SQL Server itself cannot start with or a spec that cannot be scheduled (a
+request above its limit); the old fixed rules (13 GiB minimum, 8 GiB gap, CPU requests = limits) are at most an
+informational status line, never an action. No new dev nodes: the new tier runs at the old pair's defined spec on
+the three existing r3-16 SQL nodes beside the old pair. The infra pull request for three r3-32 pools was closed
+unmerged. Consequences: section "Where it runs".
 
 **D2. Dev test data, backups and fault pods. Decided 2026-11-23 (OQ-07): yes, all three** — the synthetic and
 standalone databases in dev OMS_AG's instances; dev-only backup jobs with a dev-only S3 key scoped to the dev bucket;

@@ -148,9 +148,10 @@ the kit). `hack/test-preflight.sh` covers each of these.
 - checks each member's nodeSelector from the variant: exactly one node per member, three different nodes.
 
 **Variant `oms-dev`** (`deploy/dev/oms-dev`): members a/b/c on `sql-ag-r3-16-node-87af57`, `-e835dd`, `-49e2e3`
-by `kubernetes.io/hostname`, toleration `workload=sql-ag:NoSchedule`, the planned dev size of the SQLOP-18 sizing
-contract (requests 400m / 6Gi, limits 1500m / 6Gi, memoryLimitMB 4608, maxServerMemoryMB 3584), MAXDOP 1. Main's
-CRD and operator refuse that size; the variant needs an operator and CRDs built with the sizing contract. The kit's
+by `kubernetes.io/hostname`, toleration `workload=sql-ag:NoSchedule`, the dev size (the old pair's defined spec:
+memory requests = limits = 6Gi, memoryLimitMB 4608, maxServerMemoryMB 3584, CPU limit 1 with request 400m; see
+"Sizing"), MAXDOP 1. The base variant has the same placement and size; `oms-dev` states them again so it stays pinned
+to this cluster. An operator and CRDs from before the sizing change refuse that size. The kit's
 tier and the rehearsal's new tier (namespace `sqlop`) need the same room on these three nodes: one at a time.
 
     test/devcluster/install.sh --kubeconfig ~/.kube/oms-dev-us-east-va.yaml \
@@ -280,7 +281,7 @@ the decisions above.
    `kubectl --kubeconfig <file> --context <ctx> -n kube-public create configmap sqlop-devkit-allowed --from-literal=allowed=true`.
    The base variant pins the members to the three oms-dev SQL nodes by `kubernetes.io/hostname` and
    tolerates their taint `workload=sql-ag:NoSchedule`: no node is labelled or tainted (install.sh checks
-   each member's nodeSelector from the kit change of PR #42 on; before it, it checks the member labels).
+   that each member's nodeSelector selects exactly one node).
    On another cluster (existing-nodes, small-members), label one node per member:
    `kubectl --kubeconfig <file> --context <ctx> label node <node> sqlop.digitaldisruptors.tech/member=a` (b, c).
 2. Pick the operator image digest from the image workflow's job summary on main, and the sqlkit
