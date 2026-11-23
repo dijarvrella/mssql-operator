@@ -105,14 +105,16 @@ the error class (timeout, refused, reset, TLS) in the message.
   = limits) are at most an informational status line, never an action; no new dev nodes. Each member
   can have its own size. The proposal above (an `--allow-small-members` flag with
   `spec.memory.smallMember`) was not taken.
-  - **Refused (spec Invalid, nothing created or changed)** only where SQL Server cannot run:
-    `memoryLimitMB < 2048`; `maxServerMemoryMB < 1024`; `maxServerMemoryMB > memoryLimitMB`; a
-    container memory limit that is missing or less than `memoryLimitMB + 512 MiB`; a request above
-    its limit. The CRD refuses the first three (on `spec.memory` and on every
-    `spec.members[].memory`); the controller's validation checks all of them on the set-wide
-    default (even when every member overrides it) and on each member's effective size.
-  - **Recommended (accepted, reported):** requests = limits for cpu and memory (Guaranteed QoS),
-    `limits.memory >= memoryLimitMB + 4096 MiB`, `maxServerMemoryMB <= memoryLimitMB - 8192`. A
+  - **Refused (spec Invalid, nothing created or changed)** only for a value SQL Server itself cannot
+    start with or a spec that cannot be scheduled: `memoryLimitMB < 2048`; `maxServerMemoryMB <
+    1024`; a request above its limit. The CRD refuses the first two (on `spec.memory` and on every
+    `spec.members[].memory`); the controller's validation checks all three on the set-wide default
+    (even when every member overrides it) and on each member's effective size. A missing container
+    memory limit, a container limit close to or below `memoryLimitMB`, and `maxServerMemoryMB >
+    memoryLimitMB` (SQL Server caps it) are not refused (they were until the SQLOP-18 review).
+  - **Recommended (accepted, reported):** cpu and memory limits set, requests = limits for cpu and
+    memory (Guaranteed QoS), `limits.memory >= memoryLimitMB + 4096 MiB`, `maxServerMemoryMB <=
+    memoryLimitMB - 8192`. A
     member below any of them sets condition `SizingBelowRecommended=True`; the reason lists
     `member:Rule` pairs (rules `GuaranteedQoS`, `ResourcesSet`, `ContainerHeadroom`,
     `MaxServerMemoryGap`, for example `a:GuaranteedQoS,a:ContainerHeadroom`), the message has the

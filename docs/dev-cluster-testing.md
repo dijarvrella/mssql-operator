@@ -172,14 +172,17 @@ OQ-08 did not confirm the reading as it was written; its answer is the rule:
 
 What the operator does (phase `Invalid`, nothing created or changed, only for these):
 
-- `memoryLimitMB < 2048` (SQL Server does not start below 2000 MB), `maxServerMemoryMB < 1024`,
-  `maxServerMemoryMB > memoryLimitMB` (CRD and controller);
-- a request above its limit (the pod cannot be created), and a container memory limit that is missing
-  or less than `memoryLimitMB + 512 MiB` (controller).
+- `memoryLimitMB < 2048` (SQL Server does not start below 2000 MB) and `maxServerMemoryMB < 1024`
+  (sp_configure rejects it) (CRD and controller);
+- a request above its limit (the pod cannot be created) (controller).
+
+Nothing else about the size is refused: a missing container memory limit, a container limit close to
+or below `memoryLimitMB`, and `maxServerMemoryMB > memoryLimitMB` (SQL Server caps it) are accepted
+and only reported.
 
 These are checked on the set-wide default (`spec.resources` with `spec.memory`) even when every member
 overrides it, and on every member's effective size. The former rules are reported, not enforced:
-requests = limits (Guaranteed QoS), `limits.memory >= memoryLimitMB + 4096 MiB` and
+cpu and memory limits set, requests = limits (Guaranteed QoS), `limits.memory >= memoryLimitMB + 4096 MiB` and
 `maxServerMemoryMB <= memoryLimitMB - 8192`. A member below one of them is accepted and reported with
 condition `SizingBelowRecommended=True` (reason `member:Rule,...`, for example
 `a:GuaranteedQoS,a:ContainerHeadroom,a:MaxServerMemoryGap`) and a Warning event; nothing else follows
@@ -373,7 +376,8 @@ real-SQL harness, not by this kit.
 ## Hooks the operator needs (listed, not added in SQLOP-15)
 
 - Sizing: done differently in SQLOP-18 (owner decision 2026-11-23): no flag; the operator honours
-  the written size, refuses only what SQL Server cannot run and reports the rest with
+  the written size, refuses only what SQL Server cannot start with (or a request above its limit)
+  and reports the rest with
   `SizingBelowRecommended` (see "Sizing" and design/16-dev-cluster-findings.md, D6).
 - `SQLOP_FAULT_AT=<step>` fault points (design T08) so a leader kill can be placed at each step.
 - A SQL statement audit log (design 10.2 criterion 5: "never sends non-forced FAILOVER").
@@ -394,7 +398,7 @@ Written up with measurements, sample sizes, what was not determined and proposed
 | D3 | fixed on main eb3f8eb | JOIN failed after 5 s (per-read timeout in the operator's SQL client) |
 | D4 | Low | the operator logs none of its decisions or statements |
 | D5 | Low | SQL pods meet PodSecurity baseline, not restricted |
-| D6 | Medium (testability; fixed: SQLOP-18) | the smallest accepted member was 2 CPU / 13 GiB; now only what SQL Server cannot run is refused, the rest is `SizingBelowRecommended` |
+| D6 | Medium (testability; fixed: SQLOP-18) | the smallest accepted member was 2 CPU / 13 GiB; now only what SQL Server cannot start with (or a request above its limit) is refused, the rest is `SizingBelowRecommended` |
 | D7 | design claim contradicted (n = 20, kind only) | commits stall ~10 s (session timeout) when a synchronous secondary disappears |
 | D8 | Medium | after the documented manual recovery a secondary stayed NOT SYNCHRONIZING |
 | D9 | Medium (n = 4, kind only) | writes resumed 50-90 s after a cut HADR link came back |

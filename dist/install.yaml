@@ -2448,16 +2448,16 @@ spec:
                       properties:
                         maxServerMemoryMB:
                           description: |-
-                            MaxServerMemoryMB is applied with sp_configure 'max server memory (MB)'. At least 1024 and
-                            at most memoryLimitMB; memoryLimitMB - 8192 or less is recommended.
+                            MaxServerMemoryMB is applied with sp_configure 'max server memory (MB)'. At least 1024;
+                            memoryLimitMB - 8192 or less is recommended (above memoryLimitMB, SQL Server caps it).
                           format: int64
                           minimum: 1024
                           type: integer
                         memoryLimitMB:
                           description: |-
                             MemoryLimitMB is written to mssql.conf as memory.memorylimitmb (what SQL Server treats as
-                            physical memory). SQL Server needs at least 2048. The container memory limit must be at least
-                            512 MiB above it; 4096 MiB is recommended.
+                            physical memory). SQL Server needs at least 2048. A container memory limit at least 4096 MiB
+                            above it is recommended, not required.
                           format: int64
                           minimum: 2048
                           type: integer
@@ -2465,9 +2465,6 @@ spec:
                       - maxServerMemoryMB
                       - memoryLimitMB
                       type: object
-                      x-kubernetes-validations:
-                      - message: maxServerMemoryMB must be at most memoryLimitMB
-                        rule: self.maxServerMemoryMB <= self.memoryLimitMB
                     name:
                       description: 'Name of the member (a, b, c). Permanent: it is
                         part of the pod, PVC and replica names.'
@@ -2562,16 +2559,16 @@ spec:
                 properties:
                   maxServerMemoryMB:
                     description: |-
-                      MaxServerMemoryMB is applied with sp_configure 'max server memory (MB)'. At least 1024 and
-                      at most memoryLimitMB; memoryLimitMB - 8192 or less is recommended.
+                      MaxServerMemoryMB is applied with sp_configure 'max server memory (MB)'. At least 1024;
+                      memoryLimitMB - 8192 or less is recommended (above memoryLimitMB, SQL Server caps it).
                     format: int64
                     minimum: 1024
                     type: integer
                   memoryLimitMB:
                     description: |-
                       MemoryLimitMB is written to mssql.conf as memory.memorylimitmb (what SQL Server treats as
-                      physical memory). SQL Server needs at least 2048. The container memory limit must be at least
-                      512 MiB above it; 4096 MiB is recommended.
+                      physical memory). SQL Server needs at least 2048. A container memory limit at least 4096 MiB
+                      above it is recommended, not required.
                     format: int64
                     minimum: 2048
                     type: integer
@@ -2579,9 +2576,6 @@ spec:
                 - maxServerMemoryMB
                 - memoryLimitMB
                 type: object
-                x-kubernetes-validations:
-                - message: maxServerMemoryMB must be at most memoryLimitMB
-                  rule: self.maxServerMemoryMB <= self.memoryLimitMB
               mssqlConf:
                 additionalProperties:
                   type: string

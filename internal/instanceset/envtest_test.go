@@ -346,7 +346,7 @@ func TestEnvSchemaValidation(t *testing.T) {
 	bad := map[string]func(s *sqlv1alpha1.SQLInstanceSet){
 		"image by tag":       func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Image = "ghcr.io/x/y:latest" },
 		"eula":               func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.AcceptEULA = false },
-		"max server memory":  func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Memory.MaxServerMemoryMB = 237569 },
+		"max server memory":  func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Memory.MaxServerMemoryMB = 1023 },
 		"two members":        func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Members = s.Spec.Members[:2] },
 		"duplicate members":  func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Members[1].Name = "a" },
 		"unknown edition":    func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Edition = "Developer" },
@@ -358,7 +358,7 @@ func TestEnvSchemaValidation(t *testing.T) {
 			s.Spec.Memory = sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 2047, MaxServerMemoryMB: 1024}
 		},
 		"member max server memory": func(s *sqlv1alpha1.SQLInstanceSet) {
-			s.Spec.Members[1].Memory = &sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 4608, MaxServerMemoryMB: 4609}
+			s.Spec.Members[1].Memory = &sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 4608, MaxServerMemoryMB: 1023}
 		},
 		"member memory limit below 2048": func(s *sqlv1alpha1.SQLInstanceSet) {
 			s.Spec.Members[1].Memory = &sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 2000, MaxServerMemoryMB: 1024}
@@ -370,6 +370,24 @@ func TestEnvSchemaValidation(t *testing.T) {
 		mutate(s)
 		if err := k8sClient.Create(ctx, s); err == nil {
 			t.Errorf("%s: create should have been refused", name)
+		}
+	}
+
+	// SQLOP-18 (OQ-08): the schema takes the user's sizing as given; maxServerMemoryMB above
+	// memoryLimitMB is accepted (SQL Server caps it), set-wide and per member.
+	for name, mutate := range map[string]func(s *sqlv1alpha1.SQLInstanceSet){
+		"max-above-limit": func(s *sqlv1alpha1.SQLInstanceSet) {
+			s.Spec.Memory.MaxServerMemoryMB = 237569
+		},
+		"member-max-above-limit": func(s *sqlv1alpha1.SQLInstanceSet) {
+			s.Spec.Members[1].Memory = &sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 4608, MaxServerMemoryMB: 4609}
+		},
+	} {
+		s := newTestSet(h.ns)
+		s.Name = "given-" + name
+		mutate(s)
+		if err := k8sClient.Create(ctx, s); err != nil {
+			t.Errorf("%s: the schema must accept it: %v", name, err)
 		}
 	}
 

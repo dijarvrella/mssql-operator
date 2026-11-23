@@ -186,9 +186,6 @@ func TestValidate(t *testing.T) {
 		"cpu request above its limit": func(s *sqlv1alpha1.SQLInstanceSet) {
 			s.Spec.Resources.Requests[corev1.ResourceCPU] = resource.MustParse("32")
 		},
-		// 238Gi = 243712 MiB; 243300 + 512 > 243712.
-		"memoryLimitMB within 512 MiB of the limit": func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Memory.MemoryLimitMB = 243300 },
-		"maxServerMemory above memoryLimitMB":       func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Memory.MaxServerMemoryMB = 237569 },
 		"reserved conf key": func(s *sqlv1alpha1.SQLInstanceSet) {
 			s.Spec.MSSQLConf = map[string]string{"memory.memorylimitmb": "1"}
 		},
@@ -200,9 +197,6 @@ func TestValidate(t *testing.T) {
 		"client without select": func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Network.Clients[0].NamespaceSelector = nil },
 		"bad cidr":              func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Network.BackupEgress.CIDRs = []string{"51.81/16"} },
 		"no storage":            func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Storage.Size = resource.Quantity{} },
-		"no memory limit": func(s *sqlv1alpha1.SQLInstanceSet) {
-			delete(s.Spec.Resources.Limits, corev1.ResourceMemory)
-		},
 		"empty namespace selector": func(s *sqlv1alpha1.SQLInstanceSet) {
 			s.Spec.Network.Clients[0].NamespaceSelector = &metav1.LabelSelector{}
 		},
@@ -862,7 +856,8 @@ func warningRules(ws []SizingWarning) map[string]bool {
 	return out
 }
 
-// SQLOP-18: only what SQL Server cannot run is refused; each refusal is tested at its boundary.
+// SQLOP-18 (OQ-08): only a value SQL Server cannot start with, or a request above its limit, is
+// refused; each refusal is tested at its boundary.
 func TestValidateSizingHardRefusals(t *testing.T) {
 	if p := Validate(sizedSet()); len(p) != 0 {
 		t.Fatalf("the planned dev size must be accepted: %v", p)
@@ -875,14 +870,6 @@ func TestValidateSizingHardRefusals(t *testing.T) {
 			s.Spec.Memory = sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 2047, MaxServerMemoryMB: 1024}
 		}, "below 2048"},
 		"maxServerMemoryMB below 1024": {func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Memory.MaxServerMemoryMB = 1023 }, "below 1024"},
-		"maxServerMemoryMB above memoryLimitMB": {func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Memory.MaxServerMemoryMB = 4609 },
-			"must be at most memoryLimitMB"},
-		"container limit within 512 MiB": {func(s *sqlv1alpha1.SQLInstanceSet) {
-			// 6Gi = 6144 MiB; 5633 + 512 = 6145.
-			s.Spec.Memory.MemoryLimitMB = 5633
-		}, "must be at least memoryLimitMB (5633) + 512 MiB"},
-		"no memory limit": {func(s *sqlv1alpha1.SQLInstanceSet) { delete(s.Spec.Resources.Limits, corev1.ResourceMemory) },
-			"limits.memory must be set"},
 		"memory request above limit": {func(s *sqlv1alpha1.SQLInstanceSet) {
 			s.Spec.Resources.Requests[corev1.ResourceMemory] = resource.MustParse("7Gi")
 		}, "requests.memory (7Gi) is above its limit"},
@@ -897,12 +884,6 @@ func TestValidateSizingHardRefusals(t *testing.T) {
 			r.Requests[corev1.ResourceMemory] = resource.MustParse("8Gi")
 			s.Spec.Members[2].Resources = r
 		}, "member c: spec.members[2].resources.requests.memory"},
-		"member resources override too small for the default memory": {func(s *sqlv1alpha1.SQLInstanceSet) {
-			s.Spec.Members[0].Resources = &corev1.ResourceRequirements{
-				Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("4Gi")},
-				Limits:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("4Gi")},
-			}
-		}, "member a: spec.members[0].resources.limits.memory (4Gi) must be at least memoryLimitMB (4608)"},
 	}
 	for name, c := range cases {
 		s := sizedSet()
@@ -914,9 +895,9 @@ func TestValidateSizingHardRefusals(t *testing.T) {
 	}
 	// Exactly at each boundary is accepted.
 	s := sizedSet()
-	s.Spec.Memory = sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 5632, MaxServerMemoryMB: 5632} // 5632 + 512 = 6144
+	s.Spec.Memory = sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 2048, MaxServerMemoryMB: 1024}
 	if p := Validate(s); len(p) != 0 {
-		t.Fatalf("limit = memoryLimitMB + 512 MiB and maxServerMemory = memoryLimitMB must be accepted: %v", p)
+		t.Fatalf("memoryLimitMB 2048 and maxServerMemoryMB 1024 must be accepted: %v", p)
 	}
 	s = sizedSet()
 	s.Spec.Resources.Limits[corev1.ResourceMemory] = resource.MustParse("2560Mi")
@@ -927,7 +908,7 @@ func TestValidateSizingHardRefusals(t *testing.T) {
 	}
 	// A shared default is reported once, not once per member.
 	s = sizedSet()
-	s.Spec.Memory.MaxServerMemoryMB = 9000
+	s.Spec.Memory.MaxServerMemoryMB = 1000
 	if p := Validate(s); len(p) != 1 {
 		t.Fatalf("one problem for the shared default expected, got %v", p)
 	}
@@ -940,8 +921,8 @@ func TestValidateSizingHardRefusals(t *testing.T) {
 	if p := Validate(s); len(p) != 0 {
 		t.Fatalf("valid default and valid overrides must be accepted: %v", p)
 	}
-	s.Spec.Memory = sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 4608, MaxServerMemoryMB: 4609}
-	if p := Validate(s); len(p) != 1 || !strings.Contains(p[0], "spec.memory.maxServerMemoryMB (4609)") || strings.Contains(p[0], "member ") {
+	s.Spec.Memory = sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 4608, MaxServerMemoryMB: 1023}
+	if p := Validate(s); len(p) != 1 || !strings.Contains(p[0], "spec.memory.maxServerMemoryMB (1023)") || strings.Contains(p[0], "member ") {
 		t.Fatalf("an invalid default must be refused even when every member overrides it: %v", p)
 	}
 	s.Spec.Memory = sizedSet().Spec.Memory
@@ -955,6 +936,64 @@ func TestValidateSizingHardRefusals(t *testing.T) {
 	delete(s.Spec.Resources.Limits, corev1.ResourceCPU)
 	if p := Validate(s); len(p) != 0 {
 		t.Fatalf("missing cpu is a recommendation, not a refusal: %v", p)
+	}
+}
+
+// SQLOP-18 (OQ-08): the operator's own margins are never refusals. A missing container memory
+// limit, a container limit at or below memoryLimitMB, and maxServerMemoryMB above memoryLimitMB
+// (SQL Server caps it) are accepted and reported as SizingWarnings.
+func TestValidateSizingTakenAsGiven(t *testing.T) {
+	cases := map[string]struct {
+		mutate func(s *sqlv1alpha1.SQLInstanceSet)
+		want   []string
+	}{
+		"maxServerMemoryMB above memoryLimitMB": {func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Memory.MaxServerMemoryMB = 4609 },
+			[]string{RuleMaxServerMemory}},
+		"container limit within 512 MiB of memoryLimitMB": {func(s *sqlv1alpha1.SQLInstanceSet) {
+			s.Spec.Memory = sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 5633, MaxServerMemoryMB: 3584} // 6Gi = 6144 MiB
+		}, []string{RuleContainerHeadroom}},
+		"container limit below memoryLimitMB": {func(s *sqlv1alpha1.SQLInstanceSet) {
+			s.Spec.Memory = sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 8192, MaxServerMemoryMB: 3584}
+		}, []string{RuleContainerHeadroom}},
+		"no memory limit": {func(s *sqlv1alpha1.SQLInstanceSet) { delete(s.Spec.Resources.Limits, corev1.ResourceMemory) },
+			[]string{RuleResourcesSet, RuleGuaranteedQoS}},
+		"no resources at all": {func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Resources = corev1.ResourceRequirements{} },
+			[]string{RuleResourcesSet, RuleGuaranteedQoS}},
+		"member resources override smaller than the default memory": {func(s *sqlv1alpha1.SQLInstanceSet) {
+			s.Spec.Members[0].Resources = &corev1.ResourceRequirements{
+				Requests: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("4Gi")},
+				Limits:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("4Gi")},
+			}
+		}, []string{RuleContainerHeadroom}},
+	}
+	for name, c := range cases {
+		s := sizedSet()
+		c.mutate(s)
+		if p := Validate(s); len(p) != 0 {
+			t.Errorf("%s: must be accepted as given, got %v", name, p)
+		}
+		got := warningRules(SizingWarnings(s))
+		member := "b"
+		if s.Spec.Members[0].Resources != nil {
+			member = "a"
+		}
+		for _, rule := range c.want {
+			if !got[member+":"+rule] {
+				t.Errorf("%s: want warning %s:%s, got %v", name, member, rule, got)
+			}
+		}
+	}
+	// The cap is named in the warning.
+	s := sizedSet()
+	s.Spec.Memory.MaxServerMemoryMB = 4609
+	found := false
+	for _, w := range SizingWarnings(s) {
+		if w.Rule == RuleMaxServerMemory && strings.Contains(w.Message, "SQL Server caps it at memoryLimitMB") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("maxServerMemoryMB above memoryLimitMB must say SQL Server caps it: %+v", SizingWarnings(s))
 	}
 }
 

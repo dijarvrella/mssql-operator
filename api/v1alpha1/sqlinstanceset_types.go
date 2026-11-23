@@ -68,21 +68,20 @@ type InstanceSetMember struct {
 	Memory *InstanceMemorySpec `json:"memory,omitempty"`
 }
 
-// InstanceMemorySpec sets the memory SQL Server sees and uses. Only what SQL Server cannot run is
-// refused (decided 2026-11-23, OQ-06/OQ-08): memoryLimitMB below 2048, maxServerMemoryMB below 1024
-// or above memoryLimitMB, and a container memory limit less than memoryLimitMB + 512 MiB. Below the
-// recommended margins (container limit >= memoryLimitMB + 4096 MiB, maxServerMemoryMB <=
+// InstanceMemorySpec sets the memory SQL Server sees and uses. Only a value SQL Server itself cannot
+// start with is refused (decided 2026-11-23, OQ-06/OQ-08): memoryLimitMB below 2048 and
+// maxServerMemoryMB below 1024. Everything else is taken as given. Below the recommended margins
+// (a container memory limit set and >= memoryLimitMB + 4096 MiB, maxServerMemoryMB <=
 // memoryLimitMB - 8192) the set is accepted with condition SizingBelowRecommended=True.
-// +kubebuilder:validation:XValidation:rule="self.maxServerMemoryMB <= self.memoryLimitMB",message="maxServerMemoryMB must be at most memoryLimitMB"
 type InstanceMemorySpec struct {
 	// MemoryLimitMB is written to mssql.conf as memory.memorylimitmb (what SQL Server treats as
-	// physical memory). SQL Server needs at least 2048. The container memory limit must be at least
-	// 512 MiB above it; 4096 MiB is recommended.
+	// physical memory). SQL Server needs at least 2048. A container memory limit at least 4096 MiB
+	// above it is recommended, not required.
 	// +kubebuilder:validation:Minimum=2048
 	MemoryLimitMB int64 `json:"memoryLimitMB"`
 
-	// MaxServerMemoryMB is applied with sp_configure 'max server memory (MB)'. At least 1024 and
-	// at most memoryLimitMB; memoryLimitMB - 8192 or less is recommended.
+	// MaxServerMemoryMB is applied with sp_configure 'max server memory (MB)'. At least 1024;
+	// memoryLimitMB - 8192 or less is recommended (above memoryLimitMB, SQL Server caps it).
 	// +kubebuilder:validation:Minimum=1024
 	MaxServerMemoryMB int64 `json:"maxServerMemoryMB"`
 }

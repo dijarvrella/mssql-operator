@@ -31,17 +31,14 @@ import (
 // reservedConfKeys are rendered by the operator and may not be set in spec.mssqlConf.
 var reservedConfKeys = map[string]bool{"hadr.hadrenabled": true, "memory.memorylimitmb": true}
 
-// Sizing limits. The hard ones are what SQL Server cannot run with; the recommended ones are the
-// margins the operator used to require (before 2026-11-23, OQ-06/OQ-08) and are now reported with
-// condition SizingBelowRecommended instead of refused.
+// Sizing limits. The hard ones are values SQL Server itself cannot start with; the recommended ones
+// are the margins the operator used to require (before 2026-11-23, OQ-06/OQ-08) and are now only
+// reported with condition SizingBelowRecommended, never refused or acted on.
 const (
 	// MinMemoryLimitMB is SQL Server's minimum memory (memory.memorylimitmb); the CRD has it too.
 	MinMemoryLimitMB = 2048
 	// MinMaxServerMemoryMB is the lowest accepted max server memory; the CRD has it too.
 	MinMaxServerMemoryMB = 1024
-	// MinContainerHeadroomMB: the container memory limit must be at least this far above
-	// memory.memorylimitmb (memory SQL Server uses outside its limit, and the rest of the container).
-	MinContainerHeadroomMB = 512
 	// RecommendedContainerHeadroomMB is the recommended distance between memory.memorylimitmb and
 	// the container memory limit.
 	RecommendedContainerHeadroomMB = 4096
@@ -86,8 +83,13 @@ func memberByName(set *sqlv1alpha1.SQLInstanceSet, name string) (sqlv1alpha1.Ins
 
 func mib(mb int64) *resource.Quantity { return resource.NewQuantity(mb*1024*1024, resource.BinarySI) }
 
-// sizingProblems returns the hard refusals for one size (a member's effective size). resWhere and
-// memWhere name the fields in the messages, for example "member a: spec.members[0].resources".
+// sizingProblems returns the hard refusals for one size (a member's effective size): a value SQL
+// Server itself cannot start with (memoryLimitMB below 2048, maxServerMemoryMB below 1024, which
+// sp_configure rejects) and a spec that cannot be scheduled (a request above its limit). Nothing
+// else is refused (OQ-08): a missing container memory limit, a container limit close to or below
+// memoryLimitMB, and maxServerMemoryMB above memoryLimitMB (SQL Server caps it) are SizingWarnings.
+// resWhere and memWhere name the fields in the messages, for example
+// "member a: spec.members[0].resources".
 func sizingProblems(res corev1.ResourceRequirements, mem sqlv1alpha1.InstanceMemorySpec, resWhere, memWhere string) []string {
 	var problems []string
 	add := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
@@ -97,22 +99,12 @@ func sizingProblems(res corev1.ResourceRequirements, mem sqlv1alpha1.InstanceMem
 	if mem.MaxServerMemoryMB < MinMaxServerMemoryMB {
 		add("%s.maxServerMemoryMB (%d) is below %d", memWhere, mem.MaxServerMemoryMB, MinMaxServerMemoryMB)
 	}
-	if mem.MaxServerMemoryMB > mem.MemoryLimitMB {
-		add("%s.maxServerMemoryMB (%d) must be at most memoryLimitMB (%d)", memWhere, mem.MaxServerMemoryMB, mem.MemoryLimitMB)
-	}
 	for _, name := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory} {
 		req, hasReq := res.Requests[name]
 		lim, hasLim := res.Limits[name]
 		if hasReq && hasLim && req.Cmp(lim) > 0 {
 			add("%s.requests.%s (%s) is above its limit (%s)", resWhere, name, req.String(), lim.String())
 		}
-	}
-	lim, ok := res.Limits[corev1.ResourceMemory]
-	minLimit := mib(mem.MemoryLimitMB + MinContainerHeadroomMB)
-	if !ok {
-		add("%s.limits.memory must be set (it must be at least memoryLimitMB + %d MiB)", resWhere, MinContainerHeadroomMB)
-	} else if lim.Cmp(*minLimit) < 0 {
-		add("%s.limits.memory (%s) must be at least memoryLimitMB (%d) + %d MiB", resWhere, lim.String(), mem.MemoryLimitMB, MinContainerHeadroomMB)
 	}
 	return problems
 }
@@ -184,7 +176,10 @@ func SizingWarnings(set *sqlv1alpha1.SQLInstanceSet) []SizingWarning {
 			warn(RuleContainerHeadroom, "limits.memory (%s) is less than memoryLimitMB (%d) + %d MiB recommended",
 				lim.String(), mem.MemoryLimitMB, RecommendedContainerHeadroomMB)
 		}
-		if mem.MaxServerMemoryMB > mem.MemoryLimitMB-RecommendedMaxServerMemoryGapMB {
+		if mem.MaxServerMemoryMB > mem.MemoryLimitMB {
+			warn(RuleMaxServerMemory, "maxServerMemoryMB (%d) is above memoryLimitMB (%d): SQL Server caps it at memoryLimitMB; memoryLimitMB - %d (%d) or less is recommended",
+				mem.MaxServerMemoryMB, mem.MemoryLimitMB, RecommendedMaxServerMemoryGapMB, mem.MemoryLimitMB-RecommendedMaxServerMemoryGapMB)
+		} else if mem.MaxServerMemoryMB > mem.MemoryLimitMB-RecommendedMaxServerMemoryGapMB {
 			warn(RuleMaxServerMemory, "maxServerMemoryMB (%d) is above memoryLimitMB - %d (%d) recommended",
 				mem.MaxServerMemoryMB, RecommendedMaxServerMemoryGapMB, mem.MemoryLimitMB-RecommendedMaxServerMemoryGapMB)
 		}
@@ -193,8 +188,9 @@ func SizingWarnings(set *sqlv1alpha1.SQLInstanceSet) []SizingWarning {
 }
 
 // Validate checks the rules that the CRD schema cannot express. A set that fails validation is
-// not acted on: no child object is created or changed. Sizing is refused only where SQL Server
-// cannot run (see sizingProblems); the recommended margins are SizingWarnings.
+// not acted on: no child object is created or changed. Sizing is refused only for a value SQL
+// Server cannot start with or a request above its limit (see sizingProblems); everything else
+// about the size is taken as given and at most reported by SizingWarnings.
 func Validate(set *sqlv1alpha1.SQLInstanceSet) []string {
 	var problems []string
 	add := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }

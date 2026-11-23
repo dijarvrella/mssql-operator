@@ -64,8 +64,8 @@ spec:
     requests: {cpu: "31", memory: 238Gi}
     limits:   {cpu: "31", memory: 238Gi}
   memory:
-    memoryLimitMB: 237568           # mssql.conf memory.memorylimitmb; >= 2048, <= limits.memory - 512 MiB (4 GiB recommended)
-    maxServerMemoryMB: 221184       # sp_configure; >= 1024, <= memoryLimitMB (memoryLimitMB - 8192 recommended)
+    memoryLimitMB: 237568           # mssql.conf memory.memorylimitmb; >= 2048 (limits.memory - 4 GiB or less recommended)
+    maxServerMemoryMB: 221184       # sp_configure; >= 1024 (memoryLimitMB - 8192 or less recommended)
   sqlConfig:                        # applied with sp_configure on every instance, drift corrected
     maxDegreeOfParallelism: 2
     costThresholdForParallelism: 50
@@ -155,12 +155,13 @@ Rules enforced by validation (CEL in the CRD, plus controller checks):
   D6, SQLOP-18: the user's CPU/memory are taken as given and never rewritten), checked on the set-wide
   default (even when every member overrides it) and on every member's effective size
   (`spec.members[].resources` / `.memory` when set, else `spec.resources` / `spec.memory`):
-  - refused: `memoryLimitMB < 2048`, `maxServerMemoryMB < 1024`, `maxServerMemoryMB > memoryLimitMB`,
-    `limits.memory` missing or `< memoryLimitMB + 512 MiB`, a request above its limit;
-  - recommended (condition `SizingBelowRecommended=True` and a Warning event when not met):
-    `requests == limits` (Guaranteed QoS; limits without requests count as equal, the API server
-    defaults them), `limits.memory >= memoryLimitMB + 4096 MiB`,
-    `maxServerMemoryMB <= memoryLimitMB - 8192`. Today's live numbers meet them (221184 / 237568 /
+  - refused, only for a value SQL Server itself cannot start with or a spec that cannot be scheduled:
+    `memoryLimitMB < 2048`, `maxServerMemoryMB < 1024`, a request above its limit;
+  - recommended (condition `SizingBelowRecommended=True` and a Warning event when not met, never
+    refused): cpu and memory limits set, `requests == limits` (Guaranteed QoS; limits without
+    requests count as equal, the API server defaults them), `limits.memory >= memoryLimitMB + 4096 MiB`,
+    `maxServerMemoryMB <= memoryLimitMB - 8192` (above `memoryLimitMB` SQL Server caps it; the
+    warning says so). Today's live numbers meet them (221184 / 237568 /
     238Gi, `topology.txt`, `cr.txt`).
 - `edition` changes are rejected (an edition change is a new set plus moves; basic groups cannot be
   upgraded in place, see [07-editions.md](07-editions.md)).
