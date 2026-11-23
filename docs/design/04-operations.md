@@ -19,6 +19,8 @@ on member X:
    > written: commits of every group whose primary loses a synchronous secondary stall for about the
    > session timeout (10.3-10.9 s, n = 20) before they continue. See
    > [16-dev-cluster-findings.md](16-dev-cluster-findings.md), D7. The design decision is the owner's.
+   > The stall is bounded by the replicas' SESSION_TIMEOUT, which is
+   > `spec.failover.sessionTimeoutSeconds` on the instance set (section 4.5, "Session timeout").
 3. In the default mode every group has a replica on X, but only those with the primary there
    change role.
 4. Gray failure (`sp_server_diagnostics` reports error, or the database is SUSPECT/RECOVERY_PENDING on the
@@ -186,6 +188,24 @@ secondary is SYNCHRONIZED:
 the two secondaries counts against `maxConcurrentPerInstance` separately. Then logins (section 6), Service + EndpointSlice, NetworkPolicy client entries.
 
 Placement is chosen as in section 1.3 if not given. The group creation does not wait for a window.
+
+**Session timeout** (as built, SQLOP-18). `SESSION_TIMEOUT` on every replica of every group is the set's
+`spec.failover.sessionTimeoutSeconds` (API default 10, accepted 5..600: SQL Server's documented minimum is 5
+and its default 10, Microsoft advises 10 or more; 600 is the operator's own bound):
+- CREATE AVAILABILITY GROUP and every ADD REPLICA of a rejoin carry `SESSION_TIMEOUT = n` in each replica's
+  options.
+- Drift correction, in steady state only (no transition in progress): the operator reads
+  `sys.availability_replicas.session_timeout` for every replica in its snapshot of the primary; replicas of
+  the group's placement that differ from the spec are set in one batch on the primary
+  (`ALTER AVAILABILITY GROUP [ag] MODIFY REPLICA ON N'<pod>' WITH (SESSION_TIMEOUT = n)`, with the
+  `external_cluster` session context; "supported only on the primary replica"). A spec change therefore
+  reaches every existing group on its next reconcile (a set's spec change requeues its groups).
+- Status: condition `SessionTimeout` on the SQLDatabaseGroup: True `Applied` when every replica shows the
+  value, False `Applying` right after a statement, False `ApplyFailed` when SQL Server refused it (with a
+  Warning event `SessionTimeoutFailed`; retried on the next pass; the group is not Blocked: it is a
+  tuning setting), True `NotManaged` when the field is unset (an object stored without the API's
+  defaulting: the operator sends nothing and SQL Server's default of 10 applies). Every change sends a
+  Normal event `SessionTimeoutApplied` naming the old values.
 
 ## 4.6 Removing a database
 

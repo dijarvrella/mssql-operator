@@ -174,13 +174,17 @@ type fakeCluster struct {
 	brokenHash bool
 	// createUserSID, when set, is the SID CREATE USER binds to (simulates a mapping that went wrong).
 	createUserSID []byte
+	// timeouts: SESSION_TIMEOUT per group and replica server (group metadata: every member shows
+	// the same sys.availability_replicas.session_timeout). A replica without an entry has SQL
+	// Server's default, 10.
+	timeouts map[string]map[string]int32
 }
 
 func newFakeCluster() *fakeCluster {
 	return &fakeCluster{byHost: map[string]*fakeMember{}, byServer: map[string]*fakeMember{}, seedDone: true, disconnect: map[string]bool{},
 		users: map[string]map[string]*fakeUser{}, setRoleRefusedUntil: map[string]time.Time{}, setRoleIneffective: map[string]int{},
 		backups: map[string]fakeLogBackup{}, history: map[string][]fakeLogBackup{}, archive: map[string]int64{}, restored: map[string]map[string]int64{}, manualSeed: map[string]bool{}, logGap: map[string]bool{}, keptLSN: map[string]int64{}, recoverFor: 2 * time.Second, lostResumes: map[string]int{}, joinErrJoined: map[string]int{}, joinErrNotJoined: map[string]int{}, joinErrResolving: map[string]int{},
-		restoredFiles: map[string][]string{}, ignoreNext: map[string]int{}, keptAhead: map[string]bool{}}
+		restoredFiles: map[string][]string{}, ignoreNext: map[string]int{}, keptAhead: map[string]bool{}, timeouts: map[string]map[string]int32{}}
 }
 
 func (c *fakeCluster) add(host, server string) {
@@ -210,6 +214,8 @@ const (
 	kBackup   = "BACKUPLOG"
 	kRestore  = "RESTORELOG"
 	kModify   = "MODIFY"
+	// kTimeout: MODIFY REPLICA ... WITH (SESSION_TIMEOUT = n)
+	kTimeout = "SESSIONTIMEOUT"
 )
 
 var (
@@ -222,6 +228,9 @@ var (
 	reFile     = regexp.MustCompile(`(?:URL|DISK) = N'([^']+)'`)
 	reLogDB    = regexp.MustCompile(`(?:BACKUP|RESTORE) LOG \[([^\]]+)\]`)
 	reReq      = regexp.MustCompile(`REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT = (\d+)`)
+	// a replica definition (CREATE, ADD REPLICA) carrying SESSION_TIMEOUT, and MODIFY REPLICA of it
+	reDefTimeout    = regexp.MustCompile(`N'([^']+)' WITH \(ENDPOINT_URL[^)]*?SESSION_TIMEOUT = (\d+)`)
+	reModifyTimeout = regexp.MustCompile(`MODIFY REPLICA ON N'([^']+)' WITH \(SESSION_TIMEOUT = (\d+)\)`)
 )
 
 func kind(batch string) string {
@@ -230,6 +239,8 @@ func kind(batch string) string {
 		return kBackup
 	case strings.Contains(batch, "RESTORE LOG"):
 		return kRestore
+	case strings.Contains(batch, "MODIFY REPLICA") && strings.Contains(batch, "SESSION_TIMEOUT"):
+		return kTimeout
 	case strings.Contains(batch, "MODIFY REPLICA"):
 		return kModify
 	case strings.Contains(batch, "DROP DATABASE") && strings.Contains(batch, "DROP AVAILABILITY GROUP"):
@@ -369,6 +380,8 @@ func (c *fakeCluster) execAG(m *fakeMember, t instanceset.Target, k, batch strin
 			servers = append(servers, r[1])
 		}
 		c.agSeq++
+		c.timeouts[ag] = map[string]int32{}
+		c.setTimeouts(ag, batch)
 		m.ags[ag] = &fakeAG{role: rolePRIMARY, seq: 1, servers: servers, lsn: 1000, db: db, groupID: fmt.Sprintf("%08X-0000-0000-0000-%012d", c.agSeq, c.agSeq)}
 	case kJoin:
 		return c.execJoin(m, batch)
@@ -565,6 +578,8 @@ func (c *fakeCluster) execReseed(m *fakeMember, k, batch string) error {
 			a.servers = append(slices.Clone(a.servers), srv)
 		}
 		c.manualSeed[srv] = strings.Contains(batch, "SEEDING_MODE = MANUAL")
+		delete(c.timeouts[ag], srv)
+		c.setTimeouts(ag, batch)
 	case kDropGrp:
 		for name, a := range m.ags {
 			if strings.Contains(batch, "N'"+name+"'") {
@@ -612,6 +627,18 @@ func (c *fakeCluster) execReseed(m *fakeMember, k, batch string) error {
 		}
 		c.restored[m.server][db] = b.last
 		c.restoredFiles[m.server] = append(c.restoredFiles[m.server], b.path)
+	case kTimeout:
+		ag := reAG.FindStringSubmatch(batch)[1]
+		if a := m.ags[ag]; a == nil || a.role != rolePRIMARY {
+			return errors.New("sql error 41190: MODIFY REPLICA is supported only on the primary replica")
+		}
+		for _, mm := range reModifyTimeout.FindAllStringSubmatch(batch, -1) {
+			n, _ := strconv.Atoi(mm[2])
+			if n < 5 {
+				return errors.New("sql error 41138: SESSION_TIMEOUT below the minimum of 5 seconds")
+			}
+			c.setTimeout(ag, mm[1], int32(n))
+		}
 	case kModify:
 		delete(c.manualSeed, reAdd.FindStringSubmatch(strings.Replace(batch, "MODIFY REPLICA", "ADD REPLICA", 1))[1])
 	case kDropCopy:
@@ -628,6 +655,36 @@ func (c *fakeCluster) execReseed(m *fakeMember, k, batch string) error {
 		}
 	}
 	return nil
+}
+
+// setTimeouts records the SESSION_TIMEOUT of every replica definition in a CREATE or ADD REPLICA.
+func (c *fakeCluster) setTimeouts(ag, batch string) {
+	for _, mm := range reDefTimeout.FindAllStringSubmatch(batch, -1) {
+		n, _ := strconv.Atoi(mm[2])
+		c.setTimeout(ag, mm[1], int32(n))
+	}
+}
+
+func (c *fakeCluster) setTimeout(ag, server string, n int32) {
+	if c.timeouts[ag] == nil {
+		c.timeouts[ag] = map[string]int32{}
+	}
+	c.timeouts[ag][server] = n
+}
+
+// timeout is sys.availability_replicas.session_timeout of a replica (10 when never set).
+func (c *fakeCluster) timeout(ag, server string) int32 {
+	if n, ok := c.timeouts[ag][server]; ok {
+		return n
+	}
+	return 10
+}
+
+// driftTimeout changes a replica's SESSION_TIMEOUT behind the operator's back (a person's ALTER).
+func (c *fakeCluster) driftTimeout(ag, server string, n int32) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.setTimeout(ag, server, n)
 }
 
 func reAGName(batch string) string {
@@ -746,7 +803,8 @@ func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*Member
 	snap.RG.Groups = maps.Clone(m.rg.Groups)
 	for name, a := range m.ags {
 		gi := &GroupInfo{Name: name, Sequence: fmt.Sprint(a.seq), Required: a.required, LocalRole: a.role, GroupID: a.groupID, Replicas: map[string]ReplicaInfo{}}
-		local := ReplicaInfo{Server: m.server, IsLocal: true, Role: a.role, Connected: connCONNECTED, LastHardened: fmt.Sprint(a.lsn), EndOfLog: fmt.Sprint(a.lsn), DBState: stateONLINE}
+		local := ReplicaInfo{Server: m.server, IsLocal: true, Role: a.role, Connected: connCONNECTED, LastHardened: fmt.Sprint(a.lsn), EndOfLog: fmt.Sprint(a.lsn), DBState: stateONLINE,
+			SessionTimeout: c.timeout(name, m.server)}
 		if a.recovering(c.clock()) {
 			local.DBState = stateRECOVERING
 		}
@@ -777,7 +835,7 @@ func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*Member
 					continue
 				}
 				o := c.byServer[s]
-				ri := ReplicaInfo{Server: s}
+				ri := ReplicaInfo{Server: s, SessionTimeout: c.timeout(name, s)}
 				if o != nil && o.ags[name] != nil && !o.down && !c.disconnect[s] {
 					ri.Role, ri.Connected = o.ags[name].role, connCONNECTED
 					ri.SyncState = "SYNCHRONIZING"

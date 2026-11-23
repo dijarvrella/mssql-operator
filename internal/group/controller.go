@@ -719,6 +719,9 @@ func (r *Reconciler) drive(ctx context.Context, st *state) (time.Duration, error
 	if d, done, err := r.adjustRequired(ctx, st); done || err != nil {
 		return d, err
 	}
+	if d, done := r.syncSessionTimeout(ctx, st); done {
+		return d, nil
+	}
 	if err := r.syncSeeding(ctx, st); err != nil {
 		return 0, err
 	}
@@ -851,7 +854,7 @@ func (r *Reconciler) bootstrap(ctx context.Context, st *state) (time.Duration, e
 	}
 	defs := make([]ReplicaDef, 0, len(st.members))
 	for _, m := range st.members {
-		defs = append(defs, ReplicaDef{ServerName: instanceset.PodName(st.set, m), EndpointURL: instanceset.EndpointURL(st.set, m)})
+		defs = append(defs, ReplicaDef{ServerName: instanceset.PodName(st.set, m), EndpointURL: instanceset.EndpointURL(st.set, m), SessionTimeout: SessionTimeout(st.set)})
 	}
 	stmt := CreateGroupSQL(st.ag, g.Spec.DatabaseName, instanceset.Edition(st.set).IsStandard(), string(seedingMode(g)), g.Spec.ReadableSecondary, defs)
 	if err := r.exec(ctx, st, pp, stmt); err != nil {

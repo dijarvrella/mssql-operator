@@ -56,6 +56,8 @@ type ReplicaInfo struct {
 	// of this replica's database copy, e.g. RECOVERING) as this member shows them.
 	SuspendReason string
 	DBState       string
+	// SessionTimeout is sys.availability_replicas.session_timeout (seconds; 0 when not read).
+	SessionTimeout int32
 }
 
 // view is a compact form of one row (both views are recorded in status, SQLOP-6 review).

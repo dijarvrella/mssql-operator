@@ -94,7 +94,7 @@ spec:
     automatic: true
     probeIntervalSeconds: 2
     probeFailureThreshold: 3
-    sessionTimeoutSeconds: 10       # ALTER AVAILABILITY GROUP ... MODIFY REPLICA ... SESSION_TIMEOUT
+    sessionTimeoutSeconds: 10       # SESSION_TIMEOUT of every replica of every group; 5..600, default 10 (section 4.5)
     maxParallelRoleChanges: 8       # per instance
     reprotectAfter: 30m             # Standard mode only: wait this long for a lost member before re-seeding elsewhere
     fence:

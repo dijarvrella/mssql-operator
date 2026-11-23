@@ -35,6 +35,17 @@ func quoteString(s string) string { return "N'" + strings.ReplaceAll(s, "'", "''
 type ReplicaDef struct {
 	ServerName  string // @@SERVERNAME = pod name
 	EndpointURL string
+	// SessionTimeout is the replica's SESSION_TIMEOUT in seconds (the set's
+	// spec.failover.sessionTimeoutSeconds); 0 leaves the option out (SQL Server's default, 10).
+	SessionTimeout int32
+}
+
+// sessionTimeoutOpt is the SESSION_TIMEOUT replica option of CREATE and ADD REPLICA ("" for 0).
+func sessionTimeoutOpt(seconds int32) string {
+	if seconds <= 0 {
+		return ""
+	}
+	return fmt.Sprintf("SESSION_TIMEOUT = %d, ", seconds)
 }
 
 // CreateGroupSQL creates the group around an existing database on the primary. REQUIRED starts at
@@ -55,8 +66,8 @@ func CreateGroupSQL(agName, database string, basic bool, seeding string, readabl
 	defs := make([]string, 0, len(replicas))
 	for _, r := range replicas {
 		defs = append(defs, fmt.Sprintf("    %s WITH (ENDPOINT_URL = %s, AVAILABILITY_MODE = SYNCHRONOUS_COMMIT, FAILOVER_MODE = EXTERNAL, "+
-			"SEEDING_MODE = %s, SECONDARY_ROLE (ALLOW_CONNECTIONS = %s))",
-			quoteString(r.ServerName), quoteString(r.EndpointURL), seed, allow))
+			"SEEDING_MODE = %s, %sSECONDARY_ROLE (ALLOW_CONNECTIONS = %s))",
+			quoteString(r.ServerName), quoteString(r.EndpointURL), seed, sessionTimeoutOpt(r.SessionTimeout), allow))
 	}
 	return externalCluster + fmt.Sprintf("CREATE AVAILABILITY GROUP %s\n  WITH (%s)\n  FOR DATABASE %s\n  REPLICA ON\n%s;",
 		quoteName(agName), opts, quoteName(database), strings.Join(defs, ",\n"))
@@ -182,8 +193,16 @@ func AddReplicaSQL(agName string, seeding string, readable bool, r ReplicaDef) s
 		seed = "MANUAL"
 	}
 	return externalCluster + fmt.Sprintf("ALTER AVAILABILITY GROUP %s ADD REPLICA ON %s WITH (ENDPOINT_URL = %s, AVAILABILITY_MODE = SYNCHRONOUS_COMMIT, "+
-		"FAILOVER_MODE = EXTERNAL, SEEDING_MODE = %s, SECONDARY_ROLE (ALLOW_CONNECTIONS = %s));",
-		quoteName(agName), quoteString(r.ServerName), quoteString(r.EndpointURL), seed, allow)
+		"FAILOVER_MODE = EXTERNAL, SEEDING_MODE = %s, %sSECONDARY_ROLE (ALLOW_CONNECTIONS = %s));",
+		quoteName(agName), quoteString(r.ServerName), quoteString(r.EndpointURL), seed, sessionTimeoutOpt(r.SessionTimeout), allow)
+}
+
+// SessionTimeoutSQL sets one replica's SESSION_TIMEOUT (on the primary only: "Supported only on
+// the primary replica"; the value is group metadata, read back from
+// sys.availability_replicas.session_timeout on any member). SQL Server's minimum is 5 s, its
+// default 10 s (ALTER AVAILABILITY GROUP, SESSION_TIMEOUT).
+func SessionTimeoutSQL(agName, server string, seconds int32) string {
+	return externalCluster + fmt.Sprintf("ALTER AVAILABILITY GROUP %s MODIFY REPLICA ON %s WITH (SESSION_TIMEOUT = %d);", quoteName(agName), quoteString(server), seconds)
 }
 
 // DefaultAGName is AG_ plus the database name with every character outside [A-Za-z0-9_] replaced.

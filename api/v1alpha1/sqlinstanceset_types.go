@@ -140,7 +140,15 @@ type FailoverSpec struct {
 	// +kubebuilder:default=3
 	// +optional
 	ProbeFailureThreshold int32 `json:"probeFailureThreshold,omitempty"`
+	// SessionTimeoutSeconds is the SESSION_TIMEOUT of every replica of every group on this set:
+	// how long a replica waits for a ping from its partner before it treats the connection as
+	// failed. A synchronous-commit primary holds commits for about this long when a secondary
+	// disappears. Set at CREATE / ADD REPLICA and corrected on the primary (MODIFY REPLICA) when
+	// sys.availability_replicas.session_timeout differs. SQL Server's minimum is 5 and its default
+	// 10; Microsoft advises 10 or more. The maximum of 600 is the operator's own bound.
 	// +kubebuilder:default=10
+	// +kubebuilder:validation:Minimum=5
+	// +kubebuilder:validation:Maximum=600
 	// +optional
 	SessionTimeoutSeconds int32 `json:"sessionTimeoutSeconds,omitempty"`
 	// +kubebuilder:default=8

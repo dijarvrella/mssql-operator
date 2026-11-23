@@ -280,7 +280,9 @@ func TestSQLServerSingleReplicaGroup(t *testing.T) {
 	}
 	k.Note("snapshot before CREATE: database %+v (LogChain true after a full backup)", d)
 
-	k.Must(a, "CREATE AVAILABILITY GROUP", CreateGroupSQL(ag, database, !e.Enterprise(), "Automatic", false, replicaDefs(e, []*sqltest.Instance{a})))
+	defs := replicaDefs(e, []*sqltest.Instance{a})
+	defs[0].SessionTimeout = 12 // spec.failover.sessionTimeoutSeconds, as the controller's bootstrap writes it
+	k.Must(a, "CREATE AVAILABILITY GROUP (SESSION_TIMEOUT = 12)", CreateGroupSQL(ag, database, !e.Enterprise(), "Automatic", false, defs))
 	s, err = p.Snapshot(ctx, tgt(a))
 	if err != nil {
 		k.Stop("snapshot after CREATE: " + err.Error())
@@ -291,6 +293,38 @@ func TestSQLServerSingleReplicaGroup(t *testing.T) {
 	}
 	k.Step("after CREATE", a)
 	k.Number("role after CREATE", "%s seq %s required %d", gi.LocalRole, gi.Sequence, gi.Required)
+
+	// SESSION_TIMEOUT (spec.failover.sessionTimeoutSeconds): CREATE sets it, the snapshot reads it
+	// back from sys.availability_replicas, MODIFY REPLICA on the primary changes it (drift
+	// correction), and SQL Server refuses a value below its documented minimum of 5.
+	sessionTimeout := func(when string) int32 {
+		s, err := p.Snapshot(ctx, tgt(a))
+		if err != nil || s.Groups[ag] == nil {
+			k.Stop(fmt.Sprintf("snapshot %s: %v", when, err))
+		}
+		v := s.Groups[ag].Local().SessionTimeout
+		k.Number("session_timeout "+when, "%d", v)
+		return v
+	}
+	if v := sessionTimeout("after CREATE"); v != 12 {
+		k.Failf("SESSION_TIMEOUT after CREATE with 12: %d", v)
+	}
+	k.Must(a, "MODIFY REPLICA SESSION_TIMEOUT = 15", SessionTimeoutSQL(ag, defs[0].ServerName, 15))
+	if v := sessionTimeout("after MODIFY REPLICA to 15"); v != 15 {
+		k.Failf("SESSION_TIMEOUT after MODIFY REPLICA to 15: %d", v)
+	}
+	k.Must(a, "MODIFY REPLICA SESSION_TIMEOUT = 15 again (idempotent)", SessionTimeoutSQL(ag, defs[0].ServerName, 15))
+	if err := k.Run(a, "MODIFY REPLICA SESSION_TIMEOUT = 4 (below the minimum, must fail)", SessionTimeoutSQL(ag, defs[0].ServerName, 4)); err == nil {
+		k.Failf("SESSION_TIMEOUT = 4 was accepted; the documented minimum is 5")
+	} else {
+		k.Number("SESSION_TIMEOUT = 4", "%s", sqltest.Describe(err))
+	}
+	err = k.Run(a, "MODIFY REPLICA SESSION_TIMEOUT WITHOUT the external_cluster session context", strings.TrimPrefix(SessionTimeoutSQL(ag, defs[0].ServerName, 10), externalCluster))
+	k.Number("SESSION_TIMEOUT without session context", "%s", sqltest.Describe(err))
+	k.Must(a, "MODIFY REPLICA SESSION_TIMEOUT = 10", SessionTimeoutSQL(ag, defs[0].ServerName, 10))
+	if v := sessionTimeout("after MODIFY REPLICA to 10"); v != 10 {
+		k.Failf("SESSION_TIMEOUT after MODIFY REPLICA to 10: %d", v)
+	}
 
 	// Regression check: with "connection timeout=5" the operator's Pool failed every statement that
 	// ran longer than 5 s (go-mssqldb applies it to every read), so OFFLINE, JOIN or CREATE on a busy
@@ -323,7 +357,7 @@ func TestSQLServerSingleReplicaGroup(t *testing.T) {
 	if err := k.RunIn(a, database, "INSERT on the single-replica group", "INSERT dbo.ledger (id) VALUES (1);"); err != nil {
 		k.Failf("write on the single-replica group: %s", sqltest.Describe(err))
 	}
-	k.Pass("CREATE around an existing database, snapshot batch, idempotent REQUIRED/RESUME, second CREATE refused")
+	k.Pass("CREATE around an existing database, snapshot batch, SESSION_TIMEOUT set/read/modified, idempotent REQUIRED/RESUME, second CREATE refused")
 }
 
 // ---- operator-driven test: the real Reconciler against an envtest API server and real SQL ----
@@ -434,6 +468,8 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 	}
 	set := itestSet(e, ins)
 	set.Spec.Failover.PlannedMoves = true
+	// not the default (10): CREATE must carry it to every replica, and drift is corrected below
+	set.Spec.Failover.SessionTimeoutSeconds = 12
 	if err := k8sClient.Create(ctx, set); err != nil {
 		k.Stop("instance set: " + err.Error())
 	}
@@ -870,6 +906,43 @@ func TestSQLServerOperatorBootstrapJoinMove(t *testing.T) {
 		}
 		k.Note("operator snapshot on %s: role %s seq %s required %d local last_hardened_lsn %s end_of_log_lsn %s database %+v",
 			in.Member, gi.LocalRole, gi.Sequence, gi.Required, gi.LocalHardenedLSN(), gi.Local().EndOfLog, s.Databases[database])
+	}
+	// SESSION_TIMEOUT: every replica carries the set's 12 after bootstrap and joins (as the primary's
+	// sys.availability_replicas shows it); a replica changed by hand is set back by the controller.
+	timeouts := func() map[string]int32 {
+		out := map[string]int32{}
+		ps, err := pool.Snapshot(ctx, tgt(ins[0]))
+		if err != nil || ps.Groups[ag] == nil {
+			k.Failf("snapshot on the primary %s: %v", ins[0].Member, err)
+			return out
+		}
+		for name, ri := range ps.Groups[ag].Replicas {
+			out[name] = ri.SessionTimeout
+		}
+		return out
+	}
+	allAt := func(m map[string]int32, want int32) bool {
+		for _, v := range m {
+			if v != want {
+				return false
+			}
+		}
+		return len(m) == len(ins)
+	}
+	if got := timeouts(); !allAt(got, 12) {
+		k.Failf("SESSION_TIMEOUT after bootstrap and joins: %v (want 12 on all %d replicas)", got, len(ins))
+	} else {
+		k.Number("SESSION_TIMEOUT after bootstrap and joins", "%v", got)
+	}
+	driftPod := instanceset.PodName(set, ins[1].Member)
+	k.Must(ins[0], "drift: MODIFY REPLICA SESSION_TIMEOUT = 20 by hand", SessionTimeoutSQL(ag, driftPod, 20))
+	corrected := drive("session timeout drift correction", time.Minute, nil, func(cur *sqlv1alpha1.SQLDatabaseGroup) bool {
+		c := cond(cur, CondSessionTimeout)
+		return c != nil && c.Status == metav1.ConditionTrue && allAt(timeouts(), 12)
+	})
+	k.Number("SESSION_TIMEOUT drift corrected after", "%s (%v)", corrected.Round(time.Millisecond), timeouts())
+	if c := cond(get(), CondSessionTimeout); c == nil || c.Status != metav1.ConditionTrue {
+		k.Failf("condition %s after the correction: %+v", CondSessionTimeout, c)
 	}
 	if !e.Enterprise() {
 		// Planned moves are not offered on Standard (coordinator.go, move.go): the Standard part

@@ -995,7 +995,7 @@ func (r *Reconciler) rejoinStep(ctx context.Context, st *state, primary string, 
 	resend := func(member, batch, what string) error {
 		return r.resendRung(ctx, st, primary, idx, member, batch, what, rungAge, lr)
 	}
-	def := ReplicaDef{ServerName: pod, EndpointURL: instanceset.EndpointURL(st.set, m)}
+	def := ReplicaDef{ServerName: pod, EndpointURL: instanceset.EndpointURL(st.set, m), SessionTimeout: SessionTimeout(st.set)}
 	detachOK := func() bool {
 		ok := r.detachReady(ctx, st, primary, m, lr)
 		ms = st.snaps[m]
@@ -1101,7 +1101,7 @@ func (r *Reconciler) rejoinDropped(ctx context.Context, st *state, primary strin
 	ms := st.snaps[m]
 	rungAge := r.now().Sub(rem.RungStartedAt.Time)
 	lr.progress = true
-	def := ReplicaDef{ServerName: instanceset.PodName(st.set, m), EndpointURL: instanceset.EndpointURL(st.set, m)}
+	def := ReplicaDef{ServerName: instanceset.PodName(st.set, m), EndpointURL: instanceset.EndpointURL(st.set, m), SessionTimeout: SessionTimeout(st.set)}
 	advance := func(rung string, membership bool) error { return r.advanceRung(ctx, st, idx, rung, membership) }
 	detachOK := func() bool { return r.detachReady(ctx, st, primary, m, lr) }
 	resend := func(member, batch, what string) error {
@@ -1175,7 +1175,7 @@ func (r *Reconciler) rejoinRestore(ctx context.Context, st *state, primary strin
 	rungAge := r.now().Sub(rem.RungStartedAt.Time)
 	ms := st.snaps[m]
 	lr.progress = true
-	def := ReplicaDef{ServerName: instanceset.PodName(st.set, m), EndpointURL: instanceset.EndpointURL(st.set, m)}
+	def := ReplicaDef{ServerName: instanceset.PodName(st.set, m), EndpointURL: instanceset.EndpointURL(st.set, m), SessionTimeout: SessionTimeout(st.set)}
 	advance := func(rung string, membership bool) error { return r.advanceRung(ctx, st, idx, rung, membership) }
 	detachOK := func() bool { return r.detachReady(ctx, st, primary, m, lr) }
 	if ms == nil {

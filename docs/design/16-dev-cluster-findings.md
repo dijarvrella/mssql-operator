@@ -132,6 +132,9 @@ Severity: **design claim contradicted** (n = 20, kind only; to be measured on re
   and T03's expectation ("groups with a secondary there see no write error") do not hold as written;
   a note in 4.1 points here. The decision (accept a ~10 s pause for every group with a replica on a
   lost member, lower `failover.sessionTimeoutSeconds`, or something else) is the owner's.
+  `failover.sessionTimeoutSeconds` was accepted but not read until SQLOP-18; it is now applied at
+  CREATE / ADD REPLICA and corrected on the primary (design 4.5, "Session timeout"), so the 5 s and
+  15 s runs below can be made by changing the set's spec.
 - **Next run must capture:** commit latency per write (not only failures: log the duration of every
   acknowledged write), `sys.dm_hadr_availability_replica_states.connected_state_desc` and
   `last_connect_error_*` per replica from the primary every 500 ms, and the same fault with
