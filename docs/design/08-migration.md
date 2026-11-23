@@ -505,8 +505,11 @@ what the secondaries hardened.
 
 **Observed on real SQL Server (SQLOP-18).** `TestSQLServerMove` ran for the first time in the
 sql-integration part `move-disk` (SQL Server 2025 RTM-CU11 17.0.5065.9, EnterpriseDeveloper, three containers,
-member c as the old tier, backups TO DISK; run [45258357259](https://github.com/squiderp/mssql-operator/actions/runs/45258357259), both cases PASS). One run, not a
-repetition study. What it showed:
+member c as the old tier, backups TO DISK; run [45258357259](https://github.com/squiderp/mssql-operator/actions/runs/45258357259), both cases PASS), and in the part
+`move-s3` with every backup and restore `TO/FROM URL` under `s3://minio:9000/itest/move/` (a MinIO store in the job,
+TLS with a throwaway CA; run [45260831502](https://github.com/squiderp/mssql-operator/actions/runs/45260831502), both cases PASS, 523/523 and 507/507 acknowledged rows
+back on the old tier). Two runs, not a repetition study; the observations below were the same in both. What they
+showed:
 
 - T-MIG-6, "never recovered": msdb records **no row at all** for a `RESTORE DATABASE ... WITH RECOVERY` that reads
   no backup set. On the recovered target b, `msdb.dbo.restorehistory` since its chain started held exactly the five
@@ -525,7 +528,7 @@ repetition study. What it showed:
   left the secondary copy RESTORING outside the group, its `redo_start_lsn` matched the recorded reading, and the
   reading was below the shipped tail: the proof held and the source was recovered with every acknowledged row
   (497 of 497).
-- For about 20 s after that REMOVE the way back read a as **ONLINE in no group** (position 45000000112800001,
+- For about 20 s after that REMOVE (21 s in both runs) the way back read a as **ONLINE in no group** (position 45000000112800001,
   `redo_start_lsn` 45000000112800001) before it turned RESTORING. The move blocked (`NewTierNotQuiet`) for that time
   and went on by itself once a read RESTORING. A secondary's database reads ONLINE in `sys.databases` while it is in
   a group; until it has processed the removal it is not a writable copy, but it reads like one. Not tested: a
@@ -552,7 +555,7 @@ new-tier tail. Also unverified: that the removal on the new primary leaves every
 group (Microsoft documentation; modelled so in the fake), and that `sys.database_recovery_status.family_guid` is set
 for a RESTORING copy (if it is NULL, a renamed RESTORING copy is seen only through the msdb restore history).
 
-**G8 checks, as observed in run [45258357259](https://github.com/squiderp/mssql-operator/actions/runs/45258357259) (one run, TO DISK):** `last_log_backup_lsn` after
+**G8 checks, as observed in runs [45258357259](https://github.com/squiderp/mssql-operator/actions/runs/45258357259) (TO DISK) and [45260831502](https://github.com/squiderp/mssql-operator/actions/runs/45260831502) (TO URL, MinIO):** `last_log_backup_lsn` after
 `RESTORE ... WITH RECOVERY` is enough for the group's `NoLogChain` check (the group created around the recovered
 copy reached the cutover's Done 14 s after the Group step; `TestSQLServerMove` in-group case); a restored backup keeps
 what lets the differential be chosen (pre-seed restored full, then the differential, then only the logs after it,
@@ -561,8 +564,9 @@ OMS_MoveT1 from OLDT_AG on the old-tier instance, member c, with the move's plai
 seeding (Manual seeding; secondary a was SYNCHRONIZED in the new group before the REMOVE). **Still unverified:**
 that `percent_complete` moves during the redo phase (a long restore in the scale test T27; the watchdog cancels
 after 15 minutes without progress); that `sys.dm_db_partition_stats` counts equal exact counts on our tenants
-(T-MIG); `BACKUP/RESTORE ... TO/FROM URL` and chain discovery under an S3 prefix (the CI run uses DISK; the device
-clause is the only difference in the code); Standard edition (the group never reports Protected: the move test
+(T-MIG); the S3 path against OVH Object Storage itself (CI exercised `TO/FROM URL`, chain discovery from msdb under
+an S3 prefix, the tail and the new-tier tail TO URL, all against MinIO; the dev rehearsal is the first run on OVH);
+Standard edition (the group never reports Protected: the move test
 skips it).
 
 **Defects the first real run found (fixed in SQLOP-18).** The fake SQL client of the envtest tests never runs
