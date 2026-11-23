@@ -264,10 +264,12 @@ run "hadr sampler 2 s" 0 "$R/hadr-sampler.sh" --duration 2 --tier old
 has "hadr sampler: rows summarised" "OMS_Test"
 # a hung stream (node-level cut): killed after the stale time, GAP row, reconnect
 t0=$(secs)
-STUB_EXEC_HANG=once REHEARSAL_HADR_STALE_MS=1500 run "hadr sampler: hung stream reconnects" 0 \
-  "$R/hadr-sampler.sh" --duration 7 --tier old --out "$T/out/hadr-hang"
+# (stale time 3 s: a slow CI runner may need up to about 2 s for the first row of a new stream)
+STUB_EXEC_HANG=once REHEARSAL_HADR_STALE_MS=3000 run "hadr sampler: hung stream reconnects" 0 \
+  "$R/hadr-sampler.sh" --duration 12 --tier old --out "$T/out/hadr-hang"
 grep -q ',GAP,no rows for' "$T/out/hadr-hang/hadr-oms-ag-0.csv" && pass "hadr sampler: GAP row for the hung stream" || fail "hadr sampler: no GAP row"
-grep -q ',SECONDARY,' "$T/out/hadr-hang/hadr-oms-ag-0.csv" && pass "hadr sampler: samples after the reconnect" || fail "hadr sampler: no samples after the reconnect"
+if grep -q ',SECONDARY,' "$T/out/hadr-hang/hadr-oms-ag-0.csv"; then pass "hadr sampler: samples after the reconnect"; else
+  fail "hadr sampler: no samples after the reconnect"; sed 's/^/     | /' "$T/out/hadr-hang/hadr-oms-ag-0.csv" | tail -8; sed 's/^/     | /' "$T/last" | tail -8; fi
 # a stream that never returns: the tool still ends at the end time plus the grace
 t0=$(secs)
 STUB_EXEC_HANG=always REHEARSAL_HADR_GRACE_MS=1000 run "hadr sampler: hung stream past the end" 0 \
