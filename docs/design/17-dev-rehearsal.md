@@ -63,9 +63,10 @@ smallest member is 13 GiB and nothing fits beside the old pair. After the change
 - The operator takes what the user writes as given (owner rule, "Owner decisions" D1): it never rewrites the size
   fields (no mutating webhook, no defaulting code, no CRD default on them; the controller updates the set object
   only for its finalizer and otherwise patches status) and never asks for nodes. It refuses only what SQL Server
-  cannot start with or what cannot be scheduled: `memoryLimitMB < 2048`; `maxServerMemoryMB < 1024`;
-  `maxServerMemoryMB > memoryLimitMB`; a request above its limit; and, as built, a container memory limit that is
-  missing or less than `memoryLimitMB + 512 MiB`. The set-wide default is checked even when every member overrides it.
+  cannot start with or what cannot be scheduled: `memoryLimitMB < 2048`; `maxServerMemoryMB < 1024`; a request
+  above its limit. Nothing else is refused: a missing container memory limit, a container limit close to or below
+  `memoryLimitMB`, and `maxServerMemoryMB > memoryLimitMB` (SQL Server caps it) are accepted and only reported. The
+  set-wide default is checked even when every member overrides it.
 - Today's fixed rules (13 GiB minimum, Guaranteed QoS / CPU requests = limits, 4096 MiB headroom, 8192 MiB below the
   SQL limit) are no longer rules: a member under them sets the informational condition `SizingBelowRecommended`
   (True, with a reason naming the member and the rule) and nothing else happens. Limits without requests count as
@@ -109,16 +110,18 @@ dev size. Main's operator and CRDs refuse that size until the sizing change is m
   `oms-ag-listener`. Its worker writes all the time. No backups run on dev (no jobs; the log waits on LOG_BACKUP).
 - **Tenant app under Argo:** the ApplicationSet generates the tenant Application with automated prune and selfHeal.
   A hand `kubectl scale` is undone in seconds; stop and start go through Git.
-- **This operator** (main 71301fb) is installed in `sqlop-system`, idle, all safety flags off, no move allowlist,
-  memory limit 128 MiB.
-- **The move code** has not yet run against a real SQL Server in CI or on a cluster; its `TO URL` path first runs
-  on dev.
+- **This operator** (an older main, 71301fb, at the time of writing) is installed in `sqlop-system`, idle, all
+  safety flags off, no move allowlist, memory limit 128 MiB. This stack is based on main 5332d16.
+- **The move code** runs against a real SQL Server in CI since main c66a480 and 49adaea: `sql-integration.yml` parts
+  `move-disk` (`TO DISK`, run 45258357259) and `move-s3` (`TO URL` against MinIO, run 45260831502), both PASS (design
+  08, 8.13). It has not yet run on a cluster; its `TO URL` path against the dev bucket first runs on dev.
 - **Move identity pin:** a move pins the source `@@SERVERNAME`, msdb broker GUID and group id at its first read; any
   later failover of OMS_AG makes it refuse.
 - **Groups default to REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT = 1** (OMS_AG runs 0). A primary cut off from both
   peers refuses commits for the whole cut, and nothing fails over automatically.
-- **Not reconciled today:** `spec.failover.sessionTimeoutSeconds` (no SESSION_TIMEOUT statement exists),
-  `spec.serverLogins`, `spec.members[].drain` (the PDB is `maxUnavailable: 0`, so `kubectl drain` blocks); no backup
+- **Session timeout:** `spec.failover.sessionTimeoutSeconds` is applied to every replica of every group
+  (`MODIFY REPLICA ... WITH (SESSION_TIMEOUT = n)`, reconciled) since main 780879a.
+- **Not reconciled today:** `spec.serverLogins`, `spec.members[].drain` (the PDB is `maxUnavailable: 0`, so `kubectl drain` blocks); no backup
   jobs for groups; no automatic failover; planned moves behind `--allow-planned-moves`.
 - **About 40 components assume one listener and one primary** (backups, restore checks, vault refresh, PreSync
   backup, exporters, alerts, the state reporter, network policies, ECP and cutover scripts).
@@ -163,13 +166,13 @@ A step is done only when these are recorded and attached to SQLOP-18.
 
 ## Phase 0: groundwork in branches (no dev writes)
 
-1. **Move CI:** wire `internal/move` into `.github/workflows/sql-integration.yml` and run `TestSQLServerMove`
-   against a real SQL Server on the Squiderp runners; fix what fails; add a MinIO variant so `TO URL` and chain
-   discovery over a prefix run in CI too.
+1. **Move CI (done on main):** `TestSQLServerMove` runs against a real SQL Server on the Squiderp runners as
+   `sql-integration.yml` parts `move-disk` (c66a480) and `move-s3` (MinIO, `TO URL` and chain discovery over a
+   prefix, 49adaea); what the first runs showed was fixed and is recorded in design 08, 8.13.
 2. **Operator code:**
    - the sizing contract above, with tests for every refusal and for `SizingBelowRecommended`;
    - `spec.failover.sessionTimeoutSeconds` (`ALTER AVAILABILITY GROUP ... MODIFY REPLICA ... WITH (SESSION_TIMEOUT
-     = n)`, reconciled), with a real-SQL test;
+     = n)`, reconciled): done on main (780879a, 5332d16);
    - the sample move allowlist `config/samples/move-sources.yaml`: `production: false` and history hosts on
      `oms-ag-{0,1}.oms-ag-headless.sql-ag.svc.cluster.local` (done in this branch, with a test that the operator's
      parser accepts it);
