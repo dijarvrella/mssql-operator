@@ -117,17 +117,14 @@ func sizingProblems(res corev1.ResourceRequirements, mem sqlv1alpha1.InstanceMem
 	return problems
 }
 
-// validateSizing checks every member's effective size. Members without any override share the
-// set default, which is then checked (and reported) once.
+// validateSizing checks the set-wide default (spec.resources with spec.memory) and every member
+// that overrides it. The default is checked even when every member overrides it: it is still part
+// of the spec, and it becomes the effective size of any member whose override is removed. Members
+// without an override use the default, which is checked (and reported) once.
 func validateSizing(set *sqlv1alpha1.SQLInstanceSet) []string {
-	problems := make([]string, 0, len(set.Spec.Members))
-	defaultChecked := false
+	problems := sizingProblems(set.Spec.Resources, set.Spec.Memory, "spec.resources", "spec.memory")
 	for i, m := range set.Spec.Members {
 		if m.Resources == nil && m.Memory == nil {
-			if !defaultChecked {
-				problems = append(problems, sizingProblems(set.Spec.Resources, set.Spec.Memory, "spec.resources", "spec.memory")...)
-				defaultChecked = true
-			}
 			continue
 		}
 		resWhere, memWhere := "spec.resources", "spec.memory"
@@ -165,17 +162,19 @@ func SizingWarnings(set *sqlv1alpha1.SQLInstanceSet) []SizingWarning {
 		for _, name := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory} {
 			req, hasReq := res.Requests[name]
 			lim, hasLim := res.Limits[name]
-			if !hasReq || !hasLim {
+			if !hasLim {
 				missing = append(missing, string(name))
 				guaranteed = false
 				continue
 			}
-			if req.Cmp(lim) != 0 {
+			// A limit without a request is Guaranteed for that resource: the API server defaults
+			// a container's missing request to its limit when the pod is created.
+			if hasReq && req.Cmp(lim) != 0 {
 				guaranteed = false
 			}
 		}
 		if len(missing) > 0 {
-			warn(RuleResourcesSet, "requests and limits should both set %s", strings.Join(missing, " and "))
+			warn(RuleResourcesSet, "limits should set %s", strings.Join(missing, " and "))
 		}
 		if !guaranteed {
 			warn(RuleGuaranteedQoS, "requests below limits (Burstable QoS): the pod is evicted before Guaranteed pods under node memory pressure; requests = limits is recommended")

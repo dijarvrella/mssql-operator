@@ -839,10 +839,10 @@ const (
 	fixtureMemoryLimit = "238Gi"
 	devMemory          = "6Gi"
 	devCPURequest      = "400m"
-	devCPULimit        = "1500m"
+	devCPULimit        = "1"
 )
 
-// sizedSet is the planned dev size (2026-11-23): Burstable 400m/6Gi requests, 1500m/6Gi limits,
+// sizedSet is the planned dev size (2026-11-23): Burstable 400m/6Gi requests, 1/6Gi limits,
 // memoryLimitMB 4608, maxServerMemoryMB 3584. Accepted, with every member below the recommendations.
 func sizedSet() *sqlv1alpha1.SQLInstanceSet {
 	set := newTestSet("sqlop")
@@ -931,6 +931,24 @@ func TestValidateSizingHardRefusals(t *testing.T) {
 	if p := Validate(s); len(p) != 1 {
 		t.Fatalf("one problem for the shared default expected, got %v", p)
 	}
+	// SQLOP-18: the set-wide default is checked even when every member overrides it.
+	s = sizedSet()
+	for i := range s.Spec.Members {
+		s.Spec.Members[i].Resources = s.Spec.Resources.DeepCopy()
+		s.Spec.Members[i].Memory = &sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 4608, MaxServerMemoryMB: 3584}
+	}
+	if p := Validate(s); len(p) != 0 {
+		t.Fatalf("valid default and valid overrides must be accepted: %v", p)
+	}
+	s.Spec.Memory = sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 4608, MaxServerMemoryMB: 4609}
+	if p := Validate(s); len(p) != 1 || !strings.Contains(p[0], "spec.memory.maxServerMemoryMB (4609)") || strings.Contains(p[0], "member ") {
+		t.Fatalf("an invalid default must be refused even when every member overrides it: %v", p)
+	}
+	s.Spec.Memory = sizedSet().Spec.Memory
+	s.Spec.Resources.Requests[corev1.ResourceCPU] = resource.MustParse("2")
+	if p := Validate(s); len(p) != 1 || !strings.Contains(p[0], "spec.resources.requests.cpu (2) is above its limit") {
+		t.Fatalf("an unschedulable default must be refused even when every member overrides it: %v", p)
+	}
 	// Burstable QoS, missing cpu and small margins are not refusals.
 	s = sizedSet()
 	delete(s.Spec.Resources.Requests, corev1.ResourceCPU)
@@ -995,6 +1013,26 @@ func TestSizingWarnings(t *testing.T) {
 			}
 		}
 	}
+	// Limits without requests: the API server defaults the requests to the limits, so the member
+	// is Guaranteed and nothing is reported (SQLOP-18).
+	s0 := newTestSet("sqlop")
+	s0.Spec.Resources.Requests = nil
+	if w := SizingWarnings(s0); len(w) != 0 {
+		t.Fatalf("limits without requests are Guaranteed (requests default to limits): %+v", w)
+	}
+	s0 = newTestSet("sqlop")
+	delete(s0.Spec.Resources.Requests, corev1.ResourceCPU)
+	if w := SizingWarnings(s0); len(w) != 0 {
+		t.Fatalf("a cpu limit without a cpu request is Guaranteed for cpu: %+v", w)
+	}
+	// A request without a limit is Burstable.
+	s0 = newTestSet("sqlop")
+	delete(s0.Spec.Resources.Limits, corev1.ResourceCPU)
+	got = warningRules(SizingWarnings(s0))
+	if !got["a:"+RuleGuaranteedQoS] || !got["a:"+RuleResourcesSet] {
+		t.Fatalf("a cpu request without a cpu limit is Burstable: %v", got)
+	}
+
 	// Exactly at the recommended margins: no warning.
 	s := newTestSet("sqlop")
 	s.Spec.Memory = sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 239616, MaxServerMemoryMB: 231424} // 239616 - 8192
