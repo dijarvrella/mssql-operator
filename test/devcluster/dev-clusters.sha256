@@ -1,0 +1,10 @@
+# Dev clusters on which the kit may run BESIDE the old SQL tier (SQLOP-18, issue #39). One line per cluster:
+#   uid <SHA-256 of the cluster's kube-system namespace UID> <cluster name in the dev-only kubeconfig>
+# Only a cluster listed here (by UID hash AND the cluster name of the --context), that also carries the
+# owner's marker ConfigMap kube-public/sqlop-devkit-allowed (allowed=true) and passes every deny check of
+# lib/preflight.sh, may hold the old operator's namespaces (sql-ag, sql-on-k8s-operator-system) and its
+# CRDs. The production cluster's UID (deny-servers.sha256) can never be listed here: the preflight and
+# hack/test-preflight.sh refuse it. Add one with:
+#   kubectl --kubeconfig <dev-only file> --context <ctx> get namespace kube-system -o jsonpath='{.metadata.uid}' | shasum -a 256
+# oms-dev-us-east-va (context kubernetes-admin@oms-dev-us-east-va), UID read read-only 2026-11-23
+uid 13d5373bb48ef96c935f9aacf707f0f13595ff036f62c65d7acccb982cc59ed9 oms-dev-us-east-va

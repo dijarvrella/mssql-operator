@@ -32,14 +32,20 @@ OLD_API_GROUP="sqlop.squiderp"".net"
 PROD_OPERATOR_GROUP="sql.mssql.microsoft"".com"
 
 # Names fixed by deploy/dev (keep in sync).
-NS_OP=sqlop-dev-system
+# The kit's OWN operator namespace. The kit installs its operator there only when no operator of this
+# repository runs anywhere on the cluster (install.sh); otherwise it uses the existing one.
+NS_OP_KIT=sqlop-dev-system
+# The namespace and Deployment of the operator the kit USES: the kit's own, or an existing install
+# (e.g. sqlop-system on oms-dev). Set by kit_init from the install record; never from the environment.
+NS_OP=$NS_OP_KIT
+OP_DEPLOY=mssql-operator-controller-manager
 NS_SQL=sqlop-dev
 NS_LOAD=sqlop-dev-load
 NS_OUT=sqlop-dev-outsider
 NS_TA=sqlop-dev-tenant-a
 NS_TB=sqlop-dev-tenant-b
 NS_CHAOS=sqlop-dev-chaos
-KIT_NAMESPACES=("$NS_SQL" "$NS_TA" "$NS_TB" "$NS_LOAD" "$NS_OUT" "$NS_CHAOS" "$NS_OP")
+KIT_NAMESPACES=("$NS_SQL" "$NS_TA" "$NS_TB" "$NS_LOAD" "$NS_OUT" "$NS_CHAOS" "$NS_OP_KIT")
 SET=dev
 MEMBERS=(a b c)
 SA_SECRET=sqlop-dev-sa
@@ -82,7 +88,7 @@ NODE_ACCESS=none        # --node-access kind: docker stop/start of kind node con
 ASSUME_UNPLANNED=0      # --assume-unplanned: treat unplanned failover as built (SQLOP-6 signal)
 # Set only by preflight() in this process, for exactly the context and server it verified; never
 # taken from the environment.
-unset KIT_PREFLIGHT_CONTEXT KIT_PREFLIGHT_SERVER KIT_PREFLIGHT_KUBECONFIG
+unset KIT_PREFLIGHT_CONTEXT KIT_PREFLIGHT_SERVER KIT_PREFLIGHT_KUBECONFIG KIT_PREFLIGHT_KNOWN_DEV
 ASSUME_YES=0
 KIT_ARGS=()
 
@@ -159,6 +165,26 @@ kit_init() {
   if [ -z "$KIT_IMAGE" ]; then
     KIT_IMAGE=$(k -n "$NS_SQL" get configmap sqlop-devkit-install -o jsonpath='{.data.kitImage}' 2>/dev/null || true)
   fi
+  # The operator the kit uses, as install.sh recorded it (an install before SQLOP-18 has no record: the
+  # kit's own operator in NS_OP_KIT).
+  local opns opdep
+  opns=$(k -n "$NS_SQL" get configmap sqlop-devkit-install -o jsonpath='{.data.operatorNamespace}' 2>/dev/null || true)
+  opdep=$(k -n "$NS_SQL" get configmap sqlop-devkit-install -o jsonpath='{.data.operatorDeployment}' 2>/dev/null || true)
+  if [ -n "$opns" ]; then
+    [[ "$opns" =~ ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$ ]] || die "install record names an invalid operator namespace"
+    [[ "$opdep" =~ ^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$ ]] || die "install record names an invalid operator Deployment"
+    NS_OP=$opns OP_DEPLOY=$opdep
+  fi
+}
+
+# operator_deployments: every Deployment of THIS operator on the cluster, as namespace/name/serviceAccount
+# lines: label app.kubernetes.io/name=mssql-operator, or a container image named mssql-operator (the old
+# operator's image is sql-on-k8s-operator and does not match). KIT=1 marks the kit's own (kit label).
+operator_deployments() {
+  k get deploy -A -o json | jq -r --arg kl "$KIT_LABEL_KEY" --arg kv "$KIT_LABEL_VAL" '.items[]
+    | select((.metadata.labels["app.kubernetes.io/name"] == "mssql-operator")
+        or ([.spec.template.spec.containers[].image] | any(test("(^|/)mssql-operator(@|:|$)"))))
+    | "\(.metadata.namespace)/\(.metadata.name)/\(.spec.template.spec.serviceAccountName // "default")/\(if .metadata.labels[$kl] == $kv then "KIT=1" else "KIT=0" end)"'
 }
 
 require_kit_image() { [ -n "$KIT_IMAGE" ] || die "no sqlkit image: pass --kit-image or install with test/devcluster/install.sh"; }
@@ -219,12 +245,12 @@ wait_converged() {
 # feature detection: tests for features that are not built yet SKIP with a clear message.
 feature_planned_moves() {
   local args flag
-  args=$(k -n "$NS_OP" get deploy mssql-operator-controller-manager -o jsonpath='{.spec.template.spec.containers[0].args}' 2>/dev/null || true)
+  args=$(k -n "$NS_OP" get deploy "$OP_DEPLOY" -o jsonpath='{.spec.template.spec.containers[0].args}' 2>/dev/null || true)
   flag=$(k -n "$NS_SQL" get sqlinstanceset "$SET" -o jsonpath='{.spec.failover.plannedMoves}' 2>/dev/null || true)
   [[ "$args" == *"--allow-planned-moves=true"* ]] && [ "$flag" = true ]
 }
 feature_automatic_resync() {
-  k -n "$NS_OP" get deploy mssql-operator-controller-manager -o jsonpath='{.spec.template.spec.containers[0].args}' 2>/dev/null |
+  k -n "$NS_OP" get deploy "$OP_DEPLOY" -o jsonpath='{.spec.template.spec.containers[0].args}' 2>/dev/null |
     grep -q -- '--allow-automatic-resync=true'
 }
 # Unplanned failover and fencing (SQLOP-6) are not built: detected by the fence agent's condition

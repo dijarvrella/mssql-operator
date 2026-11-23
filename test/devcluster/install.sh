@@ -2,11 +2,20 @@
 # Install the dev kit: operator, SQL tier, seeded databases, groups, load generators and watcher.
 #
 #   test/devcluster/install.sh --kubeconfig <dev-only file> --context <ctx> --operator-image <repo>@sha256:<digest> \
-#       --kit-image <sqlkit image> [--variant base|existing-nodes|kind] [--seed-mb 300] \
+#       --kit-image <sqlkit image> [--variant base|existing-nodes|oms-dev|kind] [--seed-mb 300] \
 #       [--sql-image <repo>@sha256:<digest>] [--ghcr-user USER --ghcr-token-file FILE] [--no-load]
 #
 # Never prunes, never deletes. Re-running is safe: secrets are created only when absent, applies are
 # server-side, seeding is idempotent.
+#
+# Installs only what is missing (SQLOP-18):
+#  - CRDs: one of this operator's CRDs that already exists and is not the kit's (no kit label, e.g. the
+#    sqlop-system install on oms-dev) is left as it is and used; only absent CRDs are applied.
+#  - Operator: when an operator of this repository already runs on the cluster (a Deployment outside the
+#    kit, e.g. sqlop-system/mssql-operator-controller-manager), the kit installs NO operator of its own
+#    (two leaders would act on the same objects) and uses that one: its namespace and Deployment are
+#    written to the install record, the kit's RoleBindings name its ServiceAccount, and --operator-image
+#    is optional (when given it must equal the running image). The kit never changes that Deployment.
 set -euo pipefail
 # shellcheck source=lib/common.sh
 source "$(dirname "$0")/lib/common.sh"
@@ -28,8 +37,31 @@ while [ $# -gt 0 ]; do
     *) die "unknown option $1" ;;
   esac
 done
-[[ "$OPERATOR_IMAGE" =~ ^[^[:space:]@]+@sha256:[0-9a-f]{64}$ ]] || die "--operator-image must be <repo>@sha256:<digest>"
-[[ "$OPERATOR_IMAGE" != *@sha256:0000000000000000000000000000000000000000000000000000000000000000 ]] || die "--operator-image is the placeholder"
+# An operator of this repository that already runs, outside the kit, is used instead of installing one.
+mapfile -t ops < <(operator_deployments)
+existing=() own=()
+for o in "${ops[@]+"${ops[@]}"}"; do
+  case "$o" in */KIT=1) own+=("$o") ;; *) existing+=("$o") ;; esac
+done
+USE_EXISTING=0 EXISTING_SA=""
+if [ "${#existing[@]}" -gt 1 ]; then
+  die "more than one operator Deployment runs outside the kit (${existing[*]}): stop and ask; the kit installs nothing"
+elif [ "${#existing[@]}" = 1 ]; then
+  [ "${#own[@]}" = 0 ] || die "the kit's own operator (${own[*]}) runs next to ${existing[0]%/*/*}: two operators would act on the same objects; tear the kit down first"
+  IFS=/ read -r NS_OP OP_DEPLOY EXISTING_SA _ <<<"${existing[0]}"
+  USE_EXISTING=1
+  running=$(k -n "$NS_OP" get deploy "$OP_DEPLOY" -o jsonpath='{.spec.template.spec.containers[?(@.name=="manager")].image}')
+  [ -n "$running" ] || running=$(k -n "$NS_OP" get deploy "$OP_DEPLOY" -o jsonpath='{.spec.template.spec.containers[0].image}')
+  if [ -n "$OPERATOR_IMAGE" ] && [ "$OPERATOR_IMAGE" != "$running" ]; then
+    die "--operator-image $OPERATOR_IMAGE differs from the operator already running in $NS_OP ($running); the kit does not change that Deployment"
+  fi
+  OPERATOR_IMAGE=$running
+  log "using the existing operator $NS_OP/$OP_DEPLOY (service account $EXISTING_SA, image $running); the kit installs no operator"
+else
+  [[ "$OPERATOR_IMAGE" =~ ^[^[:space:]@]+@sha256:[0-9a-f]{64}$ ]] || die "--operator-image must be <repo>@sha256:<digest>"
+  [[ "$OPERATOR_IMAGE" != *@sha256:0000000000000000000000000000000000000000000000000000000000000000 ]] || die "--operator-image is the placeholder"
+  NS_OP=$NS_OP_KIT OP_DEPLOY=mssql-operator-controller-manager
+fi
 require_kit_image
 # The kit's pods mount the sa password: their image must be pinned by digest.
 [[ "$KIT_IMAGE" =~ ^[^[:space:]@]+@sha256:[0-9a-f]{64}$ ]] || die "--kit-image must be <repo>@sha256:<digest> (its pods mount the sa password)"
@@ -40,6 +72,21 @@ OUT="$RESULTS_ROOT/../install"; mkdir -p "$OUT"
 trap 'rm -f "$OUT"/sa.?????? "$OUT"/ghcr.??????' EXIT
 PLACEHOLDER='ghcr.io/dijarvrella/mssql-operator@sha256:0000000000000000000000000000000000000000000000000000000000000000'
 sed "s#$PLACEHOLDER#$OPERATOR_IMAGE#" "$RENDERED" > "$OUT/manifest.yaml"
+if [ "$USE_EXISTING" = 1 ]; then
+  # Drop the kit's operator (its namespace, Deployment, ServiceAccount, metrics Service, leader-election
+  # RBAC and cluster RBAC) and point the kit's remaining RoleBindings at the existing operator's account.
+  yq -i "select(((.kind == \"Namespace\" and .metadata.name == \"$NS_OP_KIT\") or .metadata.namespace == \"$NS_OP_KIT\"
+        or .kind == \"ClusterRole\" or .kind == \"ClusterRoleBinding\") | not)
+    | (select(.kind == \"RoleBinding\") | .subjects[] | select(.kind == \"ServiceAccount\" and .namespace == \"$NS_OP_KIT\"))
+        |= (.namespace = \"$NS_OP\" | .name = \"$EXISTING_SA\")" "$OUT/manifest.yaml"
+  left=$(yq 'select(.metadata.namespace == "'"$NS_OP_KIT"'" or (.kind == "Namespace" and .metadata.name == "'"$NS_OP_KIT"'") or .kind == "Deployment") | .kind + "/" + .metadata.name' "$OUT/manifest.yaml")
+  [ -z "$left" ] || die "the manifest still holds kit operator objects after removing them: $left"
+  # A variant that changes the operator's flags (planned-moves*) has no effect on an existing operator:
+  # its own flags decide. Said here so a test result is not read against the wrong flags.
+  want=$(yq -o json 'select(.kind == "Deployment") | .spec.template.spec.containers[0].args' "$RENDERED" | jq -c . 2>/dev/null || true)
+  have=$(k -n "$NS_OP" get deploy "$OP_DEPLOY" -o json | jq -c '.spec.template.spec.containers[0].args')
+  [ "$want" = "$have" ] || log "NOTE: variant $VARIANT asks for operator args $want; the existing operator runs with $have and is not changed"
+fi
 if [ -n "$SQL_IMAGE" ]; then
   # another registry or image for SQL Server (a mirror, the private FTS image): still by digest
   [[ "$SQL_IMAGE" =~ ^[^[:space:]@]+@sha256:[0-9a-f]{64}$ ]] || die "--sql-image must be <repo>@sha256:<digest>"
@@ -47,8 +94,10 @@ if [ -n "$SQL_IMAGE" ]; then
 fi
 
 log "1/8 checks before the first apply (design 13.1)"
+# The three CRDs of this operator (sets, groups, moves) may exist already (another install, or the kit's
+# own earlier run); any OTHER CRD of the group is unknown to the kit and stops it.
 other=$(k get crd -o name | grep -E "\.($(printf '%s' "$API_GROUP" | sed 's/\./\\./g')|$(printf '%s' "$OLD_API_GROUP" | sed 's/\./\\./g'))\$" |
-  grep -v -E "/($CRD_SETS|$CRD_GROUPS)\$" || true)
+  grep -v -E "/($CRD_SETS|$CRD_GROUPS|$CRD_MOVES)\$" || true)
 [ -z "$other" ] || die "CRDs of this operator's groups that the kit does not install exist: $other (stop and ask, design 13.1)"
 if k get crd -o name | grep -q "\.$(printf '%s' "$OLD_API_GROUP" | sed 's/\./\\./g')\$"; then
   die "CRDs of the old group $OLD_API_GROUP exist; remove that install first"
@@ -57,15 +106,42 @@ if k get crd "$CRD_SETS" >/dev/null 2>&1; then
   n=$(k get sqlinstancesets."$API_GROUP" -A -o json | jq '[.items[] | select(.metadata.namespace != "'"$NS_SQL"'")] | length')
   [ "$n" = 0 ] || die "SQLInstanceSets exist outside $NS_SQL: another install uses this cluster"
 fi
+# Each member's nodeSelector (from the variant: the member label, or kubernetes.io/hostname on oms-dev)
+# must select exactly one node, and the three members three different nodes.
+member_nodes=""
 for m in "${MEMBERS[@]}"; do
-  c=$(k get nodes -l "$L_MEMBER=$m" -o name | wc -l | tr -d ' ')
-  [ "$c" = 1 ] || die "need exactly one node labelled $L_MEMBER=$m (found $c): kubectl --kubeconfig $KUBECONFIG_FILE --context $CONTEXT label node <node> $L_MEMBER=$m"
+  sel=$(yq "select(.kind == \"SQLInstanceSet\") | .spec.members[] | select(.name == \"$m\") | .nodeSelector | to_entries | map(.key + \"=\" + .value) | join(\",\")" "$OUT/manifest.yaml")
+  [ -n "$sel" ] || die "member $m has no nodeSelector in variant $VARIANT"
+  nodes=$(k get nodes -l "$sel" -o name)
+  c=$(printf '%s' "$nodes" | grep -c . || true)
+  if [ "$c" != 1 ]; then
+    if [ "$sel" = "$L_MEMBER=$m" ]; then
+      die "need exactly one node labelled $L_MEMBER=$m (found $c): kubectl --kubeconfig $KUBECONFIG_FILE --context $CONTEXT label node <node> $L_MEMBER=$m"
+    fi
+    die "member $m: nodeSelector $sel selects $c nodes, need exactly one (a recreated node has a new name: update deploy/dev/$VARIANT)"
+  fi
+  case " $member_nodes " in *" $nodes "*) die "member $m: node $nodes is already used by another member" ;; esac
+  member_nodes="$member_nodes $nodes"
 done
 
-log "2/8 CRDs and namespaces"
+log "2/8 CRDs (only those missing, or the kit's own) and namespaces"
+# A CRD that exists without the kit label belongs to another install: it is used as it is, not applied
+# (a server-side apply would make the kit a co-owner of its fields). It must serve v1alpha1.
+skip_crds=()
+for crd in $(yq 'select(.kind == "CustomResourceDefinition") | .metadata.name' "$OUT/manifest.yaml"); do
+  k get crd "$crd" >/dev/null 2>&1 || continue
+  [ "$(k get crd "$crd" -o jsonpath="{.metadata.labels.app\.kubernetes\.io/part-of}")" = "$KIT_LABEL_VAL" ] && continue
+  k get crd "$crd" -o json | jq -e '.spec.versions | any(.name == "v1alpha1" and .served == true)' >/dev/null ||
+    die "CRD $crd exists (another install) but does not serve v1alpha1: stop and ask"
+  log "CRD $crd exists (not the kit's): used as it is, not applied"
+  skip_crds+=("$crd")
+done
 yq 'select(.kind == "CustomResourceDefinition" or .kind == "Namespace")' "$OUT/manifest.yaml" > "$OUT/phase1.yaml"
+for crd in "${skip_crds[@]+"${skip_crds[@]}"}"; do
+  yq -i "del(select(.kind == \"CustomResourceDefinition\" and .metadata.name == \"$crd\"))" "$OUT/phase1.yaml"
+done
 k apply --server-side --field-manager=sqlop-devkit -f "$OUT/phase1.yaml"
-k wait --for=condition=Established --timeout=60s crd/"$CRD_SETS" crd/"$CRD_GROUPS"
+k wait --for=condition=Established --timeout=60s crd/"$CRD_SETS" crd/"$CRD_GROUPS" crd/"$CRD_MOVES"
 k create namespace "$NS_CHAOS" --dry-run=client -o yaml |
   k label --local -f - "$KIT_SELECTOR" pod-security.kubernetes.io/enforce=privileged -o yaml |
   k apply --server-side --field-manager=sqlop-devkit -f -
@@ -85,7 +161,10 @@ if [ -n "$GHCR_TOKEN_FILE" ]; then
   cfg=$(mktemp "$OUT/ghcr.XXXXXX"); chmod 600 "$cfg"
   jq -n --arg u "$GHCR_USER" --rawfile t "$GHCR_TOKEN_FILE" \
     '{auths: {"ghcr.io": {auth: ("\($u):\($t | rtrimstr("\n"))" | @base64)}}}' > "$cfg"
-  for ns in "$NS_OP" "$NS_SQL" "$NS_LOAD" "$NS_TA" "$NS_TB" "$NS_OUT" "$NS_CHAOS"; do
+  pull_ns=("$NS_SQL" "$NS_LOAD" "$NS_TA" "$NS_TB" "$NS_OUT" "$NS_CHAOS")
+  # the kit's own operator only; an existing operator's namespace is never written to
+  [ "$USE_EXISTING" = 1 ] || pull_ns+=("$NS_OP_KIT")
+  for ns in "${pull_ns[@]}"; do
     k -n "$ns" create secret generic sqlop-dev-ghcr --type=kubernetes.io/dockerconfigjson \
       --from-file=.dockerconfigjson="$cfg" --dry-run=client -o yaml |
       k label --local -f - "$KIT_SELECTOR" -o yaml | k apply --server-side --field-manager=sqlop-devkit -f - >/dev/null
@@ -93,14 +172,15 @@ if [ -n "$GHCR_TOKEN_FILE" ]; then
   rm -f "$cfg"
 fi
 
-log "4/8 operator, RBAC and the SQLInstanceSet (groups come after seeding)"
+log "4/8 $([ "$USE_EXISTING" = 1 ] && echo "RBAC (existing operator $NS_OP)" || echo "operator, RBAC") and the SQLInstanceSet (groups come after seeding)"
 yq 'select(.kind != "CustomResourceDefinition" and .kind != "Namespace" and .kind != "SQLDatabaseGroup")' "$OUT/manifest.yaml" > "$OUT/phase2.yaml"
 yq 'select(.kind == "SQLDatabaseGroup")' "$OUT/manifest.yaml" > "$OUT/groups.yaml"
 k apply --server-side --field-manager=sqlop-devkit -f "$OUT/phase2.yaml"
 k -n "$NS_SQL" create configmap sqlop-devkit-install --from-literal=kitImage="$KIT_IMAGE" \
   --from-literal=operatorImage="$OPERATOR_IMAGE" --from-literal=variant="$VARIANT" --from-literal=installedAt="$(now)" \
+  --from-literal=operatorNamespace="$NS_OP" --from-literal=operatorDeployment="$OP_DEPLOY" --from-literal=operatorExisting="$USE_EXISTING" \
   --dry-run=client -o yaml | k label --local -f - "$KIT_SELECTOR" -o yaml | k apply --server-side --force-conflicts --field-manager=sqlop-devkit -f - >/dev/null
-k -n "$NS_OP" rollout status deploy/mssql-operator-controller-manager --timeout=300s
+k -n "$NS_OP" rollout status deploy/"$OP_DEPLOY" --timeout=300s
 
 log "5/8 waiting for the instance set to become Ready (image pull of ~1.5 GB per node on the first run)"
 start=$(epoch)

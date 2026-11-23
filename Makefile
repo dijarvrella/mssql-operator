@@ -160,7 +160,7 @@ build-installer: manifests generate kustomize ## Generate a consolidated YAML wi
 
 # Variants of deploy/dev rendered into deploy/dev/rendered/<variant>.yaml (checked in; CI checks they
 # are current). The operator image there is a zero-digest placeholder; dev-manifest fills it.
-DEV_VARIANTS ?= base existing-nodes planned-moves planned-moves-resync small-members resource-governor kind kind-planned-moves kind-planned-moves-resync
+DEV_VARIANTS ?= base existing-nodes oms-dev planned-moves planned-moves-resync small-members resource-governor kind kind-planned-moves kind-planned-moves-resync
 DEV_VARIANT ?= base
 DEV_PLACEHOLDER_IMAGE := ghcr.io/dijarvrella/mssql-operator@sha256:0000000000000000000000000000000000000000000000000000000000000000
 DEV_OUT ?= _out/devcluster
@@ -191,12 +191,13 @@ dev-manifest: dev-render ## Write $(DEV_OUT)/$(DEV_VARIANT).yaml with DEV_OPERAT
 	@echo "wrote $(DEV_OUT)/$(DEV_VARIANT).yaml (operator image $(DEV_OPERATOR_IMAGE))"
 
 .PHONY: dev-kit-test
-dev-kit-test: ## Offline test of the kit's preflight (stubbed kubectl, no cluster).
+dev-kit-test: ## Offline tests of the kit's preflight and network-cut tools (stubbed kubectl, no cluster).
 	bash test/devcluster/hack/test-preflight.sh
+	bash test/devcluster/hack/test-netcut.sh
 
 .PHONY: dev-kit-lint
 dev-kit-lint: ## shellcheck the kit scripts and vet sqlkit.
-	cd test/devcluster && shellcheck -S warning -x -P .:lib *.sh lib/*.sh tests/*.sh
+	cd test/devcluster && shellcheck -S warning -x -P .:lib *.sh lib/*.sh tests/*.sh hack/*.sh
 	@# The kit never switches or relies on the current context (docs/dev-cluster-testing.md).
 	@! grep -n -E 'use-context|current-context' test/devcluster/*.sh test/devcluster/lib/*.sh test/devcluster/tests/*.sh || \
 		{ echo "the kit must not use or change the current context"; exit 1; }

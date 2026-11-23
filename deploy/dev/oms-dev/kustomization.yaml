@@ -1,0 +1,52 @@
+# Variant for the real dev cluster oms-dev-us-east-va (SQLOP-18, issue #39; docs/design/17-dev-rehearsal.md).
+# No new nodes (owner, OQ-06/OQ-08): the three members go on the three EXISTING SQL nodes, beside the old
+# OMS_AG pair, pinned by kubernetes.io/hostname, with the pool's taint workload=sql-ag:NoSchedule:
+#   a -> sql-ag-r3-16-node-87af57 (empty)
+#   b -> sql-ag-r3-16-node-e835dd (holds oms-ag-0)
+#   c -> sql-ag-r3-16-node-49e2e3 (holds oms-ag-1)
+# Each node is r3-16: 2 vCPU / 16 GB, about 1840m CPU and 13.45 GiB allocatable; the two old-pair nodes have
+# about 480m CPU and 7.1 GiB free. A node that OVH recreates gets a new name: update the names here (a known
+# limitation on dev; production uses one-node pools with member labels).
+#
+# Size: the SQLOP-18 sizing contract's planned dev size per member (the same for all three, so it is
+# written as the set-wide default): requests 400m / 6Gi, limits 1500m / 6Gi, memoryLimitMB 4608,
+# maxServerMemoryMB 3584 (the same SQL limit as the old pair). It is Burstable, not Guaranteed, and below
+# the headroom main recommends. An operator and CRD WITH the sizing contract accept it and report the
+# condition SizingBelowRecommended. Main today refuses it twice: the CRD rule "maxServerMemoryMB <=
+# memoryLimitMB - 8192" fails the apply, and the operator's validation (Guaranteed QoS, limit >=
+# memoryLimitMB + 4096 MiB) would set phase Invalid. Install this variant only with an operator and CRDs
+# built with the sizing contract.
+#
+# The kit's tier and the rehearsal's new tier (namespace sqlop, in squiderp/k8s clusters/dev) need the
+# same room on these nodes: run one of them at a time, never both.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- ../base
+patches:
+- target: {kind: SQLInstanceSet, name: dev}
+  patch: |-
+    - op: replace
+      path: /spec/members
+      value:
+      - name: a
+        nodeSelector: {kubernetes.io/hostname: sql-ag-r3-16-node-87af57}
+      - name: b
+        nodeSelector: {kubernetes.io/hostname: sql-ag-r3-16-node-e835dd}
+      - name: c
+        nodeSelector: {kubernetes.io/hostname: sql-ag-r3-16-node-49e2e3}
+    - op: replace
+      path: /spec/tolerations
+      value:
+      - {key: workload, operator: Equal, value: sql-ag, effect: NoSchedule}
+    - op: replace
+      path: /spec/resources
+      value:
+        requests: {cpu: 400m, memory: 6Gi}
+        limits: {cpu: 1500m, memory: 6Gi}
+    - op: replace
+      path: /spec/memory
+      value: {memoryLimitMB: 4608, maxServerMemoryMB: 3584}
+    - op: replace
+      path: /spec/sqlConfig/maxDegreeOfParallelism
+      value: 1

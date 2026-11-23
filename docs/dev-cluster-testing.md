@@ -1,6 +1,7 @@
 # Testing the operator on a dev cluster (SQLOP-15)
 
-Status: kit ready; nothing installed on any real cluster. Date: 2026-11-18.
+Status: kit ready; nothing installed on any real cluster. Date: 2026-11-18; oms-dev changes 2026-11-23 (SQLOP-18,
+section "The kit on `oms-dev-us-east-va`").
 
 ## Safety rules (enforced by the scripts)
 
@@ -116,6 +117,60 @@ cluster. The kind run's findings are in "Defects found".
 5. **The reclaim policy of the dev volumes.** The operator forces every member volume to `Retain`
    (the API accepts nothing else). The kit keeps the provider class (`Delete`) and `teardown.sh` sets
    the volumes back to `Delete` after stopping the operator. No StorageClass is created.
+
+## The kit on `oms-dev-us-east-va` (SQLOP-18, 2026-11-23)
+
+The SQLOP-18 rehearsal (issue #39, [design/17-dev-rehearsal.md](design/17-dev-rehearsal.md)) runs on the dev
+cluster `oms-dev-us-east-va`, which also holds the old SQL tier (OMS_AG in `sql-ag`, the old operator in
+`sql-on-k8s-operator-system`, the old operator's CRDs) and an install of this operator in `sqlop-system`. The kit
+was changed so it can run there. Nothing below has run on the cluster yet; the dev writes are a later step.
+
+**Preflight.** The old tier still refuses every cluster, except one listed in
+`test/devcluster/dev-clusters.sha256` by the SHA-256 of its kube-system namespace UID together with the cluster
+name in the dev-only kubeconfig. The file lists `oms-dev-us-east-va` only (UID read read-only on 2026-11-23). On a
+listed cluster every other check still applies: the context and kubeconfig names, the deny list (the production
+kube-system UID is refused before the dev list is read, and a dev list that repeats any denied UID refuses every
+run), at most three `tenant-*` namespaces, no CRD of the pre-rename group, and the owner's marker ConfigMap
+`kube-public/sqlop-devkit-allowed` with `allowed=true` (approved in OQ-07, created by the later write step, not by
+the kit). `hack/test-preflight.sh` covers each of these.
+
+**Install.** `install.sh` now
+- applies only the CRDs that are missing (or are the kit's own); one of this operator's CRDs that exists without the
+  kit label, as on oms-dev, is used as it is;
+- installs no operator when one of this repository runs outside the kit (on oms-dev
+  `sqlop-system/mssql-operator-controller-manager`): it records that operator's namespace and Deployment in the
+  install record, points the kit's RoleBindings at its ServiceAccount, takes its image (`--operator-image` is
+  optional; when given it must match), and never changes it. The operator's own flags decide; a variant that asks
+  for other flags (planned moves) only prints a note. `teardown.sh` leaves that operator running and unchanged;
+  T08 still kills that operator's pods (its Deployment restarts them) and T13 puts a temporary NetworkPolicy
+  into its namespace (removed when the test ends);
+- checks each member's nodeSelector from the variant: exactly one node per member, three different nodes.
+
+**Variant `oms-dev`** (`deploy/dev/oms-dev`): members a/b/c on `sql-ag-r3-16-node-87af57`, `-e835dd`, `-49e2e3`
+by `kubernetes.io/hostname`, toleration `workload=sql-ag:NoSchedule`, the planned dev size of the SQLOP-18 sizing
+contract (requests 400m / 6Gi, limits 1500m / 6Gi, memoryLimitMB 4608, maxServerMemoryMB 3584), MAXDOP 1. Main's
+CRD and operator refuse that size; the variant needs an operator and CRDs built with the sizing contract. The kit's
+tier and the rehearsal's new tier (namespace `sqlop`) need the same room on these three nodes: one at a time.
+
+    test/devcluster/install.sh --kubeconfig ~/.kube/oms-dev-us-east-va.yaml \
+      --context kubernetes-admin@oms-dev-us-east-va --variant oms-dev --kit-image <sqlkit>@sha256:<digest> \
+      [--sql-image <FTS image>@sha256:<digest>] [--ghcr-user U --ghcr-token-file F]
+
+**Network cuts** (`netcut-member.sh`, `netcut-node.sh`, `lib/netcut.sh`). Both refuse unless the preflight passes and
+`--allow-privileged` is given, and print the plan and change nothing without `--yes`. The cut lasts 1-600 s.
+- `netcut-member.sh --target <ns>/<pod> [--ports 5022|all] [--seconds N]`: one SQL pod (namespace `sqlop-dev`,
+  `sqlop`, or `sql-ag` on a listed dev cluster), rules inside that pod's network namespace through a privileged
+  hostPID helper pod on its node. `5022` drops the HADR endpoint in both directions; `all` drops everything but
+  loopback (probes included).
+- `netcut-node.sh --node <node> [--peers a,b] [--scope sql-peers|all] [--seconds N]`: a privileged hostNetwork
+  helper pod on a SQL node drops the node's traffic to and from the other SQL nodes (their node addresses and pod
+  CIDRs). `--scope all` drops everything but loopback (capped at 120 s). On oms-dev the three SQL nodes carry both
+  tiers: a node cut hits the old pair and the new tier at once.
+- How a cut always ends: every rule carries the kernel time match `-m time --datestop <end>`, so it stops matching at
+  the end time even if the helper, its node agent or the script is killed; a kernel without the time match gets no
+  cut. The helper also removes its chains after the cut and on TERM/INT/HUP; the script deletes the helper when it
+  exits; `activeDeadlineSeconds` ends the helper; `cleanup.sh` deletes any helper left over. `hack/test-netcut.sh`
+  tests the helper program with a stubbed iptables and both scripts with a stubbed kubectl.
 
 ## Cluster findings: `kubernetes-admin@ddlab-dev` (read-only, 2026-11-18)
 

@@ -76,13 +76,15 @@ if has_ns "$NS_SQL" && has_crd "$CRD_SETS"; then
   fi
 fi
 
-# 2. the kit's operator, by kit label in the operator namespace
-if has_ns "$NS_OP"; then
-  for d in $(k -n "$NS_OP" get deploy -l "$KIT_SELECTOR" -o name); do
-    act k -n "$NS_OP" scale "$d" --replicas=0
+# 2. the kit's operator, by kit label in the kit's own operator namespace. An existing operator the kit
+#    only used (install record operatorNamespace, e.g. sqlop-system) is never scaled or changed.
+if has_ns "$NS_OP_KIT"; then
+  for d in $(k -n "$NS_OP_KIT" get deploy -l "$KIT_SELECTOR" -o name); do
+    act k -n "$NS_OP_KIT" scale "$d" --replicas=0
   done
-  [ "$ASSUME_YES" = 1 ] && { k -n "$NS_OP" wait --for=delete pod -l control-plane=controller-manager --timeout=120s >/dev/null 2>&1 || true; }
+  [ "$ASSUME_YES" = 1 ] && { k -n "$NS_OP_KIT" wait --for=delete pod -l control-plane=controller-manager --timeout=120s >/dev/null 2>&1 || true; }
 fi
+[ "$NS_OP" = "$NS_OP_KIT" ] || log "the kit used the existing operator in $NS_OP: left running and unchanged"
 
 # 3. member volumes: bound to a claim in the kit's SQL namespace that carries the set's label
 pvs=""
