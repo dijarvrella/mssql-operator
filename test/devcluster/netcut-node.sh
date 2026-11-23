@@ -56,7 +56,7 @@ sql_node() {
 wl=$(sql_node "$NODE")
 [ -n "$wl" ] || die "node $NODE is not a SQL node (workload=sql-ag|sqlop or $L_MEMBER): refused"
 
-rules=""
+rules="" probes=""
 if [ "$SCOPE" = all ]; then
   rules=$'IN ! -i lo -j DROP\nOUT ! -o lo -j DROP\nFWD -j DROP'
 else
@@ -72,6 +72,8 @@ else
     cidrs=$(jq -r --arg n "$p" '.items[] | select(.metadata.name == $n) | ((.spec.podCIDRs // []) + [.spec.podCIDR // empty]) | unique[]' <<<"$nodes")
     [ -n "$ips" ] || die "peer $p has no address"
     for ip in $ips; do rules+="IN -s $ip -j DROP"$'\n'"OUT -d $ip -j DROP"$'\n'; done
+    # the peer's kubelet port, probed from the node during the cut: proves the cut holds (lib/netcut.sh)
+    probes+="${probes:+ }$(head -1 <<<"$ips"):10250"
     for c in $cidrs; do rules+="FWD -s $c -j DROP"$'\n'"FWD -d $c -j DROP"$'\n'"IN -s $c -j DROP"$'\n'"OUT -d $c -j DROP"$'\n'; done
   done
 fi
@@ -82,7 +84,8 @@ done <<<"$rules"
 
 log "plan: cut node $NODE ($wl) from ${SCOPE/sql-peers/the SQL nodes $PEERS} for ${SECONDS_CUT}s; rules in the node's network namespace:"
 printf '%s' "$rules" | sed 's/^/  /' >&2; echo >&2
+[ -z "$probes" ] || log "probes during the cut (must NOT connect): $probes"
 if [ "$ASSUME_YES" != 1 ]; then log "DRY RUN: nothing changed (add --yes to cut)"; exit 0; fi
 
 name="netcut-n-$(printf '%s' "$NODE" | tr -c 'a-z0-9-' '-' | cut -c1-30 | sed 's/-*$//')-$(epoch)"
-netcut_run "$name" "$NODE" host "$SECONDS_CUT" "$rules" "" "" "node/$NODE"
+netcut_run "$name" "$NODE" host "$SECONDS_CUT" "$rules" "" "" "node/$NODE" "$probes"

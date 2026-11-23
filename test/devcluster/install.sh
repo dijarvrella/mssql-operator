@@ -15,7 +15,12 @@
 #    kit, e.g. sqlop-system/mssql-operator-controller-manager), the kit installs NO operator of its own
 #    (two leaders would act on the same objects) and uses that one: its namespace and Deployment are
 #    written to the install record, the kit's RoleBindings name its ServiceAccount, and --operator-image
-#    is optional (when given it must equal the running image). The kit never changes that Deployment.
+#    is optional (when given it must equal the running image). The kit never changes that Deployment, and a
+#    failed Deployment listing refuses (never read as "no operator"). Tests that kill or fence the operator
+#    (T08, T13) skip on such an install unless --allow-shared-operator-faults is given.
+#  - Before any apply: an existing CRD must have every spec field of the kit's CRD; after phase 1 a server
+#    dry run of the SQLInstanceSet must pass (CEL rules), before the operator, secrets or the set.
+# hack/test-install.sh tests these checks offline.
 set -euo pipefail
 # shellcheck source=lib/common.sh
 source "$(dirname "$0")/lib/common.sh"
@@ -38,7 +43,11 @@ while [ $# -gt 0 ]; do
   esac
 done
 # An operator of this repository that already runs, outside the kit, is used instead of installing one.
-mapfile -t ops < <(operator_deployments)
+# The listing is read into a variable first: a failure inside a process substitution would go unnoticed
+# under set -e and look like "no operator", and the kit would then install a second one (fail closed).
+ops_raw=$(operator_deployments) || die "cannot list Deployments: refusing to decide whether an operator already runs"
+ops=()
+[ -z "$ops_raw" ] || mapfile -t ops <<<"$ops_raw"
 existing=() own=()
 for o in "${ops[@]+"${ops[@]}"}"; do
   case "$o" in */KIT=1) own+=("$o") ;; *) existing+=("$o") ;; esac
@@ -124,24 +133,44 @@ for m in "${MEMBERS[@]}"; do
   member_nodes="$member_nodes $nodes"
 done
 
-log "2/8 CRDs (only those missing, or the kit's own) and namespaces"
 # A CRD that exists without the kit label belongs to another install: it is used as it is, not applied
-# (a server-side apply would make the kit a co-owner of its fields). It must serve v1alpha1.
+# (a server-side apply would make the kit a co-owner of its fields). It must serve v1alpha1, and its
+# v1alpha1 schema must have every field the kit's own CRD has (an older CRD, e.g. one without the
+# SQLOP-18 sizing fields, would refuse or prune the variant's objects): checked here, before any apply.
+# schema_fields: the dotted paths of every property in a CRD's v1alpha1 schema (JSON on stdin).
+schema_fields() {
+  jq -r '.spec.versions[] | select(.name == "v1alpha1") | .schema.openAPIV3Schema
+    | [paths | select(length >= 2 and .[-2] == "properties" and .[1] == "spec") | map(select(. != "properties" and . != "items")) | join(".")]
+    | unique[]'
+}
 skip_crds=()
 for crd in $(yq 'select(.kind == "CustomResourceDefinition") | .metadata.name' "$OUT/manifest.yaml"); do
-  k get crd "$crd" >/dev/null 2>&1 || continue
-  [ "$(k get crd "$crd" -o jsonpath="{.metadata.labels.app\.kubernetes\.io/part-of}")" = "$KIT_LABEL_VAL" ] && continue
-  k get crd "$crd" -o json | jq -e '.spec.versions | any(.name == "v1alpha1" and .served == true)' >/dev/null ||
+  existing_json=$(k get crd "$crd" -o json 2>/dev/null) || continue
+  [ "$(jq -r --arg kl "$KIT_LABEL_KEY" '.metadata.labels[$kl] // ""' <<<"$existing_json")" = "$KIT_LABEL_VAL" ] && continue
+  jq -e '.spec.versions | any(.name == "v1alpha1" and .served == true)' >/dev/null <<<"$existing_json" ||
     die "CRD $crd exists (another install) but does not serve v1alpha1: stop and ask"
+  kit_fields=$(yq -o json "select(.kind == \"CustomResourceDefinition\" and .metadata.name == \"$crd\")" "$OUT/manifest.yaml" | schema_fields) &&
+    [ -n "$kit_fields" ] || die "cannot read the schema of the kit's CRD $crd"
+  have_fields=$(schema_fields <<<"$existing_json") || die "cannot read the schema of the cluster's CRD $crd"
+  missing=$(comm -23 <(sort -u <<<"$kit_fields") <(sort -u <<<"$have_fields") | head -20 | tr '\n' ' ')
+  [ -z "$missing" ] || die "CRD $crd on the cluster (another install) lacks fields this kit's CRD has: $missing- it is older than the kit; upgrade that install's CRDs first (the kit does not change them)"
   log "CRD $crd exists (not the kit's): used as it is, not applied"
   skip_crds+=("$crd")
 done
+
+log "2/8 CRDs (only those missing, or the kit's own) and namespaces"
 yq 'select(.kind == "CustomResourceDefinition" or .kind == "Namespace")' "$OUT/manifest.yaml" > "$OUT/phase1.yaml"
 for crd in "${skip_crds[@]+"${skip_crds[@]}"}"; do
   yq -i "del(select(.kind == \"CustomResourceDefinition\" and .metadata.name == \"$crd\"))" "$OUT/phase1.yaml"
 done
 k apply --server-side --field-manager=sqlop-devkit -f "$OUT/phase1.yaml"
 k wait --for=condition=Established --timeout=60s crd/"$CRD_SETS" crd/"$CRD_GROUPS" crd/"$CRD_MOVES"
+# The CRDs the set will meet (another install's or the kit's) must accept it, CEL rules included (a schema
+# check cannot see those): a server-side dry run, before the operator, the secrets or the set exist.
+yq 'select(.kind == "SQLInstanceSet")' "$OUT/manifest.yaml" > "$OUT/set.yaml"
+if ! dry=$(k apply --server-side --dry-run=server --field-manager=sqlop-devkit -f "$OUT/set.yaml" 2>&1); then
+  die "the cluster's CRD refuses the variant's SQLInstanceSet ($VARIANT): $dry (variant oms-dev needs CRDs with the SQLOP-18 sizing contract)"
+fi
 k create namespace "$NS_CHAOS" --dry-run=client -o yaml |
   k label --local -f - "$KIT_SELECTOR" pod-security.kubernetes.io/enforce=privileged -o yaml |
   k apply --server-side --field-manager=sqlop-devkit -f -

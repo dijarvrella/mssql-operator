@@ -142,8 +142,9 @@ the kit). `hack/test-preflight.sh` covers each of these.
   install record, points the kit's RoleBindings at its ServiceAccount, takes its image (`--operator-image` is
   optional; when given it must match), and never changes it. The operator's own flags decide; a variant that asks
   for other flags (planned moves) only prints a note. `teardown.sh` leaves that operator running and unchanged;
-  T08 still kills that operator's pods (its Deployment restarts them) and T13 puts a temporary NetworkPolicy
-  into its namespace (removed when the test ends);
+  T08 (which kills that operator's pods) and T13 (which puts a temporary NetworkPolicy into its namespace) are
+  SKIPPED on such an install unless `--allow-shared-operator-faults` is given, because that operator also manages
+  other tiers (on oms-dev the rehearsal's new tier in `sqlop`);
 - checks each member's nodeSelector from the variant: exactly one node per member, three different nodes.
 
 **Variant `oms-dev`** (`deploy/dev/oms-dev`): members a/b/c on `sql-ag-r3-16-node-87af57`, `-e835dd`, `-49e2e3`
@@ -171,6 +172,14 @@ tier and the rehearsal's new tier (namespace `sqlop`) need the same room on thes
   cut. The helper also removes its chains after the cut and on TERM/INT/HUP; the script deletes the helper when it
   exits; `activeDeadlineSeconds` ends the helper; `cleanup.sh` deletes any helper left over. `hack/test-netcut.sh`
   tests the helper program with a stubbed iptables and both scripts with a stubbed kubectl.
+- Whether a cut stays effective is measured. The CNI agent on the node (Calico Felix in Canal on oms-dev, iptables
+  refresh every 60 s) puts its own jumps back at the top of INPUT/OUTPUT/FORWARD when they are displaced, and its
+  chains ACCEPT allowed traffic. The helper therefore checks every 5 s that each of its jumps is still rule 1 and
+  puts it back when it is not (`REPINNED` in its log; traffic may pass for up to about 5 s in between), prints the
+  hooks and its chains' packet counters at the start, middle and end, and, for a node cut, probes each peer node's
+  kubelet port (10250) before the cut (baseline) and every 5 s during it. A probe that connects during the cut
+  makes the helper report `CUT NOT EFFECTIVE` and the script exit 5. Member cuts are not probed (no CNI agent
+  touches a pod's own network namespace). Not yet seen on oms-dev: the first run there is a later step.
 
 ## Cluster findings: `kubernetes-admin@ddlab-dev` (read-only, 2026-11-18)
 

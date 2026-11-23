@@ -39,6 +39,8 @@ NS_OP_KIT=sqlop-dev-system
 # (e.g. sqlop-system on oms-dev). Set by kit_init from the install record; never from the environment.
 NS_OP=$NS_OP_KIT
 OP_DEPLOY=mssql-operator-controller-manager
+# 1 when the operator the kit uses is NOT the kit's own (install record operatorExisting=1).
+OP_EXISTING=0
 NS_SQL=sqlop-dev
 NS_LOAD=sqlop-dev-load
 NS_OUT=sqlop-dev-outsider
@@ -86,6 +88,7 @@ ALLOW_PRIVILEGED=0      # --allow-privileged: privileged fault-injection pods
 ALLOW_EXEC_FILL=0       # --allow-exec-fill: fill a SQL data volume through exec
 NODE_ACCESS=none        # --node-access kind: docker stop/start of kind node containers
 ASSUME_UNPLANNED=0      # --assume-unplanned: treat unplanned failover as built (SQLOP-6 signal)
+ALLOW_SHARED_OP_FAULTS=0 # --allow-shared-operator-faults: T08/T13 may act on an operator the kit did not install
 # Set only by preflight() in this process, for exactly the context and server it verified; never
 # taken from the environment.
 unset KIT_PREFLIGHT_CONTEXT KIT_PREFLIGHT_SERVER KIT_PREFLIGHT_KUBECONFIG KIT_PREFLIGHT_KNOWN_DEV
@@ -126,6 +129,8 @@ common options:
   --kit-image IMAGE     sqlkit image (default from the install record)
   --allow-privileged    allow privileged fault-injection pods (network cuts)
   --allow-exec-fill     allow filling a SQL data volume through exec (disk pressure)
+  --allow-shared-operator-faults
+                        let T08/T13 kill or fence an operator the kit did not install (e.g. sqlop-system)
   --node-access MODE    none | kind (stop/start kind node containers with docker)
   --assume-unplanned    treat unplanned failover (SQLOP-6) as built
   --yes                 act (tests/restore.sh); teardown needs --yes-delete --confirm-context <ctx>
@@ -143,6 +148,7 @@ parse_common() {
       --results) RESULTS_ROOT="$2"; shift 2 ;;
       --kit-image) KIT_IMAGE="$2"; shift 2 ;;
       --allow-privileged) ALLOW_PRIVILEGED=1; shift ;;
+      --allow-shared-operator-faults) ALLOW_SHARED_OP_FAULTS=1; shift ;;
       --allow-exec-fill) ALLOW_EXEC_FILL=1; shift ;;
       --node-access) NODE_ACCESS="$2"; shift 2 ;;
       --yes) ASSUME_YES=1; shift ;;
@@ -174,17 +180,24 @@ kit_init() {
     [[ "$opns" =~ ^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$ ]] || die "install record names an invalid operator namespace"
     [[ "$opdep" =~ ^[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?$ ]] || die "install record names an invalid operator Deployment"
     NS_OP=$opns OP_DEPLOY=$opdep
+    [ "$(k -n "$NS_SQL" get configmap sqlop-devkit-install -o jsonpath='{.data.operatorExisting}' 2>/dev/null || true)" != 1 ] || OP_EXISTING=1
+    # a record naming another namespace than the kit's own is an existing operator, whatever the flag says
+    [ "$opns" = "$NS_OP_KIT" ] || OP_EXISTING=1
   fi
 }
 
 # operator_deployments: every Deployment of THIS operator on the cluster, as namespace/name/serviceAccount
 # lines: label app.kubernetes.io/name=mssql-operator, or a container image named mssql-operator (the old
 # operator's image is sql-on-k8s-operator and does not match). KIT=1 marks the kit's own (kit label).
+# Fails (non-zero) when the Deployments cannot be listed or parsed; never prints a partial list.
 operator_deployments() {
-  k get deploy -A -o json | jq -r --arg kl "$KIT_LABEL_KEY" --arg kv "$KIT_LABEL_VAL" '.items[]
+  local all
+  all=$(k get deploy -A -o json) || return 1
+  jq -e '.items | type == "array"' >/dev/null 2>&1 <<<"$all" || return 1
+  jq -r --arg kl "$KIT_LABEL_KEY" --arg kv "$KIT_LABEL_VAL" '.items[]
     | select((.metadata.labels["app.kubernetes.io/name"] == "mssql-operator")
         or ([.spec.template.spec.containers[].image] | any(test("(^|/)mssql-operator(@|:|$)"))))
-    | "\(.metadata.namespace)/\(.metadata.name)/\(.spec.template.spec.serviceAccountName // "default")/\(if .metadata.labels[$kl] == $kv then "KIT=1" else "KIT=0" end)"'
+    | "\(.metadata.namespace)/\(.metadata.name)/\(.spec.template.spec.serviceAccountName // "default")/\(if .metadata.labels[$kl] == $kv then "KIT=1" else "KIT=0" end)"' <<<"$all"
 }
 
 require_kit_image() { [ -n "$KIT_IMAGE" ] || die "no sqlkit image: pass --kit-image or install with test/devcluster/install.sh"; }

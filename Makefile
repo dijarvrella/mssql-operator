@@ -191,8 +191,9 @@ dev-manifest: dev-render ## Write $(DEV_OUT)/$(DEV_VARIANT).yaml with DEV_OPERAT
 	@echo "wrote $(DEV_OUT)/$(DEV_VARIANT).yaml (operator image $(DEV_OPERATOR_IMAGE))"
 
 .PHONY: dev-kit-test
-dev-kit-test: ## Offline tests of the kit's preflight and network-cut tools (stubbed kubectl, no cluster).
+dev-kit-test: ## Offline tests of the kit's preflight, install checks and network-cut tools (stubbed kubectl, no cluster).
 	bash test/devcluster/hack/test-preflight.sh
+	bash test/devcluster/hack/test-install.sh
 	bash test/devcluster/hack/test-netcut.sh
 
 .PHONY: dev-kit-lint

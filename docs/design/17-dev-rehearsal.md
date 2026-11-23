@@ -432,6 +432,13 @@ all-tenant render byte-identical.
 
 - Shared nodes: a node-level cut, a node replacement or a node failure hits both tiers; CPU contention between a
   member and an old replica on two of the three nodes; timings are slower than production's.
+- A node-level cut may not hold for its whole length: Calico Felix (Canal on oms-dev, `FELIX_IPTABLESREFRESHINTERVAL=60`)
+  moves its own jumps back above the cut's, and its chains ACCEPT allowed traffic. The helper re-pins its jumps
+  every 5 s, prints packet counters at the start, middle and end, and probes the peer nodes' kubelet port during the
+  cut; a probe that connects fails the cut (`CUT NOT EFFECTIVE`). Read those lines for every cut before using its
+  timings; up to about 5 s after a Felix refresh may leak. Not yet observed on oms-dev.
+- With the kit using the `sqlop-system` operator, T08 and T13 would kill or fence the operator that also manages the
+  new tier: they are SKIPPED unless `--allow-shared-operator-faults` is given.
 - Members pinned by node name: a node recreated by OVH leaves its member Pending until the manifest is updated.
 - The planned member size is below today's recommendations (Burstable, small headroom): a SQL Server memory or CPU
   limit hit during the scale test is a dev artefact, recorded as such.

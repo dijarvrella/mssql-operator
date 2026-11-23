@@ -14,6 +14,16 @@
 #  4. activeDeadlineSeconds ends the helper pod shortly after the cut; cleanup.sh deletes any helper
 #     pod left over (label sqlop-devkit/component=netcut).
 # A helper first removes chains a previous helper may have left, so a new cut never stacks on an old one.
+#
+# Whether a cut stays effective is measured, not assumed. On a node, the CNI's agent (Calico Felix in
+# Canal on oms-dev, refresh every 60 s) puts its own jumps back at the top of INPUT/OUTPUT/FORWARD when it
+# finds them displaced, and its chains ACCEPT allowed traffic: the cut's jumps would then no longer be
+# first. So during the cut the helper checks every 5 s that each jump is still rule 1 of its hook and
+# puts it back when it is not (REPINNED in the log; between a displacement and the re-pin, at most about
+# 5 s, traffic may pass), prints the hooks and the chains' packet counters at the start, the middle and
+# the end, and, when given PROBES (ip:port, e.g. a peer node's kubelet 10250), probes each one before the
+# cut (baseline: a target already unreachable proves nothing and is dropped) and on every check during
+# it. A probe that connects during the cut makes the helper report CUT NOT EFFECTIVE and netcut_run fail.
 
 # Pinned by digest and NOT taken from the environment: it runs privileged. Same image as lib/test.sh (v0.13).
 NETCUT_IMAGE=docker.io/nicolaka/netshoot@sha256:a20c2531bf35436ed3766cd6cfe89d352b050ccc4d7005ce6400adf97503da1b
@@ -24,7 +34,7 @@ NETCUT_POD_NAMESPACES="$NS_SQL sqlop sql-ag"
 
 # The helper's program (POSIX sh, runs in the netshoot image). Inputs from the pod's environment:
 #   MODE=netns (TARGET_UID, TARGET_PATTERN: enter that pod's network namespace) | host (hostNetwork pod)
-#   CUT_SECONDS, RULES (lines "IN|OUT|FWD <iptables match and target>")
+#   CUT_SECONDS, RULES (lines "IN|OUT|FWD <iptables match and target>"), PROBES (optional "ip:port ...")
 # shellcheck disable=SC2016 # expanded by the helper's shell, not here
 NETCUT_HELPER='set -u
 CH_IN=SQLOPCUT_IN CH_OUT=SQLOPCUT_OUT CH_FWD=SQLOPCUT_FWD
@@ -37,6 +47,21 @@ if [ "$MODE" = netns ]; then
   [ -n "$PID" ] || { echo "NO CUT: no process matching $TARGET_PATTERN in pod $TARGET_UID"; exit 3; }
 fi
 ipt() { if [ -n "$PID" ]; then nsenter -t "$PID" -n iptables "$@"; else iptables "$@"; fi; }
+probe() { if [ -n "$PID" ]; then nsenter -t "$PID" -n nc -z -w 2 "${1%:*}" "${1##*:}"; else nc -z -w 2 "${1%:*}" "${1##*:}"; fi >/dev/null 2>&1; }
+pinned() { ipt -S "$1" 1 2>/dev/null | grep -q -- "-j $2\$"; }
+repin() {
+  for pair in INPUT:$CH_IN OUTPUT:$CH_OUT FORWARD:$CH_FWD; do
+    hook=${pair%%:*} ch=${pair#*:}
+    pinned "$hook" "$ch" && continue
+    while ipt -D "$hook" -j "$ch" 2>/dev/null; do :; done
+    ipt -I "$hook" 1 -j "$ch" && echo "REPINNED $ch to rule 1 of $hook at $(date -u +%H:%M:%SZ) (something was put above it)"
+  done
+}
+counters() {
+  echo "COUNTERS $1 $(date -u +%H:%M:%SZ)"
+  for hook in INPUT OUTPUT FORWARD; do ipt -S "$hook" 1 2>/dev/null | sed "s/^/  rule 1: /"; done
+  for ch in $CH_IN $CH_OUT $CH_FWD; do ipt -L "$ch" -v -n -x 2>/dev/null | sed "s/^/  /"; done
+}
 restore() {
   for pair in INPUT:$CH_IN OUTPUT:$CH_OUT FORWARD:$CH_FWD; do
     hook=${pair%%:*} ch=${pair#*:}
@@ -46,6 +71,10 @@ restore() {
   echo "RESTORED $(date -u +%Y-%m-%dT%H:%M:%SZ)"
 }
 restore >/dev/null
+live=""
+for t in ${PROBES:-}; do
+  if probe "$t"; then live="$live $t"; else echo "PROBE BASELINE $t unreachable before the cut: not used"; fi
+done
 now=$(date +%s); end=$((now + CUT_SECONDS))
 stop=$(date -u -d "@$end" +%Y-%m-%dT%H:%M:%S 2>/dev/null)
 [ -n "$stop" ] || { echo "NO CUT: cannot compute the end time"; exit 3; }
@@ -66,8 +95,26 @@ if ! { ipt -I INPUT 1 -j "$CH_IN" && ipt -I OUTPUT 1 -j "$CH_OUT" && ipt -I FORW
 fi
 echo "CUT ACTIVE $(date -u +%Y-%m-%dT%H:%M:%SZ) until $stop UTC (kernel expiry)"
 ipt -S "$CH_IN"; ipt -S "$CH_OUT"; ipt -S "$CH_FWD"
-sleep "$CUT_SECONDS" &
-wait $!
+counters start
+half=$((now + CUT_SECONDS / 2)) mid=0 reached=0 probes=0
+while :; do
+  left=$((end - $(date +%s)))
+  [ "$left" -gt 0 ] || break
+  [ "$left" -le 5 ] || left=5
+  sleep "$left" &
+  wait $!
+  [ "$(date +%s)" -lt "$end" ] || break
+  repin
+  if [ "$mid" = 0 ] && [ "$(date +%s)" -ge "$half" ]; then mid=1; counters middle; fi
+  for t in $live; do
+    probes=$((probes + 1))
+    if probe "$t"; then reached=$((reached + 1)); echo "PROBE $t CONNECTED during the cut at $(date -u +%H:%M:%SZ)"; fi
+  done
+done
+counters end
+if [ -z "$live" ]; then echo "CUT EFFECT NOT MEASURED (no probe target)"
+elif [ "$reached" = 0 ]; then echo "CUT EFFECTIVE: $probes probes of$live during the cut, none connected"
+else echo "CUT NOT EFFECTIVE: $reached of $probes probes connected during the cut"; fi
 restore
 trap - EXIT
 exit 0'
@@ -86,16 +133,18 @@ netcut_chaos_ns() {
     k apply --server-side --field-manager=sqlop-devkit -f - >/dev/null
 }
 
-# netcut_run NAME NODE MODE SECONDS RULES [TARGET_UID TARGET_PATTERN TARGET]: start the helper pod, wait
-# for it to report, and return 0 only when it reported both CUT ACTIVE and RESTORED.
+# netcut_run NAME NODE MODE SECONDS RULES [TARGET_UID TARGET_PATTERN TARGET PROBES]: start the helper pod,
+# wait for it to report, and return 0 only when it reported CUT ACTIVE and RESTORED and no probe connected
+# during the cut (5 when one did).
 netcut_run() {
-  local name="$1" node="$2" mode="$3" secs="$4" rules="$5" tuid="${6:-}" tpat="${7:-}" target="${8:-}"
+  local name="$1" node="$2" mode="$3" secs="$4" rules="$5" tuid="${6:-}" tpat="${7:-}" target="${8:-}" probes="${9:-}"
+  [[ "$probes" =~ ^([0-9a-f:.]+:[0-9]+( |$))*$ ]] || die "bad probe list: $probes"
   local hostnet=false hostpid=false
   if [ "$mode" = host ]; then hostnet=true; else hostpid=true; fi
   netcut_chaos_ns
   jq -n --arg name "$name" --arg ns "$NS_CHAOS" --arg node "$node" --arg img "$NETCUT_IMAGE" \
     --arg kl "$KIT_LABEL_KEY" --arg kv "$KIT_LABEL_VAL" --arg mode "$mode" --arg secs "$secs" \
-    --arg rules "$rules" --arg tuid "$tuid" --arg tpat "$tpat" --arg target "$target" --arg prog "$NETCUT_HELPER" \
+    --arg rules "$rules" --arg probes "$probes" --arg tuid "$tuid" --arg tpat "$tpat" --arg target "$target" --arg prog "$NETCUT_HELPER" \
     --argjson hostnet "$hostnet" --argjson hostpid "$hostpid" --argjson deadline "$((secs + 120))" '
     {apiVersion: "v1", kind: "Pod",
      metadata: {name: $name, namespace: $ns,
@@ -105,7 +154,7 @@ netcut_run() {
        activeDeadlineSeconds: $deadline, terminationGracePeriodSeconds: 15,
        tolerations: [{operator: "Exists"}],
        containers: [{name: "netcut", image: $img, command: ["sh", "-c", $prog],
-         env: [{name: "MODE", value: $mode}, {name: "CUT_SECONDS", value: $secs}, {name: "RULES", value: $rules},
+         env: [{name: "MODE", value: $mode}, {name: "CUT_SECONDS", value: $secs}, {name: "RULES", value: $rules}, {name: "PROBES", value: $probes},
                {name: "TARGET_UID", value: $tuid}, {name: "TARGET_PATTERN", value: $tpat}],
          securityContext: {privileged: true},
          resources: {requests: {cpu: "10m", memory: "16Mi"}, limits: {memory: "64Mi"}}}]}}' |
@@ -131,5 +180,10 @@ netcut_run() {
     log "the helper did not report RESTORED: the kernel time match still ends the cut at its end time; check with cleanup.sh"
     return 4
   fi
-  log "cut made and restored"
+  if [[ "$logs" == *"CUT NOT EFFECTIVE"* ]]; then
+    log "the cut was made and restored but was NOT effective: a probe connected during it (see PROBE/REPINNED above)"
+    return 5
+  fi
+  [[ "$logs" != *REPINNED* ]] || log "NOTE: the cut's jumps were displaced and re-pinned during the cut (see REPINNED above)"
+  if [[ "$logs" == *"CUT EFFECTIVE"* ]]; then log "cut made, effective (probes), and restored"; else log "cut made and restored (effect not measured)"; fi
 }

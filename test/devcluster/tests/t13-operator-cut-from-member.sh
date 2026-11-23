@@ -9,6 +9,7 @@
 set -euo pipefail
 source "$(dirname "$0")/../lib/test.sh"
 test_init T13 "operator cut from member a" "$@"
+require_own_operator
 require_load; require_converged; steady
 pa=$(member_pod a); ipa=$(member_ip a)
 t0=$(now)

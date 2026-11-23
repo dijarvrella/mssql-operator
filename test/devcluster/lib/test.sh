@@ -66,6 +66,14 @@ require_privileged() {
   [ "$ALLOW_PRIVILEGED" = 1 ] || result_skip "needs a privileged pod on the member's node (iptables in the pod network namespace); re-run with --allow-privileged (owner decision: docs/dev-cluster-testing.md)"
 }
 
+# require_own_operator: a test that kills or fences the operator runs only on the kit's own operator,
+# unless --allow-shared-operator-faults is given (on oms-dev the kit uses sqlop-system's operator, which
+# also manages the rehearsal's new tier in namespace sqlop).
+require_own_operator() {
+  [ "$OP_EXISTING" != 1 ] || [ "$ALLOW_SHARED_OP_FAULTS" = 1 ] ||
+    result_skip "the kit uses an operator it did not install ($NS_OP/$OP_DEPLOY), which other tiers share; re-run with --allow-shared-operator-faults to act on it"
+}
+
 # netcut_pod NODE: the privileged helper pod on NODE (created once per node).
 netcut_pod() {
   local node="$1" name

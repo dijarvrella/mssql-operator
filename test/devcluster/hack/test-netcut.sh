@@ -18,10 +18,28 @@ mkdir -p "$work/bin"
 cat > "$work/bin/iptables" <<'STUB'
 #!/bin/sh
 echo "iptables $*" >> "$IPT_LOG"
-case "$*" in "-D "*) exit 1 ;; *"--datestop"*) [ -n "${FAIL_TIME:-}" ] && exit 1 ;; esac
+case "$*" in
+  "-D "*) exit 1 ;;
+  *"--datestop"*) [ -n "${FAIL_TIME:-}" ] && exit 1 ;;
+  "-I INPUT 1 -j SQLOPCUT_IN") : > "$IPT_LOG.cut" ;;
+  "-X SQLOPCUT_IN") rm -f "$IPT_LOG.cut" ;;
+  # rule 1 of a hook: the cut's jump, unless DISPLACE says another agent's jump was put above it
+  "-S INPUT 1") [ -z "${DISPLACE:-}" ] && echo "-A INPUT -j SQLOPCUT_IN" ;;
+  "-S OUTPUT 1") [ -z "${DISPLACE:-}" ] && echo "-A OUTPUT -j SQLOPCUT_OUT" ;;
+  "-S FORWARD 1") [ -z "${DISPLACE:-}" ] && echo "-A FORWARD -j SQLOPCUT_FWD" ;;
+esac
 exit 0
 STUB
 chmod +x "$work/bin/iptables"
+# nc: connects unless the cut is hooked (NC_LEAK: always connects; NC_DOWN: never connects)
+cat > "$work/bin/nc" <<'STUB'
+#!/bin/sh
+[ -n "${NC_DOWN:-}" ] && exit 1
+[ -n "${NC_LEAK:-}" ] && exit 0
+[ -f "$IPT_LOG.cut" ] && exit 1
+exit 0
+STUB
+chmod +x "$work/bin/nc"
 if ! date -u -d @0 +%Y >/dev/null 2>&1; then # BSD date (macOS): emulate "date -u -d @N +FMT"
   cat > "$work/bin/date" <<'STUB'
 #!/bin/sh
@@ -51,6 +69,24 @@ t0=$(date +%s); kill -TERM "$hp"; wait "$hp" && rc=0 || rc=$?; t1=$(date +%s)
 if grep -q RESTORED "$work/term.out" && [ $((t1 - t0)) -le 3 ] && [ "$(sed -n '$p' "$work/ipt.log")" = "iptables -X SQLOPCUT_FWD" ]; then
   ok "helper: TERM restores at once (rc $rc)"
 else bad "helper TERM: $(cat "$work/term.out")"; fi
+
+# effectiveness: re-pin when displaced, probes during the cut, counters at start/middle/end
+: > "$work/ipt.log"
+out=$(DISPLACE=1 PROBES="10.0.0.1:10250" CUT_SECONDS=7 RULES='IN -s 10.0.0.1 -j DROP' helper 2>&1) && rc=0 || rc=$?
+if [ "$rc" = 0 ] && [[ "$out" == *"REPINNED SQLOPCUT_IN to rule 1 of INPUT"* ]] && [[ "$out" == *"CUT EFFECTIVE: "* ]] &&
+   [[ "$out" == *"COUNTERS start"*"COUNTERS middle"*"COUNTERS end"*RESTORED* ]] && [ "$(grep -c ' -I INPUT 1 -j SQLOPCUT_IN' "$work/ipt.log")" -ge 2 ]; then
+  ok "helper: displaced jumps re-pinned, probes did not connect: CUT EFFECTIVE, counters start/middle/end"
+else bad "helper re-pin/probe (rc $rc): $out"; fi
+: > "$work/ipt.log"
+out=$(NC_LEAK=1 PROBES="10.0.0.1:10250" CUT_SECONDS=6 RULES='IN -s 10.0.0.1 -j DROP' helper 2>&1) && rc=0 || rc=$?
+if [[ "$out" == *"PROBE 10.0.0.1:10250 CONNECTED"* ]] && [[ "$out" == *"CUT NOT EFFECTIVE"* ]] && [[ "$out" == *RESTORED* ]]; then
+  ok "helper: a probe that connects during the cut reports CUT NOT EFFECTIVE (and still restores)"
+else bad "helper leak (rc $rc): $out"; fi
+: > "$work/ipt.log"
+out=$(NC_DOWN=1 PROBES="10.0.0.1:10250" CUT_SECONDS=1 RULES='IN -s 10.0.0.1 -j DROP' helper 2>&1) && rc=0 || rc=$?
+if [[ "$out" == *"PROBE BASELINE 10.0.0.1:10250 unreachable before the cut"* ]] && [[ "$out" == *"CUT EFFECT NOT MEASURED"* ]]; then
+  ok "helper: a probe target unreachable before the cut is not used"
+else bad "helper baseline (rc $rc): $out"; fi
 
 # ---- 2./3. the scripts against a stubbed kubectl ------------------------------------------------
 cat > "$work/bin/kubectl" <<'STUB'
@@ -117,8 +153,9 @@ expect "node cut refuses a non-SQL node" 1 "is not a SQL node" netcut-node.sh --
 expect "node cut refuses a non-SQL peer" 1 "peer app1 is not a SQL node" netcut-node.sh --allow-privileged --node n1 --peers n2,app1
 out=$(run netcut-node.sh --allow-privileged --node n1 --seconds 30) || true
 if [[ "$out" == *"IN -s 10.81.0.2 -j DROP"* && "$out" == *"OUT -d 10.81.0.3 -j DROP"* && "$out" == *"FWD -d 10.2.3.0/24 -j DROP"* &&
-      "$out" != *"10.81.0.9"* && "$out" != *"10.81.0.1 "* && "$out" == *"DRY RUN"* ]]; then
-  ok "node cut dry run: both peers' addresses and pod CIDRs, not itself, not the app node"
+      "$out" != *"10.81.0.9"* && "$out" != *"10.81.0.1 "* && "$out" == *"DRY RUN"* &&
+      "$out" == *"must NOT connect): 10.81.0.2:10250 10.81.0.3:10250"* ]]; then
+  ok "node cut dry run: both peers' addresses and pod CIDRs, not itself, not the app node; peers' kubelets probed"
 else bad "node cut dry run: $out"; fi
 expect "node cut scope all is capped" 1 "capped at 120" netcut-node.sh --allow-privileged --node n1 --scope all --seconds 300
 exit "$failed"

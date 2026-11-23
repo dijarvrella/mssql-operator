@@ -8,6 +8,7 @@
 set -euo pipefail
 source "$(dirname "$0")/../lib/test.sh"
 test_init T08 "kill the operator leader mid-operation" "$@"
+require_own_operator
 require_load; require_converged; require_kit_image
 leader() { k -n "$NS_OP" get lease mssql-operator.$API_GROUP -o jsonpath='{.spec.holderIdentity}' 2>/dev/null | cut -d_ -f1; }
 lease=$(k -n "$NS_OP" get lease -o name | head -5 | tr '\n' ' ')

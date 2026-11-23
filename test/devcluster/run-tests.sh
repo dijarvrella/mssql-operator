@@ -30,6 +30,7 @@ pass=(--kubeconfig "$KUBECONFIG_FILE" --context "$CONTEXT" --results "$RESULTS_R
 [ "$ALLOW_EXEC_FILL" = 1 ] && pass+=(--allow-exec-fill)
 pass+=(--node-access "$NODE_ACCESS")
 [ "$ASSUME_UNPLANNED" = 1 ] && pass+=(--assume-unplanned)
+[ "$ALLOW_SHARED_OP_FAULTS" = 1 ] && pass+=(--allow-shared-operator-faults)
 [ -n "$KIT_IMAGE" ] && pass+=(--kit-image "$KIT_IMAGE")
 for entry in "${ORDER[@]}"; do
   id=${entry%% *}; script=${entry#* }
