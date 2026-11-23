@@ -163,6 +163,7 @@ jobs:
             {"part":"remedy-rate-2","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerRemedyRate$/^wait-(3|5|10)s$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"disk":4,"timeout":24},
             {"part":"remedy-race","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerRemedyRace$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"disk":4,"timeout":25},
             {"part":"stale-primary","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServer(StalePrimaryWait|LargeRejoin)$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"disk":8,"timeout":20},
+            {"part":"move-disk","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"pkg":"move","tests":"^TestSQLServerMove$","instanceset":"","rg":false,"envtest":true,"host":false,"longname":false,"disk":4,"timeout":40},
             {"part":"failover-boundary","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerFailoverBoundary$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"disk":4,"timeout":30}
           ]'
           pick() { printf '%s' "$catalogue" | jq -c "$1"; }
@@ -294,6 +295,7 @@ jobs:
           go test -c -tags sqlserver -o "$out/itest-instanceset" ./internal/instanceset
           go test -c -tags sqlserver -o "$out/itest-group" ./internal/group
           go test -c -tags sqlserver -o "$out/itest-rg" ./internal/rg
+          go test -c -tags sqlserver -o "$out/itest-move" ./internal/move
           assets=$(make -s setup-envtest | tail -1)
           test -x "$assets/kube-apiserver" || { echo "::error::envtest binaries missing: $assets"; exit 1; }
           cp -r "$assets" "$out/envtest"
@@ -588,11 +590,41 @@ jobs:
           exit 1
 
       - name: Groups, planned moves and observations
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && matrix.pkg != 'move' }}
         working-directory: internal/group
         run: |
           set -o pipefail
           "$RUNNER_TEMP/itest/itest-group" -test.v -test.timeout "$(( ${{ matrix.timeout }} - 5 ))m" -test.run '${{ matrix.tests }}' 2>&1 | tee "$RUNNER_TEMP/report/group.log"
+
+      # Database moves (internal/move, SQLOP-18): the whole move of a database from an old tier to
+      # the new group, with the move controller and the group controller against the real instances
+      # and an envtest API server. Without the old_tier input member c plays the old tier and a, b are
+      # the targets (the 8000 MB engine of the cluster runners fits three instances). Backups go TO
+      # DISK on the shared volume. The OBSERVATION T-MIG-* lines answer the open questions of design
+      # 8.13; they are copied to the job summary.
+      - name: Database moves
+        if: ${{ !cancelled() && matrix.pkg == 'move' }}
+        working-directory: internal/move
+        run: |
+          log="$RUNNER_TEMP/report/move.log"
+          status=0
+          "$RUNNER_TEMP/itest/itest-move" -test.v -test.timeout "$(( ${{ matrix.timeout }} - 5 ))m" -test.run '${{ matrix.tests }}' > "$log" 2>&1 || status=$?
+          cat "$log"
+          grep -o 'OBSERVATION T-MIG-[0-9]*:.*' "$log" > "$RUNNER_TEMP/report/move-observations.txt" || true
+          {
+            echo "### Database move observations (design 8.13)"
+            echo
+            echo '```'
+            cut -c1-4000 "$RUNNER_TEMP/report/move-observations.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          for c in $(grep -E -o -- '--- (PASS|FAIL|SKIP): TestSQLServerMove[^ ]*' "$log" | awk '{print $2 ":" $3}'); do
+            echo "| ${c#*:} | ${c%%:*} | | |" >> "$RUNNER_TEMP/report/results.md"
+          done
+          if grep -q -- '--- SKIP: TestSQLServerMove ' "$log"; then
+            echo "::error::TestSQLServerMove skipped: $(grep -A1 -- '--- SKIP: TestSQLServerMove ' "$log" | tail -1)"; exit 1
+          fi
+          exit "$status"
 
       - name: Name the planned-move outcome
         if: ${{ !cancelled() && startsWith(matrix.part, 'planned-move') }}
