@@ -164,6 +164,7 @@ jobs:
             {"part":"remedy-race","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerRemedyRace$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"disk":4,"timeout":25},
             {"part":"stale-primary","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServer(StalePrimaryWait|LargeRejoin)$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"disk":8,"timeout":20},
             {"part":"move-disk","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"pkg":"move","tests":"^TestSQLServerMove$","instanceset":"","rg":false,"envtest":true,"host":false,"longname":false,"disk":4,"timeout":20},
+            {"part":"move-s3","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"pkg":"move","s3":true,"tests":"^TestSQLServerMove$","instanceset":"","rg":false,"envtest":true,"host":false,"longname":false,"disk":4,"timeout":25},
             {"part":"failover-boundary","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerFailoverBoundary$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"disk":4,"timeout":30}
           ]'
           pick() { printf '%s' "$catalogue" | jq -c "$1"; }
@@ -389,6 +390,7 @@ jobs:
           command -v openssl >/dev/null || missing="$missing openssl"
           command -v python3 >/dev/null || missing="$missing python3"
           command -v awk >/dev/null || missing="$missing gawk"
+          command -v curl >/dev/null || missing="$missing curl"
           [ -n "$missing" ] || { echo "nothing to install"; exit 0; }
           echo "installing:$missing"
           # shellcheck disable=SC2086 # $missing is a word list on purpose
@@ -465,6 +467,43 @@ jobs:
             exit 1
           fi
 
+      # Part move-s3: an S3 store in the job (MinIO, no external bucket, no credentials of any real
+      # environment) so the move's BACKUP/RESTORE ... TO/FROM URL and its chain discovery under an S3
+      # prefix run on real instances. SQL Server talks to S3 over TLS only and trusts, on Linux, the CA
+      # certificates in /var/opt/mssql/security/ca-certificates (read at startup): a throwaway CA is made
+      # here and mounted there before the instances start. The official minio/minio image is no longer
+      # pullable from Docker Hub (2026-11: anonymous pulls answer 401); pgsty/minio is a maintained
+      # build of the same server, pinned by digest.
+      - name: S3 store certificates and keys (move-s3)
+        if: ${{ matrix.s3 }}
+        env:
+          S3_IMAGE: pgsty/minio@sha256:b6bfe7239bfc83fb90d31612d9704d86039dd714f7904b3f1ad68f211e602372
+        run: |
+          umask 077
+          d="$RUNNER_TEMP/s3"
+          mkdir -p "$d"
+          openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=sqlop-itest-ca" \
+            -keyout "$d/ca.key" -out "$d/ca.crt" 2>/dev/null
+          openssl req -newkey rsa:2048 -nodes -subj "/CN=minio" -keyout "$d/private.key" -out "$d/minio.csr" 2>/dev/null
+          printf 'subjectAltName=DNS:minio\nextendedKeyUsage=serverAuth\n' > "$d/ext.cnf"
+          openssl x509 -req -in "$d/minio.csr" -CA "$d/ca.crt" -CAkey "$d/ca.key" -CAcreateserial -days 2 \
+            -extfile "$d/ext.cnf" -out "$d/public.crt" 2>/dev/null
+          chmod 644 "$d/ca.crt" "$d/public.crt" "$d/private.key"
+          ak="itest$(openssl rand -hex 6)"; sk="$(openssl rand -hex 20)"
+          echo "::add-mask::$sk"
+          printf '%s:%s' "$ak" "$sk" > "$d/key"
+          printf 'MINIO_ROOT_USER=%s\nMINIO_ROOT_PASSWORD=%s\n' "$ak" "$sk" > "$d/minio.env"
+          docker volume rm sqlop-s3ca sqlop-s3certs >/dev/null 2>&1 || true
+          docker volume create sqlop-s3ca >/dev/null
+          docker volume create sqlop-s3certs >/dev/null
+          # The files go into the engine's volumes through a container (the job's paths are not the
+          # engine's on the cluster runners).
+          docker run --rm -i --user root --entrypoint sh -v sqlop-s3ca:/c "$IMAGE" -c 'cat > /c/sqlop-itest-ca.crt && chown -R 10001:0 /c && chmod 755 /c && chmod 644 /c/*' < "$d/ca.crt"
+          tar -C "$d" -cf - public.crt private.key ca.crt | docker run --rm -i --user root --entrypoint sh -v sqlop-s3certs:/c "$IMAGE" -c 'tar -C /c -xf - && mkdir -p /c/CAs && cp /c/ca.crt /c/CAs/'
+          docker pull -q "$S3_IMAGE"
+          echo "S3_IMAGE=$S3_IMAGE" >> "$GITHUB_ENV"
+          echo "S3_CA_MOUNT=-v sqlop-s3ca:/var/opt/mssql/security/ca-certificates" >> "$GITHUB_ENV"
+
       - name: Generate the sa password (never printed)
         run: |
           umask 077
@@ -499,7 +538,7 @@ jobs:
             docker run -d --name "$name" --hostname "$name" $publish \
               --network "$SQLOP_ITEST_PEER_NETWORK" --network-alias "$alias" \
               --memory "${CONTAINER_MEMORY_MB}m" ${CONTAINER_CPUS:+--cpus "$CONTAINER_CPUS"} --env-file "$RUNNER_TEMP/sa.env" \
-              -v sqlop-shared:/var/opt/mssql/shared \
+              -v sqlop-shared:/var/opt/mssql/shared ${S3_CA_MOUNT:-} \
               -e ACCEPT_EULA=Y -e MSSQL_PID="$SQLOP_ITEST_EDITION" -e MSSQL_ENABLE_HADR=1 \
               -e MSSQL_MEMORY_LIMIT_MB=2048 -e MSSQL_AGENT_ENABLED=false \
               "$IMAGE" >/dev/null
@@ -544,7 +583,7 @@ jobs:
             old="sqlop-itest-old-0"
             docker run -d --name "$old" --hostname "$old" -p 127.0.0.1:14334:1433 \
               --network "$SQLOP_ITEST_PEER_NETWORK" --memory "${CONTAINER_MEMORY_MB}m" ${CONTAINER_CPUS:+--cpus "$CONTAINER_CPUS"} --env-file "$RUNNER_TEMP/sa.env" \
-              -v sqlop-shared:/var/opt/mssql/shared \
+              -v sqlop-shared:/var/opt/mssql/shared ${S3_CA_MOUNT:-} \
               -e ACCEPT_EULA=Y -e MSSQL_PID=EnterpriseDeveloper -e MSSQL_ENABLE_HADR=1 -e MSSQL_MEMORY_LIMIT_MB=2048 \
               "$IMAGE" >/dev/null
             docker network connect "$SQLOP_ITEST_CONTROL_NETWORK" "$old"
@@ -561,6 +600,29 @@ jobs:
               sleep 5
             done' > "$RUNNER_TEMP/report/memory.log" 2>&1 &
           echo "MEMLOG_PID=$!" >> "$GITHUB_ENV"
+
+      - name: Start the S3 store (move-s3)
+        if: ${{ success() && matrix.s3 }}
+        run: |
+          d="$RUNNER_TEMP/s3"
+          docker run -d --name sqlop-itest-s3 --hostname minio --network "$SQLOP_ITEST_PEER_NETWORK" --network-alias minio \
+            --memory 512m --env-file "$d/minio.env" -v sqlop-s3certs:/certs \
+            "$S3_IMAGE" server /data --address :9000 --certs-dir /certs >/dev/null
+          docker network connect "$SQLOP_ITEST_CONTROL_NETWORK" sqlop-itest-s3
+          ip=$(docker inspect -f "{{(index .NetworkSettings.Networks \"$SQLOP_ITEST_CONTROL_NETWORK\").IPAddress}}" sqlop-itest-s3)
+          c=(curl -s --cacert "$d/ca.crt" --resolve "minio:9000:$ip")
+          for i in $(seq 1 60); do
+            "${c[@]}" -o /dev/null -f https://minio:9000/minio/health/live && break
+            [ "$i" = 60 ] && { docker logs sqlop-itest-s3 2>&1 | tail -20; echo "::error::the S3 store did not start"; exit 1; }
+            sleep 2
+          done
+          "${c[@]}" --version | head -1
+          # Bucket "itest" with an AWS SigV4-signed PUT (curl >= 7.75).
+          "${c[@]}" -f -X PUT --user "$(cat "$d/key")" --aws-sigv4 "aws:amz:us-east-1:s3" https://minio:9000/itest \
+            || { docker logs sqlop-itest-s3 2>&1 | tail -20; echo "::error::bucket creation failed"; exit 1; }
+          echo "S3 store up at https://minio:9000 (CA-signed for the name minio), bucket itest"
+          echo "SQLOP_ITEST_S3_URL=s3://minio:9000/itest" >> "$GITHUB_ENV"
+          echo "SQLOP_ITEST_S3_KEY_FILE=$d/key" >> "$GITHUB_ENV"
 
       - name: Instance-set SQL between real instances
         if: ${{ success() && matrix.instanceset != '' }}
@@ -759,7 +821,8 @@ jobs:
         if: ${{ always() }}
         run: |
           docker stats --no-stream || true
-          for c in $(docker ps -a --format '{{.Names}}' | grep '^sqlop-'); do
+          # Not the S3 store's log: its start banner may name the job's throwaway root credential.
+          for c in $(docker ps -a --format '{{.Names}}' | grep '^sqlop-' | grep -v '^sqlop-itest-s3$'); do
             docker logs "$c" > "$RUNNER_TEMP/report/$c.docker.log" 2>&1 || true
             docker cp "$c:/var/opt/mssql/log/errorlog" "$RUNNER_TEMP/report/$c.errorlog" 2>/dev/null || true
           done
@@ -770,8 +833,9 @@ jobs:
         run: |
           docker ps -aq --filter name=sqlop-itest- | xargs -r docker rm -f -v >/dev/null || true
           docker network rm "$SQLOP_ITEST_PEER_NETWORK" >/dev/null 2>&1 || true
-          docker volume rm sqlop-shared >/dev/null 2>&1 || true
+          docker volume rm sqlop-shared sqlop-s3ca sqlop-s3certs >/dev/null 2>&1 || true
           rm -f "$RUNNER_TEMP/sa.pw" "$RUNNER_TEMP/sa.env"
+          rm -rf "$RUNNER_TEMP/s3"
           if [ "${{ runner.environment }}" = self-hosted ]; then
             # The pod's own engine (the DinD sidecar of this job): nothing else lives in it.
             docker system prune -af --volumes >/dev/null || true

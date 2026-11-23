@@ -27,9 +27,12 @@ package move
 //   - the old tier: SQLOP_ITEST_OLD_TIER_CONTAINER and SQLOP_TEST_SQL_PORT_OLD (workflow input
 //     old_tier); without it member c plays the old tier and a, b are the targets;
 //   - SQLOP_ITEST_SHARED_PATH: a directory mounted at that same path in every SQL container
-//     (one Docker volume, writable by the mssql user, uid 10001). There is no S3 store in CI, so
-//     the backups go TO DISK there; the controller's code path is the same as with URL (the device
-//     clause is the only difference).
+//     (one Docker volume, writable by the mssql user, uid 10001); the backups go TO DISK there
+//     (part move-disk); or
+//   - SQLOP_ITEST_S3_URL (s3://host:port/bucket) and SQLOP_ITEST_S3_KEY_FILE ("access:secret"):
+//     an S3 store every SQL container reaches and trusts (part move-s3, a MinIO container in the
+//     job, no external bucket). The test creates the S3 credential on every instance with the
+//     instance-set controller's own statement and the backups go TO URL under <url>/move/.
 //
 // Two databases, each with full, differential and log backups taken while a writer inserts rows:
 //
@@ -259,16 +262,22 @@ type itEnv struct {
 	members   []itInstance
 	old       itInstance
 	prefix    string
+	s3URL     string // "" = backups TO DISK under prefix
+	s3Access  string
+	s3Secret  string
 	preferred string
 }
 
 func TestSQLServerMove(t *testing.T) {
 	spec, pwFile, dir := os.Getenv("SQLOP_ITEST_INSTANCES"), os.Getenv("SQLOP_ITEST_PASSWORD_FILE"), os.Getenv("SQLOP_ITEST_SHARED_PATH")
+	s3URL, s3KeyFile := strings.TrimSuffix(os.Getenv("SQLOP_ITEST_S3_URL"), "/"), os.Getenv("SQLOP_ITEST_S3_KEY_FILE")
 	switch {
 	case spec == "" || pwFile == "":
 		t.Skip("SQLOP_ITEST_INSTANCES / SQLOP_ITEST_PASSWORD_FILE not set (sql-integration workflow only)")
-	case dir == "":
-		t.Skip("SQLOP_ITEST_SHARED_PATH not set: the move test needs a backup directory shared by every SQL container")
+	case dir == "" && s3URL == "":
+		t.Skip("neither SQLOP_ITEST_SHARED_PATH nor SQLOP_ITEST_S3_URL is set: the move test needs a backup location every SQL container reaches")
+	case s3URL != "" && s3KeyFile == "":
+		t.Skip("SQLOP_ITEST_S3_URL without SQLOP_ITEST_S3_KEY_FILE")
 	case k8sClient == nil:
 		t.Skip("KUBEBUILDER_ASSETS not set")
 	case strings.HasPrefix(envOr("SQLOP_ITEST_EDITION", "EnterpriseDeveloper"), "Standard"):
@@ -280,6 +289,18 @@ func TestSQLServerMove(t *testing.T) {
 	}
 	e := &itEnv{t: t, pw: strings.TrimSpace(string(raw)), set: envOr("SQLOP_ITEST_SET", "itest"), ns: envOr("SQLOP_ITEST_NAMESPACE", "sqlop"),
 		prefix: strings.TrimSuffix(dir, "/") + "/"}
+	if s3URL != "" {
+		key, err := os.ReadFile(s3KeyFile)
+		if err != nil {
+			t.Fatal("S3 key file")
+		}
+		ak, sk, ok := strings.Cut(strings.TrimSpace(string(key)), ":")
+		if !ok {
+			t.Fatal("S3 key file: want access:secret")
+		}
+		e.s3URL, e.s3Access, e.s3Secret, e.prefix = s3URL, ak, sk, s3URL+"/move/"
+	}
+	t.Logf("backup location: %s", e.prefix)
 	network := envOr("SQLOP_ITEST_CONTROL_NETWORK", "bridge")
 	for part := range strings.SplitSeq(spec, ",") {
 		m, c, ok := strings.Cut(strings.TrimSpace(part), "=")
@@ -307,6 +328,12 @@ func TestSQLServerMove(t *testing.T) {
 	}
 	e.preferred = e.members[1].member
 	configureEndpoints(t, e.set, append(append([]itInstance{}, e.members...), e.old))
+	if e.s3URL != "" {
+		// What the instance-set controller does for spec.backupCredential, on every instance.
+		for _, in := range append(append([]itInstance{}, e.members...), e.old) {
+			run(t, in.t, "master", instanceset.CredentialSQL(e.s3URL, e.s3Access, e.s3Secret))
+		}
+	}
 	e.setup()
 	t.Run("in-group,lost-recover-response,rollback-after-recovery", func(t *testing.T) { e.moveInGroup(t) })
 	t.Run("no-group,rollback-after-tail", func(t *testing.T) { e.moveRollbackAfterTail(t) })
@@ -335,6 +362,9 @@ func (e *itEnv) setup() {
 			Memory:              sqlv1alpha1.InstanceMemorySpec{MemoryLimitMB: 20000, MaxServerMemoryMB: 10000},
 			Storage:             sqlv1alpha1.InstanceStorageSpec{Size: resource.MustParse("1Gi")},
 		},
+	}
+	if e.s3URL != "" {
+		set.Spec.BackupCredential = &sqlv1alpha1.BackupCredentialSpec{URL: e.s3URL, SecretRef: corev1.LocalObjectReference{Name: "s3-move"}}
 	}
 	for _, m := range []string{"a", "b", "c"} {
 		set.Spec.Members = append(set.Spec.Members, sqlv1alpha1.InstanceSetMember{Name: m, NodeSelector: map[string]string{"m": m}})
@@ -377,15 +407,20 @@ func (e *itEnv) oldTier(t *testing.T, database, ag string) (*writer, func(string
 	run(t, e.old.t, "master", fmt.Sprintf("CREATE DATABASE [%[1]s]; ALTER DATABASE [%[1]s] SET RECOVERY FULL;", database))
 	run(t, e.old.t, database, "CREATE TABLE dbo.ledger (id bigint PRIMARY KEY, at datetime2 NOT NULL);")
 	n := 0
+	// TO DISK overwrites a file of the same name (INIT, FORMAT); TO URL names are unique per run.
+	device, opts := "DISK", "INIT, FORMAT, CHECKSUM"
+	if !IsDisk(e.prefix) {
+		device, opts = "URL", "CHECKSUM"
+	}
 	backup := func(kind string) {
 		n++
 		switch kind {
 		case "full":
-			run(t, e.old.t, "master", fmt.Sprintf("BACKUP DATABASE [%s] TO DISK = N'%s%s_full_%d.bak' WITH INIT, FORMAT, CHECKSUM;", database, e.prefix, database, n))
+			run(t, e.old.t, "master", fmt.Sprintf("BACKUP DATABASE [%s] TO %s = N'%s%s_full_%d.bak' WITH %s;", database, device, e.prefix, database, n, opts))
 		case "diff":
-			run(t, e.old.t, "master", fmt.Sprintf("BACKUP DATABASE [%s] TO DISK = N'%s%s_diff_%d.bak' WITH DIFFERENTIAL, INIT, FORMAT, CHECKSUM;", database, e.prefix, database, n))
+			run(t, e.old.t, "master", fmt.Sprintf("BACKUP DATABASE [%s] TO %s = N'%s%s_diff_%d.bak' WITH DIFFERENTIAL, %s;", database, device, e.prefix, database, n, opts))
 		default:
-			run(t, e.old.t, "master", fmt.Sprintf("BACKUP LOG [%s] TO DISK = N'%s%s_log_%d.trn' WITH INIT, FORMAT, CHECKSUM;", database, e.prefix, database, n))
+			run(t, e.old.t, "master", fmt.Sprintf("BACKUP LOG [%s] TO %s = N'%s%s_log_%d.trn' WITH %s;", database, device, e.prefix, database, n, opts))
 		}
 	}
 	backup("full")
