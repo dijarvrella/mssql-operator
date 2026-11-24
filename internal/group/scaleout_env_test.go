@@ -184,3 +184,28 @@ func TestEnvGroupPassBeforeSetPass(t *testing.T) {
 		accept()
 	}
 }
+
+// Review of PR #52: an instance set whose status lists no member leaves no serving member; the
+// logins are then not ready (nothing was checked), so no credential is created and no rotation
+// switches the tenant Secret.
+func TestEnvLoginsNotReadyWithoutServingMember(t *testing.T) {
+	h := newHarness(t, "")
+	ctx := context.Background()
+	h.loginGroup(nil)
+	h.reconcileN("g", 10)
+	if c := cond(h.group("g"), CondLogins); c == nil || c.Status != metav1.ConditionTrue {
+		t.Fatalf("LoginsReady expected first: %+v", c)
+	}
+	set := &sqlv1alpha1.SQLInstanceSet{}
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: "tier1", Namespace: h.ns}, set); err != nil {
+		t.Fatal(err)
+	}
+	set.Status.Members = nil
+	if err := k8sClient.Status().Update(ctx, set); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcileN("g", 2)
+	if c := cond(h.group("g"), CondLogins); c == nil || c.Status == metav1.ConditionTrue || !strings.Contains(c.Message, "no serving member") {
+		t.Fatalf("without a serving member the logins are not ready: %+v", c)
+	}
+}

@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
+	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 )
 
 // Tenant is one SQLDatabaseGroup with a tenant login, as far as Resource Governor is concerned.
@@ -40,7 +41,7 @@ const maxPools = 64
 const (
 	ProbeGroup    = "oms_sqlop_rgprobe"
 	ProbeLogin    = ProbeGroup
-	ProbeDatabase = "sqlop_rgprobe"
+	ProbeDatabase = instanceset.RGProbeDatabase
 	// DefaultPool is SQL Server's built-in default pool (never limited by the operator).
 	DefaultPool = "default"
 )

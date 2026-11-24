@@ -263,3 +263,14 @@ func TestUnschedulableAndSharedNode(t *testing.T) {
 		}
 	}
 }
+
+// Review of PR #52: the probe's count of user databases outside a group leaves out the system
+// databases and the operator's own (Resource Governor's probe database is on every member).
+func TestStandaloneDatabasesLeaveOutOperatorDatabases(t *testing.T) {
+	if !strings.Contains(standaloneDatabasesSQL, "database_id > 4") || !strings.Contains(standaloneDatabasesSQL, "group_database_id IS NULL") {
+		t.Fatalf("system databases and group databases must not count: %s", standaloneDatabasesSQL)
+	}
+	if !strings.Contains(standaloneDatabasesSQL, "name NOT IN (N'sqlop_rgprobe')") || RGProbeDatabase != "sqlop_rgprobe" {
+		t.Fatalf("the Resource Governor probe database must not count: %s", standaloneDatabasesSQL)
+	}
+}

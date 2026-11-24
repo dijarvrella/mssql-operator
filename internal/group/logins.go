@@ -244,6 +244,11 @@ func (r *Reconciler) loginSnaps(ctx context.Context, st *state) (map[string]*Mem
 		}
 		out[m.Name] = s
 	}
+	if len(out) == 0 && len(missing) == 0 {
+		// No serving member (an empty or lost status): nothing was checked, so nothing is ready;
+		// no credential is created and no rotation switches (review of PR #52).
+		missing = append(missing, "(no serving member in the instance set's status)")
+	}
 	return out, missing
 }
 

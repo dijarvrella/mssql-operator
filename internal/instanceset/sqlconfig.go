@@ -47,6 +47,25 @@ type InstanceInfo struct {
 	Standalone int32
 }
 
+// RGProbeDatabase is the small local database Resource Governor creates on every member for its
+// login probes (internal/rg); it belongs to the operator, never to a tenant.
+const RGProbeDatabase = "sqlop_rgprobe"
+
+// OperatorDatabases are the operator's own databases on a member: not counted as user databases
+// outside a group (a member holding only these is drained).
+var OperatorDatabases = []string{RGProbeDatabase}
+
+// standaloneDatabasesSQL counts the user databases outside any availability group, leaving out
+// the system databases (database_id 1-4) and the operator's own (OperatorDatabases).
+var standaloneDatabasesSQL = func() string {
+	names := make([]string, 0, len(OperatorDatabases))
+	for _, n := range OperatorDatabases {
+		names = append(names, quoteString(n))
+	}
+	return "(SELECT COUNT(*) FROM sys.databases WHERE database_id > 4 AND group_database_id IS NULL AND name NOT IN (" +
+		strings.Join(names, ", ") + "))"
+}()
+
 // CertificateInfo describes a certificate in master.
 type CertificateInfo struct {
 	DER        []byte
