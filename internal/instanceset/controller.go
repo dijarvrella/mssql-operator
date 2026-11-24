@@ -180,7 +180,13 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 
 	st := &reconcileState{orig: set.DeepCopy(), set: set}
-	if problems := Validate(set); len(problems) > 0 {
+	problems := Validate(set)
+	gone, err := r.membersOnlyInStatefulSets(ctx, set)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	problems = append(problems, gone...)
+	if len(problems) > 0 {
 		set.Status.Phase = PhaseSetInvalid
 		r.setCondition(set, CondValid, metav1.ConditionFalse, "SpecInvalid", strings.Join(problems, "; "))
 		return r.finish(ctx, st, 0)
@@ -385,6 +391,34 @@ func mergeLabels(dst map[string]string, src map[string]string) map[string]string
 	}
 	maps.Copy(dst, src)
 	return dst
+}
+
+// membersOnlyInStatefulSets reports members that still have one of the set's labelled
+// StatefulSets but are neither in spec.members nor in status.members: a removal that the status
+// check of ValidateMembers cannot see (for example a status that was lost or rewritten). Such a set
+// is invalid and nothing is changed.
+func (r *Reconciler) membersOnlyInStatefulSets(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet) ([]string, error) {
+	list := &appsv1.StatefulSetList{}
+	if err := r.List(ctx, list, client.InNamespace(set.Namespace), client.MatchingLabels{LabelInstanceSet: set.Name}); err != nil {
+		return nil, err
+	}
+	known := map[string]bool{}
+	for _, m := range set.Spec.Members {
+		known[m.Name] = true
+	}
+	for _, ms := range set.Status.Members {
+		known[ms.Name] = true
+	}
+	var problems []string
+	for _, sts := range list.Items {
+		m := sts.Labels[LabelMember]
+		if m == "" || known[m] {
+			continue
+		}
+		problems = append(problems, fmt.Sprintf("StatefulSet %s belongs to member %q, which is not in spec.members: a member is removed only "+
+			"after it was drained (SQLOP-19); put it back", sts.Name, m))
+	}
+	return problems, nil
 }
 
 // reconcileChildren applies the master key Secret, mssql.conf, the headless Service, the PDB and

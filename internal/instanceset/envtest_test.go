@@ -337,8 +337,8 @@ func TestEnvSchemaValidation(t *testing.T) {
 	if err := k8sClient.Update(ctx, set); err == nil || !strings.Contains(err.Error(), "edition is immutable") {
 		t.Fatalf("edition switch must be refused: %v", err)
 	}
-	// SQLOP-19: member names are no longer checked by the schema (it cannot see status); the
-	// controller refuses a renamed or removed member (TestEnvMemberRenameRefusedByController).
+	// SQLOP-19: until the scale-out behaviour is installed, temporary rules keep exactly 3 members,
+	// no rename or removal, and no spec.placement (TestEnvScaleOutRefusedOverHealthySet).
 
 	bad := map[string]func(s *sqlv1alpha1.SQLInstanceSet){
 		"image by tag":      func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Image = "ghcr.io/x/y:latest" },
@@ -359,6 +359,18 @@ func TestEnvSchemaValidation(t *testing.T) {
 			s.Spec.Rebalance = &sqlv1alpha1.RebalanceSpec{MaxConcurrentMoves: 5}
 		},
 		"maxMembers above 16": func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.ScaleOut = &sqlv1alpha1.ScaleOutSpec{MaxMembers: 17} },
+		"two members (temporary rule)": func(s *sqlv1alpha1.SQLInstanceSet) {
+			s.Spec.Members = s.Spec.Members[:2]
+		},
+		"sixteen members (temporary rule)": func(s *sqlv1alpha1.SQLInstanceSet) {
+			withMembers(s, 16)
+		},
+		"pool placement (temporary rule)": func(s *sqlv1alpha1.SQLInstanceSet) {
+			s.Spec.Placement = poolPlacement()
+			for i := range s.Spec.Members {
+				s.Spec.Members[i].NodeSelector = nil
+			}
+		},
 		"reclaim Delete": func(s *sqlv1alpha1.SQLInstanceSet) {
 			s.Spec.Storage.ReclaimPolicy = corev1.PersistentVolumeReclaimDelete
 		},
@@ -381,18 +393,8 @@ func TestEnvSchemaValidation(t *testing.T) {
 		}
 	}
 
-	// SQLOP-19: the schema accepts 2..16 members, a pool placement without member pins and the
-	// planner's settings (the controller still refuses what this version does not act on).
+	// SQLOP-19: the schema accepts the planner's and scale-out settings (nobody reads them yet).
 	for name, mutate := range map[string]func(s *sqlv1alpha1.SQLInstanceSet){
-		"two-members":     func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Members = s.Spec.Members[:2] },
-		"sixteen-members": func(s *sqlv1alpha1.SQLInstanceSet) { withMembers(s, 16) },
-		"pool-placement": func(s *sqlv1alpha1.SQLInstanceSet) {
-			s.Spec.Placement = poolPlacement()
-			s.Spec.Placement.Spread = sqlv1alpha1.SpreadPreferred
-			for i := range s.Spec.Members {
-				s.Spec.Members[i].NodeSelector = nil
-			}
-		},
 		"rebalance": func(s *sqlv1alpha1.SQLInstanceSet) {
 			s.Spec.Rebalance = &sqlv1alpha1.RebalanceSpec{Enabled: true, MaxConcurrentMoves: 4}
 			s.Spec.ScaleOut = &sqlv1alpha1.ScaleOutSpec{MaxMembers: 5}
@@ -1768,28 +1770,68 @@ func TestEnvMemberSizeOverride(t *testing.T) {
 	}
 }
 
-// SQLOP-19: the member name rule moved from the schema to the controller. A rename (a member
-// removed and another appended) is stored, and the controller reports the set invalid and changes
-// nothing, as the schema did before by refusing the write.
-func TestEnvMemberRenameRefusedByController(t *testing.T) {
+// SQLOP-19 (review of PR #48): over an existing, healthy 3-member set, the API refuses a 2-member,
+// a 4-member, a renamed-member and a placement spec while the scale-out behaviour is not installed;
+// the set's children are untouched afterwards.
+func TestEnvScaleOutRefusedOverHealthySet(t *testing.T) {
 	h := newHarness(t)
 	ctx := context.Background()
+	h.startAllMembers()
+	if set := h.fresh(); set.Status.Phase != PhaseSetReady {
+		t.Fatalf("the set must be healthy first: phase %s, %+v", set.Status.Phase, set.Status.Members)
+	}
+	before := map[string]string{}
+	for k, o := range h.childObjects() {
+		before[k] = o.GetResourceVersion()
+	}
+	for name, c := range map[string]struct {
+		mutate func(s *sqlv1alpha1.SQLInstanceSet)
+		msg    string
+	}{
+		"2 members":      {func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Members = s.Spec.Members[:2] }, "exactly 3 members"},
+		"4 members":      {func(s *sqlv1alpha1.SQLInstanceSet) { withMembers(s, 4) }, "exactly 3 members"},
+		"renamed member": {func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Members[2].Name = "x" }, "never removed or renamed"},
+		"placement":      {func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Placement = poolPlacement() }, "spec.placement is not supported"},
+	} {
+		set := h.fresh()
+		c.mutate(set)
+		if err := k8sClient.Update(ctx, set); err == nil || !strings.Contains(err.Error(), c.msg) {
+			t.Errorf("%s: the API must refuse it with %q, got %v", name, c.msg, err)
+		}
+	}
+	h.reconcile()
+	for k, o := range h.childObjects() {
+		if o.GetResourceVersion() != before[k] {
+			t.Errorf("%s changed (%s -> %s)", k, before[k], o.GetResourceVersion())
+		}
+	}
+	if set := h.fresh(); set.Status.Phase != PhaseSetReady {
+		t.Fatalf("the set must stay healthy: phase %s", set.Status.Phase)
+	}
+}
+
+// Review of PR #48, minor 2: a member that still has one of the set's labelled StatefulSets but is
+// in neither spec.members nor status.members (a lost status) makes the set invalid; nothing changes.
+func TestEnvRemovalGuardSeesStatefulSets(t *testing.T) {
+	h := newHarness(t)
+	h.reconcile()
+	extra := BuildStatefulSet(h.set, sqlv1alpha1.InstanceSetMember{Name: "z", NodeSelector: map[string]string{"m": "z"}})
+	if err := k8sClient.Create(context.Background(), extra); err != nil {
+		t.Fatal(err)
+	}
+	before := map[string]string{}
+	for k, o := range h.childObjects() {
+		before[k] = o.GetResourceVersion()
+	}
 	h.reconcile()
 	set := h.fresh()
-	if len(set.Status.Members) != 3 {
-		t.Fatalf("status members after the first reconcile: %+v", set.Status.Members)
-	}
-	set.Spec.Members[0].Name = "x"
-	if err := k8sClient.Update(ctx, set); err != nil {
-		t.Fatalf("the schema no longer checks member names: %v", err)
-	}
-	h.reconcile()
-	set = h.fresh()
 	c := apimeta.FindStatusCondition(set.Status.Conditions, CondValid)
-	if c == nil || c.Status != metav1.ConditionFalse || !strings.Contains(c.Message, `member "a" was removed from spec.members`) {
-		t.Fatalf("rename must make the set invalid: %+v", c)
+	if c == nil || c.Status != metav1.ConditionFalse || !strings.Contains(c.Message, `belongs to member "z"`) {
+		t.Fatalf("a StatefulSet of a member outside the spec must make the set invalid: %+v", c)
 	}
-	if err := h.get(StatefulSetName(set, "x"), &appsv1.StatefulSet{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("no StatefulSet may be created for the renamed member: %v", err)
+	for k, o := range h.childObjects() {
+		if o.GetResourceVersion() != before[k] {
+			t.Errorf("%s changed (%s -> %s)", k, before[k], o.GetResourceVersion())
+		}
 	}
 }

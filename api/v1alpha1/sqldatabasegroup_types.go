@@ -134,6 +134,7 @@ type GroupCopyChange struct {
 	// +optional
 	RequestID string `json:"requestID,omitempty"`
 	// Step last started (resumable).
+	// +kubebuilder:validation:Enum=Planned;AddReplica;Join;Seeding;Settle;RemoveSource;DetachSource;DropSourceCopy;Done;AbortRemoveTarget;AbortDetachTarget;AbortDropTargetCopy
 	Step string `json:"step"`
 	// Generation the current step runs under (status.generation).
 	Generation int64 `json:"generation"`

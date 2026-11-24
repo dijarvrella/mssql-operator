@@ -622,5 +622,12 @@ action, operator crash loop, a node NotReady over 2 min).
 | Drain and removal | runner + set controller | 7 |
 | Tests | unit (planner, steps), envtest (gates, restart at every step), `sql-integration.yml` new part `copy-move` (MoveCopy, AddCopy, abort on real SQL Server 2025) | T30-T40 in CI where they fit; T38, T41, T42 on dev |
 
+Temporary API rules (review of PR #48, coordinator 2026-11-24): until the instance-set behaviour PR is installed,
+the CRD keeps three rules that the behaviour PR removes: `size(spec.members) == 3`, the transition rule
+`oldSelf.all(o, self.exists(m, m.name == o.name))` on `spec.members` (no member removed or renamed by editing the
+list; it still allows appends once the size rule is gone) and `!has(spec.placement)`. Without them a stored rename,
+removal or fourth member would be acted on at once by the group and move controllers, which still read
+`spec.members` (empty EndpointSlices, `MembershipChangeNotSupported`, invalid groups).
+
 Order: API + recorded placement + Joining exclusions first (safe on its own: lets a set have 2..16 members with no
 moves); then copy changes with real-SQL tests; then the planner and windows; then drain and removal.
