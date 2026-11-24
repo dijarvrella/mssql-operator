@@ -120,6 +120,9 @@ func TestRunnerWritesTheConditionAndOneEvent(t *testing.T) {
 		r.Pass(context.Background())
 	}
 	step()
+	// The second pass has CPU numbers; an unchanged status and reason is rewritten with fresh
+	// numbers only after messageRefresh (each write wakes the set's controller).
+	*now = now.Add(messageRefresh)
 	step()
 	cnd := condOf(t, c)
 	if cnd == nil || cnd.Status != metav1.ConditionFalse || cnd.Reason != ReasonHeadroom || !strings.Contains(cnd.Message, "set CPU 25% of limits") {
