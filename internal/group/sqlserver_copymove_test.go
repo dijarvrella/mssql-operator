@@ -73,7 +73,9 @@ func TestSQLServerCopyMoves(t *testing.T) {
 	}
 	set := itestSet(e, ins)
 	settle := int32(5)
-	set.Spec.Rebalance = &sqlv1alpha1.RebalanceSpec{SettleSeconds: &settle}
+	// the runner's disk is shared with other jobs and may be fuller than the default 75 %: only the
+	// free-space margin applies here (the percent rule is covered by the envtest)
+	set.Spec.Rebalance = &sqlv1alpha1.RebalanceSpec{SettleSeconds: &settle, MaxDataVolumePercent: 100}
 	if err := k8sClient.Create(ctx, set); err != nil {
 		k.Stop("instance set: " + err.Error())
 	}

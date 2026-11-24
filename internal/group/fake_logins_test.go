@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
@@ -137,6 +138,13 @@ func (c *fakeCluster) Query(_ context.Context, t instanceset.Target, batch strin
 	c.log = append(c.log, t.Host+": QUERY")
 	if batch == LogBackupsSQL {
 		return c.queryLogBackups(m, args), nil
+	}
+	if batch == VolumeSQL {
+		v, ok := c.volume[m.server]
+		if !ok {
+			v = [2]int64{1 << 40, 1 << 39}
+		}
+		return [][]string{{strconv.FormatInt(v[0], 10), strconv.FormatInt(v[1], 10)}}, nil
 	}
 	if batch == CopySeedingSQL {
 		v := c.copySeed[args[1].(string)]

@@ -29,6 +29,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
@@ -316,6 +317,9 @@ func (r *Reconciler) runCopyChange(ctx context.Context, st *state) (time.Duratio
 	if c == nil {
 		return r.takeCopyRequest(ctx, st)
 	}
+	if err := r.dropServedRequest(ctx, st, c); err != nil {
+		return 0, true, err
+	}
 	if !r.AllowCopyMoves {
 		r.copyCond(st, metav1.ConditionTrue, "Paused", fmt.Sprintf("%s paused at step %s: the operator runs without --allow-copy-moves; nothing is sent until it does", copyLabel(c), c.Step))
 		return 30 * time.Second, false, nil
@@ -454,9 +458,13 @@ func (r *Reconciler) copySettle(ctx context.Context, st *state, gi *GroupInfo, c
 	if c.Kind == sqlv1alpha1.CopyChangeAdd {
 		return r.finishChange(ctx, st, append(members, t), nil, copyDone, fmt.Sprintf("%s holds a SYNCHRONIZED copy; placement %s", t, strings.Join(append(members, t), ", ")))
 	}
-	if msg := st.removeReady(gi, c.From); msg != "" {
-		if c.From == st.g.Status.Primary && r.copyStepAge(c) > settle+copySourcePrimaryWait {
-			return r.startAbort(ctx, st, fmt.Sprintf("the source %s is the primary for more than %s", c.From, copySourcePrimaryWait))
+	msg := st.removeReady(gi, c.From)
+	if msg == "" {
+		msg = st.othersSynchronized(gi, c)
+	}
+	if msg != "" {
+		if r.copyStepAge(c) > settle+copySourcePrimaryWait {
+			return r.startAbort(ctx, st, fmt.Sprintf("RemoveSource could not run for %s after Settle: %s", copySourcePrimaryWait, msg))
 		}
 		r.copyCond(st, metav1.ConditionTrue, "Waiting", fmt.Sprintf("%s: step Settle done; RemoveSource waits: %s", copyLabel(c), msg))
 		return 15 * time.Second, false, nil
@@ -464,15 +472,44 @@ func (r *Reconciler) copySettle(ctx context.Context, st *state, gi *GroupInfo, c
 	return r.copyRemoveSource(ctx, st, gi, c)
 }
 
+// othersSynchronized: a MoveCopy removes its source only while every other replica of the group
+// (the placement and the new copy, besides the primary and the source) is SYNCHRONIZED on the
+// primary: with a third replica down, removing the source would leave one healthy secondary
+// (review of #53, decision of the coordinator). "" = all SYNCHRONIZED.
+func (st *state) othersSynchronized(gi *GroupInfo, c *sqlv1alpha1.GroupCopyChange) string {
+	if c.Kind != sqlv1alpha1.CopyChangeMove {
+		return ""
+	}
+	var missing []string
+	for _, m := range append(slices.Clone(st.g.Status.Placement.Members), c.To) {
+		if m == c.From || m == st.g.Status.Primary || slices.Contains(missing, m) {
+			continue
+		}
+		if ri, ok := gi.Replicas[instanceset.PodName(st.set, m)]; !ok || !synchronized(ri) {
+			missing = append(missing, m)
+		}
+	}
+	if len(missing) == 0 {
+		return ""
+	}
+	return fmt.Sprintf("replica(s) %s not SYNCHRONIZED on the primary %s; the source is removed only with every other replica SYNCHRONIZED",
+		strings.Join(missing, ", "), st.g.Status.Primary)
+}
+
 // copyRemoveSource records RemoveSource (generation+1, placement members - S (+ T) in the same
 // write) and sends REMOVE REPLICA ON S; resumed, it advances once the primary no longer defines S.
 func (r *Reconciler) copyRemoveSource(ctx context.Context, st *state, gi *GroupInfo, c *sqlv1alpha1.GroupCopyChange) (time.Duration, bool, error) {
 	s := c.From
 	if c.Step == sqlv1alpha1.CopyStepRemoveSource && !st.defines(gi, s) {
-		crashed, err := r.recordStep(ctx, st, sqlv1alpha1.CopyStepDetachSource, false, nil)
+		// generation +1: DROP AVAILABILITY GROUP on the source follows (design 5.3)
+		crashed, err := r.recordStep(ctx, st, sqlv1alpha1.CopyStepDetachSource, true, nil)
 		return time.Second, crashed || err == nil, err
 	}
-	if msg := st.removeReady(gi, s); msg != "" {
+	msg := st.removeReady(gi, s)
+	if msg == "" && c.Step != sqlv1alpha1.CopyStepRemoveSource {
+		msg = st.othersSynchronized(gi, c)
+	}
+	if msg != "" {
 		if c.Kind == sqlv1alpha1.CopyChangeRemove && c.Step == sqlv1alpha1.CopyStepPlanned && s == st.g.Status.Primary && r.copyStepAge(c) > copySourcePrimaryWait {
 			// as for MoveCopy: a source that stays the primary this long ends the change (nothing was sent)
 			return r.startAbort(ctx, st, fmt.Sprintf("the source %s is the primary for more than %s", s, copySourcePrimaryWait))
@@ -842,11 +879,21 @@ func (r *Reconciler) takeCopyRequest(ctx context.Context, st *state) (time.Durat
 	} else {
 		msg = r.copyRequestRefused(ctx, st, kind, from, to)
 	}
-	if err := r.dropAnnotations(ctx, st, sqlv1alpha1.AnnotationPlacementRequest); err != nil {
-		return 0, true, err
-	}
 	if msg != "" {
+		// The refusal is recorded like an abort (target or source, time) before the annotation is
+		// removed: the planner backs off from that target (or that group) for a while instead of
+		// asking again every pass (review of #53).
+		if p := g.Status.Placement; valid && p != nil && len(p.Members) > 0 {
+			np := p.DeepCopy()
+			np.LastAbort = &sqlv1alpha1.CopyChangeAbort{To: to, At: metav1.NewTime(r.now()), Reason: refusedPrefix + msg}
+			if err := r.persistPlacement(ctx, st, np, false); err != nil {
+				return 0, true, err
+			}
+		}
 		r.copyCond(st, metav1.ConditionFalse, "Refused", fmt.Sprintf("request %s refused: %s", v, msg))
+		if err := r.dropAnnotations(ctx, st, sqlv1alpha1.AnnotationPlacementRequest); err != nil {
+			return 0, true, err
+		}
 		return 30 * time.Second, false, nil
 	}
 	now := metav1.NewTime(r.now())
@@ -859,6 +906,9 @@ func (r *Reconciler) takeCopyRequest(ctx context.Context, st *state) (time.Durat
 		return 0, true, err
 	}
 	r.event(g, corev1.EventTypeNormal, "CopyMoveStarted", fmt.Sprintf("%s (request %s, generation %d)", label, id, st.g.Status.Generation))
+	// The change is recorded BEFORE the request annotation is removed: the planner counts either
+	// as open, so no second request is sent in between (review of #53). A stop in between leaves
+	// the annotation; the open change removes it (dropServedRequest).
 	if r.crashAt != nil && r.crashAt("copy:"+sqlv1alpha1.CopyStepPlanned) {
 		st.crashed = true
 		return time.Second, true, nil
@@ -866,7 +916,23 @@ func (r *Reconciler) takeCopyRequest(ctx context.Context, st *state) (time.Durat
 	if r.FaultAt == sqlv1alpha1.CopyStepPlanned {
 		faultExit(sqlv1alpha1.CopyStepPlanned)
 	}
-	return time.Second, true, nil
+	return time.Second, true, r.dropAnnotations(ctx, st, sqlv1alpha1.AnnotationPlacementRequest)
+}
+
+// refusedPrefix marks a lastAbort that records a refused request (shorter back-off).
+const refusedPrefix = "refused: "
+
+// dropServedRequest removes a request annotation left beside an open change (the process stopped
+// between recording the change and removing it, or a second request arrived): one change at a time.
+func (r *Reconciler) dropServedRequest(ctx context.Context, st *state, c *sqlv1alpha1.GroupCopyChange) error {
+	v, ok := st.g.Annotations[sqlv1alpha1.AnnotationPlacementRequest]
+	if !ok {
+		return nil
+	}
+	if _, _, _, id, _ := parseCopyRequest(v); id != c.RequestID {
+		r.event(st.g, corev1.EventTypeWarning, "CopyMoveRequestIgnored", fmt.Sprintf("request %s ignored: %s is open (one copy change at a time)", v, copyLabel(c)))
+	}
+	return r.dropAnnotations(ctx, st, sqlv1alpha1.AnnotationPlacementRequest)
 }
 
 // observeMember reads a member outside the placement (the target of a request).
@@ -1001,6 +1067,82 @@ func (r *Reconciler) targetRefused(ctx context.Context, st *state, to string) st
 	}
 	if _, ok := snap.Databases[g.Spec.DatabaseName]; ok {
 		return fmt.Sprintf("a database named %s already exists on %s; the operator never drops or overwrites it (stale-copy check)", g.Spec.DatabaseName, to)
+	}
+	return r.targetCapacity(ctx, st, to)
+}
+
+// Capacity limits of a copy target (design 5.3 Planned preconditions; spec.rebalance).
+const (
+	defaultMaxDataVolumePercent = 75
+	defaultMaxCopiesPerMember   = 100
+	// freeMargin: the target's free space must hold the database this many times over.
+	freeMargin = 1.5
+)
+
+// VolumeSQL reads the data volume of an instance (the volume of master's data file, where the
+// databases are): total and available bytes.
+const VolumeSQL = `SET NOCOUNT ON;
+SELECT TOP (1) CAST(vs.total_bytes AS nvarchar(30)), CAST(vs.available_bytes AS nvarchar(30))
+FROM sys.master_files AS f CROSS APPLY sys.dm_os_volume_stats(f.database_id, f.file_id) AS vs
+WHERE f.database_id = 1 AND f.type = 0;`
+
+// ReadVolume returns a member's data volume (total, available bytes); ok=false when unknown.
+func ReadVolume(ctx context.Context, q Querier, t instanceset.Target) (total, avail int64, ok bool) {
+	if q == nil {
+		return 0, 0, false
+	}
+	rows, err := q.Query(ctx, t, VolumeSQL)
+	if err != nil || len(rows) == 0 || len(rows[0]) < 2 {
+		return 0, 0, false
+	}
+	total, err1 := strconv.ParseInt(rows[0][0], 10, 64)
+	avail, err2 := strconv.ParseInt(rows[0][1], 10, 64)
+	if err1 != nil || err2 != nil || total <= 0 {
+		return 0, 0, false
+	}
+	return total, avail, true
+}
+
+// targetCapacity refuses a target that holds spec.rebalance.maxCopiesPerMember copies, or whose
+// data volume (read from the target itself) is unknown, cannot hold the database freeMargin times
+// over, or would be fuller than spec.rebalance.maxDataVolumePercent with it (review of #53).
+func (r *Reconciler) targetCapacity(ctx context.Context, st *state, to string) string {
+	maxPct, maxCopies := int64(defaultMaxDataVolumePercent), defaultMaxCopiesPerMember
+	if rb := st.set.Spec.Rebalance; rb != nil {
+		if rb.MaxDataVolumePercent > 0 {
+			maxPct = int64(rb.MaxDataVolumePercent)
+		}
+		if rb.MaxCopiesPerMember > 0 {
+			maxCopies = int(rb.MaxCopiesPerMember)
+		}
+	}
+	list := &sqlv1alpha1.SQLDatabaseGroupList{}
+	if err := r.reader().List(ctx, list, client.InNamespace(st.g.Namespace)); err != nil {
+		return "the groups of the set cannot be listed: " + err.Error()
+	}
+	copies := 0
+	for i := range list.Items {
+		if o := &list.Items[i]; o.Spec.InstanceSet == st.set.Name && holdsReplica(o, st.set, to) {
+			copies++
+		}
+	}
+	if copies >= maxCopies {
+		return fmt.Sprintf("%s holds %d copies (spec.rebalance.maxCopiesPerMember %d)", to, copies, maxCopies)
+	}
+	var sizeMB int64
+	if snap := st.snaps[st.g.Status.Primary]; snap != nil {
+		sizeMB = snap.Databases[st.g.Spec.DatabaseName].SizeMB
+	}
+	total, avail, ok := ReadVolume(ctx, r.Query, st.targets[to])
+	if !ok {
+		return fmt.Sprintf("the data volume of %s cannot be read (sys.dm_os_volume_stats); a copy is not seeded onto a disk whose free space is unknown", to)
+	}
+	size := sizeMB << 20
+	if float64(avail) < float64(size)*freeMargin {
+		return fmt.Sprintf("%s has %d MB free on its data volume; the database (%d MB) needs %.1f times that", to, avail>>20, sizeMB, freeMargin)
+	}
+	if pct := (total - avail + size) * 100 / total; pct > maxPct {
+		return fmt.Sprintf("%s's data volume would be %d%% full with the copy (spec.rebalance.maxDataVolumePercent %d)", to, pct, maxPct)
 	}
 	return ""
 }

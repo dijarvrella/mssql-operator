@@ -305,7 +305,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, err
 	}
 	st.set = set
-	st.setMembers()
+	st.setMembers(r.AllowCopyMoves)
 	if problems := Validate(g, set); len(problems) > 0 {
 		return r.invalid(ctx, st, strings.Join(problems, "; "))
 	}
@@ -428,9 +428,13 @@ func (r *Reconciler) handleDeletion(ctx context.Context, g *sqlv1alpha1.SQLDatab
 // setMembers sets the members the pass works with: the recorded placement (plus a copy change's
 // target from Join to Settle), every member the set lists while nothing is recorded, and the
 // extras a copy change reads besides them.
-func (st *state) setMembers() {
+func (st *state) setMembers(copyMoves bool) {
 	g, set := st.g, st.set
-	st.members = changeMembers(g, Members(g, set))
+	st.members = Members(g, set)
+	if copyMoves {
+		// a change paused by the flag joins and seeds nothing: its target stays an extra (read only)
+		st.members = changeMembers(g, st.members)
+	}
 	if p := g.Status.Placement; p == nil || len(p.Members) == 0 {
 		// no recorded placement yet: a bootstrapped group records it from its primary's replicas
 		// (a fixed one too: its spec list may already differ from them); until then, and before

@@ -49,6 +49,10 @@ type Rebalancer struct {
 	APIReader client.Reader
 	Recorder  events.EventRecorder
 	Now       func() time.Time
+	// Query reads each member's data volume use (read-only, sys.dm_os_volume_stats), so the
+	// planner's maxDataVolumePercent works on real numbers; nil = unknown (the group's own check
+	// still refuses a target whose free space is unknown).
+	Query Querier
 	// AllowCopyMoves is --allow-copy-moves, AllowPlannedMoves --allow-planned-moves.
 	AllowCopyMoves, AllowPlannedMoves bool
 }
@@ -71,6 +75,9 @@ func (b *Rebalancer) reader() client.Reader {
 
 // SetupWithManager registers the runner as its own controller over SQLInstanceSet.
 func (b *Rebalancer) SetupWithManager(mgr ctrl.Manager) error {
+	if b.Query == nil {
+		b.Query = &Pool{}
+	}
 	if b.Client == nil {
 		b.Client = mgr.GetClient()
 	}
@@ -139,8 +146,42 @@ func groupOpen(g *sqlv1alpha1.SQLDatabaseGroup) (sqlv1alpha1.LayoutAction, bool)
 	return la, true
 }
 
+// volumes reads each reachable member's data volume use in percent (absent = unknown). Read
+// only; one small query per member and pass.
+func (b *Rebalancer) volumes(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet) map[string]int32 {
+	out := map[string]int32{}
+	if b.Query == nil {
+		return out
+	}
+	ref := set.Spec.SAPasswordSecretRef
+	sec := &corev1.Secret{}
+	if err := b.reader().Get(ctx, client.ObjectKey{Namespace: set.Namespace, Name: ref.Name}, sec); err != nil {
+		return out
+	}
+	pw := string(sec.Data[ref.Key])
+	for _, ms := range set.Status.Members {
+		if ms.PodIP == "" || !ms.Reachable {
+			continue
+		}
+		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		total, avail, ok := ReadVolume(cctx, b.Query, instanceset.Target{Host: ms.PodIP, Port: SQLPort, User: "sa", Password: pw})
+		cancel()
+		if ok {
+			out[ms.Name] = int32((total - avail) * 100 / total)
+		}
+	}
+	return out
+}
+
+func volumePercent(v map[string]int32, m string) int32 {
+	if p, ok := v[m]; ok {
+		return p
+	}
+	return -1
+}
+
 // planInput builds the planner's members and groups from recorded state.
-func planInput(set *sqlv1alpha1.SQLInstanceSet, groups []sqlv1alpha1.SQLDatabaseGroup, now time.Time) ([]placement.Member, []placement.Group, []string) {
+func planInput(set *sqlv1alpha1.SQLInstanceSet, groups []sqlv1alpha1.SQLDatabaseGroup, volumes map[string]int32, now time.Time) ([]placement.Member, []placement.Group, []string) {
 	status := map[string]sqlv1alpha1.MemberStatus{}
 	for _, ms := range set.Status.Members {
 		status[ms.Name] = ms
@@ -160,7 +201,7 @@ func planInput(set *sqlv1alpha1.SQLInstanceSet, groups []sqlv1alpha1.SQLDatabase
 		// decides Drained)
 		draining := !joining && !drained && (m.Drain || phase == sqlv1alpha1.MemberDraining)
 		members = append(members, placement.Member{Name: m.Name, Active: !joining && !drained, Healthy: healthy, Draining: draining,
-			Placeable: instanceset.Placeable(set, m.Name), DataVolumePercent: -1})
+			Placeable: instanceset.Placeable(set, m.Name), DataVolumePercent: volumePercent(volumes, m.Name)})
 		switch {
 		case drained:
 		case joining:
@@ -179,7 +220,7 @@ func planInput(set *sqlv1alpha1.SQLInstanceSet, groups []sqlv1alpha1.SQLDatabase
 				pg.Members = append(pg.Members, p.Change.To) // a copy on its way counts
 			}
 			if a := p.LastAbort; a != nil {
-				pg.LastAbortTo, pg.LastAbortAt = a.To, a.At.Time
+				pg.LastAbortTo, pg.LastAbortAt, pg.LastRefused = a.To, a.At.Time, strings.HasPrefix(a.Reason, refusedPrefix)
 			}
 		}
 		out = append(out, pg)
@@ -228,7 +269,7 @@ func (b *Rebalancer) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	sort.Strings(holding)
 
-	pass := b.plan(set, groups, holding, now)
+	pass := b.plan(set, groups, holding, b.volumes(ctx, set), now)
 	// the request first: a window slot and lastAction are recorded only for a request really sent
 	sent := false
 	if a := pass.request; a != nil {
@@ -258,8 +299,8 @@ type rebalancePass struct {
 }
 
 // plan decides one pass: gates, window, planner (design 6.3-6.5). Pure apart from the clock.
-func (b *Rebalancer) plan(set *sqlv1alpha1.SQLInstanceSet, groups []sqlv1alpha1.SQLDatabaseGroup, holding []string, now time.Time) rebalancePass {
-	members, pgroups, notReady := planInput(set, groups, now)
+func (b *Rebalancer) plan(set *sqlv1alpha1.SQLInstanceSet, groups []sqlv1alpha1.SQLDatabaseGroup, holding []string, volumes map[string]int32, now time.Time) rebalancePass {
+	members, pgroups, notReady := planInput(set, groups, volumes, now)
 	standard := instanceset.Edition(set).IsStandard()
 	rb := set.Spec.Rebalance
 	if rb == nil {

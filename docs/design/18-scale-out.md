@@ -389,12 +389,12 @@ move's state.
 
 | Step | Action | Preconditions (checked from a fresh read) | Done when |
 |---|---|---|---|
-| `Planned` | record change, generation +1 | group `Healthy`, no transition, no ladder rung, every replica `SYNCHRONIZED` and promotable, REQUIRED in effect = spec, no backup Lease, T has no database or group of that name (stale-copy check, `controller.go:883`), T below `maxCopiesPerMember` and `maxDataVolumePercent` | recorded |
+| `Planned` | record change, generation +1 | group `Healthy`, no transition, no ladder rung, every replica `SYNCHRONIZED` and promotable, REQUIRED in effect = spec, no backup Lease, T has no database or group of that name (stale-copy check, `controller.go:883`), T below `maxCopiesPerMember`, and T's data volume, read from T itself (`sys.dm_os_volume_stats`), known, with at least 1.5 x the database's size free and not above `maxDataVolumePercent` with the copy (as built, review of #53) | recorded; a refusal is recorded as `lastAbort` ("refused: ...", T or none) and the planner backs off from that target (or, without one, that group) for 30 min |
 | `AddReplica` | on the primary: `ADD REPLICA ON T` with `SEEDING_MODE = AUTOMATIC`, `SYNCHRONOUS_COMMIT`, `FAILOVER_MODE = EXTERNAL`, `SESSION_TIMEOUT` of the set (`AddReplicaSQL`, `sql.go:186`) | as above | the primary defines T |
 | `Join` | take a seeding slot on T (`sqlop-seedslot-<set>-T-<n>`, `seeding.go:68`) and the seed Lease; on T: `JOIN WITH (CLUSTER_TYPE = EXTERNAL)` + `GRANT CREATE ANY DATABASE` (`JoinSQL`), then `SET (ROLE = SECONDARY)` if RESOLVING | tenant login on T (`loginOnMember`) | T's local role is SECONDARY |
 | `Seeding` | watch `sys.dm_hadr_automatic_seeding` / `sys.dm_hadr_physical_seeding_stats` on the primary | | the primary shows T `SYNCHRONIZED`, connected, not suspended |
 | `Settle` | none | | T stayed so for `settleSeconds` (30 s); slot and seed Lease released |
-| `RemoveSource` | generation +1; on the primary: `REMOVE REPLICA ON S` (`RemoveReplicaSQL`, `sql.go:120`); `status.placement.members` = members - S + T in the same status write that records the step | S is not the primary; without S at least REQUIRED (1) secondaries are `SYNCHRONIZED` (T counts); no planned move open | the primary no longer defines S |
+| `RemoveSource` | generation +1; on the primary: `REMOVE REPLICA ON S` (`RemoveReplicaSQL`, `sql.go:120`); `status.placement.members` = members - S + T in the same status write that records the step | S is not the primary; without S at least REQUIRED (1) secondaries are `SYNCHRONIZED` (T counts); for `MoveCopy` also every other replica of the group (the placement and T, besides the primary and S) `SYNCHRONIZED` on the primary, else it waits and takes the way back after 1 h (as built, review of #53: with a third replica down T alone would meet REQUIRED and S's removal would leave one healthy secondary); no planned move open | the primary no longer defines S |
 | `DetachSource` | generation +1; on S: `DROP AVAILABILITY GROUP` (`DropGroupSQL`, guarded in the batch: refuses on a PRIMARY or a writable database, `sql.go:129-150`) | S reachable (else deferred, below) | S has no group of that name |
 | `DropSourceCopy` | on S: `DROP DATABASE` of the RESTORING copy (`DropCopySQL`, guarded; never an ONLINE copy) | S reachable | no copy on S |
 | `Done` | change cleared, Event `CopyMoved` with durations and bytes | | |
@@ -403,8 +403,10 @@ move's state.
 fixed group's spec shrinks, or a member is drained when only 2 others remain) is `RemoveSource` .. `DropSourceCopy`
 with the same preconditions.
 
-If S is unreachable at `DetachSource`/`DropSourceCopy`, the move is `Done` and the leftover is recorded in the set's
-`status.members[S].staleCopies` (design 4.4 stale-copy rule): dropped when S answers again, after the same guards. The
+If S is unreachable at `DetachSource`/`DropSourceCopy` for 10 minutes, the move is `Done` and the leftover is named in the
+group's `CopyMove` condition and a Warning event (as built: `status.members[S].staleCopies` is not in the API and the set's
+member status belongs to the set controller); the stale-copy check keeps every group off S's leftover until a person drops
+it. The
 disk of an unreachable member is not reclaimed until then.
 
 `REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT` during a move: never changed. It stays 1. During `Seeding` the new
@@ -435,7 +437,15 @@ is impossible on Standard (6.8).
 - **The primary changes during a change** (a person's planned move, a manual failover): every step reads and acts on
   the current primary; `ADD REPLICA` and `REMOVE REPLICA` are availability-group metadata, which the new primary has.
   If S itself becomes primary before `RemoveSource`, the change waits (a planned move off S in a window, or abort
-  after 1 h).
+  after 1 h). If T becomes primary (a person's failover to it), the change only goes forward: T holds the database,
+  it is never removed, an abort request is refused; AddCopy ends with T in the placement, MoveCopy removes S once the
+  quorum and the every-replica-SYNCHRONIZED rule allow. A role change does not abort the change by itself (as built;
+  6.6 said otherwise): every step acts on the current primary, and the removal rules above already wait for a group
+  that is not fully SYNCHRONIZED after the failover.
+- **The way back never stops commits:** `REMOVE REPLICA ON T` is not sent while T is the primary, and, while T is
+  SYNCHRONIZED, only when at least REQUIRED other secondaries are SYNCHRONIZED without it (T may be the one that keeps
+  the commit quorum); otherwise the way back holds. A ladder rung on another replica aborts only while T is not yet
+  SYNCHRONIZED; afterwards the change finishes forward (review of #53).
 - **S fails during the change:** before `RemoveSource` the change continues (it is replacing S anyway); REQUIRED is
   still met by the other secondary and T once it is SYNCHRONIZED. **T fails:** abort as above once T is unhealthy for
   10 min; T's leftovers are cleaned when it answers. **The primary fails:** no automatic failover exists today
@@ -456,8 +466,10 @@ pass. It never sends SQL; the group reconciler does, under its own generation.
 ### 6.2 Layout and goal
 
 For Active, non-draining members M (|M| = N): copies(m) = number of groups whose recorded placement contains m;
-primaries(m) = groups whose recorded primary is m. Means: C/N and P/N. Even = every m has
-|copies(m) - C/N| <= 1 and |primaries(m) - P/N| <= 1. A draining member's target is 0 copies and 0 primaries.
+primaries(m) = groups whose recorded primary is m. Means: C/N and P/N. Even = every m has copies(m) within
+[floor(C/N), ceil(C/N)] and primaries(m) within [floor(P/N), ceil(P/N)] (equivalently: the largest and the smallest
+count differ by at most 1); one helper, `instanceset.CountsEven`, used by the planner and by every other reader of the
+rule. Draining and Drained members are not counted. A draining member's target is 0 copies and 0 primaries.
 `LayoutUneven` is True with the numbers whenever the layout is not even.
 
 ### 6.3 Choice (deterministic, one action per pass)
@@ -497,7 +509,12 @@ planned moves open in the set; the per-window counters below their caps; inside 
 `spec.maintenance.windows` (weekly, time zone per window, no midnight crossing; the type exists,
 `sqlinstanceset_types.go:193-210`) and `rebalance-now=<RFC3339>`, accepted when the time named is in the past and less
 than 1 hour old. A change started inside a window runs to its end even past the window (stopping half-way is worse);
-no new one starts after. Counters per window in `status.layout.window`.
+no new one starts after. Counters per window in `status.layout.window`, counted when a request was really sent.
+As built, the operator does not remove the annotation: the group package (where the planner's runner lives) keeps
+instance sets read only (`TestRBACMarkers`: no update or patch on `sqlinstancesets`), so a stale annotation is ignored
+after its hour and reported in `LayoutUneven`; a person removes it. The runner writes the set's status only when it
+changed. The planner's `maxDataVolumePercent` works on each member's data volume read by the runner
+(`sys.dm_os_volume_stats`, read only); the group checks the target again when it takes the request.
 
 ### 6.6 Interplay with the other operations
 
@@ -506,7 +523,7 @@ no new one starts after. Counters per window in `status.layout.window`.
 | `SQLDatabaseMove` | Planner does not start while a move on the same set is `Restoring`, `CuttingOver` or `RollingBack` (R7). A move in `Following` (which can last days) does not hold it; the move's own members were chosen when it started (5.1) and its group is placed by the move, so a copy change cannot collide with it. |
 | Member rollout | Planner does not start while `status.rollout` is set. A rollout's `PrepareRestart` already treats a group with a transition as "primary unknown" (`coordinator.go:83-84`), so a running copy change holds the restart of every member that has a replica of that group until it ends. |
 | Planned move of a group | Refused while the group has an open copy change; a copy change does not start while a planned move is open. |
-| Failover (future SQLOP-6 path) and the resync ladder | A ladder rung or a role change on the group aborts a copy change before `RemoveSource` (5.4). |
+| Failover (future SQLOP-6 path) and the resync ladder | A ladder rung on another replica aborts a copy change before `RemoveSource` while T is not yet SYNCHRONIZED. A role change does not abort it (5.4, as built): the change acts on the new primary, T made primary ends it forward, and `RemoveSource` waits until every other replica is SYNCHRONIZED again. |
 | Drain | Is the planner with a 0 target (6.3 item 2). |
 | New group (bootstrap) | Placed by 5.1, never on a Joining or draining member. |
 

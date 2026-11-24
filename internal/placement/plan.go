@@ -26,6 +26,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 )
 
 // Action kinds.
@@ -52,6 +54,10 @@ const (
 	ReasonWindowCap       = "WindowCapReached"
 	ReasonPrimaryMovesOff = "PrimaryMovesDisabled"
 )
+
+// RetryAfterRefusal: the planner does not ask a group again for the same target (or, for a refusal
+// that named none, at all) within this time of a refused request (review of #53: no loop).
+const RetryAfterRefusal = 30 * time.Minute
 
 // RetryAfterAbort: the planner does not choose the same target for a group within this time of
 // a rolled-back change.
@@ -88,8 +94,10 @@ type Group struct {
 	// Eligible: healthy, every replica SYNCHRONIZED, no transition, no change, no ladder, no
 	// request pending: it may be the subject of a new action.
 	Eligible bool
-	// LastAbortTo / LastAbortAt: the target of its last rolled-back change.
+	// LastAbortTo / LastAbortAt: the target of its last rolled-back change (or refused request:
+	// LastRefused; "" with LastRefused = a refusal that named no target).
 	LastAbortTo string
+	LastRefused bool
 	LastAbortAt time.Time
 }
 
@@ -199,7 +207,7 @@ func (l *layout) target(g Group, m string) bool {
 	if l.in.MaxDataVolumePercent > 0 && mm.DataVolumePercent > l.in.MaxDataVolumePercent {
 		return false
 	}
-	if g.LastAbortTo == m && l.in.Now.Sub(g.LastAbortAt) < RetryAfterAbort {
+	if l.backedOff(g, m) {
 		return false
 	}
 	return true
@@ -230,11 +238,24 @@ func (l *layout) lessLoaded(a, b string) bool {
 	return a < b
 }
 
-// groupsBySize: eligible groups, smallest first, then by name.
-func groupsBySize(gs []Group, keep func(Group) bool) []Group {
+// backedOff: m is the target of the group's last rolled-back change or refused request, recently.
+func (l *layout) backedOff(g Group, m string) bool {
+	if g.LastAbortTo != m || g.LastAbortAt.IsZero() {
+		return false
+	}
+	d := RetryAfterAbort
+	if g.LastRefused {
+		d = RetryAfterRefusal
+	}
+	return l.in.Now.Sub(g.LastAbortAt) < d
+}
+
+// groupsBySize: eligible groups, smallest first, then by name; a group whose last request was
+// refused without a target (a RemoveCopy) waits RetryAfterRefusal.
+func (l *layout) groupsBySize(gs []Group, keep func(Group) bool) []Group {
 	var out []Group
 	for _, g := range gs {
-		if g.Eligible && len(g.Members) > 0 && keep(g) {
+		if g.Eligible && len(g.Members) > 0 && keep(g) && !l.backedOff(g, "") {
 			out = append(out, g)
 		}
 	}
@@ -290,7 +311,7 @@ func Plan(in Input) Result {
 // ruleFixed: a fixed group whose spec list differs from its recorded placement (a person's request).
 func (l *layout) ruleFixed() (*Action, string) {
 	reason := ""
-	for _, g := range groupsBySize(l.in.Groups, func(g Group) bool { return g.Fixed() }) {
+	for _, g := range l.groupsBySize(l.in.Groups, func(g Group) bool { return g.Fixed() }) {
 		extra, missing := minus(g.Members, g.Spec), minus(g.Spec, g.Members)
 		if len(extra) == 0 && len(missing) == 0 {
 			continue
@@ -309,7 +330,7 @@ func (l *layout) ruleFixed() (*Action, string) {
 		}
 		healthyTarget := func(m string) bool {
 			mm, ok := l.members[m]
-			return ok && mm.Placeable && mm.Active && mm.Healthy
+			return ok && mm.Placeable && mm.Active && mm.Healthy && !l.backedOff(g, m)
 		}
 		switch {
 		case len(extra) > 0 && len(missing) > 0:
@@ -359,7 +380,7 @@ func (l *layout) ruleDrain() (*Action, string) {
 	}
 	sort.Strings(draining)
 	for _, d := range draining {
-		for _, g := range groupsBySize(l.in.Groups, func(g Group) bool { return g.Primary == d }) {
+		for _, g := range l.groupsBySize(l.in.Groups, func(g Group) bool { return g.Primary == d }) {
 			if !l.in.PrimaryMoves {
 				reason = ReasonPrimaryMovesOff
 				break
@@ -385,7 +406,7 @@ func (l *layout) ruleDrain() (*Action, string) {
 		if held {
 			continue
 		}
-		for _, g := range groupsBySize(l.in.Groups, func(g Group) bool { return !g.Fixed() && slices.Contains(g.Members, d) && g.Primary != d }) {
+		for _, g := range l.groupsBySize(l.in.Groups, func(g Group) bool { return !g.Fixed() && slices.Contains(g.Members, d) && g.Primary != d }) {
 			if to := l.bestTarget(g); to != "" {
 				return &Action{Kind: KindMoveCopy, Group: g.Name, From: d, To: to, Rule: RuleDrain, Why: "member " + d + " is draining"}, ""
 			}
@@ -400,7 +421,7 @@ func (l *layout) ruleDrain() (*Action, string) {
 // ruleProtection: a managed group with fewer copies than min(3, members) gets one more (outside
 // windows too: it adds protection and changes no role).
 func (l *layout) ruleProtection() (*Action, string) {
-	for _, g := range groupsBySize(l.in.Groups, func(g Group) bool { return !g.Fixed() && len(g.Members) < l.count }) {
+	for _, g := range l.groupsBySize(l.in.Groups, func(g Group) bool { return !g.Fixed() && len(g.Members) < l.count }) {
 		if to := l.bestTarget(g); to != "" {
 			return &Action{Kind: KindAddCopy, Group: g.Name, To: to, Rule: RuleProtection,
 				Why: fmt.Sprintf("%d of %d copies", len(g.Members), l.count)}, ""
@@ -432,7 +453,7 @@ func (l *layout) ruleCopies() (*Action, string) {
 			if l.copies[s]-l.copies[t] < 2 {
 				continue
 			}
-			for _, g := range groupsBySize(l.in.Groups, func(g Group) bool {
+			for _, g := range l.groupsBySize(l.in.Groups, func(g Group) bool {
 				return !g.Fixed() && slices.Contains(g.Members, s) && g.Primary != s && l.target(g, t)
 			}) {
 				return &Action{Kind: KindMoveCopy, Group: g.Name, From: s, To: t, Rule: RuleCopies,
@@ -472,7 +493,7 @@ func (l *layout) rulePrimaries() (*Action, string) {
 			if !mt.Healthy {
 				continue
 			}
-			for _, g := range groupsBySize(l.in.Groups, func(g Group) bool { return g.Primary == s && slices.Contains(g.Members, t) }) {
+			for _, g := range l.groupsBySize(l.in.Groups, func(g Group) bool { return g.Primary == s && slices.Contains(g.Members, t) }) {
 				return &Action{Kind: KindMovePrimary, Group: g.Name, From: s, To: t, Rule: RulePrimaries,
 					Why: fmt.Sprintf("primaries %s=%d, %s=%d", s, l.primaries[s], t, l.primaries[t])}, ""
 			}
@@ -481,27 +502,11 @@ func (l *layout) rulePrimaries() (*Action, string) {
 	return nil, ReasonNoCandidate
 }
 
-func (l *layout) spread(count map[string]int) (lo, hi int) {
-	for i, m := range l.layoutM {
-		if i == 0 || count[m] < lo {
-			lo = count[m]
-		}
-		if i == 0 || count[m] > hi {
-			hi = count[m]
-		}
-	}
-	return lo, hi
-}
+// copiesUneven / primariesUneven use the one "even" rule (instanceset.CountsEven) over the layout
+// members (Active, not draining).
+func (l *layout) copiesUneven() bool { return !instanceset.CountsEven(l.copies, l.layoutM) }
 
-func (l *layout) copiesUneven() bool {
-	lo, hi := l.spread(l.copies)
-	return hi-lo >= 2
-}
-
-func (l *layout) primariesUneven() bool {
-	lo, hi := l.spread(l.primaries)
-	return hi-lo >= 2
-}
+func (l *layout) primariesUneven() bool { return !instanceset.CountsEven(l.primaries, l.layoutM) }
 
 // unevenText is "" when the layout is even (design 6.2), else the numbers.
 func (l *layout) unevenText() string {

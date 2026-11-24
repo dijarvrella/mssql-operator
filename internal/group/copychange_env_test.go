@@ -644,3 +644,138 @@ func TestEnvRemoveCopyGivesUpWhenTheSourceStaysPrimary(t *testing.T) {
 		}
 	}
 }
+
+// Review of #53, major 3: a MoveCopy removes its source only while every other replica is
+// SYNCHRONIZED. With a third replica down at Settle the new copy alone would meet REQUIRED; the
+// source stays until the third replica is back.
+func TestEnvMoveCopyWaitsForEveryOtherReplica(t *testing.T) {
+	c := newCopyHarness(t, nil)
+	c.holdSeeding()
+	c.request(sqlv1alpha1.CopyChangeMove, "c", "d")
+	for range 30 {
+		if c.step().Status.Placement.Change.Step == sqlv1alpha1.CopyStepSeeding {
+			break
+		}
+	}
+	c.fake.mu.Lock()
+	c.fake.byHost[ipA].down = true // the third replica
+	c.fake.mu.Unlock()
+	c.releaseSeeding()
+	removes := c.count(ipB, kRemove)
+	for range 20 {
+		c.step()
+	}
+	g := c.group("g")
+	if p := g.Status.Placement; p.Change == nil || p.Change.Step != sqlv1alpha1.CopyStepSettle || c.count(ipB, kRemove) != removes {
+		t.Fatalf("the source was removed with a third replica down: steps %v, b %v", c.steps, c.fake.kinds(ipB))
+	}
+	if cc := cond(g, sqlv1alpha1.ConditionCopyMove); cc == nil || !strings.Contains(cc.Message, "a not SYNCHRONIZED") {
+		t.Fatalf("condition %+v", cc)
+	}
+	c.fake.mu.Lock()
+	c.fake.byHost[ipA].down = false
+	c.fake.mu.Unlock()
+	g = c.run(30)
+	if p := g.Status.Placement; p.Change != nil || !slices.Equal(p.Members, []string{"a", "b", "d"}) {
+		t.Fatalf("placement %+v (steps %v)", p, c.steps)
+	}
+}
+
+// Review of #53, major 1: a target whose data volume cannot hold the database with margin, would
+// pass spec.rebalance.maxDataVolumePercent, or cannot be read, is refused; the refusal is recorded
+// (lastAbort, "refused: ...") so the planner backs off from it.
+func TestEnvTargetCapacityRefusals(t *testing.T) {
+	c := newCopyHarness(t, nil)
+	pod := instanceset.PodName(c.set, "d")
+	for _, tc := range []struct {
+		vol  [2]int64
+		want string
+	}{
+		{[2]int64{100 << 30, 1 << 20}, "MB free"},
+		{[2]int64{100 << 30, 20 << 30}, "would be 80% full"},
+	} {
+		c.fake.mu.Lock()
+		c.fake.volume = map[string][2]int64{pod: tc.vol}
+		c.fake.mu.Unlock()
+		c.request(sqlv1alpha1.CopyChangeMove, "c", "d")
+		c.reconcileN("g", 2)
+		g := c.group("g")
+		p := g.Status.Placement
+		if p.Change != nil || p.LastAbort == nil || p.LastAbort.To != "d" || !strings.HasPrefix(p.LastAbort.Reason, refusedPrefix) || !strings.Contains(p.LastAbort.Reason, tc.want) {
+			t.Fatalf("%v: placement %+v", tc.vol, p)
+		}
+	}
+	// unreadable volume (no usable row)
+	c.fake.mu.Lock()
+	c.fake.volume = map[string][2]int64{pod: {0, 0}}
+	c.fake.mu.Unlock()
+	c.request(sqlv1alpha1.CopyChangeMove, "c", "d")
+	c.reconcileN("g", 2)
+	if p := c.group("g").Status.Placement; p.Change != nil || !strings.Contains(p.LastAbort.Reason, "cannot be read") {
+		t.Fatalf("unknown free space accepted: %+v", p)
+	}
+	c.fake.mu.Lock()
+	c.fake.volume = nil
+	c.fake.mu.Unlock()
+	c.request(sqlv1alpha1.CopyChangeMove, "c", "d")
+	c.reconcileN("g", 1)
+	if p := c.group("g").Status.Placement; p.Change == nil {
+		t.Fatalf("a target with room refused: %+v", p)
+	}
+}
+
+// Review of #53, minor 4: with the flag off a change that reached Join sends nothing at all (no
+// JOIN, no seeding) and resumes once the flag is back.
+func TestEnvPausedChangeSendsNoSQL(t *testing.T) {
+	c := newCopyHarness(t, nil)
+	c.request(sqlv1alpha1.CopyChangeMove, "c", "d")
+	for range 10 {
+		if c.step().Status.Placement.Change.Step == sqlv1alpha1.CopyStepJoin {
+			break
+		}
+	}
+	c.r.AllowCopyMoves = false
+	before := len(c.fake.all())
+	c.reconcileN("g", 4)
+	if got := c.fake.all()[before:]; len(got) != 0 {
+		t.Fatalf("statements while paused: %v", got)
+	}
+	if c.count(ipD, kJoin) != 0 {
+		t.Fatalf("JOIN sent while paused")
+	}
+	c.r.AllowCopyMoves = true
+	if p := c.run(60).Status.Placement; p.Change != nil || !slices.Equal(p.Members, []string{"a", "b", "d"}) {
+		t.Fatalf("placement %+v", p)
+	}
+}
+
+// Review of #53, minor 5: the change is recorded before the request annotation is removed; a stop
+// in between leaves both, the planner counts the group open, and the next pass removes the
+// annotation and runs the one change.
+func TestEnvRequestRecordedBeforeAnnotationRemoved(t *testing.T) {
+	c := newCopyHarness(t, nil)
+	crashed := false
+	c.r.crashAt = func(p string) bool {
+		if p == "copy:"+sqlv1alpha1.CopyStepPlanned && !crashed {
+			crashed = true
+			return true
+		}
+		return false
+	}
+	c.request(sqlv1alpha1.CopyChangeMove, "c", "d")
+	c.reconcile("g")
+	g := c.group("g")
+	if !crashed || g.Status.Placement.Change == nil || g.Annotations[sqlv1alpha1.AnnotationPlacementRequest] == "" {
+		t.Fatalf("after the stop: change %+v annotation %q", g.Status.Placement.Change, g.Annotations[sqlv1alpha1.AnnotationPlacementRequest])
+	}
+	if _, open := groupOpen(g); !open {
+		t.Fatalf("the planner would not count the group open")
+	}
+	c.reconcile("g")
+	if _, ok := c.group("g").Annotations[sqlv1alpha1.AnnotationPlacementRequest]; ok {
+		t.Fatalf("annotation left beside the open change")
+	}
+	if p := c.run(60).Status.Placement; p.Change != nil || !slices.Equal(p.Members, []string{"a", "b", "d"}) || c.count(ipB, kAdd) != 1 {
+		t.Fatalf("placement %+v, ADD %d", p, c.count(ipB, kAdd))
+	}
+}

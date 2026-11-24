@@ -476,3 +476,25 @@ func TestRebalanceNowAndWindows(t *testing.T) {
 		t.Fatalf("unknown time zone: %v %v", open, probs)
 	}
 }
+
+// Review of #53, major 2: a refused request backs the planner off that target (or, for a refusal
+// that named none, that group) for RetryAfterRefusal; it does not ask again every pass.
+func TestPlannerBacksOffAfterARefusal(t *testing.T) {
+	in := open(Input{Now: t0, Members: members("a", "b", "c", "d")})
+	in.Groups = []Group{{Name: "g", Members: []string{"a", "b"}, Primary: "a", Eligible: true,
+		LastAbortTo: "c", LastAbortAt: t0.Add(-10 * time.Minute), LastRefused: true}}
+	r := Plan(in)
+	if r.Action == nil || r.Action.To != "d" {
+		t.Fatalf("the refused target must be skipped: %v", r.Action)
+	}
+	in.Groups[0].LastAbortTo = ""
+	in.Groups[0].Members = []string{"a", "b", "c", "d"}
+	in.Members[3].Draining = true
+	if r := Plan(in); r.Action != nil && r.Action.Group == "g" && r.Action.Kind == KindRemoveCopy {
+		t.Fatalf("a group refused without a target must wait: %v", r.Action)
+	}
+	in.Now = t0.Add(time.Hour)
+	if r := Plan(in); r.Action == nil {
+		t.Fatalf("after the back-off the planner acts again (%s)", r.Reason)
+	}
+}

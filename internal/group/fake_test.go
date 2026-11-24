@@ -186,6 +186,8 @@ type fakeCluster struct {
 	// holdSeed: replicas JOINed on these servers stay being seeded (seedPending) whatever seedDone
 	// says, while the other replicas stay SYNCHRONIZED.
 	holdSeed map[string]bool
+	// volume answers VolumeSQL per server: total and available bytes (unset: 1 TiB, half free).
+	volume map[string][2]int64
 }
 
 func newFakeCluster() *fakeCluster {
