@@ -767,10 +767,12 @@ func (c TDS) ExecCapture(ctx context.Context, t Target, stmt string, timeout tim
 // backupHeaderTimeout bounds the verify and header read of one backup file (a tail is small).
 const backupHeaderTimeout = 2 * time.Minute
 
-// absent says whether a RESTORE error means no file exists at the device (msg 3201): for a disk
-// device operating system error 2; for a URL the object store's 404 / NoSuchKey as SQL Server
-// reports them. Nothing else is absence: a missing credential or bucket, a file being written, a
-// damaged or unreadable file (review of #51).
+// absent says whether a RESTORE error means no file exists at the device (msg 3201): operating
+// system error 2. SQL Server reports a missing S3 object with that same wording (move-s3, run
+// 45461165266: "Operating system error 2(The system cannot find the file specified.)"); a URL's
+// 404 / NoSuchKey also count. Nothing else is absence: a device SQL Server cannot reach (a bucket
+// without credential, a path that cannot exist), a file being written, a damaged or unreadable
+// file (review of #51; TestSQLServerMove/absence-on-the-device asks the server for both kinds).
 func absent(err error, disk bool) bool {
 	var me mssql.Error
 	if !errors.As(err, &me) {
@@ -784,7 +786,7 @@ func absent(err error, disk bool) bool {
 		if disk && strings.Contains(m, "operating system error 2(") {
 			return true
 		}
-		if !disk && (strings.Contains(m, "404") || strings.Contains(m, "nosuchkey")) {
+		if !disk && (strings.Contains(m, "operating system error 2(") || strings.Contains(m, "404") || strings.Contains(m, "nosuchkey")) {
 			return true
 		}
 	}

@@ -399,6 +399,7 @@ func TestSQLServerMove(t *testing.T) {
 	e.setup()
 	t.Run("create-date-in-utc", func(t *testing.T) { e.createDateInUTC(t) })
 	t.Run("backup-running-seen", func(t *testing.T) { e.backupRunningSeen(t) })
+	t.Run("absence-on-the-device", func(t *testing.T) { e.absenceOnTheDevice(t) })
 	t.Run("in-group,lost-recover-response,rollback-after-recovery", func(t *testing.T) { e.moveInGroup(t) })
 	t.Run("no-group,rollback-after-tail", func(t *testing.T) { e.moveRollbackAfterTail(t) })
 }
@@ -696,6 +697,29 @@ func (e *itEnv) createDateInUTC(t *testing.T) {
 		t.Fatalf("created %s is not shortly before the instance's now %s", got.CreatedUTC, got.NowUTC)
 	}
 	t.Logf("create_date %s (offset %d min) read as %s UTC", local, tz, got.CreatedUTC.Format(time.RFC3339Nano))
+}
+
+// absenceOnTheDevice (review 3 of #51) asks SQL Server itself: a file that does not exist in the
+// backup location is absence (the move may retry its tail); a device SQL Server cannot reach is
+// not (S3: a bucket without credential; disk: a path under a file).
+func (e *itEnv) absenceOnTheDevice(t *testing.T) {
+	tg := e.members[0].t
+	disk := e.s3URL == ""
+	ctx := context.Background()
+	missing := e.prefix + fmt.Sprintf("sqlop21-missing-%d.trn", time.Now().UnixNano())
+	if _, err := (TDS{}).BackupHeader(ctx, tg, missing, disk); !errors.Is(err, ErrBackupAbsent) {
+		t.Fatalf("a missing file in the backup location must read as absent: %v", err)
+	}
+	unreachable := "/dev/null/sqlop21/x.trn"
+	if !disk {
+		host, _, _ := strings.Cut(strings.TrimPrefix(e.s3URL, "s3://"), "/")
+		unreachable = "s3://" + host + "/sqlop21-no-such-bucket/x.trn"
+	}
+	_, err := (TDS{}).BackupHeader(ctx, tg, unreachable, disk)
+	if err == nil || errors.Is(err, ErrBackupAbsent) {
+		t.Fatalf("a device SQL Server cannot reach must not read as absent: %v", err)
+	}
+	t.Logf("missing file: absent; unreachable device %s: %v", unreachable, err)
 }
 
 // backupRunningSeen (review 3 of #51): a BACKUP of a database started from a master connection,

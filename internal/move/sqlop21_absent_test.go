@@ -45,7 +45,8 @@ func TestAbsentIsOnlyNoFile(t *testing.T) {
 		{"url: NoSuchKey", e3201("Cannot open backup device 's3://h:9000/b/x_tail_1.trn'. Operating system error 2(NoSuchKey)."), false, true},
 		{"url: no credential", e3201("Cannot open backup device 's3://h:9000/nobucket/x.trn'. Operating system error 50(The request is not supported.)."), false, false},
 		{"url: 403", e3201("Cannot open backup device 's3://h:9000/b/x.trn'. HTTP status code 403 (Forbidden)."), false, false},
-		{"url: OS error 2 without 404", e3201("Cannot open backup device 's3://h:9000/b/x.trn'. Operating system error 2(The system cannot find the file specified.)."), false, false},
+		// What SQL Server reported for a missing S3 object (move-s3, run 45461165266).
+		{"url: missing object as reported", e3201("Cannot open backup device 's3://minio:9000/itest/move/x_tail_1.trn'. Operating system error 2(The system cannot find the file specified.)."), false, true},
 		{"damaged file", e3201("The media family on device '/b/x.trn' is incorrectly formed."), true, false},
 		{"not a server error", errors.New("connection failed"), true, false},
 		{"wrapped", fmt.Errorf("verify: %w", e3201("Cannot open backup device '/b/x.trn'. Operating system error 2(The system cannot find the file specified.).")), true, true},
