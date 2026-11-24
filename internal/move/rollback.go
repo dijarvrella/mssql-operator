@@ -235,8 +235,13 @@ func (r *Reconciler) alignToRecord(ctx context.Context, st *state) error {
 		restored = append(restored, "REMOVE sent (time unknown; set to now)")
 	}
 	if t := rec.tails(); len(t) > 0 && !slices.Contains(t, c.TailURL) {
-		c.TailURL, c.Tail = t[len(t)-1], nil
-		restored = append(restored, "tail device "+c.TailURL)
+		// Nothing recorded is dropped: the record's devices and the status's are all candidates,
+		// and the tail is taken again from the source's msdb (discoverTail), which alone proves it.
+		if c.TailURL == "" {
+			c.TailURL = t[len(t)-1]
+		}
+		c.Tail = nil
+		restored = append(restored, "tail devices "+strings.Join(t, ", ")+" (the tail is read again from the source's msdb)")
 	}
 	if rec.RecoverSentTo != "" && c.RecoverSentTo != rec.RecoverSentTo {
 		c.RecoverSentTo = rec.RecoverSentTo
@@ -246,6 +251,15 @@ func (r *Reconciler) alignToRecord(ctx context.Context, st *state) error {
 		r.event(mv, corev1.EventTypeWarning, "StatusRestoredFromRecord", "the rollback restored from the operator's record what the status had lost: "+strings.Join(restored, "; "))
 	}
 	return nil
+}
+
+// reachedRecover says whether the cutover got to its Recover step (or past it).
+func reachedRecover(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+	c := mv.Status.Cutover
+	if c == nil {
+		return false
+	}
+	return slices.Index(cutoverSteps, c.Step) >= slices.Index(cutoverSteps, StepRecover)
 }
 
 func recoverRecorded(mv *sqlv1alpha1.SQLDatabaseMove) bool {
@@ -924,12 +938,20 @@ func (r *Reconciler) newTierQuiet(ctx context.Context, st *state) (string, error
 		if len(writableOn) > 0 {
 			return "a new-tier copy is writable (" + strings.Join(writableOn, ", ") + "); the source is never recovered while one is", nil
 		}
-		if len(unreadable) > 0 {
-			// A member that cannot be read may hold a writable copy (a recovery the status and the
-			// record do not show): it counts as possibly writable unless a person declared it lost.
-			if _, blocking := r.proveMembers(ctx, st, proofInput{stateOnly: true}); len(blocking) > 0 {
-				return "the source is not recovered while a member cannot be read: " + strings.Join(unreadable, "; ") +
-					"; its copy may be writable. " + strings.Join(blocking, "; ") + "." + proofHelp(), nil
+		// The record is merged into the status (alignToRecord) and RECOVER is recorded before it is
+		// sent, so without a recorded RECOVER no member copy came from this move (round 3, A: a dead
+		// member does not block). The one exception kept: the preferred primary once the cutover
+		// reached its Recover step, the only copy the move ever recovers; unreadable, it counts as
+		// possibly writable unless a person declared it lost.
+		if pp := recordedPrimary(mv); reachedRecover(mv) {
+			for _, u := range unreadable {
+				if !strings.HasPrefix(u, pp+" ") {
+					continue
+				}
+				if _, blocking := r.proveMembers(ctx, st, proofInput{stateOnly: true}); len(blocking) > 0 {
+					return "the source is not recovered while " + u + ": the cutover reached its Recover step, so that copy may be writable. " +
+						strings.Join(blocking, "; ") + "." + proofHelp(), nil
+				}
 			}
 		}
 		return "", nil

@@ -124,7 +124,10 @@ func TestOrphanedTailNotProvenWhenALaterBackupExists(t *testing.T) {
 		c := cond(mv, CondBlocked)
 		return c != nil && c.Reason == ReasonTailOutcomeUnknown
 	})
-	if m := cond(mv, CondBlocked).Message; !strings.Contains(m, "redo start LSN") && !strings.Contains(m, "later log backup") {
+	// Either proof fails: the later backup ends the known chain beyond the file, or the source's
+	// redo start LSN is not the file's.
+	if m := cond(mv, CondBlocked).Message; !strings.Contains(m, "redo start LSN") && !strings.Contains(m, "later log backup") &&
+		!strings.Contains(m, "does not continue the chain") {
 		t.Fatalf("the message must say what is not proven: %s", m)
 	}
 	if mv.Status.Cutover.Tail != nil || mv.Status.Cutover.Step != StepTailLogBackup {
