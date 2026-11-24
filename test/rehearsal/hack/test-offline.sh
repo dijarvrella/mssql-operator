@@ -187,11 +187,17 @@ export STUB_UID=$DEV_UID STUB_NAMESPACES="sql-ag sqlop"
 export REHEARSAL_KUBECONFIG="$T/kubeconfig" REHEARSAL_OUT="$T/out" REHEARSAL_PYTHON="$PY" REHEARSAL_RUNNER_TMP="$T/state"
 unset REHEARSAL_CONTEXT REHEARSAL_ALLOW_WRITES REHEARSAL_SQL_AUTH REHEARSAL_SQL_PASSWORD
 
+RUN_N=0
 run() { # run NAME EXPECTED_RC CMD...: run, keep output in $T/last
-  local name=$1 want=$2
+  # Each run writes to a file of its own, copied to $T/last when the command has ended: a background
+  # stream of an earlier test (a follower killed mid-write, "Broken pipe") may still hold its own file
+  # open, and must not write into this test's output (before, every run truncated and reused one file).
+  local name=$1 want=$2 f
   shift 2
-  "$@" >"$T/last" 2>&1
+  RUN_N=$((RUN_N + 1)); f="$T/run.$RUN_N.out"
+  "$@" >"$f" 2>&1
   local rc=$?
+  cp "$f" "$T/last"
   if [ "$rc" = "$want" ]; then pass "$name"; else fail "$name (exit $rc, want $want)"; sed 's/^/     | /' "$T/last" | tail -15; fi
 }
 hasre() { # hasre NAME ERE: the last output matches ERE
@@ -226,20 +232,34 @@ run "write gate: setup refused without REHEARSAL_ALLOW_WRITES" 90 "$R/probe-writ
 run "write gate: run refused without REHEARSAL_ALLOW_WRITES" 90 "$R/probe-writer.sh" run --host $L --db OMS_Test --runner sql-ag/oms-ag-0 --run-id r1 --duration 1
 run "name check: bad database name" 2 "$R/stray-sessions.sh" --db "x'; DROP"
 
+# run_probe NAME DB RUN_ID [ARGS...]: a probe run that ends at a sync point, not after a fixed time: it
+# runs (60 s deadline) until the runner's log has sequence 8, then `probe-writer.sh stop` ends it; the
+# run's own exit code must be 0. A slow runner only makes it take longer.
+run_probe() {
+  local name=$1 db=$2 id=$3 rp rrc
+  shift 3
+  "$R/probe-writer.sh" run --host $L --db "$db" --runner probe-ns/runner-0 --run-id "$id" --duration 60 --interval-ms 100 "$@" >"$T/probe-$id.out" 2>&1 &
+  rp=$!
+  for _ in $(seq 1 600); do grep -q '^[AE] 8 ' "$T/state/sqlop-probe-$id-$db.log" 2>/dev/null && break; sleep 0.1; done
+  "$R/probe-writer.sh" stop --runner probe-ns/runner-0 --run-id "$id" --db "$db" >>"$T/probe-$id.out" 2>&1
+  wait "$rp"; rrc=$?
+  cp "$T/probe-$id.out" "$T/last"
+  if [ "$rrc" = 0 ] && grep -q '^[AE] 8 ' "$T/out/probe/$id/$db.log" 2>/dev/null; then pass "$name"; else fail "$name (exit $rrc, sequence 8 not reached)"; tail -8 "$T/last" | sed 's/^/     | /'; fi
+}
 # --- probe writer end to end -----------------------------------------------------------------------
 export REHEARSAL_ALLOW_WRITES=yes-dev
 run "probe: setup" 0 "$R/probe-writer.sh" setup --host $L --db OMS_Test
-FAKE_LOST="" run "probe: run 2 s (clean)" 0 "$R/probe-writer.sh" run --host $L --db OMS_Test --runner probe-ns/runner-0 --run-id clean --duration 2 --interval-ms 100
+FAKE_LOST="" run_probe "probe: run until sequence 8 (clean)" OMS_Test clean
 run "probe: verify clean run" 0 "$R/probe-writer.sh" verify --host $L --db OMS_Test --run-id clean
 has "probe: writes lost 0" "WRITES LOST        0"
 grep -q 'mode=persistent' "$T/out/probe/clean/OMS_Test.log" && pass "probe: persistent connection by default" || fail "probe: no mode=persistent header"
 grep -q '^# sessions opened: 1$' "$T/out/probe/clean/OMS_Test.log" && pass "probe: one session for a clean run" || { fail "probe: clean run did not use one session"; grep '^#' "$T/out/probe/clean/OMS_Test.log"; }
 [ "$(grep -c '^A ' "$T/out/probe/clean/OMS_Test.log")" -ge 5 ] && pass "probe: persistent run acknowledged writes" || fail "probe: persistent run has too few ACKs"
-FAKE_LOST="" run "probe: run 2 s with --per-write-login" 0 "$R/probe-writer.sh" run --host $L --db OMS_Test --runner probe-ns/runner-0 --run-id perwrite --duration 2 --interval-ms 100 --per-write-login
+FAKE_LOST="" run_probe "probe: run until sequence 8 with --per-write-login" OMS_Test perwrite --per-write-login
 grep -q 'mode=per-write' "$T/out/probe/perwrite/OMS_Test.log" && pass "probe: --per-write-login mode recorded" || fail "probe: no mode=per-write header"
 run "probe: verify the per-write run" 0 "$R/probe-writer.sh" verify --host $L --db OMS_Test --run-id perwrite
 : >"$T/state/probe-OMS_Lost"
-FAKE_LOST="4" FAKE_AMBIG="6" run "probe: run 2 s (one lost, one ambiguous)" 0 "$R/probe-writer.sh" run --host $L --db OMS_Lost --runner probe-ns/runner-0 --run-id lossy --duration 2 --interval-ms 100
+FAKE_LOST="4" FAKE_AMBIG="6" run_probe "probe: run until sequence 8 (one lost, one ambiguous)" OMS_Lost lossy
 run "probe: verify finds the lost write" 1 "$R/probe-writer.sh" verify --host $L --db OMS_Lost --run-id lossy
 has "probe: writes lost 1" "WRITES LOST        1  first ids [4]"
 has "probe: ambiguous commit counted" "unacked but stored 1"
@@ -349,10 +369,13 @@ run "analyze: old operator actions" 0 "$PY" "$R/lib/analyze.py" oldop --log "$SR
 hasre "analyze: endpoint restart counted" "endpoint_restart +1 +first"
 has "analyze: restart and peak memory" "restarts during the watch 1 (count 0 -> 1), peak memory 58 Mi"
 # the watcher itself, against a log stream that breaks and repeats its lines on every reconnect
-run "oldop-watch 5 s" 0 "$R/oldop-watch.sh" --duration 5 --interval 1 --out "$T/out/oldop"
+# 8 s: the stub's stream ends after its lines, the watcher reconnects about 1 s later; 8 s leaves room
+# for at least one reconnect on a slow runner. The checks are on the outcome, not on timing.
+run "oldop-watch 8 s" 0 "$R/oldop-watch.sh" --duration 8 --interval 1 --out "$T/out/oldop"
 n=$(grep -c 'pod/op-pod-1' "$T/out/oldop/log.txt")
 [ "$n" = 3 ] && pass "oldop-watch: reconnects add no duplicate lines (3 lines)" || { fail "oldop-watch: $n operator lines, want 3"; cat "$T/out/oldop/log.txt"; }
-[ "$(cat "$T/state/logs-n")" -ge 2 ] && pass "oldop-watch: the stream was reconnected" || fail "oldop-watch: no reconnect"
+[ "$(cat "$T/state/logs-n" 2>/dev/null || echo 0)" -ge 2 ] && pass "oldop-watch: the stream was reconnected" || fail "oldop-watch: no reconnect"
+grep -q -i 'broken pipe\|write error' "$T/out/oldop/log.txt" && fail "oldop-watch: a stream message was logged as an operator line" || pass "oldop-watch: only timestamped operator lines in log.txt"
 grep -q -- '--since-time=2026-11-23T20:00:0' "$T/state/logs-args" && pass "oldop-watch: reconnect goes on from the last line (--since-time)" || fail "oldop-watch: no --since-time on reconnect"
 hasre "oldop-watch: endpoint restart counted once" "endpoint_restart +1 +first"
 hasre "oldop-watch: re-seat counted once" "reseat +1 +first"

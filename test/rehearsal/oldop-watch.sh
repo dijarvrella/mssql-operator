@@ -41,7 +41,7 @@ mkdir -p "$outdir" || rh_die "cannot create $outdir"
 
 # The old operator's resource kind, by plural name in its own (not our) API group; resolved
 # from the cluster so this file does not name the old group.
-AG_RES=$(rh_k api-resources -o name 2>/dev/null | grep -E '^sqlserveravailabilitygroups\.' | grep -v 'digitaldisruptors' | head -1)
+AG_RES=$(rh_k api-resources -o name 2>/dev/null | grep -E '^sqlserveravailabilitygroups\.' | grep -v 'digitaldisruptors' | awk 'NR == 1')
 [ -n "$AG_RES" ] || rh_log "the old operator's availability group resource is not served; ag.csv stays empty"
 
 start_s=$(date +%s)
@@ -74,11 +74,14 @@ follow_logs() { # reconnects (same pod after a broken stream, new pod after a re
       --timestamps "${sincearg[@]}" > >(awk -v pod="[pod/$pod]" -v seenf="$outdir/log.txt" '
         BEGIN { while ((getline l < seenf) > 0) seen[l] = 1; close(seenf) }
         /Reconciling SQLServerAvailabilityGroup/ { next }
+        # Only log lines: kubectl --timestamps puts an RFC 3339 time first; anything else (a kubectl or
+        # stream message) is not an operator line and was counted as one before (stderr went here too).
+        $1 !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]/ { next }
         { ts = $1; line = substr($0, length($1) + 2)
           if (tolower(line) ~ /passw|pwd=/) line = "[line withheld: it mentions a password]"
           out = ts " " pod " " line
           if (out in seen) next
-          seen[out] = 1; print out; fflush() }' >>"$outdir/log.txt") 2>&1 &
+          seen[out] = 1; print out; fflush() }' >>"$outdir/log.txt") 2>>"$outdir/stream.stderr" &
     kp=$!
     while kill -0 "$kp" 2>/dev/null && [ "$(date +%s)" -lt "$end_s" ]; do sleep 1; done
     kill "$kp" 2>/dev/null

@@ -197,7 +197,7 @@ oldop-watch.sh --duration S [--interval 5] [--out DIR]
 
 Run it during every move and failure event. `state.csv` (restarts, last termination reason, memory and
 CPU from metrics), `ag.csv` (oms-ag's `primaryReplica` and Failover condition, one row per change),
-`log.txt` (operator log without the `Reconciling` lines; a line that mentions a password is withheld) and
+`log.txt` (operator log without the `Reconciling` lines; a line that mentions a password is withheld; only timestamped log lines: kubectl's own messages go to `stream.stderr`) and
 `actions.csv`. Categories: `reseat`, `endpoint_restart`, `endpoint_restart_deferred`, `failover`,
 `primary_notready`, `offline_resolving`, `join_or_role`, `repair`, `error`, `other`; `_failed` when logged
 at error level. When the log stream reconnects to the same pod it goes on with `--since-time` from the last

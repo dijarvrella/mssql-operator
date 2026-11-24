@@ -64,15 +64,18 @@ if [ "$rc" = 3 ] && [[ "$out" == *"NO CUT"* ]] && ! grep -q ' -I ' "$work/ipt.lo
 else bad "helper without time match (rc $rc): $out"; fi
 : > "$work/ipt.log"
 IPT_LOG="$work/ipt.log" PATH="$work/bin:$PATH" MODE=host CUT_SECONDS=60 RULES='IN -s 10.0.0.1 -j DROP' sh -c "$prog" > "$work/term.out" 2>&1 &
-hp=$!; for _ in $(seq 1 50); do grep -q 'CUT ACTIVE' "$work/term.out" 2>/dev/null && break; sleep 0.1; done
+# Wait (bounded, 30 s) until the cut is really active before TERM, then the restore must come long
+# before the 60 s cut would end by itself (10 s: generous for a slow runner, still a clear "at once").
+hp=$!; for _ in $(seq 1 300); do grep -q 'CUT ACTIVE' "$work/term.out" 2>/dev/null && break; sleep 0.1; done
 t0=$(date +%s); kill -TERM "$hp"; wait "$hp" && rc=0 || rc=$?; t1=$(date +%s)
-if grep -q RESTORED "$work/term.out" && [ $((t1 - t0)) -le 3 ] && [ "$(sed -n '$p' "$work/ipt.log")" = "iptables -X SQLOPCUT_FWD" ]; then
+if grep -q 'CUT ACTIVE' "$work/term.out" && grep -q RESTORED "$work/term.out" && [ $((t1 - t0)) -le 10 ] && [ "$(sed -n '$p' "$work/ipt.log")" = "iptables -X SQLOPCUT_FWD" ]; then
   ok "helper: TERM restores at once (rc $rc)"
 else bad "helper TERM: $(cat "$work/term.out")"; fi
 
 # effectiveness: re-pin when displaced, probes during the cut, counters at start/middle/end
 : > "$work/ipt.log"
-out=$(DISPLACE=1 PROBES="10.0.0.1:10250" CUT_SECONDS=7 RULES='IN -s 10.0.0.1 -j DROP' helper 2>&1) && rc=0 || rc=$?
+# 12 s: the cut length is wall-clock time and the set-up eats into it; 12 s leaves room for a check on a slow runner
+out=$(DISPLACE=1 PROBES="10.0.0.1:10250" CUT_SECONDS=12 RULES='IN -s 10.0.0.1 -j DROP' helper 2>&1) && rc=0 || rc=$?
 if [ "$rc" = 0 ] && [[ "$out" == *"REPINNED SQLOPCUT_IN to rule 1 of INPUT"* ]] && [[ "$out" == *"CUT EFFECTIVE: "* ]] &&
    [[ "$out" == *"COUNTERS start"*"COUNTERS middle"*"COUNTERS end"*RESTORED* ]] && [ "$(grep -c ' -I INPUT 1 -j SQLOPCUT_IN' "$work/ipt.log")" -ge 2 ]; then
   ok "helper: displaced jumps re-pinned, probes did not connect: CUT EFFECTIVE, counters start/middle/end"

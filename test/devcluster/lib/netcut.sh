@@ -97,9 +97,17 @@ echo "CUT ACTIVE $(date -u +%Y-%m-%dT%H:%M:%SZ) until $stop UTC (kernel expiry)"
 ipt -S "$CH_IN"; ipt -S "$CH_OUT"; ipt -S "$CH_FWD"
 counters start
 half=$((now + CUT_SECONDS / 2)) mid=0 reached=0 probes=0
+# One probe round as soon as the cut is hooked, then a check (re-pin, probes) at most every 5 s and at
+# least 1 s before the end: a short cut, or a slow start that ate into the cut, still gets measured
+# (the earlier loop slept up to 5 s first and skipped every check when the end came within that sleep).
+for t in $live; do
+  probes=$((probes + 1))
+  if probe "$t"; then reached=$((reached + 1)); echo "PROBE $t CONNECTED during the cut at $(date -u +%H:%M:%SZ)"; fi
+done
 while :; do
   left=$((end - $(date +%s)))
-  [ "$left" -gt 0 ] || break
+  [ "$left" -gt 1 ] || break
+  left=$((left - 1))
   [ "$left" -le 5 ] || left=5
   sleep "$left" &
   wait $!

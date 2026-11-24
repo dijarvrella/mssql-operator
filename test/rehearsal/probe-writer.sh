@@ -77,7 +77,9 @@ pick_runner() { # the runner pod, or for read-only use the first old-tier SQL po
     rh_pod_spec "$runner"
   elif [ "$cmd" = verify ] || [ "$cmd" = setup ]; then
     local first
-    first=$(rh_target_list | head -1) || exit $?
+    # Not "| head -1": under pipefail, head closing the pipe early can kill the producer with SIGPIPE
+    # (exit 141, "Broken pipe") depending on scheduling; awk reads everything and prints the first line.
+    first=$(rh_target_list | awk 'NR == 1') || exit $?
     read -r RH_P_NS RH_P_POD RH_P_C <<<"$first"
   else
     rh_die "--runner ns/pod[:container] is required"
