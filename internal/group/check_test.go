@@ -121,13 +121,20 @@ func TestMemberCheckGrace(t *testing.T) {
 	c, obs, clock, _ := newCheckCache(60 * time.Second)
 	tg := instanceset.Target{Host: "10.2.1.5"}
 	ctx := context.Background()
+	// The scripted clock moves only inside a check: drop the cached result so every call is a
+	// real check.
+	check := func(c *SnapshotCache) error {
+		c.Invalidate(tg.Host)
+		_, err := c.SnapshotMember(ctx, tg, "sqlop/dev/a")
+		return err
+	}
 
 	obs.err = timeoutErr
-	if _, err := c.SnapshotMember(ctx, tg, "sqlop/dev/a"); err == nil || c.Held(tg.Host) {
+	if err := check(c); err == nil || c.Held(tg.Host) {
 		t.Fatal("a member that never answered is not held: it is reported at once")
 	}
 	obs.err = nil
-	if _, err := c.SnapshotMember(ctx, tg, "sqlop/dev/a"); err != nil {
+	if err := check(c); err != nil {
 		t.Fatal(err)
 	}
 	// Checks fail at about 0 s, 25 s and 50 s of the run: held.
@@ -136,7 +143,7 @@ func TestMemberCheckGrace(t *testing.T) {
 		if i > 0 {
 			clock.add(25 * time.Second)
 		}
-		if _, err := c.SnapshotMember(ctx, tg, "sqlop/dev/a"); err == nil {
+		if err := check(c); err == nil {
 			t.Fatal("the check must fail")
 		}
 		if !c.Held(tg.Host) {
@@ -145,23 +152,23 @@ func TestMemberCheckGrace(t *testing.T) {
 	}
 	// About 61 s after the first failure: no longer held.
 	clock.add(10 * time.Second)
-	if _, err := c.SnapshotMember(ctx, tg, "sqlop/dev/a"); err == nil || c.Held(tg.Host) {
+	if err := check(c); err == nil || c.Held(tg.Host) {
 		t.Fatal("failing for longer than the grace: no longer held")
 	}
 	obs.err = nil
-	if _, err := c.SnapshotMember(ctx, tg, "sqlop/dev/a"); err != nil || c.Held(tg.Host) {
+	if err := check(c); err != nil || c.Held(tg.Host) {
 		t.Fatal("a success ends the run")
 	}
 	obs.err = timeoutErr
-	if _, err := c.SnapshotMember(ctx, tg, "sqlop/dev/a"); err == nil || !c.Held(tg.Host) {
+	if err := check(c); err == nil || !c.Held(tg.Host) {
 		t.Fatal("a new run starts a new grace")
 	}
 
 	// Grace 0: no hold, the earlier behaviour.
 	c0, obs0, _, _ := newCheckCache(0)
-	_, _ = c0.SnapshotMember(ctx, tg, "sqlop/dev/a")
+	_ = check(c0)
 	obs0.err = timeoutErr
-	if _, err := c0.SnapshotMember(ctx, tg, "sqlop/dev/a"); err == nil || c0.Held(tg.Host) {
+	if err := check(c0); err == nil || c0.Held(tg.Host) {
 		t.Fatal("grace 0 holds nothing")
 	}
 }
@@ -211,13 +218,14 @@ func TestMemberCheckSlowIsNotAFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	obs.took = 1500 * time.Millisecond
+	c.Invalidate(tg.Host) // a second real check, not the cached first one
 	if _, err := c.SnapshotMember(context.Background(), tg, member); err != nil {
 		t.Fatal(err)
 	}
 	if got := testutil.ToFloat64(checkSlow.WithLabelValues(member)) - slowBefore; got != 1 {
 		t.Fatalf("sqlop_member_check_slow_total +%v, want +1", got)
 	}
-	if logs.count("Member check slow") != 1 || logs.count("Member check failed") != 0 || c.Held(tg.Host) {
+	if obs.calls != 2 || logs.count("Member check slow") != 1 || logs.count("Member check failed") != 0 || c.Held(tg.Host) {
 		t.Fatalf("slow is reported apart from failures: %+v", logs.lines)
 	}
 	for _, r := range []string{CheckUnreachable, CheckLoginTimeout, CheckTimeout, CheckOther} {
