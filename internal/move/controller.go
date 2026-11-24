@@ -375,7 +375,7 @@ func (r *Reconciler) drive(ctx context.Context, st *state) (ctrl.Result, error) 
 	if reason, msg, err := r.ensureLedger(ctx, mv); err != nil {
 		return ctrl.Result{}, err
 	} else if reason != "" {
-		if reason != "StatusMismatch" || !mv.Spec.Rollback.Requested {
+		if reason != ReasonStatusMismatch || !mv.Spec.Rollback.Requested {
 			setCond(mv, CondBlocked, metav1.ConditionTrue, reason, msg)
 			return ctrl.Result{RequeueAfter: time.Minute}, nil
 		}

@@ -49,6 +49,9 @@ import (
 
 const ledgerKey = "record"
 
+// ReasonStatusMismatch: the status lost or changed a fact of the operator's record.
+const ReasonStatusMismatch = "StatusMismatch"
+
 type ledgerRecord struct {
 	UID              types.UID                       `json:"uid"`
 	Identity         *sqlv1alpha1.MoveSourceIdentity `json:"identity,omitempty"`
@@ -250,7 +253,7 @@ func (r *Reconciler) ensureLedger(ctx context.Context, mv *sqlv1alpha1.SQLDataba
 		return "", "", r.Update(ctx, cm)
 	}
 	if d := ledgerDiff(rec, recordOf(mv)); d != "" {
-		return "StatusMismatch", fmt.Sprintf("the status no longer matches the operator's record (ConfigMap %s): %s. Nothing is sent and nothing is unlocked; a person must look at the move and decide by hand",
+		return ReasonStatusMismatch, fmt.Sprintf("the status no longer matches the operator's record (ConfigMap %s): %s. Nothing is sent and nothing is unlocked; a person must look at the move and decide by hand",
 			ledgerName(mv), d), nil
 	}
 	return "", "", nil

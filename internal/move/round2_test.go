@@ -131,7 +131,7 @@ func TestR2EditedStatusIsBlockedNotUnlocked(t *testing.T) {
 	for range 3 {
 		h.step()
 	}
-	if r := blockedReason(h.get()); r != "StatusMismatch" {
+	if r := blockedReason(h.get()); r != ReasonStatusMismatch {
 		t.Fatalf("want StatusMismatch, got %q", r)
 	}
 	if len(h.fake.calls) != n {

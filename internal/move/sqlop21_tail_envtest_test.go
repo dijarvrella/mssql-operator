@@ -46,7 +46,7 @@ func (h *harness) record() ledgerRecord {
 func (h *harness) untilNoMismatch(what string, n int, pred func(*sqlv1alpha1.SQLDatabaseMove) bool) *sqlv1alpha1.SQLDatabaseMove {
 	h.t.Helper()
 	return h.until(what, n, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
-		if c := cond(mv, CondBlocked); c != nil && c.Reason == "StatusMismatch" {
+		if c := cond(mv, CondBlocked); c != nil && c.Reason == ReasonStatusMismatch {
 			h.t.Fatalf("StatusMismatch: %s", c.Message)
 		}
 		return pred(mv)
@@ -228,7 +228,7 @@ func TestRollbackAfterStatusMismatchFindsTheTail(t *testing.T) {
 	h.fake.mu.Lock()
 	h.fake.blockTail = block
 	h.fake.mu.Unlock()
-	mv := h.until("the retry started", 20, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+	h.until("the retry started", 20, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
 		return mv.Status.Cutover != nil && mv.Status.Cutover.TailAttempt == 2
 	})
 	rec := h.record()
@@ -239,9 +239,9 @@ func TestRollbackAfterStatusMismatchFindsTheTail(t *testing.T) {
 	h.fake.blockTail = nil
 	h.fake.mu.Unlock()
 	close(block)
-	mv = h.until("StatusMismatch", 10, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+	mv := h.until(ReasonStatusMismatch, 10, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
 		c := cond(mv, CondBlocked)
-		return c != nil && c.Reason == "StatusMismatch"
+		return c != nil && c.Reason == ReasonStatusMismatch
 	})
 	if mv.Status.Cutover.Tail != nil {
 		t.Fatal("setup: the cutover recorded the tail before the mismatch")

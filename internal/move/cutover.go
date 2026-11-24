@@ -719,6 +719,16 @@ func (r *Reconciler) tailOnRecord(ctx context.Context, st *state, sdb *SourceDB,
 	return false
 }
 
+// restoringAlarm: once the source reads RESTORING after REMOVE and no tail is recorded yet, it is
+// not writable; the alarm says what is known (SQLOP-21), whatever the tail's record shows.
+func restoringAlarm(st *state, sdb *SourceDB) {
+	mv := st.mv
+	if c := mv.Status.Cutover; c.RemoveSentAt != nil && sdb.State == stateRESTORING && c.Tail == nil {
+		setCond(mv, CondOutsideGroup, metav1.ConditionTrue, ReasonOutsideGroup, "the source copy is RESTORING (not writable), outside its availability group "+
+			mv.Spec.Source.AvailabilityGroup+"; the tail-log backup that made it so is being matched to the record")
+	}
+}
+
 func (r *Reconciler) stepTail(ctx context.Context, st *state) error {
 	mv := st.mv
 	c := mv.Status.Cutover
@@ -757,11 +767,7 @@ func (r *Reconciler) stepTail(ctx context.Context, st *state) error {
 		r.cutoverBlocked(st, sourceReason(err), err.Error())
 		return nil
 	}
-	if removed && sdb.State == stateRESTORING && c.Tail == nil {
-		// Not writable: the alarm says what is known (SQLOP-21), whatever the tail's record shows.
-		setCond(mv, CondOutsideGroup, metav1.ConditionTrue, ReasonOutsideGroup, "the source copy is RESTORING (not writable), outside its availability group "+
-			mv.Spec.Source.AvailabilityGroup+"; the tail-log backup that made it so is being matched to the record")
-	}
+	restoringAlarm(st, sdb)
 	if c.TailURL != "" {
 		if done := r.tailOnRecord(ctx, st, sdb, job, finished); done {
 			return nil
