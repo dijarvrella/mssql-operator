@@ -198,18 +198,55 @@ func TestInputsFromTheSet(t *testing.T) {
 	added := metav1.NewTime(t0.Add(-30 * time.Minute))
 	set.Status.Members[2].ActiveSince = &added
 	set.Status.RemovedMembers = []sqlv1alpha1.RemovedMember{{Name: "z", RemovedAt: metav1.NewTime(t0.Add(-3 * time.Hour))}}
-	set.Status.Conditions = []metav1.Condition{{Type: sqlv1alpha1.ConditionLayoutUneven, Status: metav1.ConditionTrue}}
-	in := InputsFor(set, nil, t0)
+	// Valid for this generation: the set controller accepted the spec, so EffectiveMembers is spec.
+	set.Status.Conditions = []metav1.Condition{{Type: sqlv1alpha1.ConditionLayoutUneven, Status: metav1.ConditionTrue},
+		{Type: instanceset.CondValid, Status: metav1.ConditionTrue, ObservedGeneration: set.Generation}}
+	in := InputsFor(set, nil, nil, t0)
 	if in.MaxMembers != 4 || in.MaxCopiesPerMember != 50 || in.MaxDataVolumePercent != 60 || !in.LayoutUneven ||
 		!in.LastScaleEvent.Equal(added.Time) || in.ScaleInProgress != "" || in.Members != 3 {
 		t.Fatalf("%+v", in)
 	}
 	set.Spec.Members = append(set.Spec.Members, sqlv1alpha1.InstanceSetMember{Name: "d"})
-	if in := InputsFor(set, nil, t0); !strings.Contains(in.ScaleInProgress, "member d") {
+	if in := InputsFor(set, nil, nil, t0); !strings.Contains(in.ScaleInProgress, "member d") {
 		t.Fatalf("a member in spec without status: %q", in.ScaleInProgress)
 	}
 	set.Status.Members = append(set.Status.Members, sqlv1alpha1.MemberStatus{Name: "d", Phase: sqlv1alpha1.MemberJoining})
-	if in := InputsFor(set, nil, t0); in.ScaleInProgress != "member d is Joining" {
+	if in := InputsFor(set, nil, nil, t0); in.ScaleInProgress != "member d is Joining" {
 		t.Fatalf("%q", in.ScaleInProgress)
+	}
+}
+
+// The layout input is the groups' recorded placement (#55), counted per serving member (#52):
+// Joining members and other sets' groups do not count; no recorded placement = nil.
+func TestRecordedCopies(t *testing.T) {
+	set, _ := capacitySet()
+	set.Spec.Members = append(set.Spec.Members, sqlv1alpha1.InstanceSetMember{Name: "d"})
+	set.Status.Members = append(set.Status.Members, sqlv1alpha1.MemberStatus{Name: "d", Phase: sqlv1alpha1.MemberJoining})
+	set.Status.Conditions = []metav1.Condition{{Type: instanceset.CondValid, Status: metav1.ConditionTrue, ObservedGeneration: set.Generation}}
+	grp := func(name, setName string, members ...string) sqlv1alpha1.SQLDatabaseGroup {
+		g := sqlv1alpha1.SQLDatabaseGroup{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: sqlv1alpha1.SQLDatabaseGroupSpec{InstanceSet: setName}}
+		if len(members) > 0 {
+			g.Status.Placement = &sqlv1alpha1.GroupPlacementStatus{Members: members}
+		}
+		return g
+	}
+	if got := recordedCopies(set, &sqlv1alpha1.SQLDatabaseGroupList{Items: []sqlv1alpha1.SQLDatabaseGroup{grp("g0", "tier1")}}); got != nil {
+		t.Fatalf("no recorded placement: %v", got)
+	}
+	list := &sqlv1alpha1.SQLDatabaseGroupList{Items: []sqlv1alpha1.SQLDatabaseGroup{
+		grp("g1", "tier1", "a", "b"), grp("g2", "tier1", "a", "b"), grp("g3", "tier1", "a", "d"), grp("x", "other", "c"), grp("g4", "tier1"),
+	}}
+	got := recordedCopies(set, list)
+	if len(got) != 3 || got["a"] != 3 || got["b"] != 2 || got["c"] != 0 {
+		t.Fatalf("copies per serving member (d Joining, x another set's): %v", got)
+	}
+	if uneven, why := unevenRecorded(got); !uneven || !strings.Contains(why, "a 3") || !strings.Contains(why, "c 0") {
+		t.Fatalf("3/2/0 is uneven: %v %s", uneven, why)
+	}
+	if uneven, _ := unevenRecorded(map[string]int{"a": 3, "b": 2, "c": 2}); uneven {
+		t.Fatal("3/2/2 is within mean +-1")
+	}
+	if in := InputsFor(set, list, nil, t0); in.Members != 4 || in.ScaleInProgress != "member d is Joining" {
+		t.Fatalf("%+v", in)
 	}
 }

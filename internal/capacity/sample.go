@@ -94,7 +94,11 @@ const (
 
 // Pool keeps ONE connection per member, logged in once and kept idle between samples (a new
 // encrypted login cost ~0.12 CPU-s on a 1-CPU dev member, SQLOP-21): a new login happens only after
-// a failure closed it. Logins counts them.
+// a failure closed it. Logins counts them. It is not the group controller's member-check
+// connection (#51, group.Pool.check): that one is a single connection per member, private to the
+// group controller, and bounded at 10 s including the wait for it; a capacity sample queued on it
+// would delay member checks into the false failures #51 removed. So the sampler keeps its own,
+// with the same pattern: one more idle session per member, one login.
 type Pool struct {
 	mu  sync.Mutex
 	dbs map[string]*memberDB

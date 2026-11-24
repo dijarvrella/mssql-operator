@@ -146,11 +146,15 @@ func (r *Runner) window(key string) *Window {
 	return w
 }
 
-// Sampled reports whether a member is sampled: it has a pod IP and is not Joining or leaving
-// (Joining, Draining, Drained members are a scale event, not capacity).
-func sampled(ms sqlv1alpha1.MemberStatus) bool {
+// sampled reports whether a member is sampled: it has a pod IP and is neither Joining
+// (instanceset.IsJoining: a member without status counts as Joining) nor leaving (Draining,
+// Drained). Those are a scale event, not capacity.
+func sampled(set *sqlv1alpha1.SQLInstanceSet, ms sqlv1alpha1.MemberStatus) bool {
+	if instanceset.IsJoining(set, ms.Name) {
+		return false
+	}
 	switch ms.Phase {
-	case sqlv1alpha1.MemberJoining, sqlv1alpha1.MemberDraining, sqlv1alpha1.MemberDrained:
+	case sqlv1alpha1.MemberDraining, sqlv1alpha1.MemberDrained:
 		return false
 	}
 	return ms.PodIP != ""
@@ -171,9 +175,11 @@ func (r *Runner) passSet(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet) {
 		status[ms.Name] = ms
 	}
 	tick := Tick{At: r.now(), Members: map[string]Measure{}}
-	for _, m := range set.Spec.Members {
+	// The set's members as the instance-set controller serves them (#52): an invalid or not yet
+	// accepted spec keeps the last valid list.
+	for _, m := range instanceset.EffectiveMembers(set) {
 		ms, ok := status[m.Name]
-		if !ok || !sampled(ms) {
+		if !ok || !sampled(set, ms) {
 			continue
 		}
 		tick.Expected = append(tick.Expected, m.Name)
@@ -190,16 +196,22 @@ func (r *Runner) passSet(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet) {
 		tick.Members[m.Name] = w.Measure(m.Name, ms.PodIP, *raw, limit)
 	}
 	w.Add(tick)
-	res := Decide(InputsFor(set, w.Ticks, r.now()))
+	groups := &sqlv1alpha1.SQLDatabaseGroupList{}
+	if err := r.Reader.List(ctx, groups, client.InNamespace(set.Namespace)); err != nil {
+		log.Info("Listing SQLDatabaseGroups failed; the layout is judged from the condition only", "set", key, "error", err.Error())
+		groups = nil
+	}
+	res := Decide(InputsFor(set, groups, w.Ticks, r.now()))
 	r.Collector.Set(set.Namespace, set.Name, tick, res)
 	if err := r.apply(ctx, set, key, res); err != nil {
 		log.Info("Writing condition ScaleOutRecommended failed", "set", key, "error", err.Error())
 	}
 }
 
-// InputsFor builds the decision's inputs from a set and its window.
-func InputsFor(set *sqlv1alpha1.SQLInstanceSet, ticks []Tick, now time.Time) Inputs {
-	in := Inputs{Now: now, Ticks: ticks, Members: len(set.Spec.Members)}
+// InputsFor builds the decision's inputs from a set, its groups and its window.
+func InputsFor(set *sqlv1alpha1.SQLInstanceSet, groups *sqlv1alpha1.SQLDatabaseGroupList, ticks []Tick, now time.Time) Inputs {
+	effective := instanceset.EffectiveMembers(set)
+	in := Inputs{Now: now, Ticks: ticks, Members: len(effective), RecordedCopies: recordedCopies(set, groups)}
 	if s := set.Spec.ScaleOut; s != nil {
 		in.MaxMembers = s.MaxMembers
 	}
@@ -225,12 +237,42 @@ func InputsFor(set *sqlv1alpha1.SQLInstanceSet, ticks []Tick, now time.Time) Inp
 			in.LastScaleEvent = rm.RemovedAt.Time
 		}
 	}
-	for _, m := range set.Spec.Members {
+	for _, m := range effective {
 		if !inStatus[m.Name] && in.ScaleInProgress == "" {
 			in.ScaleInProgress = "member " + m.Name + " is in spec.members but has no status yet"
 		}
 	}
 	return in
+}
+
+// recordedCopies counts, per serving member of the set (#52 ServingMembers: not Joining), the
+// copies the set's groups have recorded in status.placement (#55). nil when no group of the set
+// has a recorded placement (the layout is then judged from the condition LayoutUneven only).
+func recordedCopies(set *sqlv1alpha1.SQLInstanceSet, groups *sqlv1alpha1.SQLDatabaseGroupList) map[string]int {
+	if groups == nil {
+		return nil
+	}
+	serving := instanceset.ServingMembers(set)
+	out := map[string]int{}
+	for _, m := range serving {
+		out[m] = 0
+	}
+	recorded := false
+	for _, g := range groups.Items {
+		if g.Spec.InstanceSet != set.Name || g.Status.Placement == nil || len(g.Status.Placement.Members) == 0 {
+			continue
+		}
+		recorded = true
+		for _, m := range g.Status.Placement.Members {
+			if _, ok := out[m]; ok {
+				out[m]++
+			}
+		}
+	}
+	if !recorded {
+		return nil
+	}
+	return out
 }
 
 // apply writes the condition when its status or reason changed, or its numbers are older than

@@ -106,15 +106,14 @@ func TestMemberCPUOnlyWithAnEvenLayout(t *testing.T) {
 	if r.Recommended || r.Reason != ReasonLayoutUneven || !strings.Contains(r.Message, "LayoutUneven is True") {
 		t.Fatalf("an uneven layout (condition) holds a per-member rule back: %+v", r)
 	}
-	// Measured copies outside mean +-1 count as uneven too.
-	r = decide(series(t0, 30, func(i int, n string, m *Measure) {
-		hotA(i, n, m)
-		if n == "a" {
-			m.Copies = 14
-		}
-	}), nil)
+	// The groups' recorded placement outside mean +-1 counts as uneven too.
+	r = decide(series(t0, 30, hotA), func(in *Inputs) { in.RecordedCopies = map[string]int{"a": 14, "b": 10, "c": 10} })
 	if r.Recommended || r.Reason != ReasonLayoutUneven || !strings.Contains(r.Message, "a 14") {
-		t.Fatalf("measured copies uneven: %+v", r)
+		t.Fatalf("recorded copies uneven: %+v", r)
+	}
+	// Even recorded placement: the rule counts.
+	if r := decide(series(t0, 30, hotA), func(in *Inputs) { in.RecordedCopies = map[string]int{"a": 11, "b": 10, "c": 10} }); !r.Recommended {
+		t.Fatalf("recorded copies even: %+v", r)
 	}
 }
 

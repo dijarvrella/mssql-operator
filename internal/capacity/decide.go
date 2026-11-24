@@ -78,9 +78,11 @@ type Inputs struct {
 	MaxMembers           int32
 	MaxCopiesPerMember   int32
 	MaxDataVolumePercent int32
-	// LayoutUneven: condition LayoutUneven is True on the set (the planner, SQLOP-19). The copies
-	// measured here are checked as well.
+	// LayoutUneven: condition LayoutUneven is True on the set (the planner, SQLOP-19).
 	LayoutUneven bool
+	// RecordedCopies are the copies per serving member from the groups' recorded placement
+	// (status.placement); nil = none recorded. Outside mean +-1 the layout counts as uneven.
+	RecordedCopies map[string]int
 	// LastScaleEvent is the newest member added (activeSince) or removed (removedAt).
 	LastScaleEvent time.Time
 	// ScaleInProgress says why a scale event is running now (a member Joining or Draining); "" = none.
@@ -188,26 +190,29 @@ func perMember(in Inputs, rule string, window time.Duration, pred func(Measure) 
 	return best
 }
 
-// unevenCopies says whether the measured copies of the members are outside mean +-1.
-func unevenCopies(t Tick) (bool, string) {
-	if len(t.Members) < 2 {
+// unevenRecorded says whether the recorded copies per serving member are outside mean +-1.
+func unevenRecorded(copies map[string]int) (bool, string) {
+	if len(copies) < 2 {
 		return false, ""
 	}
-	var sum int64
-	for _, m := range t.Members {
-		sum += m.Copies
+	names := make([]string, 0, len(copies))
+	sum := 0
+	for n, c := range copies {
+		names = append(names, n)
+		sum += c
 	}
-	mean := float64(sum) / float64(len(t.Members))
+	sort.Strings(names)
+	mean := float64(sum) / float64(len(copies))
 	var out []string
-	for _, n := range memberNames(t) {
-		if c := float64(t.Members[n].Copies); math.Abs(c-mean) > 1 {
-			out = append(out, fmt.Sprintf("%s %d", n, t.Members[n].Copies))
+	for _, n := range names {
+		if math.Abs(float64(copies[n])-mean) > 1 {
+			out = append(out, fmt.Sprintf("%s %d", n, copies[n]))
 		}
 	}
 	if len(out) == 0 {
 		return false, ""
 	}
-	return true, fmt.Sprintf("copies outside the mean %.1f +-1: %s", mean, strings.Join(out, ", "))
+	return true, fmt.Sprintf("recorded copies outside the mean %.1f +-1: %s", mean, strings.Join(out, ", "))
 }
 
 // Decide applies decision S6 to a set's window.
@@ -217,7 +222,7 @@ func Decide(in Inputs) Result {
 		return Result{Reason: ReasonNotMeasured, Message: "no recent sample of the members; nothing is recommended until they are measured again"}
 	}
 	last := in.Ticks[len(in.Ticks)-1]
-	uneven, unevenWhy := unevenCopies(last)
+	uneven, unevenWhy := unevenRecorded(in.RecordedCopies)
 	if in.LayoutUneven {
 		uneven, unevenWhy = true, "condition LayoutUneven is True"
 	}
