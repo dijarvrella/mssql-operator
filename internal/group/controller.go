@@ -334,13 +334,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err := r.observe(ctx, st); err != nil {
 		return ctrl.Result{}, err
 	}
-	if len(st.held) > 0 && g.Status.Transition == nil {
+	if len(st.held) > 0 && g.Status.Transition == nil && st.holdSafe() {
 		// SQLOP-21: a member that answered before failed its check, for less than the grace
 		// (--member-check-grace). One failed check is not evidence (a CPU-throttled member answers
 		// late now and then while every copy stays SYNCHRONIZED): this pass decides nothing and
 		// changes no condition (nor the recorded placement), so PrimaryUnobserved / Protected=False
 		// appear only once the checks have failed for the whole grace. A transition in progress is
-		// not held: its steps judge a missing reading themselves.
+		// not held: its steps judge a missing reading themselves. Nor is a pass in which the members
+		// that answered already show a primary question (holdSafe): drive and the endpoint act on
+		// it at once.
 		return ctrl.Result{RequeueAfter: heldRecheck}, nil
 	}
 	if err := r.recordObservedPlacement(ctx, st); err != nil {
@@ -502,12 +504,12 @@ func (r *Reconciler) observe(ctx context.Context, st *state) error {
 		}
 		t := instanceset.Target{Host: ms.PodIP, Port: SQLPort, User: "sa", Password: pw}
 		st.targets[m] = t
-		snap, err := r.Snapshots.SnapshotMember(ctx, t, st.set.Namespace+"/"+st.set.Name+"/"+m)
+		snap, err := r.Snapshots.SnapshotMember(ctx, t, st.memberID(m))
 		if err != nil {
 			// The failure is logged and counted by the cache. Within the grace a member of the
 			// group's recorded placement that is not Joining is held, not reported unobserved
 			// (SQLOP-21); extras, Joining members and an unrecorded group's set-wide list never hold.
-			if !extra && !st.unrecorded && !instanceset.IsJoining(st.set, m) && r.Snapshots.Held(t.Host) {
+			if !extra && !st.unrecorded && !instanceset.IsJoining(st.set, m) && r.Snapshots.Held(st.memberID(m), t.Host) {
 				st.held = append(st.held, m)
 			}
 			all = all && (extra || st.unrecorded)
@@ -520,6 +522,31 @@ func (r *Reconciler) observe(ctx context.Context, st *state) error {
 		st.g.Status.LastObserved = &now
 	}
 	return nil
+}
+
+// holdSafe says whether a pass with a held member may wait: the members that answered show no
+// primary question that drive or the endpoint must act on now. Never when two or more members
+// claim PRIMARY (the address is withdrawn at once), when the one PRIMARY observed is not the
+// recorded primary (a primary change to accept or refuse), or when the recorded primary answered
+// and is not PRIMARY (positive evidence: the address is withdrawn at once). Review of #51.
+func (st *state) holdSafe() bool {
+	prims := st.primaries()
+	rec := st.g.Status.Primary
+	switch {
+	case len(prims) > 1:
+		return false
+	case len(prims) == 1 && prims[0] != rec:
+		return false
+	}
+	if _, answered := st.snaps[rec]; answered && rec != "" && len(prims) == 0 {
+		return false
+	}
+	return true
+}
+
+// memberID names a member in the member-check log and metrics: <namespace>/<set>/<member>.
+func (st *state) memberID(m string) string {
+	return st.set.Namespace + "/" + st.set.Name + "/" + m
 }
 
 // localRoles returns each observed member's own view of its role in the group ("" = not joined).
@@ -1198,7 +1225,7 @@ func (r *Reconciler) memberJoined(ctx context.Context, st *state, m string) (int
 		return joinNo, "no address"
 	}
 	r.Snapshots.Invalidate(t.Host)
-	snap, err := r.Snapshots.Snapshot(ctx, t)
+	snap, err := r.Snapshots.SnapshotMember(ctx, t, st.memberID(m))
 	if err != nil {
 		return joinNo, "not readable: " + err.Error()
 	}

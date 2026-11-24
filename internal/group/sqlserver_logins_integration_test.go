@@ -39,6 +39,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 	"github.com/dijarvrella/mssql-operator/internal/logins"
@@ -221,6 +222,22 @@ func TestSQLServerTenantLogin(t *testing.T) {
 	// 4. Restore-like sequence: the login disappears and is recreated with another SID (a new
 	// instance); the user is orphaned and is re-mapped by ALTER USER ... WITH LOGIN, not dropped.
 	_ = tdb.Close()
+	// The server ends a session shortly after its client closed it: DROP LOGIN right after the
+	// close met msg 15434 ("currently logged in", run 45425711725). Wait until the tenant has no
+	// session left (bounded), then drop.
+	for i := 0; ; i++ {
+		rows, err := p.Query(ctx, a.target, "SELECT COUNT(*) FROM sys.dm_exec_sessions WHERE login_name = @p1", base)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) == 1 && rows[0][0] == "0" {
+			break
+		}
+		if i == 100 {
+			t.Fatalf("the tenant's sessions did not end within 10 s: %v", rows)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 	if err := p.Exec(ctx, a.target, "DROP LOGIN ["+base+"];"); err != nil {
 		t.Fatal(err)
 	}

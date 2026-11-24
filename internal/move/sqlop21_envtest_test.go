@@ -137,6 +137,10 @@ func TestLoginNotPairedHoldsTheCutover(t *testing.T) {
 	if mv.Status.Cutover.Step != StepWaitTenantStopped || mv.Status.Cutover.TenantStoppedAt != nil {
 		t.Fatalf("the cutover passed the tenant stop without the pairing: step %s", mv.Status.Cutover.Step)
 	}
+	if m := cond(mv, CondBlocked).Message; !strings.Contains(m, "tenantStopped is set") || !strings.Contains(m, "can start again on the old tier") ||
+		strings.Contains(m, "is not to be stopped") {
+		t.Fatalf("the message must fit a tenant already marked stopped: %s", m)
+	}
 	if w := sourceWrites(h.fake); len(w) != 0 {
 		t.Fatalf("statements reached the source: %v", w)
 	}

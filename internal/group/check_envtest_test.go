@@ -76,3 +76,76 @@ func TestMemberCheckGraceHoldsTheGroup(t *testing.T) {
 		t.Fatalf("cleared when b answers: %+v", c)
 	}
 }
+
+// graceHarness: a healthy three-member group (primary b) with the member check grace on and the
+// cache on the harness clock.
+func graceHarness(t *testing.T) (*harness, string) {
+	h := newHarness(t, "")
+	ag := h.healthyThree()
+	h.cache.Grace = 60 * time.Second
+	h.cache.Now = func() time.Time { return h.now }
+	for _, ip := range []string{ipA, ipB, ipC} {
+		h.cache.Invalidate(ip)
+	}
+	h.tick = time.Second
+	h.reconcile("g") // a success of every member on the harness clock
+	if a := addresses(h.slice("g")); len(a) != 1 || a[0] != ipB {
+		t.Fatalf("setup: address %v", a)
+	}
+	return h, ag
+}
+
+// Review of #51 (major): a held member never delays what the members that answered already show.
+// Two of them claim PRIMARY while the third is slow: the address is emptied in that pass.
+func TestMemberCheckGraceNeverHoldsTwoPrimaries(t *testing.T) {
+	h, ag := graceHarness(t)
+	h.down(ipC, true) // c is slow: held
+	h.fake.mu.Lock()
+	h.fake.byHost[ipA].ags[ag].role = rolePRIMARY // a and b claim PRIMARY
+	h.fake.mu.Unlock()
+	res := h.reconcile("g")
+	if res.RequeueAfter == heldRecheck {
+		t.Fatal("the pass was held although two members claim PRIMARY")
+	}
+	g := h.group("g")
+	if c := cond(g, CondBlocked); c == nil || c.Reason != reasonTwoPrimaries {
+		t.Fatalf("TwoPrimaries expected: %+v", c)
+	}
+	if a := addresses(h.slice("g")); len(a) != 0 {
+		t.Fatalf("the address must be emptied at once: %v", a)
+	}
+}
+
+// Review of #51 (major): the recorded primary b answers SECONDARY and a answers PRIMARY while c is
+// slow: the primary change is handled in that pass (the old address is not kept for the grace).
+func TestMemberCheckGraceNeverHoldsAPrimaryChange(t *testing.T) {
+	h, ag := graceHarness(t)
+	h.down(ipC, true)
+	h.fake.mu.Lock()
+	h.fake.byHost[ipB].ags[ag].role = roleSECONDARY
+	h.fake.byHost[ipA].ags[ag].role = rolePRIMARY
+	h.fake.mu.Unlock()
+	res := h.reconcile("g")
+	if res.RequeueAfter == heldRecheck {
+		t.Fatal("the pass was held although the primary changed")
+	}
+	if a := addresses(h.slice("g")); len(a) == 1 && a[0] == ipB {
+		t.Fatalf("the old primary's address is still published: %v", a)
+	}
+}
+
+// The recorded primary answers and is not PRIMARY, nobody else answers PRIMARY, a third member is
+// slow: positive evidence, the address is withdrawn in that pass.
+func TestMemberCheckGraceNeverHoldsARecordedPrimaryThatStepped(t *testing.T) {
+	h, ag := graceHarness(t)
+	h.down(ipC, true)
+	h.fake.mu.Lock()
+	h.fake.byHost[ipB].ags[ag].role = roleRESOLVING
+	h.fake.mu.Unlock()
+	if res := h.reconcile("g"); res.RequeueAfter == heldRecheck {
+		t.Fatal("the pass was held although the recorded primary answered RESOLVING")
+	}
+	if a := addresses(h.slice("g")); len(a) != 0 {
+		t.Fatalf("the address must be withdrawn: %v", a)
+	}
+}

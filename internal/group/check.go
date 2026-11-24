@@ -164,7 +164,12 @@ func (d *checkDialer) last() error {
 type checkDB struct {
 	db     *sql.DB
 	dialer *checkDialer
+	used   time.Time
 }
+
+// checkForget: a check pool not used for this long is closed and dropped (the pod is gone or its
+// address changed), so addresses no member has any more leak nothing (review of #51).
+const checkForget = 30 * time.Minute
 
 // check returns the member's check pool (a new one for new credentials on the same address).
 func (p *Pool) check(t instanceset.Target) (*checkDB, error) {
@@ -173,16 +178,19 @@ func (p *Pool) check(t instanceset.Target) (*checkDB, error) {
 	if p.checks == nil {
 		p.checks = map[string]*checkDB{}
 	}
+	now := time.Now()
 	k := poolKey(t)
-	if cd, ok := p.checks[k]; ok {
-		return cd, nil
-	}
 	prefix := fmt.Sprintf("%s:%d/", t.Host, t.Port)
 	for old, cd := range p.checks {
-		if strings.HasPrefix(old, prefix) {
+		// Another password on the same address, or an address not checked for checkForget.
+		if old != k && (strings.HasPrefix(old, prefix) || now.Sub(cd.used) > checkForget) {
 			_ = cd.db.Close()
 			delete(p.checks, old)
 		}
+	}
+	if cd, ok := p.checks[k]; ok {
+		cd.used = now
+		return cd, nil
 	}
 	conn, err := mssql.NewConnector(poolDSN(t, snapshotTimeout+readCapMargin))
 	if err != nil {
@@ -194,7 +202,7 @@ func (p *Pool) check(t instanceset.Target) (*checkDB, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxIdleTime(10 * time.Minute)
-	cd := &checkDB{db: db, dialer: d}
+	cd := &checkDB{db: db, dialer: d, used: now}
 	p.checks[k] = cd
 	return cd, nil
 }

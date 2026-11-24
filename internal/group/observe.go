@@ -208,18 +208,30 @@ type SnapshotCache struct {
 	entries map[string]*cacheEntry
 	sem     chan struct{}
 	reads   int // number of real reads (for tests and metrics)
+	// hist is each member's failure run, keyed by member AND address: a new pod on an address
+	// another member (or an earlier pod) used does not inherit its successes (review of #51).
+	hist map[string]*checkHistory
 }
+
+// checkHistory is a member's run of failed checks at one address.
+type checkHistory struct {
+	// failingSince is the time of the first failed check after the last success (zero while the
+	// checks succeed), failures the number of failed checks since, lastGood the last success,
+	// lastCheck the last real check (histories unused for histForget are dropped).
+	failingSince time.Time
+	failures     int
+	lastGood     time.Time
+	lastCheck    time.Time
+}
+
+// histForget: a member/address pair not checked for this long is forgotten (pod gone, IP changed).
+const histForget = 30 * time.Minute
 
 type cacheEntry struct {
 	mu   sync.Mutex
 	snap *MemberSnapshot
 	err  error
 	at   time.Time
-	// failingSince is the time of the first failed check after the last success (zero while the
-	// checks succeed), failures the number of failed checks since, lastGood the last success.
-	failingSince time.Time
-	failures     int
-	lastGood     time.Time
 }
 
 func (c *SnapshotCache) now() time.Time {
@@ -278,12 +290,35 @@ func (c *SnapshotCache) SnapshotMember(ctx context.Context, t instanceset.Target
 	c.reads++
 	c.mu.Unlock()
 	e.snap, e.err, e.at = snap, err, c.now()
-	c.record(e, member, err, start, e.at)
+	c.mu.Lock()
+	c.record(c.history(member, t.Host, e.at), member, err, start, e.at)
+	c.mu.Unlock()
 	return snap, err
 }
 
-// record logs and counts one real check and keeps the member's failure run (e.mu held).
-func (c *SnapshotCache) record(e *cacheEntry, member string, err error, start, end time.Time) {
+// history returns the failure run of member at host, and forgets runs not checked for histForget
+// (c.mu held).
+func (c *SnapshotCache) history(member, host string, now time.Time) *checkHistory {
+	if c.hist == nil {
+		c.hist = map[string]*checkHistory{}
+	}
+	for k, h := range c.hist {
+		if now.Sub(h.lastCheck) > histForget {
+			delete(c.hist, k)
+		}
+	}
+	k := member + "|" + host
+	h, ok := c.hist[k]
+	if !ok {
+		h = &checkHistory{}
+		c.hist[k] = h
+	}
+	h.lastCheck = now
+	return h
+}
+
+// record logs and counts one real check and keeps the member's failure run (c.mu held).
+func (c *SnapshotCache) record(e *checkHistory, member string, err error, start, end time.Time) {
 	elapsed := end.Sub(start)
 	if err != nil {
 		reason, limit := checkReason(err)
@@ -325,20 +360,24 @@ func (c *SnapshotCache) log(msg string, kv ...any) {
 	logf(msg, kv...)
 }
 
-// held: the member's checks fail, it answered before, and the first failure since is less than
-// Grace ago (e.mu held).
-func (c *SnapshotCache) held(e *cacheEntry, now time.Time) bool {
+// held: the member's checks fail, it answered before at this address, and the first failure since
+// is less than Grace ago.
+func (c *SnapshotCache) held(e *checkHistory, now time.Time) bool {
 	return c.Grace > 0 && e.failures > 0 && !e.lastGood.IsZero() && now.Sub(e.failingSince) < c.Grace
 }
 
-// Held says whether the member at host is within its grace: its last check failed, it answered
-// before, and its checks have failed for less than Grace. A member that never answered, or whose
-// checks have failed for Grace or longer, is not held: it is reported as not observed.
-func (c *SnapshotCache) Held(host string) bool {
-	e := c.entry(host)
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return c.held(e, c.now())
+// Held says whether member at host is within its grace: its last check failed, it answered before
+// at this address, and its checks have failed for less than Grace. A member that never answered at
+// this address, or whose checks have failed for Grace or longer, is not held: it is reported as
+// not observed.
+func (c *SnapshotCache) Held(member, host string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	h, ok := c.hist[member+"|"+host]
+	if !ok {
+		return false
+	}
+	return c.held(h, c.now())
 }
 
 // Invalidate drops a member's snapshot after a statement changed its state.

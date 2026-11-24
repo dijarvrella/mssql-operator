@@ -237,7 +237,7 @@ func (r *Reconciler) loginSnaps(ctx context.Context, st *state) (map[string]*Mem
 		}
 		t := instanceset.Target{Host: ips[m.Name], Port: SQLPort, User: "sa", Password: st.pw}
 		st.targets[m.Name] = t
-		s, err := r.Snapshots.Snapshot(ctx, t)
+		s, err := r.Snapshots.SnapshotMember(ctx, t, st.memberID(m.Name))
 		if err != nil {
 			missing = append(missing, m.Name)
 			continue

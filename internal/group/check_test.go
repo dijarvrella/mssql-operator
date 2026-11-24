@@ -130,7 +130,7 @@ func TestMemberCheckGrace(t *testing.T) {
 	}
 
 	obs.err = timeoutErr
-	if err := check(c); err == nil || c.Held(tg.Host) {
+	if err := check(c); err == nil || c.Held("sqlop/dev/a", tg.Host) {
 		t.Fatal("a member that never answered is not held: it is reported at once")
 	}
 	obs.err = nil
@@ -146,21 +146,21 @@ func TestMemberCheckGrace(t *testing.T) {
 		if err := check(c); err == nil {
 			t.Fatal("the check must fail")
 		}
-		if !c.Held(tg.Host) {
+		if !c.Held("sqlop/dev/a", tg.Host) {
 			t.Fatalf("failing for less than the grace (check %d): must be held", i+1)
 		}
 	}
 	// About 61 s after the first failure: no longer held.
 	clock.add(10 * time.Second)
-	if err := check(c); err == nil || c.Held(tg.Host) {
+	if err := check(c); err == nil || c.Held("sqlop/dev/a", tg.Host) {
 		t.Fatal("failing for longer than the grace: no longer held")
 	}
 	obs.err = nil
-	if err := check(c); err != nil || c.Held(tg.Host) {
+	if err := check(c); err != nil || c.Held("sqlop/dev/a", tg.Host) {
 		t.Fatal("a success ends the run")
 	}
 	obs.err = timeoutErr
-	if err := check(c); err == nil || !c.Held(tg.Host) {
+	if err := check(c); err == nil || !c.Held("sqlop/dev/a", tg.Host) {
 		t.Fatal("a new run starts a new grace")
 	}
 
@@ -168,8 +168,34 @@ func TestMemberCheckGrace(t *testing.T) {
 	c0, obs0, _, _ := newCheckCache(0)
 	_ = check(c0)
 	obs0.err = timeoutErr
-	if err := check(c0); err == nil || c0.Held(tg.Host) {
+	if err := check(c0); err == nil || c0.Held("sqlop/dev/a", tg.Host) {
 		t.Fatal("grace 0 holds nothing")
+	}
+}
+
+// Review of #51 (b): the history belongs to a member AT an address. Another member's pod on an
+// address that answered before, or the same member at a new address, starts without a success:
+// its first failures are reported, not held.
+func TestMemberCheckHistoryIsPerMemberAndAddress(t *testing.T) {
+	c, obs, _, _ := newCheckCache(60 * time.Second)
+	ctx := context.Background()
+	check := func(member, host string) error {
+		c.Invalidate(host)
+		_, err := c.SnapshotMember(ctx, instanceset.Target{Host: host}, member)
+		return err
+	}
+	if err := check("sqlop/dev/a", "10.2.1.9"); err != nil {
+		t.Fatal(err)
+	}
+	obs.err = timeoutErr
+	if err := check("sqlop/dev/d", "10.2.1.9"); err == nil || c.Held("sqlop/dev/d", "10.2.1.9") {
+		t.Fatal("a new member on an address a answered from must not inherit a's success")
+	}
+	if err := check("sqlop/dev/a", "10.2.1.10"); err == nil || c.Held("sqlop/dev/a", "10.2.1.10") {
+		t.Fatal("a at a new address must not be held")
+	}
+	if err := check("sqlop/dev/a", "10.2.1.9"); err == nil || !c.Held("sqlop/dev/a", "10.2.1.9") {
+		t.Fatal("a at its own address is held within the grace")
 	}
 }
 
@@ -225,7 +251,7 @@ func TestMemberCheckSlowIsNotAFailure(t *testing.T) {
 	if got := testutil.ToFloat64(checkSlow.WithLabelValues(member)) - slowBefore; got != 1 {
 		t.Fatalf("sqlop_member_check_slow_total +%v, want +1", got)
 	}
-	if obs.calls != 2 || logs.count("Member check slow") != 1 || logs.count("Member check failed") != 0 || c.Held(tg.Host) {
+	if obs.calls != 2 || logs.count("Member check slow") != 1 || logs.count("Member check failed") != 0 || c.Held(member, tg.Host) {
 		t.Fatalf("slow is reported apart from failures: %+v", logs.lines)
 	}
 	for _, r := range []string{CheckUnreachable, CheckLoginTimeout, CheckTimeout, CheckOther} {
