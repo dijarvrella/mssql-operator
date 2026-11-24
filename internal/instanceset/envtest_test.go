@@ -341,13 +341,13 @@ func TestEnvSchemaValidation(t *testing.T) {
 	// controller refuses a renamed or removed member (TestEnvMemberRenameRefusedByController).
 
 	bad := map[string]func(s *sqlv1alpha1.SQLInstanceSet){
-		"image by tag":       func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Image = "ghcr.io/x/y:latest" },
-		"eula":               func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.AcceptEULA = false },
-		"max server memory":  func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Memory.MaxServerMemoryMB = 1023 },
-		"one member":         func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Members = s.Spec.Members[:1] },
-		"seventeen members":  func(s *sqlv1alpha1.SQLInstanceSet) { withMembers(s, 17) },
-		"duplicate members":  func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Members[1].Name = "a" },
-		"unknown edition":    func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Edition = "Developer" },
+		"image by tag":      func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Image = "ghcr.io/x/y:latest" },
+		"eula":              func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.AcceptEULA = false },
+		"max server memory": func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Memory.MaxServerMemoryMB = 1023 },
+		"one member":        func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Members = s.Spec.Members[:1] },
+		"seventeen members": func(s *sqlv1alpha1.SQLInstanceSet) { withMembers(s, 17) },
+		"duplicate members": func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Members[1].Name = "a" },
+		"unknown edition":   func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Edition = "Developer" },
 		"empty pool selector": func(s *sqlv1alpha1.SQLInstanceSet) {
 			s.Spec.Placement = &sqlv1alpha1.InstanceSetPlacement{NodeSelector: map[string]string{}}
 		},
