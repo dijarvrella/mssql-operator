@@ -96,7 +96,6 @@ const (
 // ConditionCopyMove on SQLDatabaseGroup reports the group's copy change (SQLOP-19).
 const ConditionCopyMove = "CopyMove"
 
-
 // Finalizers.
 const (
 	FinalizerInstanceSet = KeyPrefix + "instance-set"
