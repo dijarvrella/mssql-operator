@@ -316,7 +316,9 @@ SELECT CAST(CASE WHEN d.database_id IS NULL THEN 0 ELSE 1 END AS bit), ISNULL(d.
      UNION SELECT l.request_session_id FROM sys.dm_tran_locks l WHERE l.resource_database_id = d.database_id AND l.request_session_id <> @@SPID AND l.request_session_id > 0) x),
   CAST(@@SERVERNAME AS nvarchar(128)),
   ISNULL((SELECT CONVERT(nvarchar(36), service_broker_guid) FROM sys.databases WHERE name = N'msdb'), N''),
-  CAST(CASE WHEN EXISTS (SELECT 1 FROM sys.dm_exec_requests r WHERE r.database_id = d.database_id AND r.command LIKE N'BACKUP%') THEN 1 ELSE 0 END AS bit)
+  CAST(CASE WHEN EXISTS (SELECT 1 FROM sys.dm_exec_requests r OUTER APPLY sys.dm_exec_sql_text(r.sql_handle) q
+     WHERE r.command LIKE N'BACKUP%' AND r.session_id <> @@SPID
+       AND (r.database_id = d.database_id OR CHARINDEX(QUOTENAME(d.name), ISNULL(q.text, N'')) > 0)) THEN 1 ELSE 0 END AS bit)
 FROM (SELECT 1 AS one) o
 LEFT JOIN sys.databases d ON d.name = @p1
 LEFT JOIN sys.database_recovery_status rs ON rs.database_id = d.database_id
@@ -765,9 +767,11 @@ func (c TDS) ExecCapture(ctx context.Context, t Target, stmt string, timeout tim
 // backupHeaderTimeout bounds the verify and header read of one backup file (a tail is small).
 const backupHeaderTimeout = 2 * time.Minute
 
-// absent says whether a RESTORE error means no file exists at the device (msg 3201 with operating
-// system error 2). Any other error (a file being written, damaged, not readable) is not absence.
-func absent(err error) bool {
+// absent says whether a RESTORE error means no file exists at the device (msg 3201): for a disk
+// device operating system error 2; for a URL the object store's 404 / NoSuchKey as SQL Server
+// reports them. Nothing else is absence: a missing credential or bucket, a file being written, a
+// damaged or unreadable file (review of #51).
+func absent(err error, disk bool) bool {
 	var me mssql.Error
 	if !errors.As(err, &me) {
 		return false
@@ -776,15 +780,28 @@ func absent(err error) bool {
 		if e.Number != 3201 {
 			continue
 		}
-		// Disk: operating system error 2. URL (S3): the object store's not-found wording.
 		m := strings.ToLower(e.Message)
-		for _, w := range []string{"error 2(", "(404)", " 404 ", "nosuchkey", "not found", "does not exist"} {
-			if strings.Contains(m, w) {
-				return true
-			}
+		if disk && strings.Contains(m, "operating system error 2(") {
+			return true
+		}
+		if !disk && (strings.Contains(m, "404") || strings.Contains(m, "nosuchkey")) {
+			return true
 		}
 	}
 	return false
+}
+
+// allMessages keeps every server message of a batch's error (number and text), or sanitizes.
+func allMessages(err error) error {
+	var me mssql.Error
+	if !errors.As(err, &me) || len(me.All) == 0 {
+		return sanitize(err)
+	}
+	parts := make([]string, 0, len(me.All))
+	for _, e := range me.All {
+		parts = append(parts, fmt.Sprintf("%d: %s", e.Number, e.Message))
+	}
+	return errors.New("sql errors " + strings.Join(parts, " | "))
 }
 
 // BackupHeader implements SQL.
@@ -798,10 +815,12 @@ func (c TDS) BackupHeader(ctx context.Context, t Target, device string, disk boo
 	defer cancel()
 	src := devicesClause([]string{device}, disk)
 	if _, err := db.ExecContext(ctx, "RESTORE VERIFYONLY FROM "+src+" WITH CHECKSUM;"); err != nil {
-		if absent(err) {
+		if absent(err, disk) {
 			return nil, ErrBackupAbsent
 		}
-		return nil, sanitize(err)
+		// Every server message, so the text says why it is not taken as absence (the messages name
+		// the device; no secret).
+		return nil, allMessages(err)
 	}
 	rows, err := db.QueryContext(ctx, "RESTORE HEADERONLY FROM "+src+";")
 	if err != nil {

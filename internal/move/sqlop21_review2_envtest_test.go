@@ -202,3 +202,67 @@ func TestDeadlockPriorityOnlyOnSourceStateChanges(t *testing.T) {
 		t.Fatalf("REMOVE %v, tail %v: both must run with DEADLOCK_PRIORITY HIGH", remove, tail)
 	}
 }
+
+// Review 3 of #51: the status loses status.cutover.tail after the rollback started. Nothing
+// dereferences the missing tail; the rollback reads it again from the source's msdb and ends.
+func TestRollbackRediscoversATailLostMidway(t *testing.T) {
+	h := newHarness(t, nil)
+	h.fake.setFail("RESTORE LOG [OMS_SkoolKraft] FROM DISK = N'"+diskPfx+"OMS_SkoolKraft_tail_", &SQLError{Number: 50000, Message: "injected"})
+	h.startCutover()
+	h.until("stuck applying the tail", 80, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+		return mv.Status.Cutover != nil && mv.Status.Cutover.Step == StepApplyTail && mv.Status.Cutover.Tail != nil
+	})
+	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) {
+		mv.Spec.Rollback = sqlv1alpha1.MoveRollbackSpec{Requested: true}
+	})
+	h.until("rollback started, waiting for allowSourceRecovery", 10, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+		return mv.Status.Rollback != nil && blockedReason(mv) == "SourceRecoveryNotAllowed"
+	})
+	mv := h.get()
+	tail := mv.Status.Cutover.TailURL
+	mv.Status.Cutover.Tail = nil
+	if err := k8sClient.Status().Update(context.Background(), mv); err != nil {
+		t.Fatal(err)
+	}
+	h.step()
+	if mv := h.get(); mv.Status.Cutover.Tail == nil || mv.Status.Cutover.TailURL != tail {
+		t.Fatalf("the tail must be read again from the source's msdb: %s %+v", mv.Status.Cutover.TailURL, mv.Status.Cutover.Tail)
+	}
+	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) { mv.Spec.Rollback.AllowSourceRecovery = true })
+	h.until("rolled back", 10, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })
+	if d := h.fake.db(srcHost); d.state != stateONLINE {
+		t.Fatalf("the source is %s, want ONLINE", d.state)
+	}
+}
+
+// Review 3 of #51 (person's action): after the tail, a person recovers member a by hand (the
+// manual way forward), a becomes unreadable, and a rollback with allowSourceRecovery is asked
+// for. The source stays RESTORING until a is listed in spec.rollback.lostMembers.
+func TestRollbackAfterTailHoldsForAnUnreadableMember(t *testing.T) {
+	h := newHarness(t, nil)
+	h.fake.setFail("RESTORE LOG [OMS_SkoolKraft] FROM DISK = N'"+diskPfx+"OMS_SkoolKraft_tail_", &SQLError{Number: 50000, Message: "injected"})
+	h.startCutover()
+	h.until("stuck applying the tail", 80, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+		return mv.Status.Cutover != nil && mv.Status.Cutover.Step == StepApplyTail && mv.Status.Cutover.Tail != nil
+	})
+	h.fake.mu.Lock()
+	h.fake.host(ipA).dbs[tdb].state = stateONLINE // recovered by hand
+	h.fake.failRead[ipA] = errors.New("node lost")
+	h.fake.mu.Unlock()
+	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) {
+		mv.Spec.Rollback = sqlv1alpha1.MoveRollbackSpec{Requested: true, AllowSourceRecovery: true}
+	})
+	for range 10 {
+		h.step()
+	}
+	if n := sourceRecoveries(h.fake); len(n) != 0 {
+		t.Fatalf("the source was recovered while a could not be read: %v", n)
+	}
+	if c := cond(h.get(), CondBlocked); c == nil || !strings.Contains(c.Message, "a (") || !strings.Contains(c.Message, "spec.rollback.lostMembers") {
+		t.Fatalf("the condition must name a and the way out: %+v", c)
+	}
+	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) {
+		mv.Spec.Rollback.LostMembers = []sqlv1alpha1.MoveLostMember{{Member: "a", By: "on-call", Reason: "recovered by hand, pod stopped", PodPreventedFromRestarting: true}}
+	})
+	h.until("rolled back", 10, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })
+}

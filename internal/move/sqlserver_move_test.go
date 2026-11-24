@@ -398,6 +398,7 @@ func TestSQLServerMove(t *testing.T) {
 	}
 	e.setup()
 	t.Run("create-date-in-utc", func(t *testing.T) { e.createDateInUTC(t) })
+	t.Run("backup-running-seen", func(t *testing.T) { e.backupRunningSeen(t) })
 	t.Run("in-group,lost-recover-response,rollback-after-recovery", func(t *testing.T) { e.moveInGroup(t) })
 	t.Run("no-group,rollback-after-tail", func(t *testing.T) { e.moveRollbackAfterTail(t) })
 }
@@ -695,6 +696,56 @@ func (e *itEnv) createDateInUTC(t *testing.T) {
 		t.Fatalf("created %s is not shortly before the instance's now %s", got.CreatedUTC, got.NowUTC)
 	}
 	t.Logf("create_date %s (offset %d min) read as %s UTC", local, tz, got.CreatedUTC.Format(time.RFC3339Nano))
+}
+
+// backupRunningSeen (review 3 of #51): a BACKUP of a database started from a master connection,
+// as the move's tail batch runs, shows as SourceDB.BackupRunning while it runs, and not after.
+func (e *itEnv) backupRunningSeen(t *testing.T) {
+	const database = "OMS_BackupRunT"
+	tg := e.members[0].t
+	run(t, tg, "master", "IF DB_ID(N'"+database+"') IS NOT NULL DROP DATABASE ["+database+"]; CREATE DATABASE ["+database+"];")
+	t.Cleanup(func() {
+		run(t, tg, "master", "IF DB_ID(N'"+database+"') IS NOT NULL DROP DATABASE ["+database+"];")
+	})
+	// About 200 MB, backed up with one small buffer: long enough to be seen running.
+	run(t, tg, database, "CREATE TABLE dbo.t (c char(8000) NOT NULL); INSERT dbo.t SELECT TOP (25000) REPLICATE('x', 8000) FROM sys.all_objects a CROSS JOIN sys.all_objects b;")
+	done := make(chan error, 1)
+	go func() {
+		db, err := openDB(tg, "master")
+		if err != nil {
+			done <- err
+			return
+		}
+		defer func() { _ = db.Close() }()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		_, err = db.ExecContext(ctx, "BACKUP DATABASE ["+database+"] TO DISK = N'/var/opt/mssql/data/sqlop21-backup-running.bak' WITH INIT, FORMAT, BUFFERCOUNT = 1, MAXTRANSFERSIZE = 65536;")
+		done <- err
+	}()
+	seen, reads := false, 0
+	for finished := false; !finished; {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("BACKUP DATABASE: %v", sanitize(err))
+			}
+			finished = true
+		case <-time.After(20 * time.Millisecond):
+			d, err := (TDS{}).SourceDatabase(context.Background(), tg, database)
+			if err != nil {
+				t.Fatal(err)
+			}
+			reads++
+			seen = seen || d.BackupRunning
+		}
+	}
+	if !seen {
+		t.Fatalf("a running BACKUP from a master connection was never seen in %d reads", reads)
+	}
+	if d, err := (TDS{}).SourceDatabase(context.Background(), tg, database); err != nil || d.BackupRunning {
+		t.Fatalf("after the BACKUP: running %v, err %v", d != nil && d.BackupRunning, err)
+	}
+	t.Logf("BACKUP running seen (%d reads while it ran)", reads)
 }
 
 func checkRows(t *testing.T, where string, tg Target, database string, acked []int64) {

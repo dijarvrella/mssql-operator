@@ -176,8 +176,20 @@ func TestR3NoRecoverRecordedDeadMemberDoesNotBlock(t *testing.T) {
 	h.fake.mu.Lock()
 	h.fake.failRead[ipC] = errors.New("node lost")
 	h.fake.mu.Unlock()
+	// The tail was taken, so a person may have recovered c by hand (the manual way forward): c,
+	// unreadable, holds the source's recovery until it is listed as lost (review 3 of #51).
 	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) {
 		mv.Spec.Rollback = sqlv1alpha1.MoveRollbackSpec{Requested: true, AllowSourceRecovery: true}
+	})
+	held := h.until("held for c", 10, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+		c := cond(mv, CondBlocked)
+		return c != nil && c.Reason == "NewTierNotQuiet" && strings.Contains(c.Message, "c (") && strings.Contains(c.Message, "spec.rollback.lostMembers")
+	})
+	if held.Status.Rollback == nil || held.Status.Rollback.SourceRecoveredAt != nil {
+		t.Fatalf("the source must not be recovered while c cannot be read: %+v", held.Status.Rollback)
+	}
+	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) {
+		mv.Spec.Rollback.LostMembers = []sqlv1alpha1.MoveLostMember{{Member: "c", By: "on-call", Reason: "node lost; pod stopped", PodPreventedFromRestarting: true}}
 	})
 	mv := h.until("rolled back", 10, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })
 	if mv.Status.Rollback.Path != PathAfterTail || mv.Status.Cutover.RecoverSentTo != "" {

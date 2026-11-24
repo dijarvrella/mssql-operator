@@ -91,7 +91,9 @@ func rollbackState(st *state) string {
 		return ". Where the tenant is: on the old tier; the source copy is ONLINE and writable."
 	case rb.Path == PathAfterTail || rb.NewTierStoppedAt != nil:
 		return fmt.Sprintf(". Where the tenant is: nowhere writable; the source copy is RESTORING and so is every member copy. Manual way back on the source primary: apply the remaining backups listed in status, then RESTORE DATABASE %s WITH RECOVERY. "+
-			"Manual way forward instead: RESTORE DATABASE %s WITH RECOVERY on %s (no data loss: its own tail is in the store).", db, db, rb.NewTierPrimary)
+			"Manual way forward instead: RESTORE DATABASE %s WITH RECOVERY on %s (no data loss: its own tail is in the store). "+
+			"After recovering a member by hand, do not request a rollback; if one is needed after all, first make sure that copy is stopped or gone and list the member in spec.rollback.lostMembers, "+
+			"or the move refuses to recover the source while it cannot read that member.", db, db, rb.NewTierPrimary)
 	default:
 		return fmt.Sprintf(". Where the tenant is: on the new tier; the member copy on %s is the only writable one.", rb.NewTierPrimary)
 	}
@@ -113,6 +115,15 @@ func (r *Reconciler) rollback(ctx context.Context, st *state) error {
 		setCond(mv, CondBlocked, metav1.ConditionTrue, "RecordUnreadable", "the operator's record cannot be read; the rollback decides nothing without it: "+err.Error())
 		st.want(30 * time.Second)
 		return nil
+	}
+	if c := mv.Status.Cutover; c != nil && c.Tail == nil && c.TailURL != "" {
+		// A tail device without the tail read back (lost from the status): read it from the
+		// source's msdb whenever it is missing, not only before the rollback starts.
+		if err := r.discoverTail(ctx, st); err != nil {
+			setCond(mv, CondBlocked, metav1.ConditionTrue, "TailUnknown", "the source's history cannot be read to find this move's tail-log backup: "+err.Error())
+			st.want(30 * time.Second)
+			return nil
+		}
 	}
 	if mv.Status.Rollback == nil {
 		if r.Runner.Busy(jobPrefix(mv)) {
@@ -234,9 +245,10 @@ func (r *Reconciler) alignToRecord(ctx context.Context, st *state) error {
 		c.RemoveSentAt = mt(st.now) // the record keeps that it was sent, not when
 		restored = append(restored, "REMOVE sent (time unknown; set to now)")
 	}
-	if t := rec.tails(); len(t) > 0 && !slices.Contains(t, c.TailURL) {
+	if t := rec.tails(); len(t) > 0 && !slices.Contains(t, c.TailURL) && mv.Status.Rollback == nil {
 		// Nothing recorded is dropped: the record's devices and the status's are all candidates,
 		// and the tail is taken again from the source's msdb (discoverTail), which alone proves it.
+		// Only before the rollback starts: a started rollback keeps the tail it decided on.
 		if c.TailURL == "" {
 			c.TailURL = t[len(t)-1]
 		}
@@ -251,15 +263,6 @@ func (r *Reconciler) alignToRecord(ctx context.Context, st *state) error {
 		r.event(mv, corev1.EventTypeWarning, "StatusRestoredFromRecord", "the rollback restored from the operator's record what the status had lost: "+strings.Join(restored, "; "))
 	}
 	return nil
-}
-
-// reachedRecover says whether the cutover got to its Recover step (or past it).
-func reachedRecover(mv *sqlv1alpha1.SQLDatabaseMove) bool {
-	c := mv.Status.Cutover
-	if c == nil {
-		return false
-	}
-	return slices.Index(cutoverSteps, c.Step) >= slices.Index(cutoverSteps, StepRecover)
 }
 
 func recoverRecorded(mv *sqlv1alpha1.SQLDatabaseMove) bool {
@@ -939,19 +942,21 @@ func (r *Reconciler) newTierQuiet(ctx context.Context, st *state) (string, error
 			return "a new-tier copy is writable (" + strings.Join(writableOn, ", ") + "); the source is never recovered while one is", nil
 		}
 		// The record is merged into the status (alignToRecord) and RECOVER is recorded before it is
-		// sent, so without a recorded RECOVER no member copy came from this move (round 3, A: a dead
-		// member does not block). The one exception kept: the preferred primary once the cutover
-		// reached its Recover step, the only copy the move ever recovers; unreadable, it counts as
-		// possibly writable unless a person declared it lost.
-		if pp := recordedPrimary(mv); reachedRecover(mv) {
+		// sent, so without a recorded RECOVER no member copy came from this move. A person may have
+		// recovered one by hand, though (the manual way forward once the tail is taken): from then
+		// on a member that cannot be read blocks the source's recovery unless it is listed in
+		// spec.rollback.lostMembers.
+		if c := mv.Status.Cutover; c != nil && c.Tail != nil {
+			var held []string
 			for _, u := range unreadable {
-				if !strings.HasPrefix(u, pp+" ") {
-					continue
+				name, _, _ := strings.Cut(u, " ")
+				if !slices.ContainsFunc(mv.Spec.Rollback.LostMembers, func(l sqlv1alpha1.MoveLostMember) bool { return l.Member == name }) {
+					held = append(held, u)
 				}
-				if _, blocking := r.proveMembers(ctx, st, proofInput{stateOnly: true}); len(blocking) > 0 {
-					return "the source is not recovered while " + u + ": the cutover reached its Recover step, so that copy may be writable. " +
-						strings.Join(blocking, "; ") + "." + proofHelp(), nil
-				}
+			}
+			if len(held) > 0 {
+				return "the source is not recovered while a member cannot be read after the tail was taken: " + strings.Join(held, "; ") +
+					". Its copy may have been recovered by hand and may be writable. Bring it back, or make sure it is stopped or gone and list it in spec.rollback.lostMembers", nil
 			}
 		}
 		return "", nil
@@ -963,7 +968,11 @@ func (r *Reconciler) newTierQuiet(ctx context.Context, st *state) (string, error
 	if g != nil {
 		return "SQLDatabaseGroup " + g.Name + " still exists", nil
 	}
-	in := proofInput{bound: mv.Status.Cutover.Tail.LastLSN}
+	tail := mv.Status.Cutover.Tail
+	if tail == nil {
+		return "this move's tail-log backup is not known (status.cutover.tail); the source is not recovered until it is read from the source's msdb", nil
+	}
+	in := proofInput{bound: tail.LastLSN}
 	if rb := mv.Status.Rollback; rb != nil {
 		if rb.SourceAt != nil && rb.SourceAt.LastLSN != "" {
 			in.bound = rb.SourceAt.LastLSN
@@ -1164,6 +1173,10 @@ func (r *Reconciler) rNewTierTail(ctx context.Context, st *state) error {
 	}
 	job, finished := r.Runner.Take(key)
 	if rb.NewTierTailURL != "" {
+		if mv.Status.Cutover.Tail == nil {
+			r.rbBlocked(st, "TailUnknown", "this move's tail-log backup is not known (status.cutover.tail); it is read from the source's msdb first")
+			return nil
+		}
 		h, err := r.SQL.History(ctx, t, mv.Spec.DatabaseName, mv.Status.Cutover.Tail.LastLSN, 30, historyLimit)
 		if err != nil {
 			r.rbBlocked(st, "MemberUnreachable", err.Error())
@@ -1214,6 +1227,9 @@ func (r *Reconciler) sourcePosition(ctx context.Context, st *state) (string, *Ta
 	sdb, err := r.SQL.TargetDatabase(ctx, st.source, mv.Spec.DatabaseName, mv.Status.SourceFamilyGUID, since)
 	if err != nil {
 		return "", nil, err
+	}
+	if mv.Status.Cutover.Tail == nil {
+		return "", nil, errors.New("this move's tail-log backup is not known (status.cutover.tail)")
 	}
 	pos := mv.Status.Cutover.Tail.LastLSN
 	if sdb.Applied != nil && group.CompareLSN(sdb.Applied.LastLSN, pos) > 0 {
