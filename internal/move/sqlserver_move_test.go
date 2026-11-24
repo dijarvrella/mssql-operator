@@ -236,6 +236,25 @@ type faultSQL struct {
 	mu       sync.Mutex
 	lostOnce string
 	refuse   string
+	// failTailOnce sends the first tail-log backup to a device in a directory that does not exist:
+	// SQL Server itself fails it (msg 3201/3013) and the move retries with a new device (SQLOP-21).
+	failTailOnce bool
+}
+
+// ExecCapture runs the tail batch; see failTailOnce.
+func (f *faultSQL) ExecCapture(ctx context.Context, t Target, stmt string, timeout time.Duration) ([]TableCheck, error) {
+	f.mu.Lock()
+	fail := f.failTailOnce && strings.Contains(stmt, "TO DISK = N'")
+	if fail {
+		f.failTailOnce = false
+	}
+	f.mu.Unlock()
+	if fail {
+		i := strings.Index(stmt, "TO DISK = N'") + len("TO DISK = N'")
+		j := strings.Index(stmt[i:], "'")
+		stmt = stmt[:i] + "/var/opt/mssql/sqlop21-no-such-dir/tail.trn" + stmt[i+j:]
+	}
+	return f.TDS.ExecCapture(ctx, t, stmt, timeout)
 }
 
 func (f *faultSQL) Exec(ctx context.Context, t Target, db, stmt string, timeout time.Duration) error {
@@ -650,13 +669,18 @@ func (e *itEnv) moveInGroup(t *testing.T) {
 	e.cleanup(database, oldAG)
 	t.Cleanup(func() { e.cleanup(database, oldAG) })
 	w, backup := e.oldTier(t, database, oldAG)
-	f := &faultSQL{lostOnce: "WITH RECOVERY;"}
+	// The first tail-log backup fails on the server (after REMOVE: the source is outside its group,
+	// as on dev 2026-11-24 15:53Z); the retry's device must be on record (no StatusMismatch).
+	f := &faultSQL{lostOnce: "WITH RECOVERY;", failTailOnce: e.s3URL == ""}
 	m := e.newMove(t, "itest-move-1", database, oldAG, f)
 	acked := m.preseedAndStop(w, backup)
 	m.drive("cutover", 10*time.Minute, nil, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseCutOver })
 	c := m.get().Status.Cutover
 	if c.RecoverSentTo != e.preferred || c.RemovedFromSourceGroupAt == nil {
 		t.Fatalf("cutover record %+v", c)
+	}
+	if e.s3URL == "" && (c.TailAttempt != 2 || !strings.HasSuffix(c.TailURL, "_2.trn") || c.Tail == nil) {
+		t.Fatalf("the tail after one failed attempt: attempt %d, device %s, tail %+v", c.TailAttempt, c.TailURL, c.Tail)
 	}
 	t.Logf("cutover: removed from %s, tail %s, recovered on %s (one lost response), outside the group %d s, SQL-side stop %d s",
 		oldAG, c.TailURL, c.RecoverSentTo, c.OutsideGroupSeconds, c.WriteOutageSeconds)

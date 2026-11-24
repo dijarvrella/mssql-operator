@@ -58,8 +58,12 @@ type ledgerRecord struct {
 	Members          []string                        `json:"members,omitempty"`
 	RemoveSent       bool                            `json:"removeSent,omitempty"`
 	TailURL          string                          `json:"tailURL,omitempty"`
-	RecoverSentTo    string                          `json:"recoverSentTo,omitempty"`
-	LostMembers      []string                        `json:"lostMembers,omitempty"`
+	// TailURLs are the devices of every tail-log backup attempt of this cutover attempt, in order,
+	// each written before its statement was sent (TailURL is the first; SQLOP-21: a retry's new
+	// device was never recorded and the next pass stopped the cutover with StatusMismatch).
+	TailURLs      []string `json:"tailURLs,omitempty"`
+	RecoverSentTo string   `json:"recoverSentTo,omitempty"`
+	LostMembers   []string `json:"lostMembers,omitempty"`
 	// Entry is the non-secret part of the allowlist entry held at the cutover gate (audit only;
 	// it is never used to connect).
 	Entry string `json:"entry,omitempty"`
@@ -116,6 +120,15 @@ func entryHash(note string) string {
 	}
 	sum := sha256.Sum256([]byte(note))
 	return hex.EncodeToString(sum[:])
+}
+
+// tails returns every recorded tail device, first attempt first.
+func (l *ledgerRecord) tails() []string {
+	out := slices.Clone(l.TailURLs)
+	if l.TailURL != "" && !slices.Contains(out, l.TailURL) {
+		out = append([]string{l.TailURL}, out...)
+	}
+	return out
 }
 
 func (l *ledgerRecord) touched() bool {
@@ -261,7 +274,7 @@ func ledgerDiff(rec *ledgerRecord, now ledgerRecord) string {
 		if rec.RemoveSent && !now.RemoveSent {
 			d = append(d, "status.cutover.removeSentAt")
 		}
-		if rec.TailURL != "" && now.TailURL != rec.TailURL {
+		if t := rec.tails(); len(t) > 0 && !slices.Contains(t, now.TailURL) {
 			d = append(d, "status.cutover.tailURL")
 		}
 		if rec.RecoverSentTo != "" && now.RecoverSentTo != rec.RecoverSentTo {
@@ -352,6 +365,9 @@ func (r *Reconciler) writeLedger(ctx context.Context, mv *sqlv1alpha1.SQLDatabas
 	merged.RemoveSent = merged.RemoveSent || now.RemoveSent
 	if merged.TailURL == "" {
 		merged.TailURL = now.TailURL
+	}
+	if now.TailURL != "" && !slices.Contains(merged.tails(), now.TailURL) {
+		merged.TailURLs = append(merged.tails(), now.TailURL)
 	}
 	if merged.RecoverSentTo == "" {
 		merged.RecoverSentTo = now.RecoverSentTo

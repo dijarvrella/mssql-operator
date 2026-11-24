@@ -57,6 +57,9 @@ type fakeSQL struct {
 	rowsDelta int64
 	// blockTail, when set, holds the tail statement until it is closed.
 	blockTail chan struct{}
+	// lostTail: this many tail batches run on the source and then report an error (the response
+	// was lost): the backup exists although the caller saw a failure.
+	lostTail int
 	// reads counts every read per host.
 	reads map[string]int
 	// after is called (locked) after a statement was applied.
@@ -415,6 +418,15 @@ func (f *fakeSQL) ExecCapture(ctx context.Context, t Target, stmt string, timeou
 	f.mu.Unlock()
 	if err := f.Exec(ctx, t, "", guard+GuardEnd+body, timeout); err != nil {
 		return nil, err
+	}
+	f.mu.Lock()
+	lost := f.lostTail > 0
+	if lost {
+		f.lostTail--
+	}
+	f.mu.Unlock()
+	if lost {
+		return nil, errors.New("fake: connection reset after the batch ran")
 	}
 	return []TableCheck{{Table: "dbo.Orders", Rows: rows}}, nil
 }

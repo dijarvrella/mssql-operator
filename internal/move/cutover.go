@@ -553,17 +553,41 @@ func (t *tailResults) take(uid types.UID) ([]TableCheck, bool) {
 
 // tailOnRecord checks whether the tail attempt on record completed (the source's msdb is the
 // truth). done=true: the step has decided for this pass (moved on or blocked).
+// recordedTails returns the tail devices in the operator's record (the status's device included).
+func (r *Reconciler) recordedTails(ctx context.Context, mv *sqlv1alpha1.SQLDatabaseMove) ([]string, error) {
+	_, rec, err := r.readLedger(ctx, mv)
+	if err != nil {
+		return nil, err
+	}
+	var out []string
+	if rec != nil {
+		out = rec.tails()
+	}
+	if t := mv.Status.Cutover.TailURL; t != "" && !slices.Contains(out, t) {
+		out = append(out, t)
+	}
+	return out, nil
+}
+
 func (r *Reconciler) tailOnRecord(ctx context.Context, st *state, sdb *SourceDB, job Job, finished bool) bool {
 	mv := st.mv
 	c := mv.Status.Cutover
-	// Did the attempt on record complete? The source's history is the truth.
+	// Did an attempt on record complete? The source's history is the truth, for every device the
+	// record holds (an attempt whose outcome was not seen may have completed: its backup is found
+	// here and no second tail is taken).
 	if err := r.readHistory(ctx, st, true); err != nil {
 		r.cutoverBlocked(st, sourceReason(err), err.Error())
 		return true
 	}
+	devices, err := r.recordedTails(ctx, mv)
+	if err != nil {
+		r.cutoverBlocked(st, "RecordUnreadable", err.Error())
+		return true
+	}
 	for i := range st.hist.Logs {
 		l := &st.hist.Logs[i]
-		if len(l.Devices) == 1 && l.Devices[0] == c.TailURL {
+		if len(l.Devices) == 1 && slices.Contains(devices, l.Devices[0]) {
+			c.TailURL = l.Devices[0]
 			c.Tail = ref(l)
 			c.StoppedAt = mt(l.Finished)
 			c.HaltedAt = nil
@@ -571,13 +595,18 @@ func (r *Reconciler) tailOnRecord(ctx context.Context, st *state, sdb *SourceDB,
 				c.OutsideGroupSeconds = int64(l.Finished.Sub(c.RemoveSentAt.Time).Seconds())
 			}
 			r.event(mv, corev1.EventTypeNormal, "TailLogBackupTaken", fmt.Sprintf("tail-log backup %s (LSN %s-%s); the source copy is RESTORING", c.TailURL, l.FirstLSN, l.LastLSN))
+			outsideGroupAlarm(mv, st.now) // the tail is in msdb: no longer "may be writable"
 			r.setStep(st, StepApplyTail)
 			return true
 		}
 	}
 	if sdb.State == stateRESTORING {
-		r.cutoverBlocked(st, "SourceRestoringWithoutTail", fmt.Sprintf("the source copy is RESTORING but the source's history has no backup %s; something else changed it. "+
-			"Check msdb.dbo.backupset on the source; nothing more is sent", c.TailURL))
+		r.cutoverBlocked(st, "SourceRestoringWithoutTail", fmt.Sprintf("the source copy is RESTORING but the source's history has no backup to the recorded devices (%s); something else changed it. "+
+			"Check msdb.dbo.backupset on the source; nothing more is sent", strings.Join(devices, ", ")))
+		if c.RemoveSentAt != nil {
+			setCond(mv, CondOutsideGroup, metav1.ConditionTrue, ReasonOutsideGroup, "the source copy is RESTORING (not writable), outside its availability group "+
+				mv.Spec.Source.AvailabilityGroup+", and no tail-log backup to a recorded device is in its msdb")
+		}
 		return true
 	}
 	if finished && job.Err != nil {
@@ -680,7 +709,12 @@ func (r *Reconciler) stepTail(ctx context.Context, st *state) error {
 	}
 	c.TailAttempt++
 	c.TailURL = TailDevice(mv.Spec.Backup.URLPrefix, mv.Spec.DatabaseName, "tail", st.now.UTC().Format("20060102T150405Z"), c.TailAttempt)
-	// The device is on record before the statement is sent.
+	// The record leads: the new device is in the operator's record before the status names it, and
+	// both before the statement is sent. A stop in between leaves a recorded device that was never
+	// used, which the record's check accepts (every attempt's device is recorded, SQLOP-21).
+	if err := r.writeLedger(ctx, mv, entryNote(st.endpoint)); err != nil {
+		return err
+	}
 	if err := r.persist(ctx, st); err != nil {
 		return err
 	}
