@@ -99,15 +99,23 @@ summaries to SQLOP-18's phase notes (`_work/sqlop-18/measurements/<phase>.md`).
 
 ```
 probe-writer.sh setup  --host H --db D                                        # dbo.sqlop_probe (dev write)
-probe-writer.sh run    --host H --db D --runner ns/pod --run-id ID [--duration S] [--interval-ms 200]
+probe-writer.sh run    --host H --db D --runner ns/pod --run-id ID [--duration S] [--interval-ms 200] [--per-write-login]
 probe-writer.sh stop   --runner ns/pod --run-id ID --db D
 probe-writer.sh fetch  --runner ns/pod --run-id ID --db D
 probe-writer.sh verify --host H --db D --run-id ID [--log FILE] [--runner ns/pod]
 ```
 
-Each attempt is a new connection, `BEGIN TRAN; INSERT (run_id, seq, client_ms); COMMIT;` and then
-`SELECT 'ACK', <commit microseconds>, @@SERVERNAME`. An attempt is acknowledged only when the ACK row came
-back. A write blocked by a stall waits until it commits or times out (`REHEARSAL_PROBE_QUERY_TIMEOUT`,
+Each attempt is `BEGIN TRAN; INSERT (run_id, seq, client_ms); COMMIT;` followed by the ACK (commit
+microseconds and `@@SERVERNAME`). An attempt is acknowledged only when the ACK came back.
+
+**Connection (default: persistent).** One sqlcmd session per run, like an application pool: every attempt
+is a batch on the same connection and its ACK is a `RAISERROR ... WITH NOWAIT` line (sqlcmd `-r1` writes it
+unbuffered). After an error or no answer in time the session is closed and the next attempt logs in again,
+so a login is paid only after a failure. `--per-write-login` keeps the older mode (a new sqlcmd and login
+per attempt). Why: a new encrypted login costs about 0.12 CPU-s on a 1-CPU SQL Server on Linux; on dev
+(2026-11-24) two writers plus two loads at that rate held a member at its CPU limit and made the operator's
+member checks time out. The log format is the same in both modes; the header line says which, and the
+persistent loop ends its log with `# sessions opened: N`. A write blocked by a stall waits until it commits or times out (`REHEARSAL_PROBE_QUERY_TIMEOUT`,
 default 30 s; login `REHEARSAL_PROBE_LOGIN_TIMEOUT`, 5 s), so the longest gap between acknowledgements is
 the write stall.
 
@@ -164,11 +172,16 @@ node (`primaries per node: 2/2/2`, nodes in name order) and flags a group with n
 hadr-sampler.sh --duration S [--interval-ms 500] [--tier old|new|all] [--pod ns/pod]... [--out DIR]
 ```
 
-A loop in each SQL pod samples its own instance every 500 ms (one sqlcmd call per sample, 2 s login and
-3 s query timeouts, so a hung instance shows as failed samples, not as a stopped sampler). A pod-level
-network cut does not stop it. A node-level cut usually leaves the kubectl stream hanging (not closed): when
-no row has arrived for `REHEARSAL_HADR_STALE_MS` (default 10 x interval, at least 15 s) the stream is
-killed, a `GAP` row is written and the tool reconnects. Every stream is killed at the end time plus
+A loop in each SQL pod samples its own instance every 500 ms over ONE sqlcmd session (2 s login and 3 s
+query timeouts; a sample with no answer in 5 s is an ERROR row and the session is reopened, so a hung
+instance shows as failed samples, not as a stopped sampler). A sample with no rows (an instance in no
+group) writes a heartbeat, so an idle instance is not taken for a hung stream. A pod-level network cut
+does not stop it. A node-level cut usually leaves the kubectl stream hanging (not closed): when nothing
+has arrived for `REHEARSAL_HADR_STALE_MS` (default 10 x interval, at least 15 s) the stream is killed, a
+`GAP` row is written, the in-pod loop of that stream is killed by its pid (the loop reports it first), and
+the tool reconnects. The in-pod loop also ends at its first failed write to the stream. (Before
+2026-11-24 the loop logged in twice a second and replaced streams left their loops running in the pod:
+on dev, 89 loops of one run were still running 12 h after its end.) Every stream is killed at the end time plus
 `REHEARSAL_HADR_GRACE_MS` (10 s), so the tool ends on time, and Ctrl-C stops all streams and still prints
 the summary (exit 130). One CSV per pod (`sample_ms,pod,ag,replica,is_local,role,connected_state,replica_health,
 database,db_sync_state,db_sync_health,log_send_queue_kb,log_send_rate_kbs,redo_queue_kb,redo_rate_kbs,
@@ -227,7 +240,9 @@ the copy. Times are UTC; `run` refuses an instance that is not on UTC.
 
 `python3 gen/synth.py [--out DIR] [--image ...] [--host ...]` writes per database the create, schema,
 fill, full-text, backup/join and login SQL, one `tick.sql` of its write shape and a `load.yaml`
-(ConfigMap + Deployment that runs the tick in the database's probe namespace). Sizes and shapes, for
+(ConfigMap + Deployment that runs the tick in the database's probe namespace over ONE sqlcmd session per
+pod, reopened only after an error; the login is `SQL_USER` and the host `SQL_HOST` in the pod's env, so a
+moved database's load is repointed by setting both, e.g. from the group's `oms-sql-login` Secret). Sizes and shapes, for
 6 GiB members (container 6Gi, memoryLimitMB 4608, max server memory 3584 MB) that each hold a copy of
 every database:
 

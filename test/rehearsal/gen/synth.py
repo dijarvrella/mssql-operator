@@ -390,17 +390,46 @@ spec:
           command: ["/bin/bash", "-c"]
           args:
             - |
+              # ONE sqlcmd session per pod (a coprocess), like an application pool: each tick is a batch on
+              # it, followed by RAISERROR('TICKOK') WITH NOWAIT (sqlcmd -r1 writes it to stderr at once). An
+              # error ends sqlcmd (-b) or the answer does not come within 70 s: the tick is logged as failed,
+              # the session closed, and the next tick logs in again. A new login per tick cost about
+              # 0.12 CPU-s each on a 1-CPU dev member (measured 2026-11-24).
               S=/opt/mssql-tools18/bin/sqlcmd
+              trap "" PIPE
+              tick=$(cat /work/tick.sql)
+              sqp="" w="" r=""
+              sq_open() {{
+                coproc SQ {{ exec "$S" -S "$SQL_HOST" -d "{name}" -U "$SQL_USER" -C -No -l 5 -t 60 -b -r1 -h -1 2>&1; }}
+                sqp=$SQ_PID; exec {{w}}>&"${{SQ[1]}}" {{r}}<&"${{SQ[0]}}"
+              }}
+              sq_close() {{
+                [ -z "$sqp" ] || {{ kill "$sqp" 2>/dev/null; wait "$sqp" 2>/dev/null; }}
+                [ -z "$w" ] || exec {{w}}>&-
+                [ -z "$r" ] || exec {{r}}<&-
+                sqp="" w="" r=""
+              }}
               while :; do
                 t0=$(date +%s%3N)
-                "$S" -S "$SQL_HOST" -d "{name}" -U "{f'sqlop_load_{name.lower()}'}" -C -No -l 5 -t 60 -b -i /work/tick.sql >/dev/null 2>/tmp/err \\
-                  || echo "$(date -u +%FT%TZ) tick failed: $(tr '\\n' ' ' </tmp/err | cut -c1-200)"
+                {{ [ -n "$sqp" ] && kill -0 "$sqp" 2>/dev/null; }} || {{ sq_close; sq_open; }}
+                ok="" err=""
+                if printf '%s\\nRAISERROR(N%sTICKOK%s, 0, 1) WITH NOWAIT;\\nGO\\n' "$tick" "'" "'" >&"$w" 2>/dev/null; then
+                  while IFS= read -r -t 70 l <&"$r"; do
+                    case "$l" in TICKOK) ok=1; break ;; "") ;; *) err="$err $l" ;; esac
+                  done
+                fi
+                if [ -z "$ok" ]; then
+                  echo "$(date -u +%FT%TZ) tick failed: $(printf '%s' "${{err:-no answer in 70 s}}" | cut -c1-200)"
+                  sq_close
+                fi
                 d=$(( {tick_ms} - ($(date +%s%3N) - t0) ))
                 [ "$d" -le 0 ] || sleep "$((d / 1000)).$(printf %03d $((d % 1000)))"
               done
           env:
             - name: SQL_HOST
               value: "{a.host}"
+            - name: SQL_USER
+              value: "{f'sqlop_load_{name.lower()}'}"
             - name: SQLCMDPASSWORD
               valueFrom:
                 secretKeyRef:

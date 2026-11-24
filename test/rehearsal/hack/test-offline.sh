@@ -103,10 +103,35 @@ cat >"$T/bin/sqlcmd" <<'STUB'
 # stub sqlcmd for test-offline.sh
 for a in "$@"; do case "$a" in *"$STUB_SECRET"*) echo "sqlcmd argv" >>"$STUB_STATE/LEAK" ;; esac; done
 [ "${SQLCMDPASSWORD:-}" = "$STUB_SECRET" ] || { echo "Login failed (stub: no or wrong SQLCMDPASSWORD)" >&2; exit 1; }
-q="" d="" h=""
+q="" d="" h="" persistent=1
 while [ $# -gt 0 ]; do
-  case "$1" in -Q) q=$2; shift 2 ;; -d) d=$2; shift 2 ;; -S) h=$2; shift 2 ;; *) shift ;; esac
+  case "$1" in -Q) q=$2; persistent=""; shift 2 ;; -i) persistent=""; shift 2 ;; -d) d=$2; shift 2 ;; -S) h=$2; shift 2 ;; *) shift ;; esac
 done
+# Persistent session (no -Q): read batches from stdin, run each at GO, print the batch's RAISERROR ... WITH
+# NOWAIT markers (ACK|seq|..., END_SAMPLE, TICKOK) after its rows, and exit 1 on an error, like sqlcmd -b.
+if [ -n "$persistent" ]; then
+  echo "$$" >>"$STUB_STATE/sessions-${d:-master}"
+  b=""
+  while IFS= read -r line; do
+    if [ "$line" != GO ]; then b="$b$line
+"; continue; fi
+    case "$b" in
+      *"INSERT dbo.sqlop_probe"*)
+        seq=$(printf '%s' "$b" | sed -n "s/.*VALUES ('[^']*', \([0-9]*\),.*/\1/p")
+        [ -f "$STUB_STATE/down" ] && { echo "Msg 0, Level 11: TCP Provider: timeout (stub)"; exit 1; }
+        case " ${FAKE_LOST:-} " in *" $seq "*) echo "ACK|$seq|1200|stub-$STUB_POD"; b=""; continue ;; esac
+        echo "$seq" >>"$STUB_STATE/probe-$d"
+        case " ${FAKE_AMBIG:-} " in *" $seq "*) echo "Msg 3981 (stub, after commit)"; exit 1 ;; esac
+        echo "ACK|$seq|1500|stub-$STUB_POD" ;;
+      *"dm_hadr_database_replica_states"*)
+        echo "OMS_AG|oms-ag-0|0|SECONDARY|CONNECTED|HEALTHY|OMS_Test|SYNCHRONIZED|HEALTHY|60|10|20|30|0||2026-11-23T20:00:00.000|0"
+        echo "END_SAMPLE" ;;
+      *TICKOK*) echo "TICKOK" ;;
+    esac
+    b=""
+  done
+  exit 0
+fi
 case "$q" in
   *"INSERT dbo.sqlop_probe"*)
     seq=$(printf '%s' "$q" | sed -n "s/.*VALUES ('[^']*', \([0-9]*\),.*/\1/p")
@@ -207,11 +232,18 @@ run "probe: setup" 0 "$R/probe-writer.sh" setup --host $L --db OMS_Test
 FAKE_LOST="" run "probe: run 2 s (clean)" 0 "$R/probe-writer.sh" run --host $L --db OMS_Test --runner probe-ns/runner-0 --run-id clean --duration 2 --interval-ms 100
 run "probe: verify clean run" 0 "$R/probe-writer.sh" verify --host $L --db OMS_Test --run-id clean
 has "probe: writes lost 0" "WRITES LOST        0"
+grep -q 'mode=persistent' "$T/out/probe/clean/OMS_Test.log" && pass "probe: persistent connection by default" || fail "probe: no mode=persistent header"
+grep -q '^# sessions opened: 1$' "$T/out/probe/clean/OMS_Test.log" && pass "probe: one session for a clean run" || { fail "probe: clean run did not use one session"; grep '^#' "$T/out/probe/clean/OMS_Test.log"; }
+[ "$(grep -c '^A ' "$T/out/probe/clean/OMS_Test.log")" -ge 5 ] && pass "probe: persistent run acknowledged writes" || fail "probe: persistent run has too few ACKs"
+FAKE_LOST="" run "probe: run 2 s with --per-write-login" 0 "$R/probe-writer.sh" run --host $L --db OMS_Test --runner probe-ns/runner-0 --run-id perwrite --duration 2 --interval-ms 100 --per-write-login
+grep -q 'mode=per-write' "$T/out/probe/perwrite/OMS_Test.log" && pass "probe: --per-write-login mode recorded" || fail "probe: no mode=per-write header"
+run "probe: verify the per-write run" 0 "$R/probe-writer.sh" verify --host $L --db OMS_Test --run-id perwrite
 : >"$T/state/probe-OMS_Lost"
 FAKE_LOST="4" FAKE_AMBIG="6" run "probe: run 2 s (one lost, one ambiguous)" 0 "$R/probe-writer.sh" run --host $L --db OMS_Lost --runner probe-ns/runner-0 --run-id lossy --duration 2 --interval-ms 100
 run "probe: verify finds the lost write" 1 "$R/probe-writer.sh" verify --host $L --db OMS_Lost --run-id lossy
 has "probe: writes lost 1" "WRITES LOST        1  first ids [4]"
 has "probe: ambiguous commit counted" "unacked but stored 1"
+grep -q '^# sessions opened: 2$' "$T/out/probe/lossy/OMS_Lost.log" && pass "probe: an error closes the session, the next write reconnects" || { fail "probe: expected 2 sessions after one error"; grep '^#' "$T/out/probe/lossy/OMS_Lost.log"; }
 run "probe: fetch the runner's copy" 0 "$R/probe-writer.sh" fetch --runner probe-ns/runner-0 --db OMS_Lost --run-id lossy
 run "probe: verify the fetched copy" 1 "$R/probe-writer.sh" verify --host $L --db OMS_Lost --run-id lossy
 REHEARSAL_SQL_AUTH=secret REHEARSAL_SQL_PASSWORD_SECRET=probe-ns/login/password REHEARSAL_SQL_USER=sqlop_probe \
@@ -262,12 +294,16 @@ run "stop probe: write in --query refused" 2 "$R/stop-probe.sh" sql --host $L --
 # --- sampler, stray sessions, pitr -----------------------------------------------------------------
 run "hadr sampler 2 s" 0 "$R/hadr-sampler.sh" --duration 2 --tier old
 has "hadr sampler: rows summarised" "OMS_Test"
+sleep 1
+if pgrep -f 'END_SAMPLE' >/dev/null 2>&1; then fail "hadr sampler: an in-pod loop is still running after the end"; pgrep -fl 'END_SAMPLE' | head -3; else pass "hadr sampler: no in-pod loop left after the end"; fi
 # a hung stream (node-level cut): killed after the stale time, GAP row, reconnect
 t0=$(secs)
 # (stale time 3 s: a slow CI runner may need up to about 2 s for the first row of a new stream)
 STUB_EXEC_HANG=once REHEARSAL_HADR_STALE_MS=3000 run "hadr sampler: hung stream reconnects" 0 \
   "$R/hadr-sampler.sh" --duration 12 --tier old --out "$T/out/hadr-hang"
 grep -q ',GAP,no rows for' "$T/out/hadr-hang/hadr-oms-ag-0.csv" && pass "hadr sampler: GAP row for the hung stream" || fail "hadr sampler: no GAP row"
+sleep 2
+if pgrep -f 'END_SAMPLE' >/dev/null 2>&1; then fail "hadr sampler: in-pod loops left after reconnects"; pgrep -fl 'END_SAMPLE' | head -3; else pass "hadr sampler: replaced streams leave no in-pod loop"; fi
 if grep -q ',SECONDARY,' "$T/out/hadr-hang/hadr-oms-ag-0.csv"; then pass "hadr sampler: samples after the reconnect"; else
   fail "hadr sampler: no samples after the reconnect"; sed 's/^/     | /' "$T/out/hadr-hang/hadr-oms-ag-0.csv" | tail -8; sed 's/^/     | /' "$T/last" | tail -8; fi
 # a stream that never returns: the tool still ends at the end time plus the grace
@@ -336,6 +372,28 @@ grep -q 'WHERE id = 1 + ABS(CHECKSUM(NEWID()))' "$T"/gen/synth/*/tick.sql && fai
 has_fp=$(grep -c '^FOOTPRINT per member' "$T/gen/synth/SUMMARY.txt"); [ "$has_fp" = 1 ] && pass "gen: footprint in the summary" || fail "gen: no footprint"
 grep -q 'CREATE FULLTEXT CATALOG \[synth_cat6\]' "$T/gen/synth/OMS_DevSmall1/04-fts.sql" && pass "gen: six catalogs" || fail "gen: six catalogs"
 grep -q 'ADD DATABASE' "$T/gen/synth/OMS_DevStandalone/05-backup.sql" && fail "gen: standalone not added to a group" || pass "gen: standalone not added to a group"
+# the load: one sqlcmd session per pod; run its script for 3 s against the stub sqlcmd
+"$PY" -c 'import sys, yaml
+for d in yaml.safe_load_all(open(sys.argv[1])):
+    if d["kind"] == "Deployment": print(d["spec"]["template"]["spec"]["containers"][0]["args"][0])' \
+  "$T/gen/synth/OMS_DevSmall1/load.yaml" >"$T/load.sh" 2>"$T/load.err" || "$PY" - "$T/gen/synth/OMS_DevSmall1/load.yaml" >"$T/load.sh" <<'LOADPY'
+import sys
+lines, on = [], False
+for l in open(sys.argv[1]):
+    if l.strip() == "- |": on = True; continue
+    if on and l.startswith("          env:"): break
+    if on: lines.append(l[14:] if l.startswith(" " * 14) else l.lstrip())
+print("".join(lines))
+LOADPY
+grep -q 'coproc SQ' "$T/load.sh" && pass "gen: the load uses one sqlcmd session" || fail "gen: the load has no persistent session"
+bash -n "$T/load.sh" && pass "gen: the load script parses" || fail "gen: the load script does not parse"
+cp "$T/gen/synth/OMS_DevSmall1/tick.sql" "$T/tick.sql"
+sed -e "s#/work/tick.sql#$T/tick.sql#" -e "s#^S=/opt/mssql-tools18/bin/sqlcmd#S=$T/bin/sqlcmd#" "$T/load.sh" >"$T/load-local.sh"
+: >"$T/state/sessions-OMS_DevSmall1"
+( SQL_HOST=h SQL_USER=u SQLCMDPASSWORD=$SECRET STUB_POD=load exec bash "$T/load-local.sh" >"$T/load.out" 2>&1 ) & lp=$!
+sleep 3; rh=$(pgrep -P "$lp" 2>/dev/null); kill "$lp" $rh 2>/dev/null; wait "$lp" 2>/dev/null
+[ "$(wc -l <"$T/state/sessions-OMS_DevSmall1" 2>/dev/null | tr -d ' ')" = 1 ] && pass "gen: the load keeps one session over several ticks" || { fail "gen: load opened $(wc -l <"$T/state/sessions-OMS_DevSmall1") sessions"; cat "$T/load.out" | head -5; }
+grep -q 'tick failed' "$T/load.out" && { fail "gen: load ticks failed"; head -3 "$T/load.out"; } || pass "gen: load ticks acknowledged"
 run "gen: scale test" 0 "$PY" "$R/gen/scale.py" --out "$T/gen/scale"
 n=$(grep -c '^kind: SQLDatabaseGroup' "$T/gen/scale/groups.yaml")
 [ "$n" = 80 ] && pass "gen: 80 groups" || fail "gen: $n groups, want 80"

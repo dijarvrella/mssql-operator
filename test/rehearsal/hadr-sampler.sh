@@ -69,24 +69,68 @@ LEFT JOIN sys.availability_databases_cluster AS adc
 ORDER BY ag.name, ar.replica_server_name, adc.database_name;"
 rh_assert_readonly "$Q"
 
-# In the pod: $1 end (epoch ms), $2 interval ms, $3 query. Prints "<ms>|<row>" per row, or
-# "<ms>|ERROR|<message>" when a sample fails. Timeouts keep a hung instance from stopping the loop.
+# In the pod: $1 end (epoch ms), $2 interval ms, $3 query. First prints "<ms>|PID|<its pid>" (the local
+# side keeps it to kill this loop when it replaces the stream), then "<ms>|<row>" per row, or
+# "<ms>|ERROR|<message>" when a sample fails. ONE sqlcmd session (a coprocess) serves every sample: each
+# sample is a batch ending in RAISERROR('END_SAMPLE') WITH NOWAIT; sqlcmd -r1 sends that marker after the
+# batch's rows, so the loop reads rows up to it. A failed or slow sample (no marker within 5 s) closes
+# the session and the next sample logs in again: a login is paid once, not twice a second (a new login
+# per sample cost about 0.25 CPU on a 1-CPU dev member at 500 ms, measured 2026-11-24). The loop ends at
+# its end time, or as soon as a write to the stream fails (the stream is gone).
 # shellcheck disable=SC2016 # expanded in the pod
-LOOP='end=$1 iv=$2 q=$3 next=$(now_ms)
+LOOP='end=$1 iv=$2 q=$3 next=$(now_ms) sqp="" w="" r=""
+trap "" PIPE
+emit() { printf "%s\n" "$1" 2>/dev/null || { sq_close; exit 0; }; }
+sq_open() {
+  coproc SQ { exec "$S" -U "$RH_U" -S localhost -d master -C -No -l 2 -t 3 -b -r1 -h -1 -W -s "|" -w 65535 2>&1; }
+  sqp=$SQ_PID; exec {w}>&"${SQ[1]}" {r}<&"${SQ[0]}"
+}
+sq_close() {
+  [ -z "$sqp" ] || { kill "$sqp" 2>/dev/null; wait "$sqp" 2>/dev/null; }
+  [ -z "$w" ] || exec {w}>&-
+  [ -z "$r" ] || exec {r}<&-
+  sqp="" w="" r=""
+}
+emit "$(now_ms)|PID|$$"
 while [ "$(now_ms)" -lt "$end" ]; do
-  t=$(now_ms)
-  if o=$(sq localhost master 2 3 "|" "$q" 2>&1); then
-    printf "%s\n" "$o" | while IFS= read -r l; do [ -n "$l" ] && printf "%s|%s\n" "$t" "$l"; done
+  t=$(now_ms) rows="" err="" done=""
+  { [ -n "$sqp" ] && kill -0 "$sqp" 2>/dev/null; } || { sq_close; sq_open; }
+  if printf "%s\nRAISERROR(N'"'"'END_SAMPLE'"'"', 0, 1) WITH NOWAIT;\nGO\n" "$q" >&"$w" 2>/dev/null; then
+    while IFS= read -r -t 5 l <&"$r"; do
+      case "$l" in END_SAMPLE) done=1; break ;; "") ;; *"|"*) rows="$rows$t|$l
+" ;; *) err="$err $l" ;; esac
+    done
+  fi
+  if [ -n "$done" ]; then
+    if [ -n "$rows" ]; then emit "${rows%
+}"; else emit "$t|HB"; fi
   else
-    printf "%s|ERROR|%s\n" "$t" "$(printf "%s" "$o" | tr "\n|," "   " | cut -c1-200)"
+    emit "$t|ERROR|$(printf "%s" "${err:-no answer in 5 s}" | tr "\n|," "   " | cut -c1-200)"
+    sq_close
   fi
   next=$((next + iv)); [ "$next" -gt "$(now_ms)" ] || next=$(now_ms)
   sleep_to "$next"
-done'
+done
+sq_close'
 
 HEADER="sample_ms,pod,ag,replica,is_local,role,connected_state,replica_health,database,db_sync_state,db_sync_health,log_send_queue_kb,log_send_rate_kbs,redo_queue_kb,redo_rate_kbs,is_suspended,suspend_reason,last_commit_time,secondary_lag_s"
 
-fsize() { wc -c <"$1" 2>/dev/null | tr -d ' '; }
+# fsize FILE: bytes of the CSV plus its heartbeat file (a sample with no rows, e.g. an instance in no group,
+# writes a heartbeat there, so an idle but answering instance is not mistaken for a hung stream).
+fsize() { echo $(( $( { wc -c <"$1"; } 2>/dev/null || echo 0) + $( { wc -c <"$1.hb"; } 2>/dev/null || echo 0) )); }
+
+# kill_loop NS POD CONTAINER FILE: end the in-pod loop of the stream just replaced (its pid came as the
+# stream's first line). Killing the local kubectl does not reliably end the process in the pod: on dev,
+# 2026-11-24, 89 loops of an earlier run were still running 12 h after their end time. Sent in the
+# background: during a node-level cut the exec itself can hang, and the loop then ends at its end time
+# or at its first failed write.
+kill_loop() {
+  local pid
+  pid=$(cat "$4.loop-pid" 2>/dev/null) || return 0
+  rm -f "$4.loop-pid"
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 0
+  rh_k -n "$1" exec "$2" ${3:+-c "$3"} -- kill "$pid" >/dev/null 2>&1 </dev/null &
+}
 
 sample_pod() { # sample_pod NS POD CONTAINER END_MS FILE
   local ns="$1" pod="$2" c="$3" end="$4" f="$5" now sp="" size last_size last_change why
@@ -97,7 +141,9 @@ sample_pod() { # sample_pod NS POD CONTAINER END_MS FILE
     [ "$now" -lt "$end" ] || break
     # The stream in its own subshell, so the whole pipeline (kubectl included) can be killed.
     (rh_remote_sql "$ns" "$pod" "$c" "$LOOP" "$end" "$interval" "$Q" 2>>"$f.stderr" |
-      awk -F'|' -v OFS=, -v pod="$pod" '
+      awk -F'|' -v OFS=, -v pod="$pod" -v pidf="$f.loop-pid" -v hbf="$f.hb" '
+        $2 == "PID" { print $3 > pidf; close(pidf); next }
+        $2 == "HB" { print $1 >> hbf; close(hbf); next }
         $2 == "ERROR" { gsub(/,/, ";"); print $1, pod, "ERROR", $3; fflush(); next }
         NF >= 18 { r = $1 OFS pod; for (i = 2; i <= NF; i++) { gsub(/,/, ";", $i); r = r OFS $i }; print r; fflush() }' >>"$f") &
     sp=$!
@@ -115,6 +161,7 @@ sample_pod() { # sample_pod NS POD CONTAINER END_MS FILE
     [ -z "$why" ] || rh_kill_tree "$sp"
     wait "$sp" 2>/dev/null
     sp=""
+    kill_loop "$ns" "$pod" "$c" "$f"
     now=$(rh_now_ms)
     [ "$now" -lt "$end" ] || break
     printf '%s,%s,GAP,%s; reconnecting\n' "$now" "$pod" "${why:-stream ended}" >>"$f"
@@ -145,7 +192,7 @@ if [ "$interrupted" = 1 ]; then
   for p in "${pids[@]}"; do rh_kill_tree "$p"; done
   wait
 fi
-for f in "${files[@]}"; do [ -s "$f.stderr" ] || rm -f "$f.stderr"; done
+for f in "${files[@]}"; do [ -s "$f.stderr" ] || rm -f "$f.stderr"; rm -f "$f.loop-pid" "$f.hb"; done
 "$RH_PY" "$RH_LIB/analyze.py" hadr --interval-ms "$interval" "${files[@]}"
 rc=$?
 [ "$interrupted" = 0 ] || exit 130

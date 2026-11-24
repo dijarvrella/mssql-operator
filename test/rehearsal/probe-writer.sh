@@ -11,7 +11,7 @@
 #
 #   probe-writer.sh setup  --host H --db D                         create dbo.sqlop_probe (dev write)
 #   probe-writer.sh run    --host H --db D --runner ns/pod[:c] --run-id ID [--duration S] [--interval-ms 200]
-#                                                                 insert loop (dev write)
+#                          [--per-write-login]                     insert loop (dev write)
 #   probe-writer.sh stop   --runner ns/pod[:c] --run-id ID --db D  stop a running loop, fetch its log
 #   probe-writer.sh fetch  --runner ns/pod[:c] --run-id ID --db D  copy the runner's log to the local log
 #   probe-writer.sh verify --host H --db D --run-id ID [--log FILE] [--runner ns/pod[:c]]   (read-only)
@@ -22,6 +22,13 @@
 # kubectl session. It always has a deadline (--duration, default 3600 s, at most 21600 s) and also
 # stops when `stop` is run (or on Ctrl-C of `run`). `run` only follows the file for display, and at
 # the end fetches the runner's file as the local log (the streamed copy is <log>.stream).
+# Connection: by default ONE persistent sqlcmd session per run, like an application pool: each write is
+# a batch sent to the same connection, acknowledged by a RAISERROR ... WITH NOWAIT line; after an error
+# or a timeout the session is closed and the next write logs in again (so a new login is paid only after
+# a failure, and the first write after it measures the reconnect). --per-write-login keeps the older
+# mode: a new sqlcmd process and login for every write (about 0.12 CPU-s per login on a 1-CPU SQL
+# Server on Linux, measured on dev 2026-11-24: 5 writers saturated a member). The log format is the
+# same in both modes; the header line records the mode.
 # setup and run write to dev SQL: they refuse unless REHEARSAL_ALLOW_WRITES=yes-dev.
 # Env: REHEARSAL_PROBE_LOGIN_TIMEOUT (5 s), REHEARSAL_PROBE_QUERY_TIMEOUT (30 s; a write blocked by a
 # stall waits this long), REHEARSAL_RUNNER_TMP (/tmp, where the runner keeps its copy of the log).
@@ -32,7 +39,7 @@ RH_TOOL=probe-writer
 
 cmd="${1:-}"
 [ $# -eq 0 ] || shift
-host="" db="" runner="" run_id="" duration="" interval=200 log=""
+host="" db="" runner="" run_id="" duration="" interval=200 log="" mode=persistent
 while [ $# -gt 0 ]; do
   case "$1" in
     --host) rh_need_val "$@"; host=$2; shift 2 ;;
@@ -42,12 +49,13 @@ while [ $# -gt 0 ]; do
     --duration) rh_need_val "$@"; duration=$2; shift 2 ;;
     --interval-ms) rh_need_val "$@"; interval=$2; shift 2 ;;
     --log) rh_need_val "$@"; log=$2; shift 2 ;;
+    --per-write-login) mode=per-write; shift ;;
     *) rh_die "unknown argument $1" ;;
   esac
 done
 case "$cmd" in
   setup | run | stop | fetch | verify) ;;
-  -h | --help | '') sed -n '2,30p' "$0"; exit 0 ;;
+  -h | --help | '') sed -n '2,37p' "$0"; exit 0 ;;
   *) rh_die "unknown command '$cmd' (setup, run, stop, fetch, verify)" ;;
 esac
 [ -n "$db" ] || rh_die "--db is required"
@@ -106,9 +114,9 @@ case "$cmd" in
     # times out, so the gap between acknowledgements measures the stall. Each attempt is its own
     # BEGIN TRAN..COMMIT; the ACK row is selected after COMMIT. Lines go to the runner's file only.
     # shellcheck disable=SC2016 # expanded in the pod
-    LOOP='h=$1 d=$2 run=$3 iv=$4 end=$5 lt=$6 qt=$7
+    LOOP_PER_WRITE='h=$1 d=$2 run=$3 iv=$4 end=$5 lt=$6 qt=$7
 seq=0 next=$(now_ms)
-printf "# run=%s db=%s host=%s interval_ms=%s started_ms=%s end_ms=%s\n" "$run" "$d" "$h" "$iv" "$next" "$end" >>"$RH_RLOG"
+printf "# run=%s db=%s host=%s interval_ms=%s started_ms=%s end_ms=%s mode=per-write\n" "$run" "$d" "$h" "$iv" "$next" "$end" >>"$RH_RLOG"
 while [ "$(now_ms)" -lt "$end" ] && ! rh_stopped; do
   seq=$((seq + 1)); t0=$(now_ms)
   q="SET NOCOUNT ON; SET XACT_ABORT ON; DECLARE @t0 datetime2(7) = SYSUTCDATETIME();
@@ -126,9 +134,64 @@ SELECT '"'"'ACK'"'"', DATEDIFF_BIG(MICROSECOND, @t0, SYSUTCDATETIME()), CONVERT(
   sleep_to "$next"
 done
 rh_stopped && printf "# stopped by the stop file\n" >>"$RH_RLOG"'
+    # Persistent mode (default): one sqlcmd session (a bash coprocess) per run. Each write is one batch on
+    # that session: BEGIN TRAN..COMMIT, then RAISERROR('ACK|seq|commit_us|server') WITH NOWAIT, which
+    # sqlcmd -r1 writes to stderr at once (unbuffered; result rows would be buffered). The loop reads
+    # until that ACK; any other line is kept as the error text. With -b an error ends sqlcmd, so the read
+    # sees EOF; a read that times out (qt + lt + 5 s) also counts as an error. Either way the session is
+    # closed and the next write opens a new one. Error lines use rc 1 (error) or 124 (no answer in time).
+    # shellcheck disable=SC2016 # expanded in the pod
+    LOOP_PERSISTENT='h=$1 d=$2 run=$3 iv=$4 end=$5 lt=$6 qt=$7
+trap "" PIPE
+seq=0 next=$(now_ms) sqp="" w="" r="" opens=0
+printf "# run=%s db=%s host=%s interval_ms=%s started_ms=%s end_ms=%s mode=persistent\n" "$run" "$d" "$h" "$iv" "$next" "$end" >>"$RH_RLOG"
+sq_open() {
+  coproc SQ { exec "$S" -U "$RH_U" -S "$h" -d "$d" -C -No -l "$lt" -t "$qt" -b -r1 -h -1 -W -w 65535 2>&1; }
+  sqp=$SQ_PID; exec {w}>&"${SQ[1]}" {r}<&"${SQ[0]}"; opens=$((opens + 1))
+}
+sq_close() {
+  [ -z "$sqp" ] || { kill "$sqp" 2>/dev/null; wait "$sqp" 2>/dev/null; }
+  [ -z "$w" ] || exec {w}>&-
+  [ -z "$r" ] || exec {r}<&-
+  sqp="" w="" r=""
+}
+while [ "$(now_ms)" -lt "$end" ] && ! rh_stopped; do
+  seq=$((seq + 1)); t0=$(now_ms)
+  { [ -n "$sqp" ] && kill -0 "$sqp" 2>/dev/null; } || { sq_close; sq_open; }
+  q="SET NOCOUNT ON; SET XACT_ABORT ON; DECLARE @t0 datetime2(7) = SYSUTCDATETIME();
+BEGIN TRAN; INSERT dbo.sqlop_probe (run_id, seq, client_ms) VALUES ('"'"'$run'"'"', $seq, $t0); COMMIT;
+DECLARE @m nvarchar(300) = CONCAT(N'"'"'ACK|'"'"', $seq, N'"'"'|'"'"', DATEDIFF_BIG(MICROSECOND, @t0, SYSUTCDATETIME()), N'"'"'|'"'"', CONVERT(sysname, @@SERVERNAME));
+RAISERROR(@m, 0, 1) WITH NOWAIT;"
+  ack="" err="" rc=1
+  if printf "%s\nGO\n" "$q" >&"$w" 2>/dev/null; then
+    while :; do
+      IFS= read -r -t $((qt + lt + 5)) l <&"$r"; x=$?
+      if [ "$x" -gt 128 ]; then rc=124; err="$err no answer in $((qt + lt + 5)) s"; break; fi
+      [ "$x" = 0 ] || { [ -n "$l" ] || break; }
+      case "$l" in "ACK|$seq|"*) ack=${l#ACK|$seq|}; break ;; "") ;; *) err="$err $l" ;; esac
+      [ "$x" = 0 ] || break
+    done
+  else
+    err="$err session closed"
+  fi
+  t1=$(now_ms)
+  if [ -n "$ack" ]; then
+    line="A $seq $t0 $t1 ${ack%%|*} ${ack#*|}"
+  else
+    line="E $seq $t0 $t1 $rc $(printf "%s" "$err" | tr "\n" " " | cut -c1-200)"
+    sq_close
+  fi
+  printf "%s\n" "$line" >>"$RH_RLOG"
+  next=$((next + iv)); [ "$next" -gt "$(now_ms)" ] || next=$(now_ms)
+  sleep_to "$next"
+done
+sq_close
+printf "# sessions opened: %s\n" "$opens" >>"$RH_RLOG"
+rh_stopped && printf "# stopped by the stop file\n" >>"$RH_RLOG"'
+    if [ "$mode" = per-write ]; then LOOP=$LOOP_PER_WRITE; else LOOP=$LOOP_PERSISTENT; fi
     rh_runner_start "$RH_P_NS" "$RH_P_POD" "$RH_P_C" "$remote_log" "$LOOP" "$host" "$db" "$run_id" "$interval" "$end" \
       "${REHEARSAL_PROBE_LOGIN_TIMEOUT:-5}" "$qt" >/dev/null || rh_die "could not start the probe loop in $RH_P_NS/$RH_P_POD"
-    rh_log "writing to $db through $host every $interval ms from $RH_P_NS/$RH_P_POD for $duration s (run $run_id) -> $log"
+    rh_log "writing to $db through $host every $interval ms from $RH_P_NS/$RH_P_POD for $duration s (run $run_id, $mode connection) -> $log"
     rh_log "the loop runs detached in the runner; stop it early with Ctrl-C here or: $0 stop --runner $runner --run-id $run_id --db $db"
     probe_sink() { tee -a "$log.stream" | awk '$1 == "E" { print "error: " $0 > "/dev/stderr" }'; }
     trap 'RH_INTERRUPTED=1' INT TERM
