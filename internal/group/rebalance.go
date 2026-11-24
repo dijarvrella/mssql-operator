@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
@@ -146,8 +147,12 @@ func groupOpen(g *sqlv1alpha1.SQLDatabaseGroup) (sqlv1alpha1.LayoutAction, bool)
 	return la, true
 }
 
-// volumes reads each reachable member's data volume use in percent (absent = unknown). Read
-// only; one small query per member and pass.
+// volumeReadBound bounds one member's volume read; the reads run in parallel, so a pass waits at
+// most this long for disk numbers (a member that does not answer is "unknown").
+const volumeReadBound = 5 * time.Second
+
+// volumes reads each reachable member's data volume use in percent (absent = unknown), in
+// parallel, each read bounded. Read only; called only when the planner is about to act.
 func (b *Rebalancer) volumes(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet) map[string]int32 {
 	out := map[string]int32{}
 	if b.Query == nil {
@@ -159,17 +164,26 @@ func (b *Rebalancer) volumes(ctx context.Context, set *sqlv1alpha1.SQLInstanceSe
 		return out
 	}
 	pw := string(sec.Data[ref.Key])
+	var mu sync.Mutex
+	var wg sync.WaitGroup
 	for _, ms := range set.Status.Members {
 		if ms.PodIP == "" || !ms.Reachable {
 			continue
 		}
-		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		total, avail, ok := ReadVolume(cctx, b.Query, instanceset.Target{Host: ms.PodIP, Port: SQLPort, User: "sa", Password: pw})
-		cancel()
-		if ok {
-			out[ms.Name] = int32((total - avail) * 100 / total)
-		}
+		wg.Add(1)
+		go func(name, ip string) {
+			defer wg.Done()
+			cctx, cancel := context.WithTimeout(ctx, volumeReadBound)
+			defer cancel()
+			total, avail, ok := ReadVolume(cctx, b.Query, instanceset.Target{Host: ip, Port: SQLPort, User: "sa", Password: pw})
+			if ok {
+				mu.Lock()
+				out[name] = int32((total - avail) * 100 / total)
+				mu.Unlock()
+			}
+		}(ms.Name, ms.PodIP)
 	}
+	wg.Wait()
 	return out
 }
 
@@ -269,7 +283,13 @@ func (b *Rebalancer) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	sort.Strings(holding)
 
-	pass := b.plan(set, groups, holding, b.volumes(ctx, set), now)
+	// Plan first without disk numbers: only when the switches are on and the gates pass is any
+	// member read over SQL (review of #53: the planner sends nothing to SQL while it is off or
+	// held), then plan again with them.
+	pass := b.plan(set, groups, holding, nil, now)
+	if pass.gate == "" && pass.result.Action != nil {
+		pass = b.plan(set, groups, holding, b.volumes(ctx, set), now)
+	}
 	// the request first: a window slot and lastAction are recorded only for a request really sent
 	sent := false
 	if a := pass.request; a != nil {

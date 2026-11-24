@@ -33,6 +33,7 @@ import (
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
+	"github.com/dijarvrella/mssql-operator/internal/placement"
 )
 
 // DefaultInterval is how often every member is sampled.
@@ -271,6 +272,12 @@ func InputsFor(set *sqlv1alpha1.SQLInstanceSet, groups *sqlv1alpha1.SQLDatabaseG
 	}
 	if c := apimeta.FindStatusCondition(set.Status.Conditions, sqlv1alpha1.ConditionLayoutUneven); c != nil && c.Status == metav1.ConditionTrue {
 		in.LayoutUneven = true
+		// The planner writes the gate that holds it as LayoutUneven's reason (a member not Active
+		// and healthy, a rollout, a database move): held, it cannot act, so the layout does not hold
+		// a capacity rule back (re-review of #54).
+		if placement.Holds(c.Reason) {
+			in.PlannerCanAct = false
+		}
 	}
 	inStatus := map[string]bool{}
 	for _, ms := range set.Status.Members {

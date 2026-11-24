@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -29,6 +30,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
+	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 )
 
 // recordedGroup creates a group whose status says Healthy with the given recorded placement and
@@ -97,7 +99,8 @@ func TestEnvRebalanceGatesAndRequests(t *testing.T) {
 		h.recordedGroup(n, "a", "a", "b", "c")
 	}
 	h.recordedGroup("g5", "a", "a", "b") // short of one copy
-	b := &Rebalancer{Client: k8sClient, Now: func() time.Time { return h.now }}
+	q := &countingQuerier{}
+	b := &Rebalancer{Client: k8sClient, Now: func() time.Time { return h.now }, Query: q}
 	condOf := func(s *sqlv1alpha1.SQLInstanceSet, typ string) *metav1.Condition {
 		return apimeta.FindStatusCondition(s.Status.Conditions, typ)
 	}
@@ -127,11 +130,18 @@ func TestEnvRebalanceGatesAndRequests(t *testing.T) {
 	}, true)
 	expectHeld("member unhealthy", sqlv1alpha1.ConditionLayoutUneven, "MemberNotActive")
 	h.patchSet(func(s *sqlv1alpha1.SQLInstanceSet) { s.Status.Members[2].Ready = true }, true)
+	// review of #53: with the switches off or the planner held, nothing is sent to SQL
+	if n := q.calls(); n != 0 {
+		t.Fatalf("%d SQL queries while the planner was off or held", n)
+	}
 
 	// protection: g5 gets its third copy, outside any window
 	s := h.rebalance(b)
 	if r := requests(h, names...); len(r) != 1 || !strings.HasPrefix(r[0], "g5=AddCopy::c:planner-") {
 		t.Fatalf("protection: %v", r)
+	}
+	if q.calls() == 0 {
+		t.Fatalf("the members' data volumes were not read before acting")
 	}
 	if c := condOf(s, sqlv1alpha1.ConditionRebalanceOff); c == nil || c.Status != metav1.ConditionFalse {
 		t.Fatalf("RebalanceOff %+v", c)
@@ -215,4 +225,23 @@ func (h *harness) recordedGroupStatus(name, primary string, members ...string) {
 	if err := k8sClient.Status().Update(context.Background(), g); err != nil {
 		h.t.Fatal(fmt.Errorf("%s: %w", name, err))
 	}
+}
+
+// countingQuerier answers VolumeSQL with a half-free volume and counts every query.
+type countingQuerier struct {
+	mu sync.Mutex
+	n  int
+}
+
+func (q *countingQuerier) Query(_ context.Context, _ instanceset.Target, _ string, _ ...any) ([][]string, error) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.n++
+	return [][]string{{"1000000000", "500000000"}}, nil
+}
+
+func (q *countingQuerier) calls() int {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.n
 }

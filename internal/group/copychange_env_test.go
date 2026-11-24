@@ -24,6 +24,9 @@ import (
 	"testing"
 	"time"
 
+	coordinationv1 "k8s.io/api/coordination/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 )
@@ -777,5 +780,72 @@ func TestEnvRequestRecordedBeforeAnnotationRemoved(t *testing.T) {
 	}
 	if p := c.run(60).Status.Placement; p.Change != nil || !slices.Equal(p.Members, []string{"a", "b", "d"}) || c.count(ipB, kAdd) != 1 {
 		t.Fatalf("placement %+v, ADD %d", p, c.count(ipB, kAdd))
+	}
+}
+
+// Re-review of #53, minor 3: a refusal that is not about the target names no target (the whole
+// group backs off), and a refusal never overwrites a real abort whose 6 h back-off still runs.
+func TestEnvRefusalScopeAndUnexpiredAbort(t *testing.T) {
+	c := newCopyHarness(t, nil)
+	ctx := context.Background()
+	g := c.group("g")
+	dur := int32(120)
+	holder := "backup-job"
+	now := metav1.NewMicroTime(c.now)
+	lease := &coordinationv1.Lease{ObjectMeta: metav1.ObjectMeta{Name: BackupLeaseName(g), Namespace: c.ns},
+		Spec: coordinationv1.LeaseSpec{HolderIdentity: &holder, LeaseDurationSeconds: &dur, AcquireTime: &now, RenewTime: &now}}
+	if err := k8sClient.Create(ctx, lease); err != nil {
+		t.Fatal(err)
+	}
+	c.request(sqlv1alpha1.CopyChangeMove, "c", "d")
+	c.reconcileN("g", 2)
+	if a := c.group("g").Status.Placement.LastAbort; a == nil || a.To != "" || !strings.Contains(a.Reason, "backup") {
+		t.Fatalf("a group-wide refusal must name no target: %+v", a)
+	}
+	if err := k8sClient.Delete(ctx, lease); err != nil {
+		t.Fatal(err)
+	}
+	// a real abort 1 h ago is kept when a later request is refused
+	g = c.group("g")
+	g.Status.Placement.LastAbort = &sqlv1alpha1.CopyChangeAbort{To: "d", At: metav1.NewTime(c.now.Add(-time.Hour)), Reason: "seeding failed"}
+	if err := k8sClient.Status().Update(ctx, g); err != nil {
+		t.Fatal(err)
+	}
+	c.request(sqlv1alpha1.CopyChangeMove, "b", "d") // refused: b is the primary
+	c.reconcileN("g", 2)
+	if a := c.group("g").Status.Placement.LastAbort; a == nil || a.Reason != "seeding failed" {
+		t.Fatalf("an unexpired abort was overwritten: %+v", a)
+	}
+}
+
+// Re-review of #53, minor 4: the free-space check counts the copies other open changes are still
+// seeding onto the same target, and refuses when one of their sizes is unknown.
+func TestEnvCapacityCountsCopiesSeedingOntoTheTarget(t *testing.T) {
+	c := newCopyHarness(t, nil)
+	ctx := context.Background()
+	c.newGroup("g2", "b", func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Spec.DatabaseName = "OMS_g2" })
+	g2 := c.group("g2")
+	now := metav1.NewTime(c.now)
+	g2.Status.Primary = "b"
+	g2.Status.Placement = &sqlv1alpha1.GroupPlacementStatus{Members: []string{"a", "b", "c"}, PreferredPrimary: "b", Source: sqlv1alpha1.PlacementFromPlanner,
+		Change: &sqlv1alpha1.GroupCopyChange{Kind: sqlv1alpha1.CopyChangeMove, From: "a", To: "d", RequestedBy: sqlv1alpha1.CopyChangeByPlanner,
+			Step: sqlv1alpha1.CopyStepSeeding, Generation: 1, StartedAt: &now}}
+	if err := k8sClient.Status().Update(ctx, g2); err != nil {
+		t.Fatal(err)
+	}
+	// g2's database is not on its primary: its size is unknown
+	c.request(sqlv1alpha1.CopyChangeMove, "c", "d")
+	c.reconcileN("g", 2)
+	if a := c.group("g").Status.Placement.LastAbort; a == nil || !strings.Contains(a.Reason, "size cannot be read") {
+		t.Fatalf("unknown size of a copy seeding onto d: %+v", a)
+	}
+	// g2 is large: with it, d has too little room (default volume 1 TiB, half free)
+	c.fake.mu.Lock()
+	c.fake.byHost[ipB].dbs["OMS_g2"] = DatabaseInfo{Name: "OMS_g2", State: stateONLINE, RecoveryModel: "FULL", Updateability: updRW, SizeMB: 600_000}
+	c.fake.mu.Unlock()
+	c.request(sqlv1alpha1.CopyChangeMove, "c", "d")
+	c.reconcileN("g", 2)
+	if a := c.group("g").Status.Placement.LastAbort; a == nil || !strings.Contains(a.Reason, "still seeding onto it: g2 600000 MB") {
+		t.Fatalf("the copy seeding onto d was not counted: %+v", a)
 	}
 }

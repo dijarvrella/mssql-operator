@@ -39,6 +39,7 @@ import (
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
+	"github.com/dijarvrella/mssql-operator/internal/placement"
 )
 
 // dJoining is the running scale event the tests use.
@@ -316,8 +317,11 @@ func TestRecordedCopies(t *testing.T) {
 	if uneven, _ := unevenRecorded(map[string]int{"a": 3, "b": 1, "c": 2}); !uneven {
 		t.Fatal("3/1/2 is uneven")
 	}
-	if !layoutEven(map[string]int{"a": 5}) || !layoutEven(nil) {
-		t.Fatal("one member or none is even")
+	if uneven, _ := unevenRecorded(map[string]int{"a": 5}); uneven {
+		t.Fatal("one member is even")
+	}
+	if uneven, _ := unevenRecorded(nil); uneven {
+		t.Fatal("no recorded placement is not uneven")
 	}
 	if in := InputsFor(set, list, nil, t0); in.Members != 4 || in.ScaleInProgress != dJoining {
 		t.Fatalf("%+v", in)
@@ -328,5 +332,26 @@ func TestRecordedCopies(t *testing.T) {
 	set.Status.Members[2].Phase = sqlv1alpha1.MemberDrained
 	if got := recordedCopies(set, list); len(got) != 1 || got["b"] != 2 {
 		t.Fatalf("a Draining, c Drained: %v", got)
+	}
+}
+
+// Re-review of #54: a planner held by its gates (LayoutUneven with the gate's reason: a member not
+// Active and healthy, a rollout, a database move) cannot act, so PlannerCanAct is false and an
+// uneven layout does not hold a capacity rule back; moves in flight mean the planner acts.
+func TestPlannerCanActFalseWhileHeld(t *testing.T) {
+	set, _ := capacitySet()
+	set.Spec.Rebalance = &sqlv1alpha1.RebalanceSpec{Enabled: true}
+	for reason, want := range map[string]bool{
+		placement.ReasonMemberNotActive: false,
+		placement.ReasonRollout:         false,
+		placement.ReasonDatabaseMove:    false,
+		placement.ReasonConcurrency:     true,
+		"Moving":                        true,
+		placement.ReasonNoCandidate:     true,
+	} {
+		set.Status.Conditions = []metav1.Condition{{Type: sqlv1alpha1.ConditionLayoutUneven, Status: metav1.ConditionTrue, Reason: reason}}
+		if in := InputsFor(set, nil, nil, t0); in.PlannerCanAct != want || !in.LayoutUneven {
+			t.Fatalf("LayoutUneven reason %s: PlannerCanAct %v, want %v", reason, in.PlannerCanAct, want)
+		}
 	}
 }

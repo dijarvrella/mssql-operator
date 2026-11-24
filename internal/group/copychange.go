@@ -33,6 +33,7 @@ import (
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
+	"github.com/dijarvrella/mssql-operator/internal/placement"
 )
 
 // Copy changes (docs/design/18-scale-out.md 5.3, 5.4; decision R6). AddCopy, MoveCopy and
@@ -883,9 +884,12 @@ func (r *Reconciler) takeCopyRequest(ctx context.Context, st *state) (time.Durat
 		// The refusal is recorded like an abort (target or source, time) before the annotation is
 		// removed: the planner backs off from that target (or that group) for a while instead of
 		// asking again every pass (review of #53).
-		if p := g.Status.Placement; valid && p != nil && len(p.Members) > 0 {
+		// A refusal about the target names it (the planner skips that target); any other refusal
+		// (the group not ready, a backup Lease, the source) names none: the whole group backs off.
+		// An unexpired real abort is never overwritten (its 6 h back-off stays).
+		if p := g.Status.Placement; valid && p != nil && len(p.Members) > 0 && !r.abortUnexpired(p.LastAbort) {
 			np := p.DeepCopy()
-			np.LastAbort = &sqlv1alpha1.CopyChangeAbort{To: to, At: metav1.NewTime(r.now()), Reason: refusedPrefix + msg}
+			np.LastAbort = &sqlv1alpha1.CopyChangeAbort{To: st.refusalAbout, At: metav1.NewTime(r.now()), Reason: refusedPrefix + msg}
 			if err := r.persistPlacement(ctx, st, np, false); err != nil {
 				return 0, true, err
 			}
@@ -921,6 +925,11 @@ func (r *Reconciler) takeCopyRequest(ctx context.Context, st *state) (time.Durat
 
 // refusedPrefix marks a lastAbort that records a refused request (shorter back-off).
 const refusedPrefix = "refused: "
+
+// abortUnexpired: a rolled-back change (not a refusal) whose 6 h back-off still runs.
+func (r *Reconciler) abortUnexpired(a *sqlv1alpha1.CopyChangeAbort) bool {
+	return a != nil && !strings.HasPrefix(a.Reason, refusedPrefix) && r.now().Sub(a.At.Time) < placement.RetryAfterAbort
+}
 
 // dropServedRequest removes a request annotation left beside an open change (the process stopped
 // between recording the change and removing it, or a second request arrived): one change at a time.
@@ -1021,7 +1030,11 @@ func (r *Reconciler) copyRequestRefusedFor(ctx context.Context, st *state, kind,
 	if to == "" {
 		return ""
 	}
-	return r.targetRefused(ctx, st, to)
+	if msg := r.targetRefused(ctx, st, to); msg != "" {
+		st.refusalAbout = to // the refusal is about this target: back off from it only
+		return msg
+	}
+	return ""
 }
 
 // fromRefused checks the member a copy is removed from.
@@ -1069,6 +1082,41 @@ func (r *Reconciler) targetRefused(ctx context.Context, st *state, to string) st
 		return fmt.Sprintf("a database named %s already exists on %s; the operator never drops or overwrites it (stale-copy check)", g.Spec.DatabaseName, to)
 	}
 	return r.targetCapacity(ctx, st, to)
+}
+
+// seedingSteps are the steps of a change whose new copy is not on its target's disk yet.
+var seedingSteps = map[string]bool{sqlv1alpha1.CopyStepPlanned: true, sqlv1alpha1.CopyStepAddReplica: true,
+	sqlv1alpha1.CopyStepJoin: true, sqlv1alpha1.CopyStepSeeding: true}
+
+// databaseSizeMB is g's database size (data + log allocated) as the member holding its primary
+// shows it in this pass's snapshot; ok=false when it was not read.
+func (st *state) databaseSizeMB(g *sqlv1alpha1.SQLDatabaseGroup, primary string) (int64, bool) {
+	snap := st.snaps[primary]
+	if snap == nil {
+		return 0, false
+	}
+	db, ok := snap.Databases[g.Spec.DatabaseName]
+	return db.SizeMB, ok
+}
+
+// groupSizeMB reads another group's database size on its recorded primary (the shared snapshot
+// cache: no extra batch when that member was read in this period).
+func (r *Reconciler) groupSizeMB(ctx context.Context, st *state, o *sqlv1alpha1.SQLDatabaseGroup) (int64, bool) {
+	if mb, ok := st.databaseSizeMB(o, o.Status.Primary); ok {
+		return mb, true
+	}
+	for _, ms := range st.set.Status.Members {
+		if ms.Name != o.Status.Primary || ms.PodIP == "" {
+			continue
+		}
+		snap, err := r.Snapshots.Snapshot(ctx, instanceset.Target{Host: ms.PodIP, Port: SQLPort, User: "sa", Password: st.pw})
+		if err != nil {
+			return 0, false
+		}
+		db, ok := snap.Databases[o.Spec.DatabaseName]
+		return db.SizeMB, ok
+	}
+	return 0, false
 }
 
 // Capacity limits of a copy target (design 5.3 Planned preconditions; spec.rebalance).
@@ -1121,25 +1169,47 @@ func (r *Reconciler) targetCapacity(ctx context.Context, st *state, to string) s
 		return "the groups of the set cannot be listed: " + err.Error()
 	}
 	copies := 0
+	var incoming []*sqlv1alpha1.SQLDatabaseGroup
 	for i := range list.Items {
-		if o := &list.Items[i]; o.Spec.InstanceSet == st.set.Name && holdsReplica(o, st.set, to) {
+		o := &list.Items[i]
+		if o.Spec.InstanceSet != st.set.Name {
+			continue
+		}
+		if holdsReplica(o, st.set, to) {
 			copies++
+		}
+		// another open change still seeding a copy onto the same target takes its space too
+		if p := o.Status.Placement; o.Name != st.g.Name && p != nil && p.Change != nil && p.Change.To == to && seedingSteps[p.Change.Step] {
+			incoming = append(incoming, o)
 		}
 	}
 	if copies >= maxCopies {
 		return fmt.Sprintf("%s holds %d copies (spec.rebalance.maxCopiesPerMember %d)", to, copies, maxCopies)
 	}
-	var sizeMB int64
-	if snap := st.snaps[st.g.Status.Primary]; snap != nil {
-		sizeMB = snap.Databases[st.g.Spec.DatabaseName].SizeMB
+	sizeMB, ok := st.databaseSizeMB(st.g, st.g.Status.Primary)
+	if !ok {
+		return fmt.Sprintf("the size of %s cannot be read on the primary %s; a copy of unknown size is not seeded", st.g.Spec.DatabaseName, st.g.Status.Primary)
+	}
+	var others []string
+	for _, o := range incoming {
+		mb, known := r.groupSizeMB(ctx, st, o)
+		if !known {
+			return fmt.Sprintf("%s is already receiving a copy of %s whose size cannot be read; a second copy waits", to, o.Spec.DatabaseName)
+		}
+		sizeMB += mb
+		others = append(others, fmt.Sprintf("%s %d MB", o.Name, mb))
 	}
 	total, avail, ok := ReadVolume(ctx, r.Query, st.targets[to])
 	if !ok {
 		return fmt.Sprintf("the data volume of %s cannot be read (sys.dm_os_volume_stats); a copy is not seeded onto a disk whose free space is unknown", to)
 	}
 	size := sizeMB << 20
+	pending := ""
+	if len(others) > 0 {
+		pending = " (with the copies still seeding onto it: " + strings.Join(others, ", ") + ")"
+	}
 	if float64(avail) < float64(size)*freeMargin {
-		return fmt.Sprintf("%s has %d MB free on its data volume; the database (%d MB) needs %.1f times that", to, avail>>20, sizeMB, freeMargin)
+		return fmt.Sprintf("%s has %d MB free on its data volume; the database%s (%d MB) needs %.1f times that", to, avail>>20, pending, sizeMB, freeMargin)
 	}
 	if pct := (total - avail + size) * 100 / total; pct > maxPct {
 		return fmt.Sprintf("%s's data volume would be %d%% full with the copy (spec.rebalance.maxDataVolumePercent %d)", to, pct, maxPct)

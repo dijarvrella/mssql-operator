@@ -22,6 +22,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 )
 
 // Decision S6 (coordinator, 2026-11-24): scale-out is recommended when, for its window, one of
@@ -85,7 +87,7 @@ type Inputs struct {
 	// back by it (review of #54: nothing rebalances otherwise, and the gate would hold forever).
 	PlannerCanAct bool
 	// RecordedCopies are the copies per serving member from the groups' recorded placement
-	// (status.placement); nil = none recorded. Uneven per layoutEven.
+	// (status.placement); nil = none recorded. Uneven per instanceset.CountsEven.
 	RecordedCopies map[string]int
 	// LastScaleEvent is the newest member added (activeSince) or removed (removedAt).
 	LastScaleEvent time.Time
@@ -201,38 +203,17 @@ func perMember(in Inputs, rule string, window time.Duration, pred func(Measure) 
 	return best
 }
 
-// layoutEven is THE even rule: each serving member's recorded copies within [floor(mean),
-// ceil(mean)] (Draining and Drained members are already left out by recordedCopies). It is the
-// rule #53 adds as an exported helper in internal/instanceset; once that lands this body becomes
-// the one call to it, and nothing else here judges evenness.
-func layoutEven(copies map[string]int) bool {
-	if len(copies) < 2 {
-		return true
-	}
-	sum := 0
-	for _, c := range copies {
-		sum += c
-	}
-	lo, hi := sum/len(copies), (sum+len(copies)-1)/len(copies)
-	for _, c := range copies {
-		if c < lo || c > hi {
-			return false
-		}
-	}
-	return true
-}
-
-// unevenRecorded says whether the recorded copies per serving member are uneven (layoutEven), and
-// lists them for the message.
+// unevenRecorded says whether the recorded copies per serving member are uneven by THE even rule
+// (instanceset.CountsEven, the one the planner uses), and lists them for the message.
 func unevenRecorded(copies map[string]int) (bool, string) {
-	if copies == nil || layoutEven(copies) {
-		return false, ""
-	}
 	names := make([]string, 0, len(copies))
 	for n := range copies {
 		names = append(names, n)
 	}
 	sort.Strings(names)
+	if copies == nil || instanceset.CountsEven(copies, names) {
+		return false, ""
+	}
 	out := make([]string, 0, len(names))
 	for _, n := range names {
 		out = append(out, fmt.Sprintf("%s %d", n, copies[n]))

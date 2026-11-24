@@ -76,6 +76,14 @@ func Gate(in GateInput) (reason, msg string) {
 	return "", ""
 }
 
+// Holds reports whether a reason the runner writes on LayoutUneven means the planner is held and
+// cannot act now (a member not Active and healthy, a rollout, a database move). The switches
+// (RebalanceOff) and moves already in flight are not "held": the first are reported elsewhere,
+// the second mean the planner is acting.
+func Holds(reason string) bool {
+	return reason == ReasonMemberNotActive || reason == ReasonRollout || reason == ReasonDatabaseMove
+}
+
 // SwitchReason reports whether a gate reason belongs to RebalanceOff (a switch or the edition).
 func SwitchReason(reason string) bool {
 	return reason == ReasonFlagOff || reason == ReasonSpecOff || reason == ReasonStandard
