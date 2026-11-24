@@ -39,6 +39,10 @@ import (
 // is sent), and by a completed copy change. The set's member list is never read as a group's
 // membership: adding, removing or renaming a member of the set changes no group.
 
+// reasonMembershipDrift: the primary defines replicas the recorded placement does not know, or
+// misses one it knows (outside a copy change): Blocked, nothing is changed.
+const reasonMembershipDrift = "MembershipChangeNotSupported"
+
 // CondPlacementRecorded says whether the group's placement is recorded, and from where.
 const CondPlacementRecorded = "PlacementRecorded"
 

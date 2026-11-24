@@ -223,7 +223,7 @@ func TestEnvObservedPlacementKeepsRejoiningMember(t *testing.T) {
 	if pl := g.Status.Placement; pl == nil || !slices.Equal(pl.Members, []string{"a", "b", "c"}) || pl.Source != sqlv1alpha1.PlacementObserved {
 		t.Fatalf("placement recorded during a rejoin: %+v", pl)
 	}
-	if c := cond(g, CondBlocked); c != nil && c.Status == metav1.ConditionTrue && c.Reason == "MembershipChangeNotSupported" {
+	if c := cond(g, CondBlocked); c != nil && c.Status == metav1.ConditionTrue && c.Reason == reasonMembershipDrift {
 		t.Fatalf("the rejoining member reads as drift: %+v", c)
 	}
 }
@@ -299,7 +299,7 @@ func TestEnvObservedPlacementIgnoresNonRejoinEntries(t *testing.T) {
 	if pl := g.Status.Placement; pl == nil || !slices.Equal(pl.Members, []string{"a", "b"}) {
 		t.Fatalf("placement %+v", pl)
 	}
-	if c := cond(g, CondBlocked); c != nil && c.Status == metav1.ConditionTrue && c.Reason == "MembershipChangeNotSupported" {
+	if c := cond(g, CondBlocked); c != nil && c.Status == metav1.ConditionTrue && c.Reason == reasonMembershipDrift {
 		t.Fatalf("blocked on drift: %+v", c)
 	}
 }

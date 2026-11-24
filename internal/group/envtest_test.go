@@ -797,7 +797,7 @@ func TestEnvMembershipChangeBlocks(t *testing.T) {
 	p.servers = append(p.servers, instanceset.PodName(h.set, "c"))
 	h.fake.mu.Unlock()
 	h.reconcileN("g", 2)
-	if c := cond(h.group("g"), CondBlocked); c == nil || c.Reason != "MembershipChangeNotSupported" || !strings.Contains(c.Message, instanceset.PodName(h.set, "c")) {
+	if c := cond(h.group("g"), CondBlocked); c == nil || c.Reason != reasonMembershipDrift || !strings.Contains(c.Message, instanceset.PodName(h.set, "c")) {
 		t.Fatalf("membership change must block: %+v", c)
 	}
 	if len(h.fake.all()) != n {

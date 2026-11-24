@@ -744,7 +744,7 @@ func (r *Reconciler) drive(ctx context.Context, st *state) (time.Duration, error
 		return r.block(st, "NoPrimary", "no member that answered reports PRIMARY for "+st.ag+". "+manualRecovery(st, ""))
 	}
 	if msg := st.membershipDrift(); msg != "" {
-		return r.block(st, "MembershipChangeNotSupported", msg)
+		return r.block(st, reasonMembershipDrift, msg)
 	}
 	if d, done, err := r.joinNext(ctx, st); done || err != nil {
 		return d, err
