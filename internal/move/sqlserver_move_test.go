@@ -236,8 +236,8 @@ type faultSQL struct {
 	mu       sync.Mutex
 	lostOnce string
 	refuse   string
-	// failTailOnce sends the first tail-log backup to a device in a directory that does not exist:
-	// SQL Server itself fails it (msg 3201/3013) and the move retries with a new device (SQLOP-21).
+	// failTailOnce sends the first tail-log backup to a device that cannot be created: SQL Server
+	// itself fails it (msg 3201/3013) and the move retries with a new device (SQLOP-21).
 	failTailOnce bool
 	// orphanTailOnce reproduces dev 2026-11-24 15:53Z: the first tail-log backup writes its whole
 	// file (here: the same BACKUP LOG without NORECOVERY, so the database stays ONLINE and the log
@@ -267,7 +267,9 @@ func (f *faultSQL) ExecCapture(ctx context.Context, t Target, stmt string, timeo
 	if fail {
 		i := strings.Index(stmt, "TO DISK = N'") + len("TO DISK = N'")
 		j := strings.Index(stmt[i:], "'")
-		stmt = stmt[:i] + "/var/opt/mssql/sqlop21-no-such-dir/tail.trn" + stmt[i+j:]
+		// Under a file, so the directory cannot be created: SQL Server on Linux created a missing
+		// directory under /var/opt/mssql and took the backup there (run 45446125478).
+		stmt = stmt[:i] + "/dev/null/sqlop21/tail.trn" + stmt[i+j:]
 	}
 	f.mu.Lock()
 	orphan := f.orphanTailOnce && strings.Contains(stmt, "WITH NORECOVERY, ")
