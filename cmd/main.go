@@ -20,6 +20,7 @@ import (
 	"crypto/tls"
 	"flag"
 	"os"
+	"time"
 
 	// Import all Kubernetes client auth plugins (e.g. Azure, GCP, OIDC, etc.)
 	// to ensure that exec-entrypoint and run can make use of them.
@@ -65,6 +66,7 @@ func main() {
 	var allowPlannedMoves bool
 	var allowAutomaticResync, allowAutomaticRejoin bool
 	var moveSourcesFile string
+	var memberCheckGrace, memberCheckSlow time.Duration
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -96,6 +98,12 @@ func main() {
 		"Let the operator rejoin a replica by itself (REMOVE REPLICA, DROP AVAILABILITY GROUP on that member, "+
 			"log restore, ADD REPLICA, JOIN, attach) for groups that also opt in (spec.resync.automaticRejoin). "+
 			"Off by default: it only reports.")
+	flag.DurationVar(&memberCheckGrace, "member-check-grace", 60*time.Second,
+		"How long the member checks of a member that answered before may fail before its groups report it "+
+			"unobserved (PrimaryUnobserved, Protected=False). Within it a group holds: it decides nothing and changes no "+
+			"condition. 0 reports a failed check at once. Every failed check is logged and counted either way.")
+	flag.DurationVar(&memberCheckSlow, "member-check-slow", 2*time.Second,
+		"A member check that answered after more than this is logged and counted as slow (not as a failure).")
 	flag.StringVar(&moveSourcesFile, "move-sources-file", "",
 		"Allowlist of old-tier source endpoints for SQLDatabaseMove (address, credential Secret, "+
 			"certificate pin). Empty (the default) disables every source access of the move controller. "+
@@ -213,6 +221,8 @@ func main() {
 		AllowPlannedMoves:       allowPlannedMoves,
 		AllowAutomaticResync:    allowAutomaticResync,
 		AllowAutomaticRejoin:    allowAutomaticRejoin,
+		MemberCheckGrace:        memberCheckGrace,
+		MemberCheckSlow:         memberCheckSlow,
 		MoveSourcesFile:         moveSourcesFile,
 	}); err != nil {
 		setupLog.Error(err, "Failed to set up controllers")

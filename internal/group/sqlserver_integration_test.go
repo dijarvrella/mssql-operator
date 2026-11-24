@@ -280,6 +280,23 @@ func TestSQLServerSingleReplicaGroup(t *testing.T) {
 	}
 	k.Note("snapshot before CREATE: database %+v (LogChain true after a full backup)", d)
 
+	// SQLOP-21: the member check stays logged in between checks. On dev every check was a new
+	// encrypted login (~0.12 CPU-s each on a 1-CPU member); ten more checks must make no new login.
+	for i := range 10 {
+		if _, err := p.Snapshot(ctx, tgt(a)); err != nil {
+			k.Stop(fmt.Sprintf("member check %d: %v", i+2, err))
+		}
+	}
+	cd, err := p.check(tgt(a))
+	if err != nil {
+		k.Stop("check pool: " + err.Error())
+	}
+	logins := cd.dialer.count()
+	k.Number("member check logins", "11 checks, %d login(s)", logins)
+	if logins != 1 {
+		k.Stop(fmt.Sprintf("11 member checks made %d logins; the check connection must stay logged in (want 1)", logins))
+	}
+
 	defs := replicaDefs(e, []*sqltest.Instance{a})
 	defs[0].SessionTimeout = 12 // spec.failover.sessionTimeoutSeconds, as the controller's bootstrap writes it
 	k.Must(a, "CREATE AVAILABILITY GROUP (SESSION_TIMEOUT = 12)", CreateGroupSQL(ag, database, !e.Enterprise(), "Automatic", false, defs))

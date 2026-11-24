@@ -149,6 +149,9 @@ const (
 // observedFresh is how old a member's recorded state may be for the coordinator to rely on it.
 const observedFresh = 2 * time.Minute
 
+// heldRecheck is when a pass held by a failed member check (within the grace) runs again.
+const heldRecheck = 10 * time.Second
+
 // Reconciler reconciles SQLDatabaseGroup objects.
 type Reconciler struct {
 	client.Client
@@ -171,6 +174,10 @@ type Reconciler struct {
 	// REMOVE REPLICA / DROP AVAILABILITY GROUP on a member / restore / ADD / JOIN / attach. Off:
 	// reported only.
 	AllowAutomaticRejoin bool
+	// CheckGrace (--member-check-grace) and CheckSlow (--member-check-slow) configure the member
+	// check of the snapshot cache SetupWithManager builds (SQLOP-21).
+	CheckGrace time.Duration
+	CheckSlow  time.Duration
 	// FlapLimit / FlapWindow: more than FlapLimit remedy cycles of one replica within FlapWindow stop
 	// automatic action for it (0 = 3 in an hour).
 	FlapLimit  int
@@ -234,6 +241,9 @@ type state struct {
 	pw string
 	// endpointPod overrides the EndpointSlice's pod reference (the new primary during a move).
 	endpointPod string
+	// held are the members whose check failed in this pass but which are within the member check
+	// grace (SnapshotCache.Held): the pass decides nothing and changes no condition (SQLOP-21).
+	held []string
 }
 
 func (r *Reconciler) now() time.Time {
@@ -323,6 +333,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	st.serviceOurs = ours
 	if err := r.observe(ctx, st); err != nil {
 		return ctrl.Result{}, err
+	}
+	if len(st.held) > 0 && g.Status.Transition == nil {
+		// SQLOP-21: a member that answered before failed its check, for less than the grace
+		// (--member-check-grace). One failed check is not evidence (a CPU-throttled member answers
+		// late now and then while every copy stays SYNCHRONIZED): this pass decides nothing and
+		// changes no condition (nor the recorded placement), so PrimaryUnobserved / Protected=False
+		// appear only once the checks have failed for the whole grace. A transition in progress is
+		// not held: its steps judge a missing reading themselves.
+		return ctrl.Result{RequeueAfter: heldRecheck}, nil
 	}
 	if err := r.recordObservedPlacement(ctx, st); err != nil {
 		if apierrors.IsConflict(err) {
@@ -483,8 +502,14 @@ func (r *Reconciler) observe(ctx context.Context, st *state) error {
 		}
 		t := instanceset.Target{Host: ms.PodIP, Port: SQLPort, User: "sa", Password: pw}
 		st.targets[m] = t
-		snap, err := r.Snapshots.Snapshot(ctx, t)
+		snap, err := r.Snapshots.SnapshotMember(ctx, t, st.set.Namespace+"/"+st.set.Name+"/"+m)
 		if err != nil {
+			// The failure is logged and counted by the cache. Within the grace a member of the
+			// group's recorded placement that is not Joining is held, not reported unobserved
+			// (SQLOP-21); extras, Joining members and an unrecorded group's set-wide list never hold.
+			if !extra && !st.unrecorded && !instanceset.IsJoining(st.set, m) && r.Snapshots.Held(t.Host) {
+				st.held = append(st.held, m)
+			}
 			all = all && (extra || st.unrecorded)
 			continue
 		}

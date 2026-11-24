@@ -95,10 +95,11 @@ SELECT CONVERT(nvarchar(30), SYSUTCDATETIME(), 126);`
 const MaxSeedHold = 2 * time.Hour
 
 // Pool keeps one small connection pool per member (at most 2 open connections each), shared by
-// the snapshot reads and the statements of every group.
+// the statements of every group, and one connection per member for the member check (Snapshot).
 type Pool struct {
-	mu  sync.Mutex
-	dbs map[string]*sql.DB
+	mu     sync.Mutex
+	dbs    map[string]*sql.DB
+	checks map[string]*checkDB
 }
 
 func poolKey(t instanceset.Target) string {
@@ -261,45 +262,74 @@ func (p *Pool) ExecWithin(ctx context.Context, t instanceset.Target, batch strin
 	return sanitize(err)
 }
 
-// Snapshot runs SnapshotSQL.
+// Snapshot runs SnapshotSQL: the member check. It runs on the member's own check connection,
+// which stays logged in between checks (a new encrypted login cost ~0.12 CPU-s on a 1-CPU dev
+// member, and on 2026-11-24 every check was a new login): a new login happens only after a failure
+// closed the connection, and is counted (sqlop_member_check_logins_total). A failure is returned as
+// a *CheckError that says whether the member could not be reached at all, did not finish the login
+// in time, or was logged in and did not answer in time.
 func (p *Pool) Snapshot(ctx context.Context, t instanceset.Target) (*MemberSnapshot, error) {
-	db, err := p.db(t, snapshotTimeout)
+	start := time.Now()
+	cd, err := p.check(t)
 	if err != nil {
-		return nil, sanitize(err)
+		return nil, &CheckError{Reason: CheckLoginFailed, Phase: "connect", Limit: snapshotTimeout, Err: sanitize(err)}
 	}
 	ctx, cancel := context.WithTimeout(ctx, snapshotTimeout)
 	defer cancel()
-	rows, err := db.QueryContext(ctx, SnapshotSQL)
+	dials := cd.dialer.count()
+	conn, err := cd.db.Conn(ctx) // logs in only when no connection is kept
+	dialed := cd.dialer.count() != dials
 	if err != nil {
-		return nil, sanitize(err)
+		return nil, cd.connectError(ctx, err, time.Since(start), dialed)
+	}
+	if dialed {
+		checkLogins.WithLabelValues(memberOf(ctx, t)).Inc()
+	}
+	// Close returns the connection to the check pool; database/sql keeps it unless the driver
+	// marked it bad (a failed read), so the next check needs no login.
+	defer func() { _ = conn.Close() }()
+	rows, err := conn.QueryContext(ctx, SnapshotSQL)
+	if err != nil {
+		return nil, queryError(ctx, err, time.Since(start))
 	}
 	defer func() { _ = rows.Close() }()
+	snap, err := readSnapshot(rows)
+	if err != nil {
+		return nil, queryError(ctx, err, time.Since(start))
+	}
+	return snap, nil
+}
+
+// readSnapshot reads SnapshotSQL's result sets. Errors are returned as the driver gave them (the
+// caller classifies, then sanitizes): a read that timed out ends the result sets early, and is
+// reported as the timeout it is, not as a missing result set.
+func readSnapshot(rows *sql.Rows) (*MemberSnapshot, error) {
 	snap := &MemberSnapshot{Databases: map[string]DatabaseInfo{}, Groups: map[string]*GroupInfo{}, Taken: time.Now()}
 	for rows.Next() {
 		var d DatabaseInfo
 		if err := rows.Scan(&d.Name, &d.State, &d.RecoveryModel, &d.InGroup, &d.Updateability, &d.LogChain, &d.Trustworthy, &d.DBChaining, &d.Owner, &d.SizeMB); err != nil {
-			return nil, sanitize(err)
+			return nil, err
 		}
 		snap.Databases[d.Name] = d
 	}
 	if !rows.NextResultSet() {
-		return nil, errors.New("snapshot: missing group result set")
+		return nil, shapeError(rows, "group")
 	}
 	for rows.Next() {
 		g := &GroupInfo{Replicas: map[string]ReplicaInfo{}}
 		if err := rows.Scan(&g.Name, &g.Sequence, &g.Required, &g.LocalRole, &g.GroupID); err != nil {
-			return nil, sanitize(err)
+			return nil, err
 		}
 		snap.Groups[g.Name] = g
 	}
 	if !rows.NextResultSet() {
-		return nil, errors.New("snapshot: missing replica result set")
+		return nil, shapeError(rows, "replica")
 	}
 	for rows.Next() {
 		var ag string
 		var r ReplicaInfo
 		if err := rows.Scan(&ag, &r.Server, &r.IsLocal, &r.Role, &r.Connected, &r.SyncState, &r.Suspended, &r.LastHardened, &r.EndOfLog, &r.SuspendReason, &r.DBState, &r.SessionTimeout); err != nil {
-			return nil, sanitize(err)
+			return nil, err
 		}
 		if g, ok := snap.Groups[ag]; ok {
 			g.Replicas[r.Server] = r
@@ -315,7 +345,7 @@ func (p *Pool) Snapshot(ctx context.Context, t instanceset.Target) (*MemberSnaps
 		return nil, err
 	}
 	readInstanceTime(rows, snap)
-	return snap, sanitize(rows.Err())
+	return snap, rows.Err()
 }
 
 // readInstanceTime reads the last result set: the instance's SYSUTCDATETIME().

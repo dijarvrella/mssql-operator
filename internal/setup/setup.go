@@ -21,6 +21,7 @@ package setup
 import (
 	"fmt"
 	"net"
+	"time"
 
 	"k8s.io/client-go/kubernetes"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -52,6 +53,11 @@ type Options struct {
 	// (both default false): without them the group controller only reports those remedies.
 	AllowAutomaticResync bool
 	AllowAutomaticRejoin bool
+	// MemberCheckGrace is --member-check-grace (default 60 s): how long the checks of a member
+	// that answered before may fail before a group reports it unobserved. MemberCheckSlow is
+	// --member-check-slow (default 2 s): a check answered after more than this is reported slow.
+	MemberCheckGrace time.Duration
+	MemberCheckSlow  time.Duration
 	// InstanceSet lets tests replace the SQL client and resolver; nil uses the production ones.
 	InstanceSet *instanceset.Reconciler
 	// DatabaseGroup lets tests replace the group controller's SQL access; nil uses the real one.
@@ -92,6 +98,7 @@ func Controllers(mgr ctrl.Manager, opts Options) error {
 	gr.AllowPlannedMoves = opts.AllowPlannedMoves
 	gr.AllowAutomaticResync = opts.AllowAutomaticResync
 	gr.AllowAutomaticRejoin = opts.AllowAutomaticRejoin
+	gr.CheckGrace, gr.CheckSlow = opts.MemberCheckGrace, opts.MemberCheckSlow
 	if err := gr.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("SQLDatabaseGroup controller: %w", err)
 	}

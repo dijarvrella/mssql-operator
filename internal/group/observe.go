@@ -193,6 +193,16 @@ type SnapshotCache struct {
 	TTL           time.Duration
 	MaxConcurrent int
 	Now           func() time.Time
+	// Grace (--member-check-grace) is how long the checks of a member that answered before may fail
+	// before the member counts as not observed: within it Held is true and the group holds (decides
+	// nothing, changes no condition). 0 = no grace (a failed check counts at once).
+	Grace time.Duration
+	// Slow (--member-check-slow) is the time over which a check that answered is reported slow
+	// (0 = DefaultCheckSlow).
+	Slow time.Duration
+	// Log receives one line per failed or slow check, and when a member answers again (nil = the
+	// controller-runtime logger "member-check").
+	Log func(msg string, keysAndValues ...any)
 
 	mu      sync.Mutex
 	entries map[string]*cacheEntry
@@ -205,6 +215,11 @@ type cacheEntry struct {
 	snap *MemberSnapshot
 	err  error
 	at   time.Time
+	// failingSince is the time of the first failed check after the last success (zero while the
+	// checks succeed), failures the number of failed checks since, lastGood the last success.
+	failingSince time.Time
+	failures     int
+	lastGood     time.Time
 }
 
 func (c *SnapshotCache) now() time.Time {
@@ -233,8 +248,14 @@ func (c *SnapshotCache) entry(host string) *cacheEntry {
 	return e
 }
 
-// Snapshot returns a snapshot no older than TTL.
+// Snapshot returns a snapshot no older than TTL (the member is named by its address).
 func (c *SnapshotCache) Snapshot(ctx context.Context, t instanceset.Target) (*MemberSnapshot, error) {
+	return c.SnapshotMember(ctx, t, t.Host)
+}
+
+// SnapshotMember returns a snapshot no older than TTL; member names the member in the log and the
+// metrics ("<namespace>/<set>/<member>").
+func (c *SnapshotCache) SnapshotMember(ctx context.Context, t instanceset.Target, member string) (*MemberSnapshot, error) {
 	e := c.entry(t.Host)
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -250,13 +271,74 @@ func (c *SnapshotCache) Snapshot(ctx context.Context, t instanceset.Target) (*Me
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	snap, err := c.Observer.Snapshot(ctx, t)
+	start := c.now()
+	snap, err := c.Observer.Snapshot(withMember(ctx, member), t)
 	<-c.sem
 	c.mu.Lock()
 	c.reads++
 	c.mu.Unlock()
 	e.snap, e.err, e.at = snap, err, c.now()
+	c.record(e, member, err, start, e.at)
 	return snap, err
+}
+
+// record logs and counts one real check and keeps the member's failure run (e.mu held).
+func (c *SnapshotCache) record(e *cacheEntry, member string, err error, start, end time.Time) {
+	elapsed := end.Sub(start)
+	if err != nil {
+		reason, limit := checkReason(err)
+		if e.failures == 0 {
+			e.failingSince = start
+		}
+		e.failures++
+		checkFailures.WithLabelValues(member, reason).Inc()
+		checkDuration.WithLabelValues(member, "failed").Observe(elapsed.Seconds())
+		c.log("Member check failed", "member", member, "reason", reason, "error", err.Error(),
+			"elapsedMs", elapsed.Milliseconds(), "limitMs", limit.Milliseconds(),
+			"consecutiveFailures", e.failures, "failingForMs", end.Sub(e.failingSince).Milliseconds(),
+			"graceMs", c.Grace.Milliseconds(), "heldInGrace", c.held(e, end))
+		return
+	}
+	if e.failures > 0 {
+		c.log("Member check answers again", "member", member, "failedChecks", e.failures,
+			"failedForMs", start.Sub(e.failingSince).Milliseconds(), "elapsedMs", elapsed.Milliseconds())
+	}
+	e.failures, e.failingSince, e.lastGood = 0, time.Time{}, end
+	slow := c.Slow
+	if slow <= 0 {
+		slow = DefaultCheckSlow
+	}
+	if elapsed > slow {
+		checkSlow.WithLabelValues(member).Inc()
+		checkDuration.WithLabelValues(member, "slow").Observe(elapsed.Seconds())
+		c.log("Member check slow", "member", member, "elapsedMs", elapsed.Milliseconds(), "slowMs", slow.Milliseconds())
+		return
+	}
+	checkDuration.WithLabelValues(member, "ok").Observe(elapsed.Seconds())
+}
+
+func (c *SnapshotCache) log(msg string, kv ...any) {
+	logf := c.Log
+	if logf == nil {
+		logf = checkLog.Info
+	}
+	logf(msg, kv...)
+}
+
+// held: the member's checks fail, it answered before, and the first failure since is less than
+// Grace ago (e.mu held).
+func (c *SnapshotCache) held(e *cacheEntry, now time.Time) bool {
+	return c.Grace > 0 && e.failures > 0 && !e.lastGood.IsZero() && now.Sub(e.failingSince) < c.Grace
+}
+
+// Held says whether the member at host is within its grace: its last check failed, it answered
+// before, and its checks have failed for less than Grace. A member that never answered, or whose
+// checks have failed for Grace or longer, is not held: it is reported as not observed.
+func (c *SnapshotCache) Held(host string) bool {
+	e := c.entry(host)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return c.held(e, c.now())
 }
 
 // Invalidate drops a member's snapshot after a statement changed its state.

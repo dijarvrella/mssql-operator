@@ -72,7 +72,7 @@ func setChangeConcernsGroups() predicate.Predicate {
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Snapshots == nil {
 		pool := &Pool{}
-		r.Snapshots = &SnapshotCache{Observer: pool, TTL: 5 * time.Second, MaxConcurrent: 3}
+		r.Snapshots = &SnapshotCache{Observer: pool, TTL: 5 * time.Second, MaxConcurrent: 3, Grace: r.CheckGrace, Slow: r.CheckSlow}
 		if r.Exec == nil {
 			r.Exec = pool
 		}
