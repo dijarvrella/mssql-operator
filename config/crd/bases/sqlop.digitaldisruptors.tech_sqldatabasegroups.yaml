@@ -509,6 +509,19 @@ spec:
                         type: string
                       step:
                         description: Step last started (resumable).
+                        enum:
+                        - Planned
+                        - AddReplica
+                        - Join
+                        - Seeding
+                        - Settle
+                        - RemoveSource
+                        - DetachSource
+                        - DropSourceCopy
+                        - Done
+                        - AbortRemoveTarget
+                        - AbortDetachTarget
+                        - AbortDropTargetCopy
                         type: string
                       stepStartedAt:
                         description: StepStartedAt is when the current step was recorded;
