@@ -337,20 +337,28 @@ func TestEnvSchemaValidation(t *testing.T) {
 	if err := k8sClient.Update(ctx, set); err == nil || !strings.Contains(err.Error(), "edition is immutable") {
 		t.Fatalf("edition switch must be refused: %v", err)
 	}
-	set = h.fresh()
-	set.Spec.Members[0].Name = "x"
-	if err := k8sClient.Update(ctx, set); err == nil || !strings.Contains(err.Error(), "permanent") {
-		t.Fatalf("member rename must be refused: %v", err)
-	}
+	// SQLOP-19: member names are no longer checked by the schema (it cannot see status); the
+	// controller refuses a renamed or removed member (TestEnvMemberRenameRefusedByController).
 
 	bad := map[string]func(s *sqlv1alpha1.SQLInstanceSet){
 		"image by tag":       func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Image = "ghcr.io/x/y:latest" },
 		"eula":               func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.AcceptEULA = false },
 		"max server memory":  func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Memory.MaxServerMemoryMB = 1023 },
-		"two members":        func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Members = s.Spec.Members[:2] },
+		"one member":         func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Members = s.Spec.Members[:1] },
+		"seventeen members":  func(s *sqlv1alpha1.SQLInstanceSet) { withMembers(s, 17) },
 		"duplicate members":  func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Members[1].Name = "a" },
 		"unknown edition":    func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Edition = "Developer" },
-		"member without pin": func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Members[0].NodeSelector = nil },
+		"empty pool selector": func(s *sqlv1alpha1.SQLInstanceSet) {
+			s.Spec.Placement = &sqlv1alpha1.InstanceSetPlacement{NodeSelector: map[string]string{}}
+		},
+		"unknown spread": func(s *sqlv1alpha1.SQLInstanceSet) {
+			s.Spec.Placement = poolPlacement()
+			s.Spec.Placement.Spread = "Sideways"
+		},
+		"five concurrent moves": func(s *sqlv1alpha1.SQLInstanceSet) {
+			s.Spec.Rebalance = &sqlv1alpha1.RebalanceSpec{MaxConcurrentMoves: 5}
+		},
+		"maxMembers above 16": func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.ScaleOut = &sqlv1alpha1.ScaleOutSpec{MaxMembers: 17} },
 		"reclaim Delete": func(s *sqlv1alpha1.SQLInstanceSet) {
 			s.Spec.Storage.ReclaimPolicy = corev1.PersistentVolumeReclaimDelete
 		},
@@ -370,6 +378,31 @@ func TestEnvSchemaValidation(t *testing.T) {
 		mutate(s)
 		if err := k8sClient.Create(ctx, s); err == nil {
 			t.Errorf("%s: create should have been refused", name)
+		}
+	}
+
+	// SQLOP-19: the schema accepts 2..16 members, a pool placement without member pins and the
+	// planner's settings (the controller still refuses what this version does not act on).
+	for name, mutate := range map[string]func(s *sqlv1alpha1.SQLInstanceSet){
+		"two-members":     func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Members = s.Spec.Members[:2] },
+		"sixteen-members": func(s *sqlv1alpha1.SQLInstanceSet) { withMembers(s, 16) },
+		"pool-placement": func(s *sqlv1alpha1.SQLInstanceSet) {
+			s.Spec.Placement = poolPlacement()
+			s.Spec.Placement.Spread = sqlv1alpha1.SpreadPreferred
+			for i := range s.Spec.Members {
+				s.Spec.Members[i].NodeSelector = nil
+			}
+		},
+		"rebalance": func(s *sqlv1alpha1.SQLInstanceSet) {
+			s.Spec.Rebalance = &sqlv1alpha1.RebalanceSpec{Enabled: true, MaxConcurrentMoves: 4}
+			s.Spec.ScaleOut = &sqlv1alpha1.ScaleOutSpec{MaxMembers: 5}
+		},
+	} {
+		s := newTestSet(h.ns)
+		s.Name = "scale-" + name
+		mutate(s)
+		if err := k8sClient.Create(ctx, s); err != nil {
+			t.Errorf("%s: the schema must accept it: %v", name, err)
 		}
 	}
 
@@ -1732,5 +1765,31 @@ func TestEnvMemberSizeOverride(t *testing.T) {
 	h.reconcile()
 	if c := apimeta.FindStatusCondition(h.fresh().Status.Conditions, CondSizingBelowRecommended); c == nil || c.Status != metav1.ConditionFalse {
 		t.Fatalf("SizingBelowRecommended must clear: %+v", c)
+	}
+}
+
+// SQLOP-19: the member name rule moved from the schema to the controller. A rename (a member
+// removed and another appended) is stored, and the controller reports the set invalid and changes
+// nothing, as the schema did before by refusing the write.
+func TestEnvMemberRenameRefusedByController(t *testing.T) {
+	h := newHarness(t)
+	ctx := context.Background()
+	h.reconcile()
+	set := h.fresh()
+	if len(set.Status.Members) != 3 {
+		t.Fatalf("status members after the first reconcile: %+v", set.Status.Members)
+	}
+	set.Spec.Members[0].Name = "x"
+	if err := k8sClient.Update(ctx, set); err != nil {
+		t.Fatalf("the schema no longer checks member names: %v", err)
+	}
+	h.reconcile()
+	set = h.fresh()
+	c := apimeta.FindStatusCondition(set.Status.Conditions, CondValid)
+	if c == nil || c.Status != metav1.ConditionFalse || !strings.Contains(c.Message, `member "a" was removed from spec.members`) {
+		t.Fatalf("rename must make the set invalid: %+v", c)
+	}
+	if err := h.get(StatefulSetName(set, "x"), &appsv1.StatefulSet{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("no StatefulSet may be created for the renamed member: %v", err)
 	}
 }
