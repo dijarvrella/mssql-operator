@@ -127,7 +127,7 @@ func TestMemberCPUOnlyWithAnEvenLayout(t *testing.T) {
 	if r.Recommended || r.Reason != ReasonLayoutUneven || !strings.Contains(r.Message, "LayoutUneven is True") {
 		t.Fatalf("an uneven layout (condition) holds a per-member rule back: %+v", r)
 	}
-	// The groups' recorded placement outside mean +-1 counts as uneven too.
+	// The groups' recorded placement outside [floor, ceil] of the mean counts as uneven too.
 	uneven := map[string]int{"a": 14, "b": 10, "c": 10}
 	r = decide(series(t0, 30, hotA), func(in *Inputs) { in.RecordedCopies, in.PlannerCanAct = uneven, true })
 	if r.Recommended || r.Reason != ReasonLayoutUneven || !strings.Contains(r.Message, "a 14") {

@@ -310,7 +310,14 @@ func TestRecordedCopies(t *testing.T) {
 		t.Fatalf("3/2/0 is uneven: %v %s", uneven, why)
 	}
 	if uneven, _ := unevenRecorded(map[string]int{"a": 3, "b": 2, "c": 2}); uneven {
-		t.Fatal("3/2/2 is within mean +-1")
+		t.Fatal("3/2/2 is within [floor, ceil] of the mean 2.3")
+	}
+	// The same rule as #53's planner: mean 2 exactly, so 3 and 1 are outside [2, 2].
+	if uneven, _ := unevenRecorded(map[string]int{"a": 3, "b": 1, "c": 2}); !uneven {
+		t.Fatal("3/1/2 is uneven")
+	}
+	if !layoutEven(map[string]int{"a": 5}) || !layoutEven(nil) {
+		t.Fatal("one member or none is even")
 	}
 	if in := InputsFor(set, list, nil, t0); in.Members != 4 || in.ScaleInProgress != dJoining {
 		t.Fatalf("%+v", in)
