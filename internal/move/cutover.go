@@ -699,9 +699,20 @@ func (r *Reconciler) tailOnRecord(ctx context.Context, st *state, sdb *SourceDB,
 		r.cutoverBlocked(st, "RecordUnreadable", err.Error())
 		return true
 	}
-	for i := range st.hist.Logs {
+	// A recorded chain extra (an attempt's file msdb does not know, merged into the history) is
+	// part of the chain, never the proof that the tail was taken: only the source's own msdb row
+	// is. The newest match wins.
+	extras := map[string]bool{}
+	if _, rec, err := r.readLedger(ctx, mv); err == nil && rec != nil {
+		for _, b := range rec.ChainExtras {
+			for _, d := range b.Devices {
+				extras[d] = true
+			}
+		}
+	}
+	for i := len(st.hist.Logs) - 1; i >= 0; i-- {
 		l := &st.hist.Logs[i]
-		if len(l.Devices) == 1 && slices.Contains(devices, l.Devices[0]) {
+		if len(l.Devices) == 1 && slices.Contains(devices, l.Devices[0]) && !extras[l.Devices[0]] {
 			c.TailURL = l.Devices[0]
 			c.Tail = ref(l)
 			c.StoppedAt = mt(l.Finished)
