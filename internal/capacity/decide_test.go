@@ -190,8 +190,8 @@ func TestCoolDownCapAndScaleInProgress(t *testing.T) {
 	if r := decide(hot, func(in *Inputs) { in.Members = 16 }); r.Recommended || r.Reason != ReasonMaxMembers {
 		t.Fatalf("default maxMembers 16: %+v", r)
 	}
-	r = decide(hot, func(in *Inputs) { in.ScaleInProgress = "member d is Joining" })
-	if r.Recommended || r.Reason != ReasonScaleInProgress || !strings.Contains(r.Message, "member d is Joining") {
+	r = decide(hot, func(in *Inputs) { in.ScaleInProgress = dJoining })
+	if r.Recommended || r.Reason != ReasonScaleInProgress || !strings.Contains(r.Message, dJoining) {
 		t.Fatalf("scale event running: %+v", r)
 	}
 }

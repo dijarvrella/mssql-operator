@@ -41,6 +41,9 @@ import (
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 )
 
+// dJoining is the running scale event the tests use.
+const dJoining = "member d is Joining"
+
 // scriptedSampler answers every member with raw(host); fail lists hosts that do not answer.
 type scriptedSampler struct {
 	mu    sync.Mutex
@@ -211,7 +214,7 @@ func TestInputsFromTheSet(t *testing.T) {
 		t.Fatalf("a member in spec without status: %q", in.ScaleInProgress)
 	}
 	set.Status.Members = append(set.Status.Members, sqlv1alpha1.MemberStatus{Name: "d", Phase: sqlv1alpha1.MemberJoining})
-	if in := InputsFor(set, nil, nil, t0); in.ScaleInProgress != "member d is Joining" {
+	if in := InputsFor(set, nil, nil, t0); in.ScaleInProgress != dJoining {
 		t.Fatalf("%q", in.ScaleInProgress)
 	}
 }
@@ -246,7 +249,7 @@ func TestRecordedCopies(t *testing.T) {
 	if uneven, _ := unevenRecorded(map[string]int{"a": 3, "b": 2, "c": 2}); uneven {
 		t.Fatal("3/2/2 is within mean +-1")
 	}
-	if in := InputsFor(set, list, nil, t0); in.Members != 4 || in.ScaleInProgress != "member d is Joining" {
+	if in := InputsFor(set, list, nil, t0); in.Members != 4 || in.ScaleInProgress != dJoining {
 		t.Fatalf("%+v", in)
 	}
 }
