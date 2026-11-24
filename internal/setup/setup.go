@@ -70,8 +70,11 @@ type Options struct {
 	MoveSourcesFile string
 	// DatabaseMove lets tests replace the move controller's SQL access; nil uses the real one.
 	DatabaseMove *move.Reconciler
-	// Capacity lets tests replace the capacity sampler (SQLOP-20); nil uses the real one, which
-	// samples every member once a minute and writes ScaleOutRecommended (it acts on nothing).
+	// EnableCapacitySampler is --capacity-sampler (default off): sample every member once a minute
+	// as sa and write ScaleOutRecommended (SQLOP-20; it acts on nothing).
+	EnableCapacitySampler bool
+	// Capacity lets tests replace the capacity sampler; nil uses the real one. Used only with
+	// EnableCapacitySampler.
 	Capacity *capacity.Runner
 }
 
@@ -126,16 +129,18 @@ func Controllers(mgr ctrl.Manager, opts Options) error {
 	if err := mr.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("SQLDatabaseMove controller: %w", err)
 	}
-	cr := opts.Capacity
-	if cr == nil {
-		cr = &capacity.Runner{}
-	}
-	cr.Reader, cr.Client = mgr.GetAPIReader(), mgr.GetClient()
-	if cr.Recorder == nil {
-		cr.Recorder = mgr.GetEventRecorder("sqlinstanceset-capacity")
-	}
-	if err := mgr.Add(cr); err != nil {
-		return fmt.Errorf("capacity sampler: %w", err)
+	if opts.EnableCapacitySampler {
+		cr := opts.Capacity
+		if cr == nil {
+			cr = &capacity.Runner{}
+		}
+		cr.Reader, cr.Client = mgr.GetAPIReader(), mgr.GetClient()
+		if cr.Recorder == nil {
+			cr.Recorder = mgr.GetEventRecorder("sqlinstanceset-capacity")
+		}
+		if err := mgr.Add(cr); err != nil {
+			return fmt.Errorf("capacity sampler: %w", err)
+		}
 	}
 
 	if !opts.EnableLegacyControllers {

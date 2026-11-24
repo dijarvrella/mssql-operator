@@ -117,10 +117,11 @@ func (w *Window) Add(t Tick) {
 	w.Ticks = w.Ticks[cut:]
 }
 
-// Latest is the newest tick (zero Tick when empty).
-func (w *Window) Latest() Tick {
-	if len(w.Ticks) == 0 {
-		return Tick{}
+// Prune drops the previous readings of members no longer in keep (removed members).
+func (w *Window) Prune(keep map[string]bool) {
+	for m := range w.prev {
+		if !keep[m] {
+			delete(w.prev, m)
+		}
 	}
-	return w.Ticks[len(w.Ticks)-1]
 }

@@ -47,7 +47,7 @@ func TestSQLServerCapacitySample(t *testing.T) {
 		}
 		t.Logf("sample %d (%s): %+v", i+1, e.Edition, *raw)
 		switch {
-		case raw.Ticks <= 0 || raw.ProcessCPUms < 0 || raw.CPUCount <= 0:
+		case raw.Ticks <= 0 || raw.ProcessCPUms < 0:
 			t.Fatalf("CPU counters: %+v", raw)
 		case raw.MaxWorkers <= 0 || raw.Workers <= 0 || raw.Workers > raw.MaxWorkers:
 			t.Fatalf("workers: %d of %d", raw.Workers, raw.MaxWorkers)

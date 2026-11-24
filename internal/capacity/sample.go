@@ -29,7 +29,6 @@ import (
 	"net"
 	"net/url"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 
@@ -46,9 +45,10 @@ type Raw struct {
 	// count is (in a container it sees the node's CPUs, not its limit).
 	ProcessCPUms int64
 	Ticks        int64
-	CPUCount     int64
-	// MaxWorkers is max worker threads in effect, Workers the worker threads that exist now on the
-	// online schedulers.
+	// MaxWorkers is max worker threads in effect; Workers the workers running a task now on the
+	// online schedulers (active_workers_count). Not current_workers_count: that also counts idle
+	// workers the pool keeps after a burst (77 of 256, 30%, on an idle dev member in run
+	// 45476830497), so a member would look busy long after the work ended.
 	MaxWorkers int64
 	Workers    int64
 	// HADRRequests are requests running availability group work now (HADR*, DB MIRROR*,
@@ -68,8 +68,8 @@ type Raw struct {
 // ignore the padding.
 const SampleSQL = `SET NOCOUNT ON; SET LOCK_TIMEOUT 5000;
 SELECT CAST(i.process_kernel_time_ms + i.process_user_time_ms AS bigint), CAST(i.ms_ticks AS bigint),
-  CAST(i.cpu_count AS bigint), CAST(i.max_workers_count AS bigint),
-  ISNULL((SELECT SUM(CAST(s.current_workers_count AS bigint)) FROM sys.dm_os_schedulers s WHERE s.status = N'VISIBLE ONLINE'), 0),
+  CAST(i.max_workers_count AS bigint),
+  ISNULL((SELECT SUM(CAST(s.active_workers_count AS bigint)) FROM sys.dm_os_schedulers s WHERE s.status = N'VISIBLE ONLINE'), 0),
   (SELECT COUNT_BIG(*) FROM sys.dm_exec_requests r WHERE r.command LIKE N'HADR%' OR r.command LIKE N'DB MIRROR%' OR r.command LIKE N'PARALLEL REDO%'),
   ISNULL((SELECT MAX(CAST(p.cntr_value AS bigint)) FROM sys.dm_os_performance_counters p
     WHERE p.object_name LIKE N'%Buffer Manager%' AND p.counter_name = N'Page life expectancy'), -1),
@@ -107,6 +107,9 @@ type Pool struct {
 type memberDB struct {
 	db     *sql.DB
 	dialer *countingDialer
+	// host and port are the member's address, compared as they are (an IPv6 address has colons).
+	host string
+	port int
 }
 
 // countingDialer counts the connections it opens (each one is a login).
@@ -169,9 +172,8 @@ func (p *Pool) member(t instanceset.Target) (*memberDB, error) {
 		return m, nil
 	}
 	// New credentials for the same address: close the old connection.
-	prefix := fmt.Sprintf("%s:%d/", t.Host, t.Port)
 	for old, m := range p.dbs {
-		if strings.HasPrefix(old, prefix) {
+		if m.host == t.Host && m.port == t.Port {
 			_ = m.db.Close()
 			delete(p.dbs, old)
 		}
@@ -186,7 +188,7 @@ func (p *Pool) member(t instanceset.Target) (*memberDB, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxIdleTime(10 * time.Minute)
-	m := &memberDB{db: db, dialer: d}
+	m := &memberDB{db: db, dialer: d, host: t.Host, port: t.Port}
 	p.dbs[k] = m
 	return m, nil
 }
@@ -205,8 +207,7 @@ func (p *Pool) Forget(keep map[string]bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for k, m := range p.dbs {
-		host, _, _ := strings.Cut(k, ":")
-		if !keep[host] {
+		if !keep[m.host] {
 			_ = m.db.Close()
 			delete(p.dbs, k)
 		}
@@ -222,7 +223,7 @@ func (p *Pool) Sample(ctx context.Context, t instanceset.Target) (*Raw, error) {
 	ctx, cancel := context.WithTimeout(ctx, sampleTimeout)
 	defer cancel()
 	r := &Raw{}
-	if err := m.db.QueryRowContext(ctx, SampleSQL).Scan(&r.ProcessCPUms, &r.Ticks, &r.CPUCount, &r.MaxWorkers, &r.Workers,
+	if err := m.db.QueryRowContext(ctx, SampleSQL).Scan(&r.ProcessCPUms, &r.Ticks, &r.MaxWorkers, &r.Workers,
 		&r.HADRRequests, &r.PLE, &r.GrantsPending, &r.Copies, &r.DataVolumePercent); err != nil {
 		return nil, sanitize(err)
 	}

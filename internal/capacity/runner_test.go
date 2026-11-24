@@ -112,7 +112,7 @@ func TestRunnerWritesTheConditionAndOneEvent(t *testing.T) {
 	s := &scriptedSampler{raw: func(string) Raw {
 		mu.Lock()
 		defer mu.Unlock()
-		return Raw{ProcessCPUms: cpu, Ticks: cpu * 4, CPUCount: 2, MaxWorkers: 576, Workers: 40, PLE: 4000, Copies: copies, DataVolumePercent: 30}
+		return Raw{ProcessCPUms: cpu, Ticks: cpu * 4, MaxWorkers: 576, Workers: 40, PLE: 4000, Copies: copies, DataVolumePercent: 30}
 	}}
 	r, c, rec, now := newRunner(t, s, set, sec)
 	step := func() {
@@ -124,12 +124,13 @@ func TestRunnerWritesTheConditionAndOneEvent(t *testing.T) {
 	}
 	step()
 	// The second pass has CPU numbers; an unchanged status and reason is rewritten with fresh
-	// numbers only after messageRefresh (each write wakes the set's controller).
+	// numbers only after messageRefresh (each write wakes the set's controller). 11 min measured
+	// is not headroom yet: the longest rule needs 60.
 	*now = now.Add(messageRefresh)
 	step()
 	cnd := condOf(t, c)
-	if cnd == nil || cnd.Status != metav1.ConditionFalse || cnd.Reason != ReasonHeadroom || !strings.Contains(cnd.Message, "set CPU 25% of limits") {
-		t.Fatalf("headroom: %+v", cnd)
+	if cnd == nil || cnd.Status != metav1.ConditionFalse || cnd.Reason != ReasonNotMeasured || !strings.Contains(cnd.Message, "set CPU 25% of limits") {
+		t.Fatalf("not measured long enough: %+v", cnd)
 	}
 	if len(rec.Events) != 0 {
 		t.Fatal("no event while there is headroom")
@@ -156,6 +157,25 @@ func TestRunnerWritesTheConditionAndOneEvent(t *testing.T) {
 	step()
 	if len(rec.Events) != 0 {
 		t.Fatal("one event per transition, not per pass")
+	}
+	// An operator restart or leader change: a new runner with an empty window keeps the True
+	// condition instead of writing False, and sends no second event when the rule holds again.
+	r2 := &Runner{Reader: c, Client: c, Recorder: rec, SQL: s, Now: r.Now, Collector: NewCollector()}
+	mu.Lock()
+	copies = 10
+	mu.Unlock()
+	*now = now.Add(time.Minute)
+	r2.Pass(context.Background())
+	if cnd := condOf(t, c); cnd.Status != metav1.ConditionTrue || cnd.Reason != RuleCopiesPerMember {
+		t.Fatalf("a restart must not flip the recommendation: %+v", cnd)
+	}
+	mu.Lock()
+	copies = 120
+	mu.Unlock()
+	*now = now.Add(time.Minute)
+	r2.Pass(context.Background())
+	if len(rec.Events) != 0 {
+		t.Fatal("no second event after a restart")
 	}
 	// Metrics of the newest tick.
 	reg := prometheus.NewPedanticRegistry()
@@ -192,6 +212,34 @@ func TestRunnerMemberDown(t *testing.T) {
 	}
 }
 
+// The sa Secret cannot be read: the condition says the set is not measured (a True condition is
+// not left standing on a measurement that stopped).
+func TestRunnerSecretUnreadable(t *testing.T) {
+	set, _ := capacitySet()
+	set.Status.Conditions = []metav1.Condition{{Type: sqlv1alpha1.ConditionScaleOutRecommended, Status: metav1.ConditionTrue,
+		Reason: RuleSetCPU, Message: "old", LastTransitionTime: metav1.NewTime(t0)}}
+	s := &scriptedSampler{raw: func(string) Raw { return Raw{} }}
+	r, c, _, _ := newRunner(t, s, set)
+	r.Pass(context.Background())
+	if cnd := condOf(t, c); cnd.Status != metav1.ConditionFalse || cnd.Reason != ReasonNotMeasured || !strings.Contains(cnd.Message, "sa Secret sa") {
+		t.Fatalf("%+v", cnd)
+	}
+	if len(s.calls) != 0 {
+		t.Fatalf("nothing sampled without the password: %v", s.calls)
+	}
+}
+
+func TestEventNoteIsShort(t *testing.T) {
+	f := &Finding{Rule: RuleMemberCPU, Member: "a", Text: strings.Repeat("x", 2000), Since: t0}
+	n := eventNote(Result{Recommended: true, Reason: RuleMemberCPU, Finding: f, Message: strings.Repeat("y", 3000)})
+	if len(n) > maxEventNote || !strings.HasPrefix(n, "MemberCPU: member a") || strings.Contains(n, "y") {
+		t.Fatalf("%d bytes: %.80s", len(n), n)
+	}
+	if n := eventNote(Result{Reason: RuleSetCPU, Finding: &Finding{Rule: RuleSetCPU, Text: "t", Since: t0}}); !strings.Contains(n, "see condition ScaleOutRecommended") {
+		t.Fatal(n)
+	}
+}
+
 // Inputs from the set: limits from spec, maxima from spec, the newest member added or removed, and
 // Joining / missing members as a running scale event.
 func TestInputsFromTheSet(t *testing.T) {
@@ -206,9 +254,24 @@ func TestInputsFromTheSet(t *testing.T) {
 		{Type: instanceset.CondValid, Status: metav1.ConditionTrue, ObservedGeneration: set.Generation}}
 	in := InputsFor(set, nil, nil, t0)
 	if in.MaxMembers != 4 || in.MaxCopiesPerMember != 50 || in.MaxDataVolumePercent != 60 || !in.LayoutUneven ||
-		!in.LastScaleEvent.Equal(added.Time) || in.ScaleInProgress != "" || in.Members != 3 {
+		!in.LastScaleEvent.Equal(added.Time) || in.ScaleInProgress != "" || in.Members != 3 || in.PlannerCanAct {
 		t.Fatalf("%+v", in)
 	}
+	// The planner can act only with spec.rebalance.enabled and RebalanceOff not True.
+	set.Spec.Rebalance.Enabled = true
+	if in := InputsFor(set, nil, nil, t0); !in.PlannerCanAct {
+		t.Fatalf("rebalance enabled: %+v", in)
+	}
+	set.Status.Conditions = append(set.Status.Conditions, metav1.Condition{Type: sqlv1alpha1.ConditionRebalanceOff, Status: metav1.ConditionTrue})
+	if in := InputsFor(set, nil, nil, t0); in.PlannerCanAct {
+		t.Fatalf("RebalanceOff True: %+v", in)
+	}
+	// A Drained member does not count against maxMembers.
+	set.Status.Members[1].Phase = sqlv1alpha1.MemberDrained
+	if in := InputsFor(set, nil, nil, t0); in.Members != 2 {
+		t.Fatalf("b Drained: %d members", in.Members)
+	}
+	set.Status.Members[1].Phase = sqlv1alpha1.MemberActive
 	set.Spec.Members = append(set.Spec.Members, sqlv1alpha1.InstanceSetMember{Name: "d"})
 	if in := InputsFor(set, nil, nil, t0); !strings.Contains(in.ScaleInProgress, "member d") {
 		t.Fatalf("a member in spec without status: %q", in.ScaleInProgress)
@@ -251,5 +314,12 @@ func TestRecordedCopies(t *testing.T) {
 	}
 	if in := InputsFor(set, list, nil, t0); in.Members != 4 || in.ScaleInProgress != dJoining {
 		t.Fatalf("%+v", in)
+	}
+	// Draining and Drained members are leaving: their copies are not counted (ServingMembers
+	// includes them).
+	set.Status.Members[0].Phase = sqlv1alpha1.MemberDraining
+	set.Status.Members[2].Phase = sqlv1alpha1.MemberDrained
+	if got := recordedCopies(set, list); len(got) != 1 || got["b"] != 2 {
+		t.Fatalf("a Draining, c Drained: %v", got)
 	}
 }

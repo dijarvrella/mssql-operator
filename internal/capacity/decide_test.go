@@ -62,8 +62,8 @@ func TestSetCPUNeedsItsWholeWindow(t *testing.T) {
 	if !r.Recommended || r.Reason != RuleSetCPU || !strings.Contains(r.Message, "70%") {
 		t.Fatalf("60 min above 65%%: %+v", r)
 	}
-	if r := decide(series(t0, 59, hot), nil); r.Recommended || r.Reason != ReasonHeadroom {
-		t.Fatalf("59 min is not the window: %+v", r)
+	if r := decide(series(t0, 59, hot), nil); r.Recommended || r.Reason != ReasonNotMeasured || !r.KeepPrevious {
+		t.Fatalf("59 min is not the window, and not headroom either: %+v", r)
 	}
 	// One minute at 60% in the middle breaks the run.
 	r = decide(series(t0, 60, func(i int, n string, m *Measure) {
@@ -81,11 +81,32 @@ func TestSetCPUNeedsItsWholeWindow(t *testing.T) {
 	if r := decide(ticks, nil); r.Recommended {
 		t.Fatalf("a 5 min gap resets the window: %+v", r)
 	}
-	// A member that did not answer in a tick: the set-wide figure is unknown there.
+	// A member that did not answer in a tick: the set-wide figure is unknown there, and the tick
+	// is skipped, not a reset (review of #54).
 	ticks = series(t0, 60, hot)
 	delete(ticks[10].Members, "b")
+	if r := decide(ticks, nil); !r.Recommended || r.Reason != RuleSetCPU {
+		t.Fatalf("one missing tick does not reset the window: %+v", r)
+	}
+	// Unknown for longer than MaxGap: the known ticks are too far apart, the run ends there.
+	ticks = series(t0, 60, hot)
+	for i := 10; i < 15; i++ {
+		delete(ticks[i].Members, "b")
+	}
 	if r := decide(ticks, nil); r.Recommended {
-		t.Fatalf("an unanswered member breaks the set-wide run: %+v", r)
+		t.Fatalf("5 unknown ticks in a row are a gap: %+v", r)
+	}
+}
+
+func TestPerMemberRuleSkipsAMissingTick(t *testing.T) {
+	ticks := series(t0, 30, func(_ int, n string, m *Measure) {
+		if n == "a" {
+			m.CPUCores = 0.85
+		}
+	})
+	delete(ticks[15].Members, "a")
+	if r := decide(ticks, nil); !r.Recommended || r.Reason != RuleMemberCPU {
+		t.Fatalf("a missed one tick of 30 min above 80%%: %+v", r)
 	}
 }
 
@@ -102,18 +123,36 @@ func TestMemberCPUOnlyWithAnEvenLayout(t *testing.T) {
 	if r := decide(series(t0, 29, hotA), nil); r.Recommended {
 		t.Fatalf("29 min: %+v", r)
 	}
-	r = decide(series(t0, 30, hotA), func(in *Inputs) { in.LayoutUneven = true })
+	r = decide(series(t0, 30, hotA), func(in *Inputs) { in.LayoutUneven, in.PlannerCanAct = true, true })
 	if r.Recommended || r.Reason != ReasonLayoutUneven || !strings.Contains(r.Message, "LayoutUneven is True") {
 		t.Fatalf("an uneven layout (condition) holds a per-member rule back: %+v", r)
 	}
 	// The groups' recorded placement outside mean +-1 counts as uneven too.
-	r = decide(series(t0, 30, hotA), func(in *Inputs) { in.RecordedCopies = map[string]int{"a": 14, "b": 10, "c": 10} })
+	uneven := map[string]int{"a": 14, "b": 10, "c": 10}
+	r = decide(series(t0, 30, hotA), func(in *Inputs) { in.RecordedCopies, in.PlannerCanAct = uneven, true })
 	if r.Recommended || r.Reason != ReasonLayoutUneven || !strings.Contains(r.Message, "a 14") {
 		t.Fatalf("recorded copies uneven: %+v", r)
 	}
 	// Even recorded placement: the rule counts.
-	if r := decide(series(t0, 30, hotA), func(in *Inputs) { in.RecordedCopies = map[string]int{"a": 11, "b": 10, "c": 10} }); !r.Recommended {
+	if r := decide(series(t0, 30, hotA), func(in *Inputs) {
+		in.RecordedCopies, in.PlannerCanAct = map[string]int{"a": 11, "b": 10, "c": 10}, true
+	}); !r.Recommended {
 		t.Fatalf("recorded copies even: %+v", r)
+	}
+	// Uneven, but nothing will rebalance (spec.rebalance off, or RebalanceOff True): no gate.
+	if r := decide(series(t0, 30, hotA), func(in *Inputs) { in.RecordedCopies, in.LayoutUneven = uneven, true }); !r.Recommended || r.Reason != RuleMemberCPU {
+		t.Fatalf("uneven with the planner off must not hold the rule back forever: %+v", r)
+	}
+}
+
+func TestDataVolumeIsNeverGated(t *testing.T) {
+	r := decide(series(t0, 1, func(_ int, n string, m *Measure) {
+		if n == "c" {
+			m.DataVolumePercent = 90
+		}
+	}), func(in *Inputs) { in.LayoutUneven, in.PlannerCanAct = true, true })
+	if !r.Recommended || r.Reason != RuleDataVolume || r.Finding.Member != "c" {
+		t.Fatalf("uneven layout and a full data volume: %+v", r)
 	}
 }
 
@@ -207,8 +246,31 @@ func TestHeadroomAndNotMeasured(t *testing.T) {
 			t.Errorf("headroom message lacks %q: %s", want, r.Message)
 		}
 	}
-	if r := Decide(Inputs{Now: t0}); r.Reason != ReasonNotMeasured {
+	if r := Decide(Inputs{Now: t0}); r.Reason != ReasonNotMeasured || !r.KeepPrevious {
 		t.Fatalf("no ticks: %+v", r)
+	}
+	// Just after a restart or a leader change: a few quiet minutes are not headroom.
+	r = decide(series(t0, 0, nil), nil)
+	if r.Reason != ReasonNotMeasured || !r.KeepPrevious || strings.Contains(r.Message, "measured over the last 0s") {
+		t.Fatalf("an empty window: %+v", r)
+	}
+	if r := decide(series(t0, 5, nil), nil); r.Reason != ReasonNotMeasured || !strings.Contains(r.Message, "measured for 5m0s of the 1h0m0s") {
+		t.Fatalf("5 min measured: %+v", r)
+	}
+	// Nobody answered in the newest tick.
+	ticks := series(t0, 90, nil)
+	ticks[len(ticks)-1].Members = map[string]Measure{}
+	if r := decide(ticks, nil); r.Reason != ReasonNotMeasured || !r.KeepPrevious {
+		t.Fatalf("no member answered: %+v", r)
+	}
+	// Members without a CPU limit are named, not judged.
+	r = decide(series(t0, 90, func(_ int, n string, m *Measure) {
+		if n == "b" {
+			m.CPULimitCores = 0
+		}
+	}), nil)
+	if r.Reason != ReasonHeadroom || !strings.Contains(r.Message, "no CPU limit on b") {
+		t.Fatalf("no CPU limit: %+v", r)
 	}
 	if r := Decide(Inputs{Now: t0.Add(10 * time.Minute), Ticks: series(t0, 5, nil), Members: 3}); r.Reason != ReasonNotMeasured {
 		t.Fatalf("stale ticks: %+v", r)
@@ -242,5 +304,10 @@ func TestWindowCPUFromCounters(t *testing.T) {
 	}
 	if len(w.Ticks) != 11 || !w.Ticks[0].At.Equal(t0.Add(4*time.Minute)) {
 		t.Fatalf("keep 10 min: %d ticks from %s", len(w.Ticks), w.Ticks[0].At)
+	}
+	w.Measure("b", "10.0.0.3", Raw{ProcessCPUms: 1, Ticks: 1}, 1)
+	w.Prune(map[string]bool{"a": true})
+	if _, ok := w.prev["b"]; ok || len(w.prev) != 1 {
+		t.Fatalf("a removed member's reading is pruned: %+v", w.prev)
 	}
 }

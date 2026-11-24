@@ -66,6 +66,7 @@ func main() {
 	var allowPlannedMoves bool
 	var allowAutomaticResync, allowAutomaticRejoin bool
 	var moveSourcesFile string
+	var capacitySampler bool
 	var memberCheckGrace, memberCheckSlow time.Duration
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
@@ -108,6 +109,9 @@ func main() {
 		"Allowlist of old-tier source endpoints for SQLDatabaseMove (address, credential Secret, "+
 			"certificate pin). Empty (the default) disables every source access of the move controller. "+
 			"Mount it from a ConfigMap only cluster admins write.")
+	flag.BoolVar(&capacitySampler, "capacity-sampler", false,
+		"If set, every SQLInstanceSet member is sampled once a minute (CPU, memory, workers, copies, "+
+			"data volume) and the set's condition ScaleOutRecommended is written; it only recommends.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
 	// Zap logger defaults to production (structured JSON). Pass --zap-devel=true on
@@ -224,6 +228,7 @@ func main() {
 		MemberCheckGrace:        memberCheckGrace,
 		MemberCheckSlow:         memberCheckSlow,
 		MoveSourcesFile:         moveSourcesFile,
+		EnableCapacitySampler:   capacitySampler,
 	}); err != nil {
 		setupLog.Error(err, "Failed to set up controllers")
 		os.Exit(1)

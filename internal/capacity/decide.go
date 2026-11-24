@@ -80,6 +80,10 @@ type Inputs struct {
 	MaxDataVolumePercent int32
 	// LayoutUneven: condition LayoutUneven is True on the set (the planner, SQLOP-19).
 	LayoutUneven bool
+	// PlannerCanAct: spec.rebalance.enabled and condition RebalanceOff not True. Only then is an
+	// uneven layout something a rebalance will fix, so only then are the per-member rules held
+	// back by it (review of #54: nothing rebalances otherwise, and the gate would hold forever).
+	PlannerCanAct bool
 	// RecordedCopies are the copies per serving member from the groups' recorded placement
 	// (status.placement); nil = none recorded. Outside mean +-1 the layout counts as uneven.
 	RecordedCopies map[string]int
@@ -106,6 +110,10 @@ type Result struct {
 	// Finding is the rule that holds, also when the cool-down, maxMembers or a running scale event
 	// hold the recommendation back.
 	Finding *Finding
+	// KeepPrevious: the window is too short to judge (an operator restart, a leader change, no
+	// member answered): a True condition is kept rather than replaced, so its Warning event is not
+	// sent again when the rule holds once more.
+	KeepPrevious bool
 }
 
 func withDefaults(in Inputs) Inputs {
@@ -122,18 +130,21 @@ func withDefaults(in Inputs) Inputs {
 }
 
 // run returns since when pred has held without a break, walking back from the newest tick: a tick
-// where pred is false or cannot be judged, or a gap longer than MaxGap, ends it. Zero = not now.
+// where pred is false ends it; a tick where it cannot be judged (a member did not answer) is
+// skipped, and a gap of more than MaxGap between judged ticks ends it. Zero = not now.
 func run(now time.Time, ticks []Tick, pred func(Tick) (holds, known bool)) time.Time {
-	var since, next time.Time
+	var since time.Time
+	next := now // the newest judged tick must be recent too
 	for i := len(ticks) - 1; i >= 0; i-- {
 		t := ticks[i]
-		if next.IsZero() && now.Sub(t.At) > MaxGap {
-			return time.Time{} // the newest sample is too old
-		}
-		if !next.IsZero() && next.Sub(t.At) > MaxGap {
+		if next.Sub(t.At) > MaxGap {
 			break
 		}
-		if h, k := pred(t); !h || !k {
+		h, k := pred(t)
+		if !k {
+			continue
+		}
+		if !h {
 			break
 		}
 		since, next = t.At, t.At
@@ -218,13 +229,16 @@ func unevenRecorded(copies map[string]int) (bool, string) {
 // Decide applies decision S6 to a set's window.
 func Decide(in Inputs) Result {
 	in = withDefaults(in)
-	if len(in.Ticks) == 0 || in.Now.Sub(in.Ticks[len(in.Ticks)-1].At) > MaxGap {
-		return Result{Reason: ReasonNotMeasured, Message: "no recent sample of the members; nothing is recommended until they are measured again"}
+	if len(in.Ticks) == 0 || in.Now.Sub(in.Ticks[len(in.Ticks)-1].At) > MaxGap || len(in.Ticks[len(in.Ticks)-1].Members) == 0 {
+		return Result{Reason: ReasonNotMeasured, KeepPrevious: true, Message: "no recent sample of the members (none answered, or the operator started measuring only now); nothing is recommended or ruled out until they are measured again"}
 	}
 	last := in.Ticks[len(in.Ticks)-1]
-	uneven, unevenWhy := unevenRecorded(in.RecordedCopies)
-	if in.LayoutUneven {
-		uneven, unevenWhy = true, "condition LayoutUneven is True"
+	uneven, unevenWhy := false, ""
+	if in.PlannerCanAct {
+		uneven, unevenWhy = unevenRecorded(in.RecordedCopies)
+		if in.LayoutUneven {
+			uneven, unevenWhy = true, "condition LayoutUneven is True"
+		}
 	}
 
 	var always, gated []*Finding
@@ -260,7 +274,9 @@ func Decide(in Inputs) Result {
 	}, func(m Measure) string {
 		return fmt.Sprintf("data volume %.0f%% full, above maxDataVolumePercent %d%%", m.DataVolumePercent, in.MaxDataVolumePercent)
 	}); f != nil {
-		gated = append(gated, f)
+		// Never held back by the layout: moving copies off a full volume needs room elsewhere
+		// first, and the planner refuses targets above maxDataVolumePercent anyway.
+		always = append(always, f)
 	}
 	if f := perMember(in, RuleWorkerThreads, WorkersWindow, func(m Measure) (bool, bool) {
 		p, ok := m.WorkersPercent()
@@ -280,8 +296,14 @@ func Decide(in Inputs) Result {
 	head := headroom(in, last)
 	if len(found) == 0 {
 		if len(gated) > 0 {
-			return Result{Reason: ReasonLayoutUneven, Finding: gated[0], Message: fmt.Sprintf("%s; not recommended: the layout is uneven (%s), and spreading the copies evenly may fix it. %s",
+			return Result{Reason: ReasonLayoutUneven, Finding: gated[0], Message: fmt.Sprintf("%s; not recommended: the layout is uneven (%s) and the planner is on, so spreading the copies evenly may fix it. %s",
 				describe(gated[0]), unevenWhy, head)}
+		}
+		if covered := in.Now.Sub(in.Ticks[0].At); covered < SetCPUWindow {
+			// Headroom is a claim about every rule's window; before the longest one is measured it
+			// is not known (review of #54).
+			return Result{Reason: ReasonNotMeasured, KeepPrevious: true, Message: fmt.Sprintf("measured for %s of the %s the longest rule needs; no rule holds so far. %s",
+				covered.Round(time.Minute), SetCPUWindow, head)}
 		}
 		return Result{Reason: ReasonHeadroom, Message: head}
 	}
@@ -375,6 +397,15 @@ func headroom(in Inputs, last Tick) string {
 	}
 	if workers != "" {
 		p = append(p, fmt.Sprintf("most worker threads %.0f%% of max on %s (rule %.0f%%)", workersP, workers, WorkersPercent))
+	}
+	var noLimit []string
+	for _, n := range memberNames(last) {
+		if last.Members[n].CPULimitCores <= 0 {
+			noLimit = append(noLimit, n)
+		}
+	}
+	if len(noLimit) > 0 {
+		p = append(p, "no CPU limit on "+strings.Join(noLimit, ", ")+" (the CPU rules are judged against limits only, so not for them)")
 	}
 	measured := in.Now.Sub(in.Ticks[0].At).Round(time.Minute)
 	return fmt.Sprintf("Now: %s; measured over the last %s.", strings.Join(p, "; "), measured)

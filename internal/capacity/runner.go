@@ -21,6 +21,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	corev1 "k8s.io/api/core/v1"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
@@ -36,6 +37,14 @@ import (
 
 // DefaultInterval is how often every member is sampled.
 const DefaultInterval = time.Minute
+
+// sampleParallel bounds the members of a set sampled at once: a member that accepted the
+// connection and hangs costs at most readCap, so 16 members with some hung still finish a pass in
+// about a minute (4 rounds of 15 s), well inside the 3 min MaxGap.
+const sampleParallel = 4
+
+// maxEventNote keeps an event's note under the 1 KB events.k8s.io accepts.
+const maxEventNote = 900
 
 // messageRefresh: a condition whose status and reason did not change is rewritten with fresh
 // numbers at most this often (each status write of the set wakes its controller).
@@ -166,6 +175,11 @@ func (r *Runner) passSet(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet) {
 	sec := &corev1.Secret{}
 	if err := r.Reader.Get(ctx, types.NamespacedName{Name: ref.Name, Namespace: set.Namespace}, sec); err != nil {
 		log.Info("Reading the sa Secret failed; the set is not sampled", "set", key, "error", err.Error())
+		// Say so on the set: a True condition left as it was would claim a measurement that stopped.
+		res := Result{Reason: ReasonNotMeasured, Message: "the members are not sampled: reading the sa Secret " + ref.Name + " failed"}
+		if err := r.apply(ctx, set, key, res); err != nil {
+			log.Info("Writing condition ScaleOutRecommended failed", "set", key, "error", err.Error())
+		}
 		return
 	}
 	pw := string(sec.Data[ref.Key])
@@ -177,24 +191,49 @@ func (r *Runner) passSet(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet) {
 	tick := Tick{At: r.now(), Members: map[string]Measure{}}
 	// The set's members as the instance-set controller serves them (#52): an invalid or not yet
 	// accepted spec keeps the last valid list.
+	type job struct {
+		m     sqlv1alpha1.InstanceSetMember
+		ip    string
+		raw   *Raw
+		err   error
+		limit float64
+	}
+	var jobs []*job
+	effective := map[string]bool{}
 	for _, m := range instanceset.EffectiveMembers(set) {
+		effective[m.Name] = true
 		ms, ok := status[m.Name]
 		if !ok || !sampled(set, ms) {
 			continue
 		}
 		tick.Expected = append(tick.Expected, m.Name)
-		raw, err := r.SQL.Sample(ctx, instanceset.Target{Host: ms.PodIP, Port: instanceset.SQLPort, User: "sa", Password: pw})
-		if err != nil {
-			sampleFailures.WithLabelValues(set.Namespace, set.Name, m.Name).Inc()
-			log.Info("Capacity sample failed", "set", key, "member", m.Name, "error", err.Error())
+		j := &job{m: m, ip: ms.PodIP}
+		if q, ok := instanceset.EffectiveResources(set, m).Limits[corev1.ResourceCPU]; ok {
+			j.limit = float64(q.MilliValue()) / 1000
+		}
+		jobs = append(jobs, j)
+	}
+	// Sample in parallel (a few at a time), measure in order: Window is not safe for concurrent use.
+	sem := make(chan struct{}, sampleParallel)
+	var wg sync.WaitGroup
+	for _, j := range jobs {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func() {
+			defer func() { <-sem; wg.Done() }()
+			j.raw, j.err = r.SQL.Sample(ctx, instanceset.Target{Host: j.ip, Port: instanceset.SQLPort, User: "sa", Password: pw})
+		}()
+	}
+	wg.Wait()
+	for _, j := range jobs {
+		if j.err != nil {
+			sampleFailures.WithLabelValues(set.Namespace, set.Name, j.m.Name).Inc()
+			log.Info("Capacity sample failed", "set", key, "member", j.m.Name, "error", j.err.Error())
 			continue
 		}
-		limit := 0.0
-		if q, ok := instanceset.EffectiveResources(set, m).Limits[corev1.ResourceCPU]; ok {
-			limit = float64(q.MilliValue()) / 1000
-		}
-		tick.Members[m.Name] = w.Measure(m.Name, ms.PodIP, *raw, limit)
+		tick.Members[j.m.Name] = w.Measure(j.m.Name, j.ip, *j.raw, j.limit)
 	}
+	w.Prune(effective)
 	w.Add(tick)
 	groups := &sqlv1alpha1.SQLDatabaseGroupList{}
 	if err := r.Reader.List(ctx, groups, client.InNamespace(set.Namespace)); err != nil {
@@ -211,12 +250,22 @@ func (r *Runner) passSet(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet) {
 // InputsFor builds the decision's inputs from a set, its groups and its window.
 func InputsFor(set *sqlv1alpha1.SQLInstanceSet, groups *sqlv1alpha1.SQLDatabaseGroupList, ticks []Tick, now time.Time) Inputs {
 	effective := instanceset.EffectiveMembers(set)
-	in := Inputs{Now: now, Ticks: ticks, Members: len(effective), RecordedCopies: recordedCopies(set, groups)}
+	in := Inputs{Now: now, Ticks: ticks, RecordedCopies: recordedCopies(set, groups)}
+	for _, m := range effective {
+		// A Drained member is on its way out of spec.members and does not count against maxMembers.
+		if instanceset.PhaseOf(set, m.Name) != sqlv1alpha1.MemberDrained {
+			in.Members++
+		}
+	}
 	if s := set.Spec.ScaleOut; s != nil {
 		in.MaxMembers = s.MaxMembers
 	}
 	if rb := set.Spec.Rebalance; rb != nil {
 		in.MaxCopiesPerMember, in.MaxDataVolumePercent = rb.MaxCopiesPerMember, rb.MaxDataVolumePercent
+		in.PlannerCanAct = rb.Enabled
+	}
+	if c := apimeta.FindStatusCondition(set.Status.Conditions, sqlv1alpha1.ConditionRebalanceOff); c != nil && c.Status == metav1.ConditionTrue {
+		in.PlannerCanAct = false
 	}
 	if c := apimeta.FindStatusCondition(set.Status.Conditions, sqlv1alpha1.ConditionLayoutUneven); c != nil && c.Status == metav1.ConditionTrue {
 		in.LayoutUneven = true
@@ -245,8 +294,9 @@ func InputsFor(set *sqlv1alpha1.SQLInstanceSet, groups *sqlv1alpha1.SQLDatabaseG
 	return in
 }
 
-// recordedCopies counts, per serving member of the set (#52 ServingMembers: not Joining), the
-// copies the set's groups have recorded in status.placement (#55). nil when no group of the set
+// recordedCopies counts, per serving member of the set (#52 ServingMembers: not Joining) that is
+// not leaving (Draining, Drained: their copies are moving off), the copies the set's groups have
+// recorded in status.placement (#55). nil when no group of the set
 // has a recorded placement (the layout is then judged from the condition LayoutUneven only).
 func recordedCopies(set *sqlv1alpha1.SQLInstanceSet, groups *sqlv1alpha1.SQLDatabaseGroupList) map[string]int {
 	if groups == nil {
@@ -255,6 +305,10 @@ func recordedCopies(set *sqlv1alpha1.SQLInstanceSet, groups *sqlv1alpha1.SQLData
 	serving := instanceset.ServingMembers(set)
 	out := map[string]int{}
 	for _, m := range serving {
+		switch instanceset.PhaseOf(set, m) {
+		case sqlv1alpha1.MemberDraining, sqlv1alpha1.MemberDrained:
+			continue
+		}
 		out[m] = 0
 	}
 	recorded := false
@@ -276,13 +330,23 @@ func recordedCopies(set *sqlv1alpha1.SQLInstanceSet, groups *sqlv1alpha1.SQLData
 }
 
 // apply writes the condition when its status or reason changed, or its numbers are older than
-// messageRefresh, and emits a Warning event when it turns True.
-func (r *Runner) apply(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet, key string, res Result) error {
+// messageRefresh, and emits a Warning event when it turns True. It reads the set again first: the
+// pass sampled for up to a minute, and the copy listed at its start may be stale.
+func (r *Runner) apply(ctx context.Context, listed *sqlv1alpha1.SQLInstanceSet, key string, res Result) error {
 	status := metav1.ConditionFalse
 	if res.Recommended {
 		status = metav1.ConditionTrue
 	}
+	set := &sqlv1alpha1.SQLInstanceSet{}
+	if err := r.Reader.Get(ctx, client.ObjectKeyFromObject(listed), set); err != nil {
+		return err
+	}
 	prev := apimeta.FindStatusCondition(set.Status.Conditions, sqlv1alpha1.ConditionScaleOutRecommended)
+	if res.KeepPrevious && prev != nil && prev.Status == metav1.ConditionTrue {
+		// Too short a window to judge: keep the recommendation rather than flip it to False and
+		// send its event again once the window is long enough.
+		return nil
+	}
 	changed := prev == nil || prev.Status != status || prev.Reason != res.Reason
 	// Read before SetStatusCondition: prev points into the slice it updates in place.
 	wasTrue := prev != nil && prev.Status == metav1.ConditionTrue
@@ -304,8 +368,26 @@ func (r *Runner) apply(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet, key
 	if res.Recommended && !wasTrue {
 		log.Info("Scale-out recommended", "set", key, "rule", res.Reason)
 		if r.Recorder != nil {
-			r.Recorder.Eventf(set, nil, corev1.EventTypeWarning, sqlv1alpha1.ConditionScaleOutRecommended, "Capacity", "%s", res.Message)
+			r.Recorder.Eventf(set, nil, corev1.EventTypeWarning, sqlv1alpha1.ConditionScaleOutRecommended, "Capacity", "%s", eventNote(res))
 		}
 	}
 	return nil
+}
+
+// eventNote is the rule and its short reason, cut to maxEventNote bytes: the full numbers are on
+// the condition.
+func eventNote(res Result) string {
+	note := res.Reason
+	if res.Finding != nil {
+		note = describe(res.Finding)
+	}
+	note += "; scale-out recommended, see condition ScaleOutRecommended"
+	if len(note) <= maxEventNote {
+		return note
+	}
+	cut := maxEventNote - len("...")
+	for cut > 0 && !utf8.RuneStart(note[cut]) {
+		cut--
+	}
+	return note[:cut] + "..."
 }
