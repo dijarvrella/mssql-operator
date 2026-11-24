@@ -305,21 +305,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, err
 	}
 	st.set = set
-	st.members = changeMembers(g, Members(g, set))
-	if p := g.Status.Placement; p == nil || len(p.Members) == 0 {
-		// no recorded placement yet: a bootstrapped group records it from its primary's replicas
-		// (a fixed one too: its spec list may already differ from them); until then, and before
-		// bootstrap without a spec list, every member the set lists is read, never acted on
-		st.unrecorded = true
-		if g.Status.AvailabilityGroupName != "" || len(st.members) == 0 {
-			st.members = observationMembers(set)
-		}
-	}
-	for _, m := range changeExtra(g) {
-		if !slices.Contains(st.members, m) {
-			st.extra = append(st.extra, m)
-		}
-	}
+	st.setMembers()
 	if problems := Validate(g, set); len(problems) > 0 {
 		return r.invalid(ctx, st, strings.Join(problems, "; "))
 	}
@@ -437,6 +423,28 @@ func (r *Reconciler) handleDeletion(ctx context.Context, g *sqlv1alpha1.SQLDatab
 	r.event(g, corev1.EventTypeWarning, "DeletionConfirmed", "finalizer removed; availability group, database, Service and EndpointSlice are left in place")
 	controllerutil.RemoveFinalizer(g, Finalizer)
 	return r.Update(ctx, g)
+}
+
+// setMembers sets the members the pass works with: the recorded placement (plus a copy change's
+// target from Join to Settle), every member the set lists while nothing is recorded, and the
+// extras a copy change reads besides them.
+func (st *state) setMembers() {
+	g, set := st.g, st.set
+	st.members = changeMembers(g, Members(g, set))
+	if p := g.Status.Placement; p == nil || len(p.Members) == 0 {
+		// no recorded placement yet: a bootstrapped group records it from its primary's replicas
+		// (a fixed one too: its spec list may already differ from them); until then, and before
+		// bootstrap without a spec list, every member the set lists is read, never acted on
+		st.unrecorded = true
+		if g.Status.AvailabilityGroupName != "" || len(st.members) == 0 {
+			st.members = observationMembers(set)
+		}
+	}
+	for _, m := range changeExtra(g) {
+		if !slices.Contains(st.members, m) {
+			st.extra = append(st.extra, m)
+		}
+	}
 }
 
 // Validate checks the group against its instance set. Only what would make the group act wrongly
