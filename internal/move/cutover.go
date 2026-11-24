@@ -652,13 +652,6 @@ func (r *Reconciler) examineTails(ctx context.Context, st *state, sdb *SourceDB,
 	return false
 }
 
-// forgetHistory drops the cached source history of a move (the next read goes to the source).
-func (r *Reconciler) forgetHistory(mv *sqlv1alpha1.SQLDatabaseMove) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	delete(r.history, mv.UID)
-}
-
 // recordedTails returns the tail devices in the operator's record (the status's device included).
 func (r *Reconciler) recordedTails(ctx context.Context, mv *sqlv1alpha1.SQLDatabaseMove) ([]string, error) {
 	_, rec, err := r.readLedger(ctx, mv)

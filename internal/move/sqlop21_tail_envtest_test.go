@@ -231,7 +231,8 @@ func TestRollbackAfterStatusMismatchFindsTheTail(t *testing.T) {
 	mv := h.until("the retry started", 20, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
 		return mv.Status.Cutover != nil && mv.Status.Cutover.TailAttempt == 2
 	})
-	first := h.record().tails()[0]
+	rec := h.record()
+	first := rec.tails()[0]
 	// The record as the operator before this fix left it: only the first device, nothing adopted.
 	h.setRecord(func(l *ledgerRecord) { l.TailURL, l.TailURLs, l.ChainExtras, l.TailExamined = first, nil, nil, nil })
 	h.fake.mu.Lock()
