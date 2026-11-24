@@ -315,7 +315,8 @@ SELECT CAST(CASE WHEN d.database_id IS NULL THEN 0 ELSE 1 END AS bit), ISNULL(d.
      SELECT s.session_id FROM sys.dm_exec_sessions s WHERE s.database_id = d.database_id AND s.is_user_process = 1 AND s.session_id <> @@SPID
      UNION SELECT l.request_session_id FROM sys.dm_tran_locks l WHERE l.resource_database_id = d.database_id AND l.request_session_id <> @@SPID AND l.request_session_id > 0) x),
   CAST(@@SERVERNAME AS nvarchar(128)),
-  ISNULL((SELECT CONVERT(nvarchar(36), service_broker_guid) FROM sys.databases WHERE name = N'msdb'), N'')
+  ISNULL((SELECT CONVERT(nvarchar(36), service_broker_guid) FROM sys.databases WHERE name = N'msdb'), N''),
+  CAST(CASE WHEN EXISTS (SELECT 1 FROM sys.dm_exec_requests r WHERE r.database_id = d.database_id AND r.command LIKE N'BACKUP%') THEN 1 ELSE 0 END AS bit)
 FROM (SELECT 1 AS one) o
 LEFT JOIN sys.databases d ON d.name = @p1
 LEFT JOIN sys.database_recovery_status rs ON rs.database_id = d.database_id
@@ -333,7 +334,7 @@ func (c TDS) SourceDatabase(ctx context.Context, t Target, dbName string) (*Sour
 	ctx, cancel := context.WithTimeout(ctx, readTimeout)
 	defer cancel()
 	s := &SourceDB{}
-	if err := db.QueryRowContext(ctx, sourceDBSQL, dbName).Scan(&s.Exists, &s.State, &s.RecoveryModel, &s.Updateability, &s.Group, &s.GroupID, &s.GroupDatabaseID, &s.GroupRole, &s.FamilyGUID, &s.Sessions, &s.Server, &s.BrokerGUID); err != nil {
+	if err := db.QueryRowContext(ctx, sourceDBSQL, dbName).Scan(&s.Exists, &s.State, &s.RecoveryModel, &s.Updateability, &s.Group, &s.GroupID, &s.GroupDatabaseID, &s.GroupRole, &s.FamilyGUID, &s.Sessions, &s.Server, &s.BrokerGUID, &s.BackupRunning); err != nil {
 		return nil, sanitize(err)
 	}
 	return s, nil
@@ -739,14 +740,7 @@ func (c TDS) FullTextCatalogs(ctx context.Context, t Target, dbName string) ([]F
 // watchAbove is watched from a second connection (sys.dm_exec_requests.percent_complete of its
 // session every watchEvery); when the progress does not move for stallAfter the statement is
 // cancelled and reported as stalled, so a hung restore is not waited for until its bound.
-// DeadlockPriority is sent before every statement of the move (SQLOP-21): on dev 2026-11-24 the
-// tail-log backup's Restore:TransitionFromOnline was chosen as the deadlock victim on a key lock in
-// master.sys.sysbrickfiles against a monitoring query on sys.dm_os_volume_stats (it runs on the
-// production primaries too). A move's statements switch the state of a tenant's database and win.
-const DeadlockPriority = "SET DEADLOCK_PRIORITY HIGH;\n"
-
 func (c TDS) Exec(ctx context.Context, t Target, dbName, stmt string, timeout time.Duration) error {
-	stmt = DeadlockPriority + stmt
 	if timeout <= watchAbove {
 		db, err := c.open(t, dbName, timeout)
 		if err != nil {
@@ -765,7 +759,7 @@ func (c TDS) Exec(ctx context.Context, t Target, dbName, stmt string, timeout ti
 // ExecCapture runs a long batch whose first result set is metadata row counts (schema, table,
 // rows), e.g. the tail-log backup with the counts read in the same batch.
 func (c TDS) ExecCapture(ctx context.Context, t Target, stmt string, timeout time.Duration) ([]TableCheck, error) {
-	return c.long(ctx, t, "", DeadlockPriority+stmt, timeout, true)
+	return c.long(ctx, t, "", stmt, timeout, true)
 }
 
 // backupHeaderTimeout bounds the verify and header read of one backup file (a tail is small).
@@ -779,8 +773,15 @@ func absent(err error) bool {
 		return false
 	}
 	for _, e := range append([]mssql.Error{me}, me.All...) {
-		if e.Number == 3201 && strings.Contains(e.Message, "error 2(") {
-			return true
+		if e.Number != 3201 {
+			continue
+		}
+		// Disk: operating system error 2. URL (S3): the object store's not-found wording.
+		m := strings.ToLower(e.Message)
+		for _, w := range []string{"error 2(", "(404)", " 404 ", "nosuchkey", "not found", "does not exist"} {
+			if strings.Contains(m, w) {
+				return true
+			}
 		}
 	}
 	return false
@@ -817,8 +818,7 @@ func (c TDS) BackupHeader(ctx context.Context, t Target, device string, disk boo
 		}
 		return nil, errors.New("RESTORE HEADERONLY returned no backup set")
 	}
-	var typ sql.NullInt64
-	var size sql.NullInt64
+	var typ, size, tz sql.NullInt64
 	var first, last, ckpt, name sql.NullString
 	var finished sql.NullTime
 	var family, setGUID, diffBase mssql.NullUniqueIdentifier
@@ -839,6 +839,8 @@ func (c TDS) BackupHeader(ctx context.Context, t Target, device string, disk boo
 			dest[i] = &finished
 		case "BackupSize":
 			dest[i] = &size
+		case "TimeZone":
+			dest[i] = &tz
 		case "FamilyGUID":
 			dest[i] = &family
 		case "BackupSetGUID":
@@ -875,11 +877,12 @@ func (c TDS) BackupHeader(ctx context.Context, t Target, device string, disk boo
 		b.DiffBaseGUID = diffBase.UUID.String()
 	}
 	if finished.Valid {
-		// HEADERONLY reports the instance's local time; the instance's offset converts it.
-		var off int
-		if err := db.QueryRowContext(ctx, "SELECT DATEPART(TZOFFSET, SYSDATETIMEOFFSET());").Scan(&off); err == nil {
-			b.Finished = time.Date(finished.Time.Year(), finished.Time.Month(), finished.Time.Day(), finished.Time.Hour(), finished.Time.Minute(),
-				finished.Time.Second(), finished.Time.Nanosecond(), time.UTC).Add(-time.Duration(off) * time.Minute)
+		// BackupFinishDate is the local time of the instance that took the backup; the header's own
+		// TimeZone column is that instance's offset from UTC in 15-minute intervals (127 = unknown).
+		wall := time.Date(finished.Time.Year(), finished.Time.Month(), finished.Time.Day(), finished.Time.Hour(), finished.Time.Minute(),
+			finished.Time.Second(), finished.Time.Nanosecond(), time.UTC)
+		if tz.Valid && tz.Int64 != 127 {
+			b.Finished = wall.Add(-time.Duration(tz.Int64) * 15 * time.Minute)
 		}
 	}
 	return h, nil

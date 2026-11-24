@@ -442,14 +442,16 @@ func (st *state) identity() Identity {
 
 // sourceWrite sends a cutover statement to the source behind the gate and the identity guard
 // (checked by SQL Server in the same batch, before the statement).
-func (r *Reconciler) sourceWrite(ctx context.Context, st *state, guard, stmt string) error {
+// sourceWrite sends one guarded statement to the source; prefix (session settings) goes before the
+// guard.
+func (r *Reconciler) sourceWrite(ctx context.Context, st *state, guard, prefix, stmt string) error {
 	if why := sourceGate(st); why != "" {
 		return fmt.Errorf("refused: %s", why)
 	}
 	if st.mv.Status.SourceIdentity == nil {
 		return fmt.Errorf("refused: the source's identity is not pinned")
 	}
-	return r.SQL.Exec(ctx, st.source, "", GuardSQL(st.identity(), st.mv.Spec.DatabaseName, guard, "")+stmt, statementTimeout)
+	return r.SQL.Exec(ctx, st.source, "", prefix+GuardSQL(st.identity(), st.mv.Spec.DatabaseName, guard, "")+stmt, statementTimeout)
 }
 
 func (r *Reconciler) stepRemoveFromSourceGroup(ctx context.Context, st *state) error {
@@ -498,7 +500,7 @@ func (r *Reconciler) stepRemoveFromSourceGroup(ctx context.Context, st *state) e
 	if err := r.persist(ctx, st); err != nil {
 		return err
 	}
-	if err := r.sourceWrite(ctx, st, GuardOnlineInGroup, RemoveFromGroupSQL(ag, mv.Spec.DatabaseName)); err != nil {
+	if err := r.sourceWrite(ctx, st, GuardOnlineInGroup, DeadlockPriority, RemoveFromGroupSQL(ag, mv.Spec.DatabaseName)); err != nil {
 		r.failed(st, fmt.Sprintf("ALTER AVAILABILITY GROUP %s REMOVE DATABASE on %s", ag, sdb.Server), err)
 		return nil
 	}
@@ -596,6 +598,12 @@ func (r *Reconciler) examineTails(ctx context.Context, st *state, sdb *SourceDB,
 		}
 		h, err := r.SQL.BackupHeader(ctx, t, d, disk)
 		switch {
+		case errors.Is(err, ErrBackupAbsent) && sdb.BackupRunning:
+			// After a restart the attempt may still be running on the source: no file yet is not
+			// proof that it wrote none. Read again once it has ended.
+			r.cutoverBlocked(st, "TailBackupRunning", fmt.Sprintf("a BACKUP of %s is still running on the source; what the attempt to %s left is read once it has ended", mv.Spec.DatabaseName, d))
+			st.want(10 * time.Second)
+			return true
 		case errors.Is(err, ErrBackupAbsent):
 			if err := r.updateLedger(ctx, mv, func(l *ledgerRecord) { l.TailExamined = append(l.TailExamined, d) }); err != nil {
 				r.cutoverBlocked(st, "RecordUnreadable", err.Error())
@@ -635,7 +643,15 @@ func (r *Reconciler) examineTails(ctx context.Context, st *state, sdb *SourceDB,
 		adopted = &b
 	}
 	if adopted != nil && sdb.State == stateRESTORING {
-		// The attempt took effect (the source is RESTORING): its file is the tail.
+		// The source is RESTORING: the file is the tail only if the source proves it was this
+		// backup that left it so (review of #51): a NORECOVERY log backup someone else took after
+		// the failed attempt would leave writes beyond the file missing on the members.
+		if why := r.provesTail(ctx, st, adopted); why != "" {
+			r.cutoverBlocked(st, ReasonTailOutcomeUnknown, fmt.Sprintf("the source copy is RESTORING and the failed attempt left a complete log backup %s (LSN %s-%s), but %s; "+
+				"it is recorded as part of the chain, not as the tail. No second tail is taken; a person decides", adopted.Devices[0], adopted.FirstLSN, adopted.LastLSN, why))
+			return true
+		}
+		// The attempt took effect: its file is the tail.
 		c.TailURL = adopted.Devices[0]
 		c.Tail = ref(adopted)
 		c.StoppedAt = mt(adopted.Finished)
@@ -650,6 +666,29 @@ func (r *Reconciler) examineTails(ctx context.Context, st *state, sdb *SourceDB,
 		return true
 	}
 	return false
+}
+
+// provesTail says why the source's RESTORING state is not proven to come from backup b ("" =
+// proven): the RESTORING copy's redo start LSN (sys.master_files, data file) must equal b's last
+// LSN, and the source's msdb must show no log backup of the database starting at or after it.
+func (r *Reconciler) provesTail(ctx context.Context, st *state, b *BackupSet) string {
+	mv := st.mv
+	ms, err := r.SQL.MemberState(ctx, st.source, mv.Spec.DatabaseName, mv.Status.SourceFamilyGUID)
+	if err != nil {
+		return "the source's redo start LSN cannot be read (" + err.Error() + ")"
+	}
+	if ms.RedoLSN == "" || group.CompareLSN(ms.RedoLSN, b.LastLSN) != 0 {
+		return fmt.Sprintf("the source copy's redo start LSN is %q, not the file's last LSN %s", ms.RedoLSN, b.LastLSN)
+	}
+	for _, l := range st.hist.Logs {
+		if slices.Contains(l.Devices, b.Devices[0]) {
+			continue
+		}
+		if group.CompareLSN(l.FirstLSN, b.LastLSN) >= 0 {
+			return fmt.Sprintf("the source's msdb shows a later log backup %s (LSN %s-%s)", strings.Join(l.Devices, ","), l.FirstLSN, l.LastLSN)
+		}
+	}
+	return ""
 }
 
 // chainEnd is where the chain known to this move ends: the newest log backup read from the source's
@@ -860,7 +899,7 @@ func (r *Reconciler) stepTail(ctx context.Context, st *state) error {
 	if err := r.persist(ctx, st); err != nil {
 		return err
 	}
-	stmt := GuardSQL(st.identity(), mv.Spec.DatabaseName, GuardOnlineNoGroup, "") + TailCaptureSQL(mv.Spec.DatabaseName) +
+	stmt := DeadlockPriority + GuardSQL(st.identity(), mv.Spec.DatabaseName, GuardOnlineNoGroup, "") + TailCaptureSQL(mv.Spec.DatabaseName) +
 		TailLogBackupSQL(mv.Spec.DatabaseName, c.TailURL, IsDisk(mv.Spec.Backup.URLPrefix))
 	src, uid := st.source, mv.UID
 	r.Runner.Start(key, "tail-log backup "+c.TailURL, 0, st.now, func(ctx context.Context) error {

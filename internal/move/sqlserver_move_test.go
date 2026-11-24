@@ -259,17 +259,25 @@ func orphanHistorySQL(device string) string {
 // ExecCapture runs the tail batch; see failTailOnce.
 func (f *faultSQL) ExecCapture(ctx context.Context, t Target, stmt string, timeout time.Duration) ([]TableCheck, error) {
 	f.mu.Lock()
-	fail := f.failTailOnce && strings.Contains(stmt, "TO DISK = N'")
+	fail := f.failTailOnce && strings.Contains(stmt, "WITH NORECOVERY")
 	if fail {
 		f.failTailOnce = false
 	}
 	f.mu.Unlock()
 	if fail {
-		i := strings.Index(stmt, "TO DISK = N'") + len("TO DISK = N'")
-		j := strings.Index(stmt[i:], "'")
-		// Under a file, so the directory cannot be created: SQL Server on Linux created a missing
-		// directory under /var/opt/mssql and took the backup there (run 45446125478).
-		stmt = stmt[:i] + "/dev/null/sqlop21/tail.trn" + stmt[i+j:]
+		if i := strings.Index(stmt, "TO DISK = N'"); i >= 0 {
+			i += len("TO DISK = N'")
+			j := strings.Index(stmt[i:], "'")
+			// Under a file, so the directory cannot be created: SQL Server on Linux created a
+			// missing directory under /var/opt/mssql and took the backup there (run 45446125478).
+			stmt = stmt[:i] + "/dev/null/sqlop21/tail.trn" + stmt[i+j:]
+		} else if i := strings.Index(stmt, "TO URL = N's3://"); i >= 0 {
+			i += len("TO URL = N's3://")
+			j := strings.Index(stmt[i:], "'")
+			host, _, _ := strings.Cut(stmt[i:i+j], "/")
+			// A bucket with no credential: SQL Server cannot open the device.
+			stmt = stmt[:i] + host + "/sqlop21-no-such-bucket/tail.trn" + stmt[i+j:]
+		}
 	}
 	f.mu.Lock()
 	orphan := f.orphanTailOnce && strings.Contains(stmt, "WITH NORECOVERY, ")
@@ -706,7 +714,7 @@ func (e *itEnv) moveInGroup(t *testing.T) {
 	w, backup := e.oldTier(t, database, oldAG)
 	// The first tail-log backup fails on the server (after REMOVE: the source is outside its group,
 	// as on dev 2026-11-24 15:53Z); the retry's device must be on record (no StatusMismatch).
-	f := &faultSQL{lostOnce: "WITH RECOVERY;", failTailOnce: e.s3URL == ""}
+	f := &faultSQL{lostOnce: "WITH RECOVERY;", failTailOnce: true}
 	m := e.newMove(t, "itest-move-1", database, oldAG, f)
 	acked := m.preseedAndStop(w, backup)
 	m.drive("cutover", 10*time.Minute, nil, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseCutOver })
@@ -714,7 +722,9 @@ func (e *itEnv) moveInGroup(t *testing.T) {
 	if c.RecoverSentTo != e.preferred || c.RemovedFromSourceGroupAt == nil {
 		t.Fatalf("cutover record %+v", c)
 	}
-	if e.s3URL == "" && (c.TailAttempt != 2 || !strings.HasSuffix(c.TailURL, "_2.trn") || c.Tail == nil) {
+	// Disk and S3 (part move-s3): the first attempt's device holds no file, which the move must
+	// read as absence (msg 3201 differs between DISK and URL) before it retries.
+	if c.TailAttempt != 2 || !strings.HasSuffix(c.TailURL, "_2.trn") || c.Tail == nil {
 		t.Fatalf("the tail after one failed attempt: attempt %d, device %s, tail %+v", c.TailAttempt, c.TailURL, c.Tail)
 	}
 	t.Logf("cutover: removed from %s, tail %s, recovered on %s (one lost response), outside the group %d s, SQL-side stop %d s",

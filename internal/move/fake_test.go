@@ -66,6 +66,14 @@ type fakeSQL struct {
 	orphanTail int
 	// failTail: this many tail batches fail with msg 3013 before anything runs (no file, no row).
 	failTail int
+	// backupRunning: the source reports a BACKUP request on the database running now.
+	backupRunning bool
+	// orphanRestoring: an orphaned tail (orphanTail) also leaves the source RESTORING, as a tail
+	// whose transition succeeded but whose msdb row and response were lost.
+	orphanRestoring bool
+	// foreignTail: after an orphaned tail, someone else takes a NORECOVERY log backup to this device
+	// (msdb row kept), leaving the source RESTORING beyond the orphaned file.
+	foreignTail string
 	// reads counts every read per host.
 	reads map[string]int
 	// after is called (locked) after a statement was applied.
@@ -80,6 +88,8 @@ type fakeSQL struct {
 type fakeCall struct {
 	Host, DB, Stmt string
 	Guarded        bool
+	// Guard is everything before the statement: session settings and the guard.
+	Guard string
 }
 
 type fakeBackup struct {
@@ -278,7 +288,7 @@ func (f *fakeSQL) SourceDatabase(_ context.Context, t Target, db string) (*Sourc
 	if d.group != "" {
 		gid, gdb = "gid-"+d.group, "gdb-"+d.family
 	}
-	return &SourceDB{Exists: true, State: d.state, RecoveryModel: "FULL", Updateability: "READ_WRITE", Group: d.group, GroupID: gid, GroupDatabaseID: gdb, GroupRole: d.role,
+	return &SourceDB{BackupRunning: f.backupRunning, Exists: true, State: d.state, RecoveryModel: "FULL", Updateability: "READ_WRITE", Group: d.group, GroupID: gid, GroupDatabaseID: gdb, GroupRole: d.role,
 		FamilyGUID: d.family, Sessions: d.sessions, Server: server, BrokerGUID: broker}, nil
 }
 
@@ -616,7 +626,7 @@ func (f *fakeSQL) Exec(_ context.Context, t Target, dbName, stmt string, _ time.
 		// tier. Every envtest test runs through this fake, so any code path that sends it fails.
 		panic("ADD DATABASE reached the SQL side: " + stmt)
 	}
-	f.calls = append(f.calls, fakeCall{Host: t.Host, DB: dbName, Stmt: stmt, Guarded: guard != ""})
+	f.calls = append(f.calls, fakeCall{Host: t.Host, DB: dbName, Stmt: stmt, Guarded: guard != "", Guard: guard})
 	for k, err := range f.fail {
 		if strings.Contains(stmt, k) {
 			return err
@@ -701,6 +711,15 @@ func (f *fakeSQL) Exec(_ context.Context, t Target, dbName, stmt string, _ time.
 		if f.orphanTail > 0 {
 			f.orphanTail--
 			x.history = x.history[:len(x.history)-1] // no backupset row
+			switch {
+			case f.orphanRestoring:
+				d.state = stateRESTORING
+				d.applied = append(d.applied, fakeBackup{BackupSet: b, rows: d.rows})
+			case f.foreignTail != "":
+				fb := f.takeBackupLocked(t.Host, db, TypeLog, f.foreignTail, now)
+				d.state = stateRESTORING
+				d.applied = append(d.applied, fakeBackup{BackupSet: fb, rows: d.rows})
+			}
 			return &SQLError{Number: 3013, Numbers: []int32{1205, 3013}, Message: "BACKUP LOG is terminating abnormally."}
 		}
 		d.state = stateRESTORING

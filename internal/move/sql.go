@@ -139,6 +139,14 @@ func FileListSQL(devices []string, disk bool) string {
 	return fmt.Sprintf("RESTORE FILELISTONLY FROM %s;", devicesClause(devices, disk))
 }
 
+// DeadlockPriority leads the three statements that switch the state of the source copy: REMOVE
+// DATABASE, the tail-log backup batch and the source's recovery (SQLOP-21). On dev 2026-11-24 the
+// tail's Restore:TransitionFromOnline was chosen as the deadlock victim on a key lock in
+// master.sys.sysbrickfiles against a monitoring query on sys.dm_os_volume_stats, which runs on the
+// production primaries too. Member restores and joins run beside other tenants' live groups and
+// keep the normal priority.
+const DeadlockPriority = "SET DEADLOCK_PRIORITY HIGH;\n"
+
 // RemoveFromGroupSQL removes the database from an availability group on that group's primary.
 // On the source: the old secondary's copy stops synchronizing and stays RESTORING there; the
 // primary's copy stays ONLINE and writable (the tail-log backup follows).

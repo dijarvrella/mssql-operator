@@ -107,6 +107,13 @@ func (r *Reconciler) setRStep(st *state, step string) {
 
 func (r *Reconciler) rollback(ctx context.Context, st *state) error {
 	mv := st.mv
+	// The record wins: a rollback may run past a StatusMismatch, which is exactly when the status
+	// lost a fact the record holds (review of #51). Every decision below reads the merged status.
+	if err := r.alignToRecord(ctx, st); err != nil {
+		setCond(mv, CondBlocked, metav1.ConditionTrue, "RecordUnreadable", "the operator's record cannot be read; the rollback decides nothing without it: "+err.Error())
+		st.want(30 * time.Second)
+		return nil
+	}
 	if mv.Status.Rollback == nil {
 		if r.Runner.Busy(jobPrefix(mv)) {
 			setCond(mv, CondRollback, metav1.ConditionTrue, "WaitingForStatement", "a statement of the move is still running; the rollback starts when it has finished")
@@ -190,6 +197,53 @@ func (r *Reconciler) rollback(ctx context.Context, st *state) error {
 		if err := r.persist(ctx, st); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+// alignToRecord puts the operator's record's facts into the status, the record winning: the
+// recovery sent and to whom, REMOVE sent, the preferred primary and members of the attempt, and a
+// tail device on record (the status's device is replaced when it is not one of the record's; the
+// record's chain extras are merged into every history read). Each restored fact is named in a
+// Warning event.
+func (r *Reconciler) alignToRecord(ctx context.Context, st *state) error {
+	mv := st.mv
+	_, rec, err := r.readLedger(ctx, mv)
+	if err != nil {
+		return err
+	}
+	if rec == nil || rec.UID != mv.UID || !rec.touched() {
+		return nil // an attempt that touched nothing has no fact the way back depends on
+	}
+	c := mv.Status.Cutover
+	var restored []string
+	if c == nil {
+		c = &sqlv1alpha1.MoveCutoverStatus{}
+		mv.Status.Cutover = c
+		restored = append(restored, "status.cutover")
+	}
+	if rec.PreferredPrimary != "" && c.PreferredPrimary != rec.PreferredPrimary {
+		c.PreferredPrimary = rec.PreferredPrimary
+		restored = append(restored, "preferredPrimary "+rec.PreferredPrimary)
+	}
+	if len(rec.Members) > 0 && !slices.Equal(c.Members, rec.Members) {
+		c.Members = slices.Clone(rec.Members)
+		restored = append(restored, "members "+strings.Join(rec.Members, ","))
+	}
+	if rec.RemoveSent && c.RemoveSentAt == nil && c.RemovedFromSourceGroupAt == nil {
+		c.RemoveSentAt = mt(st.now) // the record keeps that it was sent, not when
+		restored = append(restored, "REMOVE sent (time unknown; set to now)")
+	}
+	if t := rec.tails(); len(t) > 0 && !slices.Contains(t, c.TailURL) {
+		c.TailURL, c.Tail = t[len(t)-1], nil
+		restored = append(restored, "tail device "+c.TailURL)
+	}
+	if rec.RecoverSentTo != "" && c.RecoverSentTo != rec.RecoverSentTo {
+		c.RecoverSentTo = rec.RecoverSentTo
+		restored = append(restored, "RECOVER sent to "+rec.RecoverSentTo)
+	}
+	if len(restored) > 0 {
+		r.event(mv, corev1.EventTypeWarning, "StatusRestoredFromRecord", "the rollback restored from the operator's record what the status had lost: "+strings.Join(restored, "; "))
 	}
 	return nil
 }
@@ -866,9 +920,17 @@ func (r *Reconciler) tailInSourceHistory(ctx context.Context, st *state) (bool, 
 func (r *Reconciler) newTierQuiet(ctx context.Context, st *state) (string, error) {
 	mv := st.mv
 	if !recoverRecorded(mv) {
-		writableOn, _ := r.writableMembers(ctx, st)
+		writableOn, unreadable := r.writableMembers(ctx, st)
 		if len(writableOn) > 0 {
 			return "a new-tier copy is writable (" + strings.Join(writableOn, ", ") + "); the source is never recovered while one is", nil
+		}
+		if len(unreadable) > 0 {
+			// A member that cannot be read may hold a writable copy (a recovery the status and the
+			// record do not show): it counts as possibly writable unless a person declared it lost.
+			if _, blocking := r.proveMembers(ctx, st, proofInput{stateOnly: true}); len(blocking) > 0 {
+				return "the source is not recovered while a member cannot be read: " + strings.Join(unreadable, "; ") +
+					"; its copy may be writable. " + strings.Join(blocking, "; ") + "." + proofHelp(), nil
+			}
 		}
 		return "", nil
 	}
@@ -914,10 +976,14 @@ func sourceRecoveryBatch(st *state, guard, stmt string) (string, error) {
 	return GuardSQL(st.identity(), st.mv.Spec.DatabaseName, guard, tail) + stmt, nil
 }
 
-// startSource runs a guarded rollback statement on the source in the background.
-func (r *Reconciler) startSource(st *state, desc string, bytes int64, guard, stmt string, bound time.Duration) {
+// startSource runs a guarded rollback statement on the source in the background; prefix (session
+// settings) goes before the guard.
+func (r *Reconciler) startSource(st *state, desc string, bytes int64, guard, prefix, stmt string, bound time.Duration) {
 	src := st.source
 	batch, err := sourceRecoveryBatch(st, guard, stmt)
+	if err == nil {
+		batch = prefix + batch
+	}
 	r.Runner.Start(sourceKey(st.mv), desc, bytes, st.now, func(ctx context.Context) error {
 		if err != nil {
 			return err
@@ -1213,7 +1279,7 @@ func (r *Reconciler) rShipBack(ctx context.Context, st *state) {
 		return
 	}
 	stmt := RestoreLogSQL(mv.Spec.DatabaseName, next.Devices, IsDisk(next.Devices[0]))
-	r.startSource(st, "source: restore log "+strings.Join(next.Devices, ","), next.Bytes, GuardTail, stmt, longBound(next.Bytes))
+	r.startSource(st, "source: restore log "+strings.Join(next.Devices, ","), next.Bytes, GuardTail, "", stmt, longBound(next.Bytes))
 	st.want(3 * time.Second)
 }
 
@@ -1268,7 +1334,7 @@ func (r *Reconciler) rRecoverSource(ctx context.Context, st *state) {
 		}
 	}
 	stmt := RecoverSQL(mv.Spec.DatabaseName)
-	r.startSource(st, "source: recovery", 0, GuardTail, stmt, tailBound)
+	r.startSource(st, "source: recovery", 0, GuardTail, DeadlockPriority, stmt, tailBound)
 	st.want(3 * time.Second)
 }
 

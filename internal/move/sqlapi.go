@@ -56,6 +56,8 @@ type SourceDB struct {
 	// BrokerGUID is msdb's service_broker_guid: unique per installation, it tells two instances
 	// with the same name apart.
 	BrokerGUID string
+	// BackupRunning: a BACKUP request on the database is running now (sys.dm_exec_requests).
+	BackupRunning bool
 }
 
 // TargetDB is the database on a member (or on the source in a rollback).
