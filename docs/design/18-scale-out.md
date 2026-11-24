@@ -515,8 +515,8 @@ T27 (scale) adds: copies per member at 85, 100 and 128 to confirm `maxCopiesPerM
 
 ## 10. Dev proof sequence (after the code lands; each step needs the coordinator's go)
 
-On `oms-dev-us-east-va`, synthetic test databases only (OQ-07); the real test customer stays on the old pair (OQ-09
-open). The dev SQL pool `sql-ag-r3-16` is being set to autoscale 3..5 nodes with 24 h scale-down unneeded and
+On `oms-dev-us-east-va`, synthetic test databases only (OQ-07); the real test customer (upstateproduce-test) is not part
+of this proof; its move follows the SQLOP-18 rehearsal (OQ-09 answered 2026-11-24: merge k8s#642). The dev SQL pool `sql-ag-r3-16` is being set to autoscale 3..5 nodes with 24 h scale-down unneeded and
 unready times and a 0.1 utilization threshold (`squiderp/infra#17`, merged to `dev`, SQLOP-20). Measured on dev: a
 node is added in about 2-3 min to the Node object and Ready seconds later; its labels and taint follow 1-30 s after
 Ready (3.4). Member size as in design 17 (6Gi, CPU limit 1, request 400m).
