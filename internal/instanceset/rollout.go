@@ -49,6 +49,9 @@ type MemberView struct {
 	UpToDate bool
 	// Primaries is the number of availability groups this member is primary for; -1 unknown.
 	Primaries int32
+	// Joining: added and not Active yet (design 18, 4.2). It holds nothing, so the health gate
+	// does not wait for it (a Pending member never blocks the rollout of the others).
+	Joining bool
 }
 
 // healthy is the health gate for one member: its StatefulSet exists and it has exactly one pod
@@ -96,7 +99,7 @@ type Decision struct {
 
 func gate(members []MemberView) (string, bool) {
 	for _, o := range members {
-		if !o.healthy() {
+		if !o.healthy() && !o.Joining {
 			return fmt.Sprintf("health gate: member %s is not ready, reachable and configured (or its pod is terminating)", o.Name), false
 		}
 	}
@@ -186,7 +189,7 @@ func PlanRollout(members []MemberView, current *sqlv1alpha1.RolloutStatus) Decis
 	if reason, ok := gate(members); !ok {
 		var unhealthy []MemberView
 		for _, m := range members {
-			if !m.healthy() {
+			if !m.healthy() && !m.Joining {
 				unhealthy = append(unhealthy, m)
 			}
 		}

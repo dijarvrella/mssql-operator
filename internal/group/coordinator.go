@@ -19,6 +19,7 @@ package group
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -231,6 +232,81 @@ func (c Coordinator) RestartComplete(ctx context.Context, set *sqlv1alpha1.SQLIn
 	if len(waiting) > 0 {
 		sort.Strings(waiting)
 		return false, fmt.Sprintf("waiting for member %s to be SYNCHRONIZED again in %s", m.Name, strings.Join(waiting, ", ")), nil
+	}
+	return true, "", nil
+}
+
+var _ instanceset.DrainCoordinator = Coordinator{}
+
+// movesOnto lists the SQLDatabaseMoves of the set that are not finished (Finalized, RolledBack,
+// Invalid) and restore onto, or cut over to, member: a database there that belongs to no group yet.
+// A move without explicit members, that has recorded none yet, counts for every member.
+func (c Coordinator) movesOnto(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet, member string) ([]string, error) {
+	list := &sqlv1alpha1.SQLDatabaseMoveList{}
+	if err := c.Reader.List(ctx, list, client.InNamespace(set.Namespace)); err != nil {
+		return nil, err
+	}
+	var out []string
+	for _, mv := range list.Items {
+		if mv.Spec.InstanceSet != set.Name {
+			continue
+		}
+		switch mv.Status.Phase {
+		case "Finalized", "RolledBack", "Invalid":
+			continue
+		}
+		on := slices.Contains(mv.Spec.Group.Members, member) || (len(mv.Spec.Group.Members) == 0 && len(mv.Status.Members) == 0)
+		for _, m := range mv.Status.Members {
+			on = on || m.Member == member
+		}
+		if on {
+			out = append(out, mv.Name)
+		}
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
+// DrainProgress reports what still holds a draining member and decides, with the member's own
+// probe (instanceset), when it is Drained (design 18, 7.1). It moves nothing: the rebalance planner
+// owns the moves of a drain (its primaries by planned moves, its copies by copy changes). A group
+// whose state is not known, an unfinished SQLDatabaseMove onto the member, a primary or a copy
+// (recorded placement, or the target or source of an open copy change) keeps it Draining.
+func (c Coordinator) DrainProgress(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet, member string) (bool, string, error) {
+	moving, err := c.movesOnto(ctx, set, member)
+	if err != nil {
+		return false, "", err
+	}
+	if len(moving) > 0 {
+		return false, fmt.Sprintf("database move(s) %s restore onto or cut over to %s; the drain waits until they are finalized or rolled back",
+			strings.Join(moving, ", "), member), nil
+	}
+	groups, err := c.groups(ctx, set)
+	if err != nil {
+		return false, "", err
+	}
+	held, unknown := c.primariesOn(set, groups, member)
+	if unknown != "" {
+		return false, unknown, nil
+	}
+	if len(held) > 0 {
+		names := make([]string, 0, len(held))
+		for _, g := range held {
+			names = append(names, g.Name)
+		}
+		return false, fmt.Sprintf("%d primary replica(s) on %s (%s); the rebalance planner moves them (planned moves)",
+			len(held), member, strings.Join(names, ", ")), nil
+	}
+	var copies []string
+	for i := range groups {
+		if holdsReplica(&groups[i], set, member) {
+			copies = append(copies, groups[i].Name)
+		}
+	}
+	if len(copies) > 0 {
+		sort.Strings(copies)
+		return false, fmt.Sprintf("%d group(s) still hold a copy on %s (%s); the rebalance planner moves them (copy changes)",
+			len(copies), member, strings.Join(copies, ", ")), nil
 	}
 	return true, "", nil
 }

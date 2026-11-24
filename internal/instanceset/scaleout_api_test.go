@@ -17,7 +17,6 @@ limitations under the License.
 package instanceset
 
 import (
-	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -38,10 +37,13 @@ func withMembers(s *sqlv1alpha1.SQLInstanceSet, n int) {
 	}
 }
 
+// testPool is the label value of the test SQL node pool.
+const testPool = "sql-ag"
+
 func poolPlacement() *sqlv1alpha1.InstanceSetPlacement {
 	return &sqlv1alpha1.InstanceSetPlacement{
-		NodeSelector: map[string]string{"workload": "sql-ag"},
-		Tolerations: []corev1.Toleration{{Key: "workload", Operator: corev1.TolerationOpEqual, Value: "sql-ag",
+		NodeSelector: map[string]string{"workload": testPool},
+		Tolerations: []corev1.Toleration{{Key: "workload", Operator: corev1.TolerationOpEqual, Value: testPool,
 			Effect: corev1.TaintEffectNoSchedule}},
 	}
 }
@@ -118,26 +120,20 @@ func TestValidateMembersScaleOut(t *testing.T) {
 	}
 }
 
-// Until the instance-set behaviour is built, everything that would change the children is refused
-// exactly as before: a count other than 3 and spec.placement. The planner's and SQLOP-20's settings
-// are accepted (nobody reads them yet).
-func TestNotActedOnYet(t *testing.T) {
-	s := newTestSet("sqlop")
-	if p := Validate(s); len(p) != 0 {
-		t.Fatalf("today's set refused: %v", p)
-	}
+// SQLOP-19 STEP 3: 2..16 members and spec.placement are acted on; the planner's and SQLOP-20's
+// settings are accepted.
+func TestValidateAcceptsScaleOut(t *testing.T) {
 	for _, n := range []int{2, 4, 16} {
 		s := newTestSet("sqlop")
 		withMembers(s, n)
-		p := Validate(s)
-		if len(p) != 1 || !hasProblem(p, fmt.Sprintf("runs exactly 3 members, got %d", n)) {
-			t.Errorf("%d members: want only the not-yet problem, got %v", n, p)
+		if p := Validate(s); len(p) != 0 {
+			t.Errorf("%d members refused: %v", n, p)
 		}
 	}
-	s = newTestSet("sqlop")
+	s := newTestSet("sqlop")
 	s.Spec.Placement = poolPlacement()
-	if p := Validate(s); len(p) != 1 || !hasProblem(p, "spec.placement is accepted by the API but not acted on") {
-		t.Errorf("placement: want only the not-yet problem, got %v", p)
+	if p := Validate(s); len(p) != 0 {
+		t.Errorf("placement refused: %v", p)
 	}
 	s = newTestSet("sqlop")
 	one, settle := int32(1), int32(5)
@@ -147,6 +143,16 @@ func TestNotActedOnYet(t *testing.T) {
 	s.Spec.Members[0].Drain = true
 	if p := Validate(s); len(p) != 0 {
 		t.Errorf("rebalance, scaleOut, window limits and drain must be accepted: %v", p)
+	}
+	// A Drained or Joining member may leave the list; an Active one may not.
+	for phase, ok := range map[sqlv1alpha1.MemberPhase]bool{sqlv1alpha1.MemberDrained: true, sqlv1alpha1.MemberJoining: true,
+		sqlv1alpha1.MemberActive: false, sqlv1alpha1.MemberDraining: false, "": false} {
+		s := newTestSet("sqlop")
+		s.Status.Members = []sqlv1alpha1.MemberStatus{{Name: "a", Phase: sqlv1alpha1.MemberActive}, {Name: "b", Phase: sqlv1alpha1.MemberActive},
+			{Name: "c", Phase: sqlv1alpha1.MemberActive}, {Name: "d", Phase: phase}}
+		if p := Validate(s); (len(p) == 0) != ok {
+			t.Errorf("removing a member in phase %q: accepted=%v, want %v (%v)", phase, len(p) == 0, ok, p)
+		}
 	}
 }
 
@@ -208,7 +214,7 @@ func TestDeepCopyNewFields(t *testing.T) {
 	cp.Spec.Placement.Tolerations[0].Value = "x"
 	*cp.Spec.Rebalance.SettleSeconds = 99
 	cp.Status.Layout.Copies["a"] = 9
-	if s.Spec.Placement.NodeSelector["workload"] != "sql-ag" || s.Spec.Placement.Tolerations[0].Value != "sql-ag" ||
+	if s.Spec.Placement.NodeSelector["workload"] != testPool || s.Spec.Placement.Tolerations[0].Value != testPool ||
 		*s.Spec.Rebalance.SettleSeconds != 10 || s.Status.Layout.Copies["a"] != 1 {
 		t.Fatalf("DeepCopy shares memory with the original")
 	}

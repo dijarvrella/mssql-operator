@@ -51,10 +51,7 @@ spec:
           metadata:
             type: object
           spec:
-            description: |-
-              SQLInstanceSetSpec defines the desired state of SQLInstanceSet.
-              TEMPORARY (SQLOP-19, removed by the instance-set behaviour PR): spec.placement is refused until
-              the controller renders it (docs/design/18-scale-out.md section 11).
+            description: SQLInstanceSetSpec defines the desired state of SQLInstanceSet.
             properties:
               acceptEula:
                 description: AcceptEULA must be true.
@@ -235,9 +232,6 @@ spec:
                 description: |-
                   Members: 2 to 16. A member is added by appending it; it is removed only after it was drained,
                   and its name is never used again. The controller enforces both from status (CEL cannot see it).
-                  TEMPORARY (SQLOP-19, removed by the instance-set behaviour PR; docs/design/18-scale-out.md
-                  section 11): exactly 3 members, and no member is ever removed or renamed. The second rule
-                  still allows appends once the first one is gone.
                 items:
                   description: InstanceSetMember is one SQL Server instance of the
                     set.
@@ -359,12 +353,6 @@ spec:
                 x-kubernetes-validations:
                 - message: member names must be unique
                   rule: self.all(m, self.exists_one(n, n.name == m.name))
-                - message: this operator version runs exactly 3 members (SQLOP-19
-                    scale-out is not installed yet)
-                  rule: size(self) == 3
-                - message: 'a member is never removed or renamed by editing the list
-                    (SQLOP-19: drain, then remove, once scale-out is installed)'
-                  rule: oldSelf.all(o, self.exists(m, m.name == o.name))
               memory:
                 description: |-
                   Memory of SQL Server: the default of every member
@@ -1083,9 +1071,9 @@ spec:
             x-kubernetes-validations:
             - message: 'edition is immutable: create a new set and move the databases'
               rule: self.edition == oldSelf.edition
-            - message: spec.placement is not supported by this operator version yet
-                (SQLOP-19)
-              rule: '!has(self.placement)'
+            - message: spec.scaleOut.maxMembers is below the number of members
+              rule: '!has(self.scaleOut) || !has(self.scaleOut.maxMembers) || self.scaleOut.maxMembers
+                >= size(self.members)'
           status:
             description: SQLInstanceSetStatus defines the observed state of SQLInstanceSet.
             properties:

@@ -622,6 +622,28 @@ action, operator crash loop, a node NotReady over 2 min).
 | Drain and removal | runner + set controller | 7 |
 | Tests | unit (planner, steps), envtest (gates, restart at every step), `sql-integration.yml` new part `copy-move` (MoveCopy, AddCopy, abort on real SQL Server 2025) | T30-T40 in CI where they fit; T38, T41, T42 on dev |
 
+As built (SQLOP-19 instance-set behaviour, branch `sqlop-19-members`): the three temporary rules below are removed;
+a renamed or removed member is now stored and refused by the set controller, which keeps probing the members of the
+last valid state, and every other controller reads members through `instanceset.EffectiveMembers` /
+`ServingMembers`: the spec only once the set controller accepted that generation (Valid True with
+`observedGeneration` equal to `metadata.generation`), otherwise the last valid members from status, so a spec edit
+never reaches a group before the set controller has judged it (review of PR #52); a member in the spec but not in
+the status is Joining. Groups take their membership from the recorded placement (PR #55) and never read the set's
+member list; one rule decides where something new may go (`instanceset.Placeable`, which the groups' `MemberActive`
+uses): listed by the accepted spec, not asked to drain, not Joining (a member without a status entry is Joining),
+Draining or Drained; it also applies to a fixed `spec.placement.members` list at bootstrap. The drain coordinator
+only reports what still holds a member and decides Drained; the rebalance planner moves primaries and copies. New replicas, a new group's primary, planned-move targets and move restores go only to
+Active members (never Joining, Draining or Drained). A member is Drained only when no group lists it, no unfinished
+`SQLDatabaseMove` restores onto it, and its probe shows no replica and no user database outside a group; removal
+re-checks all of this in the same pass before the StatefulSet is scaled to 0, and keeps the member in status
+(`removal pending`) until it holds. Removal scales the member's
+StatefulSet to 0 instead of deleting it (the operator keeps no destructive verb on StatefulSets); a person may
+delete the empty StatefulSet later, and the name stays in `status.removedMembers` and is never accepted again.
+`status.members[].pool` stays empty (no cluster-wide Node RBAC in this step). The add-member gate compares the new
+member's SQL Server product version with the other members' (probe, `SERVERPROPERTY('ProductVersion')`) and waits on
+a difference. The members of a new set are Active at once; Joining is for members appended to a running set. API
+rule added: `spec.scaleOut.maxMembers` may not be below the member count.
+
 Temporary API rules (review of PR #48, coordinator 2026-11-24): until the instance-set behaviour PR is installed,
 the CRD keeps three rules that the behaviour PR removes: `size(spec.members) == 3`, the transition rule
 `oldSelf.all(o, self.exists(m, m.name == o.name))` on `spec.members` (no member removed or renamed by editing the

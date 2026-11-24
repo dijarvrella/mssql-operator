@@ -336,9 +336,7 @@ type InstanceNetworkSpec struct {
 
 // SQLInstanceSetSpec defines the desired state of SQLInstanceSet.
 // +kubebuilder:validation:XValidation:rule="self.edition == oldSelf.edition",message="edition is immutable: create a new set and move the databases"
-// TEMPORARY (SQLOP-19, removed by the instance-set behaviour PR): spec.placement is refused until
-// the controller renders it (docs/design/18-scale-out.md section 11).
-// +kubebuilder:validation:XValidation:rule="!has(self.placement)",message="spec.placement is not supported by this operator version yet (SQLOP-19)"
+// +kubebuilder:validation:XValidation:rule="!has(self.scaleOut) || !has(self.scaleOut.maxMembers) || self.scaleOut.maxMembers >= size(self.members)",message="spec.scaleOut.maxMembers is below the number of members"
 type SQLInstanceSetSpec struct {
 	// Edition (MSSQL_PID). EnterpriseCore is the production default.
 	// +kubebuilder:default=EnterpriseCore
@@ -369,11 +367,6 @@ type SQLInstanceSetSpec struct {
 	// +kubebuilder:validation:MinItems=2
 	// +kubebuilder:validation:MaxItems=16
 	// +kubebuilder:validation:XValidation:rule="self.all(m, self.exists_one(n, n.name == m.name))",message="member names must be unique"
-	// TEMPORARY (SQLOP-19, removed by the instance-set behaviour PR; docs/design/18-scale-out.md
-	// section 11): exactly 3 members, and no member is ever removed or renamed. The second rule
-	// still allows appends once the first one is gone.
-	// +kubebuilder:validation:XValidation:rule="size(self) == 3",message="this operator version runs exactly 3 members (SQLOP-19 scale-out is not installed yet)"
-	// +kubebuilder:validation:XValidation:rule="oldSelf.all(o, self.exists(m, m.name == o.name))",message="a member is never removed or renamed by editing the list (SQLOP-19: drain, then remove, once scale-out is installed)"
 	Members []InstanceSetMember `json:"members"`
 
 	// Placement puts the members on a pool of nodes (selector, tolerations, spread). Unset: every

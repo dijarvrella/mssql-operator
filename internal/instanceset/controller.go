@@ -83,6 +83,12 @@ type reconcileState struct {
 	adoption []string
 	// blocked is set when this reconcile reported RolloutBlocked/MemberUnhealthy.
 	blocked bool
+	// replicas is each member's number of availability group replicas from this reconcile's probe.
+	replicas map[string]int32
+	// standalone is each member's number of user databases outside any availability group.
+	standalone map[string]int32
+	// pendingRemoval: members that left spec.members and are not removed yet, with why.
+	pendingRemoval map[string]string
 }
 
 func (st *reconcileState) adopt(kind, name string) {
@@ -187,11 +193,18 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	problems = append(problems, gone...)
 	if len(problems) > 0 {
+		// Review point 2 (SQLOP-19): an invalid spec stops every change of the children, never the
+		// watch over what already runs. The members of the last valid state are still read and
+		// probed, so the groups keep their view (pod IPs, reachability, primaries).
 		set.Status.Phase = PhaseSetInvalid
-		r.setCondition(set, CondValid, metav1.ConditionFalse, "SpecInvalid", strings.Join(problems, "; "))
-		return r.finish(ctx, st, 0)
+		r.setCondition(set, CondValid, metav1.ConditionFalse, "SpecInvalid", strings.Join(problems, "; ")+
+			"; nothing is created or changed; the members of the last valid state are still probed")
+		reportRemovalRefused(set)
+		r.observeOnly(ctx, set)
+		return r.finish(ctx, st, 10*time.Second)
 	}
 	r.setCondition(set, CondValid, metav1.ConditionTrue, "SpecValid", "")
+	reportRemovalRefused(set)
 	r.reportSizing(set)
 	switch {
 	case set.Spec.Failover.PlannedMoves && !r.AllowPlannedMoves:
@@ -205,6 +218,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err := r.reconcileChildren(ctx, st); err != nil {
 		return ctrl.Result{}, err
 	}
+	if err := r.removeMembers(ctx, st); err != nil {
+		return ctrl.Result{}, err
+	}
 	stsByMember, err := r.reconcileStatefulSets(ctx, st)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -214,6 +230,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	views, certsChanged, err := r.observeAndConfigure(ctx, st, stsByMember)
 	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.reconcileDrain(ctx, st); err != nil {
 		return ctrl.Result{}, err
 	}
 	requeue, err := r.reconcileRollout(ctx, st, views, stsByMember)
@@ -393,6 +412,26 @@ func mergeLabels(dst map[string]string, src map[string]string) map[string]string
 	return dst
 }
 
+// syncViews copies what the rollout planner needs from the members' statuses into their views.
+func syncViews(views []MemberView, statuses []sqlv1alpha1.MemberStatus) {
+	for i := range views {
+		views[i].Reachable, views[i].Configured, views[i].Primaries = statuses[i].Reachable, statuses[i].Configured, statuses[i].Primaries
+		views[i].Joining = statuses[i].Phase == sqlv1alpha1.MemberJoining
+	}
+}
+
+// keepPendingRemovals keeps members that left the list but are not removed yet in status (and so
+// in the last valid state) until their removal goes through (removeMembers).
+func keepPendingRemovals(prev []sqlv1alpha1.MemberStatus, pending map[string]string, statuses []sqlv1alpha1.MemberStatus) []sqlv1alpha1.MemberStatus {
+	for _, ms := range prev {
+		if why, ok := pending[ms.Name]; ok {
+			ms.Message = "removal pending: " + why
+			statuses = append(statuses, ms)
+		}
+	}
+	return statuses
+}
+
 // membersOnlyInStatefulSets reports members that still have one of the set's labelled
 // StatefulSets but are neither in spec.members nor in status.members: a removal that the status
 // check of ValidateMembers cannot see (for example a status that was lost or rewritten). Such a set
@@ -408,6 +447,9 @@ func (r *Reconciler) membersOnlyInStatefulSets(ctx context.Context, set *sqlv1al
 	}
 	for _, ms := range set.Status.Members {
 		known[ms.Name] = true
+	}
+	for _, rm := range set.Status.RemovedMembers {
+		known[rm.Name] = true // its StatefulSet stays, scaled to 0, until a person deletes it
 	}
 	var problems []string
 	for _, sts := range list.Items {
@@ -741,6 +783,12 @@ type sqlAccess struct {
 	repairUsed bool
 	// healthyAtStart is each member's health from the previous status (ready, reachable, configured).
 	healthyAtStart map[string]bool
+	// replicas is each probed member's number of availability group replicas (any role).
+	replicas map[string]int32
+	// versions is each probed member's SQL Server product version.
+	versions map[string]string
+	// standalone is each probed member's number of user databases outside any availability group.
+	standalone map[string]int32
 }
 
 // repairAllowed implements R3: at most one endpoint repair per reconcile, and only while every
@@ -750,7 +798,7 @@ func (a *sqlAccess) repairAllowed(set *sqlv1alpha1.SQLInstanceSet, member string
 		return false
 	}
 	for _, m := range set.Spec.Members {
-		if m.Name != member && !a.healthyAtStart[m.Name] {
+		if m.Name != member && !a.healthyAtStart[m.Name] && !IsJoining(set, m.Name) {
 			return false
 		}
 	}
@@ -770,7 +818,7 @@ func (r *Reconciler) loadSQLAccess(ctx context.Context, set *sqlv1alpha1.SQLInst
 	if err != nil {
 		return nil, "master key password: " + err.Error()
 	}
-	acc := &sqlAccess{saPassword: sa, dmk: dmk, healthyAtStart: map[string]bool{}}
+	acc := &sqlAccess{saPassword: sa, dmk: dmk, healthyAtStart: map[string]bool{}, replicas: map[string]int32{}, versions: map[string]string{}, standalone: map[string]int32{}}
 	for _, ms := range set.Status.Members {
 		acc.healthyAtStart[ms.Name] = ms.Ready && ms.Reachable && ms.Configured
 	}
@@ -818,11 +866,14 @@ func (r *Reconciler) saveCertificates(ctx context.Context, st *reconcileState, c
 	return r.Update(ctx, cm)
 }
 
-// peerCerts returns the certificates of every other member (nil when not known yet).
+// peerCerts returns the certificates of every other member whose certificate is known. A member
+// that has not produced one yet (a Joining member whose pod is Pending) is left out, so it never
+// makes the others "not configured" (design 18, 4.2); once its certificate is stored, the others'
+// peer set changes and each is reconfigured once to trust it.
 func peerCerts(set *sqlv1alpha1.SQLInstanceSet, member string, certs *corev1.ConfigMap) map[string][]byte {
 	out := map[string][]byte{}
 	for _, o := range set.Spec.Members {
-		if o.Name != member {
+		if o.Name != member && len(certs.BinaryData[o.Name]) > 0 {
 			out[o.Name] = certs.BinaryData[o.Name]
 		}
 	}
@@ -870,11 +921,16 @@ func (r *Reconciler) observeAndConfigure(ctx context.Context, st *reconcileState
 
 	views := make([]MemberView, 0, len(set.Spec.Members))
 	statuses := make([]sqlv1alpha1.MemberStatus, 0, len(set.Spec.Members))
+	if acc != nil {
+		st.replicas, st.standalone = acc.replicas, acc.standalone
+	}
+	setExisted := len(set.Status.Members) > 0
 	for _, m := range set.Spec.Members {
-		ms := prev[m.Name]
+		ms, known := prev[m.Name]
 		ms.Name = m.Name
 		ms.Pod = PodName(set, m.Name)
 		ms.Draining = m.Drain
+		initPhase(&ms, known, setExisted, now)
 		sts := stsByMember[m.Name]
 		view := MemberView{Name: m.Name, Primaries: -1, StatefulSetExists: sts != nil}
 		view.RevisionKnown = sts != nil && sts.Status.UpdateRevision != "" && sts.Status.ObservedGeneration >= sts.Generation
@@ -886,13 +942,14 @@ func (r *Reconciler) observeAndConfigure(ctx context.Context, st *reconcileState
 		}
 		if apierrors.IsNotFound(err) {
 			ms.Ready, ms.Reachable, ms.UpToDate, ms.Configured = false, false, false, false
-			ms.Node, ms.PodIP, ms.Image, ms.Revision = "", "", "", ""
+			ms.Node, ms.PodIP, ms.Image, ms.Revision, ms.Scheduling = "", "", "", "", ""
 			ms.Primaries = -1
 			ms.Message = "pod not created yet"
 			statuses = append(statuses, ms)
 			views = append(views, view)
 			continue
 		}
+		ms.Scheduling = unschedulableReason(pod)
 		view.PodExists, view.PodUID = true, string(pod.UID)
 		view.Terminating = pod.DeletionTimestamp != nil
 		ms.Node, ms.PodIP = pod.Spec.NodeName, pod.Status.PodIP
@@ -927,9 +984,10 @@ func (r *Reconciler) observeAndConfigure(ctx context.Context, st *reconcileState
 			}
 		}
 	}
-	for i := range views {
-		views[i].Reachable, views[i].Configured, views[i].Primaries = statuses[i].Reachable, statuses[i].Configured, statuses[i].Primaries
-	}
+	syncViews(views, statuses)
+	r.updatePhases(set, statuses, views, acc, now)
+	syncViews(views, statuses)
+	r.reportScheduling(set, statuses)
 	if conflict != "" {
 		r.setCondition(set, CondEndpointConflict, metav1.ConditionTrue, "ForeignEndpoint", conflict)
 	} else {
@@ -970,7 +1028,7 @@ func (r *Reconciler) observeAndConfigure(ctx context.Context, st *reconcileState
 			statuses[i].UnhealthySince = &now2
 		}
 	}
-	set.Status.Members = statuses
+	set.Status.Members = keepPendingRemovals(set.Status.Members, st.pendingRemoval, statuses)
 	return views, certsChanged || staleTrust, nil
 }
 
@@ -1003,6 +1061,9 @@ func (r *Reconciler) probeAndConfigure(ctx context.Context, set *sqlv1alpha1.SQL
 	ms.ConsecutiveProbeFailures = 0
 	ms.Reachable = true
 	ms.Primaries = info.Primaries
+	acc.replicas[member] = info.Replicas
+	acc.versions[member] = info.ProductVersion
+	acc.standalone[member] = info.Standalone
 	if !strings.HasPrefix(ms.Message, endpointConflictPrefix) {
 		ms.Message = ""
 	}
@@ -1074,9 +1135,9 @@ func (r *Reconciler) configureMember(ctx context.Context, set *sqlv1alpha1.SQLIn
 		ms.Message = endpointDriftPrefix + res.EndpointDrift
 		return changed, nil
 	}
-	if res.PeersConfigured < len(set.Spec.Members)-1 {
+	if res.PeersConfigured < len(peers) {
 		ms.Configured = false
-		ms.Message = fmt.Sprintf("waiting for peer certificates (%d of %d)", res.PeersConfigured, len(set.Spec.Members)-1)
+		ms.Message = fmt.Sprintf("waiting for peer certificates (%d of %d)", res.PeersConfigured, len(peers))
 		return changed, nil
 	}
 	lc := metav1.NewTime(now)

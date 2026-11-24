@@ -62,29 +62,12 @@ func observationMembers(set *sqlv1alpha1.SQLInstanceSet) []string {
 	return out
 }
 
-// MemberActive: the member may receive a copy. Members of a set whose operator predates SQLOP-19
-// have no phase and count as Active; a member the spec lists without a status entry yet was just
-// appended and counts as Joining; Joining, Draining and Drained members never receive one, nor
-// does a member that spec asks to drain or that the set no longer lists.
+// MemberActive: the member may receive a copy, a new group's primary or a move (one rule, kept in
+// instanceset.Placeable for every controller): Active, or without a phase under an operator that
+// predates SQLOP-19; never Joining (a member the spec lists without a status entry yet was just
+// appended), Draining, Drained, asked to drain, or no longer listed by the accepted spec.
 func MemberActive(set *sqlv1alpha1.SQLInstanceSet, name string) bool {
-	listed := false
-	for _, m := range set.Spec.Members {
-		if m.Name == name {
-			listed = true
-			if m.Drain {
-				return false
-			}
-		}
-	}
-	if !listed {
-		return false
-	}
-	for _, ms := range set.Status.Members {
-		if ms.Name == name {
-			return ms.Phase == "" || ms.Phase == sqlv1alpha1.MemberActive
-		}
-	}
-	return false // just appended: no status yet, so Joining
+	return instanceset.Placeable(set, name)
 }
 
 // persistPlacement writes status.placement with the optimistic lock (and, with bump, generation+1
@@ -197,6 +180,12 @@ func (r *Reconciler) recordObservedPlacement(ctx context.Context, st *state) err
 func (r *Reconciler) choosePlacement(ctx context.Context, st *state) ([]string, sqlv1alpha1.PlacementSource, string, error) {
 	g, set := st.g, st.set
 	if spec := g.Spec.Placement.Members; len(spec) > 0 {
+		for _, m := range spec {
+			if !MemberActive(set, m) {
+				return nil, "", fmt.Sprintf("placement member %s is not an Active member of SQLInstanceSet %s (Joining, Draining, Drained or not listed); "+
+					"a group is created only on Active members", m, set.Name), nil
+			}
+		}
 		return slices.Clone(spec), sqlv1alpha1.PlacementFromSpec, "", nil
 	}
 	pp := g.Spec.Placement.PreferredPrimary

@@ -194,13 +194,15 @@ func Members(mv *sqlv1alpha1.SQLDatabaseMove, set *sqlv1alpha1.SQLInstanceSet) [
 	if group.MemberActive(set, pp) {
 		take[pp] = true
 	}
-	for _, m := range set.Spec.Members {
+	// the effective members: the last valid ones until the set controller accepted the spec
+	effective := instanceset.EffectiveMembers(set)
+	for _, m := range effective {
 		if len(take) < n && group.MemberActive(set, m.Name) {
 			take[m.Name] = true
 		}
 	}
 	out := []string{}
-	for _, m := range set.Spec.Members { // in the set's order
+	for _, m := range effective { // in the set's order
 		if take[m.Name] {
 			out = append(out, m.Name)
 		}
@@ -224,7 +226,7 @@ func prefixes(mv *sqlv1alpha1.SQLDatabaseMove) []string {
 func Validate(mv *sqlv1alpha1.SQLDatabaseMove, set *sqlv1alpha1.SQLInstanceSet) []string {
 	var p []string
 	inSet := map[string]bool{}
-	for _, m := range set.Spec.Members {
+	for _, m := range instanceset.EffectiveMembers(set) {
 		inSet[m.Name] = true
 	}
 	members := Members(mv, set)
@@ -240,6 +242,17 @@ func Validate(mv *sqlv1alpha1.SQLDatabaseMove, set *sqlv1alpha1.SQLInstanceSet) 
 	}
 	if !slices.Contains(members, mv.Spec.Group.PreferredPrimary) {
 		p = append(p, fmt.Sprintf("group.preferredPrimary %q is not one of the members", mv.Spec.Group.PreferredPrimary))
+	}
+	// A restore starts only on an Active member (design 18): never one still Joining, Draining or
+	// Drained. A member the move already restores onto stays.
+	started := map[string]bool{}
+	for _, m := range mv.Status.Members {
+		started[m.Member] = true
+	}
+	for _, m := range members {
+		if inSet[m] && !started[m] && !instanceset.Placeable(set, m) {
+			p = append(p, fmt.Sprintf("member %q is not Active (Joining, Draining or Drained); a move restores only onto Active members", m))
+		}
 	}
 	standard := instanceset.Edition(set).IsStandard()
 	switch {

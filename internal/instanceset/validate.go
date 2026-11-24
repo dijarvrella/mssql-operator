@@ -206,7 +206,6 @@ func Validate(set *sqlv1alpha1.SQLInstanceSet) []string {
 	}
 
 	problems = append(problems, ValidateMembers(set)...)
-	problems = append(problems, NotActedOnYet(set)...)
 
 	for _, c := range set.Spec.Network.Clients {
 		if c.NamespaceSelector == nil && c.PodSelector == nil {
@@ -233,18 +232,15 @@ func Validate(set *sqlv1alpha1.SQLInstanceSet) []string {
 const (
 	MinMembers = 2
 	MaxMembers = 16
-	// ActedOnMembers is the only member count this operator version runs: the instance-set
-	// behaviour of scale-out (Joining members, recorded group placement, copy changes) is not built
-	// yet, so a set with another count, or with spec.placement, is accepted by the API and reported
-	// invalid here, exactly as before SQLOP-19.
-	ActedOnMembers = 3
 )
 
 // ValidateMembers checks the member list against the scale-out rules the CRD schema cannot express:
 // 2..16 members within spec.scaleOut.maxMembers, unique names, no name of status.removedMembers, no
 // member removed from the list (removal needs a drained member, which this version cannot tell),
 // and node selection: without spec.placement every member needs its own nodeSelector (pinned to its
-// own node); with spec.placement a member's nodeSelector is an optional override.
+// own node); with spec.placement a member's nodeSelector is an optional override. A member may
+// leave the list only once it is Drained (or while it is still Joining: it never held anything);
+// the controller then removes it (section 7.2).
 func ValidateMembers(set *sqlv1alpha1.SQLInstanceSet) []string {
 	var problems []string
 	add := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
@@ -283,28 +279,10 @@ func ValidateMembers(set *sqlv1alpha1.SQLInstanceSet) []string {
 		seenSelectors[key] = m.Name
 	}
 	for _, ms := range set.Status.Members {
-		if !inSpec[ms.Name] {
+		if !inSpec[ms.Name] && ms.Phase != sqlv1alpha1.MemberDrained && ms.Phase != sqlv1alpha1.MemberJoining {
 			add("member %q was removed from spec.members; a member is removed only after it was drained (spec.members[].drain, "+
 				"status.members[].phase Drained): put it back", ms.Name)
 		}
-	}
-	return problems
-}
-
-// NotActedOnYet lists the scale-out fields the API accepts but this operator version does not act
-// on in a way that changes the children: a member count other than ActedOnMembers and
-// spec.placement. Such a set is reported invalid (nothing is created or changed), so behaviour is
-// exactly that of the version before SQLOP-19. spec.rebalance, spec.scaleOut and the window
-// counters are read by nobody yet and are not refused.
-func NotActedOnYet(set *sqlv1alpha1.SQLInstanceSet) []string {
-	var problems []string
-	if n := len(set.Spec.Members); n != ActedOnMembers {
-		problems = append(problems, fmt.Sprintf("this operator version runs exactly %d members, got %d; 2..16 members are accepted by the API "+
-			"and acted on once the scale-out instance-set behaviour is installed (SQLOP-19)", ActedOnMembers, n))
-	}
-	if set.Spec.Placement != nil {
-		problems = append(problems, "spec.placement is accepted by the API but not acted on by this operator version; "+
-			"pin each member with spec.members[].nodeSelector until the scale-out instance-set behaviour is installed (SQLOP-19)")
 	}
 	return problems
 }

@@ -105,8 +105,9 @@ func (c TDSClient) Probe(ctx context.Context, t Target) (InstanceInfo, error) {
 SELECT CAST(SERVERPROPERTY('Edition') AS nvarchar(128)),
        CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(128)),
        (SELECT COUNT(*) FROM sys.dm_hadr_availability_replica_states WHERE is_local = 1 AND role = 1),
-       (SELECT COUNT(*) FROM sys.dm_hadr_availability_replica_states WHERE is_local = 1);`)
-	if err := row.Scan(&info.Edition, &info.ProductVersion, &info.Primaries, &info.Replicas); err != nil {
+       (SELECT COUNT(*) FROM sys.dm_hadr_availability_replica_states WHERE is_local = 1),
+       (SELECT COUNT(*) FROM sys.databases WHERE database_id > 4 AND group_database_id IS NULL);`)
+	if err := row.Scan(&info.Edition, &info.ProductVersion, &info.Primaries, &info.Replicas, &info.Standalone); err != nil {
 		return InstanceInfo{}, sanitize(err)
 	}
 	return info, nil

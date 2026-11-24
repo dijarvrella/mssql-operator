@@ -207,6 +207,59 @@ func Edition(set *sqlv1alpha1.SQLInstanceSet) sqlv1alpha1.SQLEdition {
 	return set.Spec.Edition
 }
 
+// SafeToEvictAnnotation stops the cluster autoscaler from removing a node that holds the pod
+// (value SafeToEvictNever).
+const (
+	SafeToEvictAnnotation = "cluster-autoscaler.kubernetes.io/safe-to-evict"
+	SafeToEvictNever      = "false"
+)
+
+// scheduling is where a member's pod may run.
+type scheduling struct {
+	annotations  map[string]string
+	nodeSelector map[string]string
+	tolerations  []corev1.Toleration
+	affinity     *corev1.Affinity
+}
+
+// memberScheduling renders a member's node selection (docs/design/18-scale-out.md section 3).
+// Without spec.placement it is exactly the template of the versions before SQLOP-19: the member's
+// own nodeSelector, spec.tolerations, required anti-affinity on the host name, and no autoscaler
+// annotation. With spec.placement: the pool selector with the member's selector merged over it,
+// the placement's tolerations (spec.tolerations when it has none), required (OnePerNode) or
+// preferred (Preferred) anti-affinity, and safe-to-evict=false in the template so every pod the
+// StatefulSet creates carries it (review R4).
+func memberScheduling(set *sqlv1alpha1.SQLInstanceSet, member sqlv1alpha1.InstanceSetMember) scheduling {
+	term := corev1.PodAffinityTerm{
+		LabelSelector: &metav1.LabelSelector{MatchLabels: PodSelectorLabels(set)},
+		TopologyKey:   "kubernetes.io/hostname",
+	}
+	out := scheduling{
+		annotations:  map[string]string{AnnotationConfigHash: hashOf(MemberMSSQLConf(set, member))},
+		nodeSelector: maps.Clone(member.NodeSelector),
+		tolerations:  set.Spec.Tolerations,
+		affinity: &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{
+			RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{term},
+		}},
+	}
+	p := set.Spec.Placement
+	if p == nil {
+		return out
+	}
+	out.annotations[SafeToEvictAnnotation] = SafeToEvictNever
+	out.nodeSelector = maps.Clone(p.NodeSelector)
+	maps.Copy(out.nodeSelector, member.NodeSelector)
+	if len(p.Tolerations) > 0 {
+		out.tolerations = p.Tolerations
+	}
+	if Spread(set) == sqlv1alpha1.SpreadPreferred {
+		out.affinity = &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{
+			PreferredDuringSchedulingIgnoredDuringExecution: []corev1.WeightedPodAffinityTerm{{Weight: 100, PodAffinityTerm: term}},
+		}}
+	}
+	return out
+}
+
 // BuildStatefulSet builds the single-pod StatefulSet of one member. It has no owner reference,
 // uses the OnDelete update strategy (only the operator restarts a SQL pod, one member at a
 // time) and keeps the PVC when the StatefulSet is deleted or scaled. The container resources and
@@ -243,25 +296,19 @@ func BuildStatefulSet(set *sqlv1alpha1.SQLInstanceSet, member sqlv1alpha1.Instan
 		}
 	}
 
+	sched := memberScheduling(set, member)
 	template := corev1.PodTemplateSpec{
 		ObjectMeta: metav1.ObjectMeta{
 			Labels:      podLabels,
-			Annotations: map[string]string{AnnotationConfigHash: hashOf(MemberMSSQLConf(set, member))},
+			Annotations: sched.annotations,
 		},
 		Spec: corev1.PodSpec{
 			SecurityContext:               &corev1.PodSecurityContext{FSGroup: &fsGroup},
 			TerminationGracePeriodSeconds: &grace,
-			NodeSelector:                  maps.Clone(member.NodeSelector),
-			Tolerations:                   set.Spec.Tolerations,
+			NodeSelector:                  sched.nodeSelector,
+			Tolerations:                   sched.tolerations,
 			ImagePullSecrets:              set.Spec.ImagePullSecrets,
-			Affinity: &corev1.Affinity{
-				PodAntiAffinity: &corev1.PodAntiAffinity{
-					RequiredDuringSchedulingIgnoredDuringExecution: []corev1.PodAffinityTerm{{
-						LabelSelector: &metav1.LabelSelector{MatchLabels: PodSelectorLabels(set)},
-						TopologyKey:   "kubernetes.io/hostname",
-					}},
-				},
-			},
+			Affinity:                      sched.affinity,
 			Containers: []corev1.Container{{
 				Name:      ContainerName,
 				Image:     set.Spec.Image,

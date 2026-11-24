@@ -193,7 +193,7 @@ func TestValidate(t *testing.T) {
 			s.Spec.Members[1].NodeSelector = map[string]string{"sqlop.digitaldisruptors.tech/member": "a"}
 		},
 		"duplicate member":      func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Members[2].Name = "a" },
-		"two members":           func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Members = s.Spec.Members[:2] },
+		"one member":            func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Members = s.Spec.Members[:1] },
 		"client without select": func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Network.Clients[0].NamespaceSelector = nil },
 		"bad cidr":              func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Network.BackupEgress.CIDRs = []string{"51.81/16"} },
 		"no storage":            func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Storage.Size = resource.Quantity{} },

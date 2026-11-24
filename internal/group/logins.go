@@ -223,7 +223,10 @@ func (r *Reconciler) loginSnaps(ctx context.Context, st *state) (map[string]*Mem
 	for _, ms := range st.set.Status.Members {
 		ips[ms.Name] = ms.PodIP
 	}
-	for _, m := range st.set.Spec.Members {
+	for _, m := range instanceset.EffectiveMembers(st.set) {
+		if instanceset.IsJoining(st.set, m.Name) {
+			continue // logins arrive once the member is Active (design 18, 4.1)
+		}
 		if s, ok := st.snaps[m.Name]; ok {
 			out[m.Name] = s
 			continue
@@ -470,7 +473,10 @@ func (r *Reconciler) applyLogins(ctx context.Context, st *state, c *creds, base 
 	other := logins.Other(c.active)
 	members := make([]sqlv1alpha1.LoginMemberStatus, 0, len(st.set.Spec.Members))
 	readyAll, otherDisabledAll := len(missing) == 0, len(missing) == 0
-	for _, m := range st.set.Spec.Members {
+	for _, m := range instanceset.EffectiveMembers(st.set) {
+		if instanceset.IsJoining(st.set, m.Name) {
+			continue
+		}
 		ms := sqlv1alpha1.LoginMemberStatus{Member: m.Name, Ready: true}
 		snap := snaps[m.Name]
 		if snap == nil {
@@ -819,8 +825,10 @@ func (r *Reconciler) checkPassword(ctx context.Context, st *state, login, passwo
 		return "no SQL query access configured"
 	}
 	members := []string{st.g.Status.Primary}
-	for _, m := range st.set.Spec.Members {
-		members = append(members, m.Name)
+	for _, m := range instanceset.EffectiveMembers(st.set) {
+		if !instanceset.IsJoining(st.set, m.Name) {
+			members = append(members, m.Name)
+		}
 	}
 	for _, m := range members {
 		t, ok := st.targets[m]

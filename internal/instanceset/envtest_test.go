@@ -337,8 +337,8 @@ func TestEnvSchemaValidation(t *testing.T) {
 	if err := k8sClient.Update(ctx, set); err == nil || !strings.Contains(err.Error(), "edition is immutable") {
 		t.Fatalf("edition switch must be refused: %v", err)
 	}
-	// SQLOP-19: until the scale-out behaviour is installed, temporary rules keep exactly 3 members,
-	// no rename or removal, and no spec.placement (TestEnvScaleOutRefusedOverHealthySet).
+	// SQLOP-19: 2..16 members and spec.placement are accepted by the schema; a rename or a removal is
+	// stored and refused by the controller (TestEnvRenameKeepsProbing, TestEnvDrainAndRemove).
 
 	bad := map[string]func(s *sqlv1alpha1.SQLInstanceSet){
 		"image by tag":      func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Image = "ghcr.io/x/y:latest" },
@@ -359,17 +359,8 @@ func TestEnvSchemaValidation(t *testing.T) {
 			s.Spec.Rebalance = &sqlv1alpha1.RebalanceSpec{MaxConcurrentMoves: 5}
 		},
 		"maxMembers above 16": func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.ScaleOut = &sqlv1alpha1.ScaleOutSpec{MaxMembers: 17} },
-		"two members (temporary rule)": func(s *sqlv1alpha1.SQLInstanceSet) {
-			s.Spec.Members = s.Spec.Members[:2]
-		},
-		"sixteen members (temporary rule)": func(s *sqlv1alpha1.SQLInstanceSet) {
-			withMembers(s, 16)
-		},
-		"pool placement (temporary rule)": func(s *sqlv1alpha1.SQLInstanceSet) {
-			s.Spec.Placement = poolPlacement()
-			for i := range s.Spec.Members {
-				s.Spec.Members[i].NodeSelector = nil
-			}
+		"maxMembers below the member count": func(s *sqlv1alpha1.SQLInstanceSet) {
+			s.Spec.ScaleOut = &sqlv1alpha1.ScaleOutSpec{MaxMembers: 2}
 		},
 		"reclaim Delete": func(s *sqlv1alpha1.SQLInstanceSet) {
 			s.Spec.Storage.ReclaimPolicy = corev1.PersistentVolumeReclaimDelete
@@ -393,8 +384,17 @@ func TestEnvSchemaValidation(t *testing.T) {
 		}
 	}
 
-	// SQLOP-19: the schema accepts the planner's and scale-out settings (nobody reads them yet).
+	// SQLOP-19: the schema accepts 2..16 members, a pool placement and the planner's settings.
 	for name, mutate := range map[string]func(s *sqlv1alpha1.SQLInstanceSet){
+		"two-members":     func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Members = s.Spec.Members[:2] },
+		"sixteen-members": func(s *sqlv1alpha1.SQLInstanceSet) { withMembers(s, 16) },
+		"pool-placement": func(s *sqlv1alpha1.SQLInstanceSet) {
+			s.Spec.Placement = poolPlacement()
+			s.Spec.Placement.Spread = sqlv1alpha1.SpreadPreferred
+			for i := range s.Spec.Members {
+				s.Spec.Members[i].NodeSelector = nil
+			}
+		},
 		"rebalance": func(s *sqlv1alpha1.SQLInstanceSet) {
 			s.Spec.Rebalance = &sqlv1alpha1.RebalanceSpec{Enabled: true, MaxConcurrentMoves: 4}
 			s.Spec.ScaleOut = &sqlv1alpha1.ScaleOutSpec{MaxMembers: 5}
@@ -1767,46 +1767,6 @@ func TestEnvMemberSizeOverride(t *testing.T) {
 	h.reconcile()
 	if c := apimeta.FindStatusCondition(h.fresh().Status.Conditions, CondSizingBelowRecommended); c == nil || c.Status != metav1.ConditionFalse {
 		t.Fatalf("SizingBelowRecommended must clear: %+v", c)
-	}
-}
-
-// SQLOP-19 (review of PR #48): over an existing, healthy 3-member set, the API refuses a 2-member,
-// a 4-member, a renamed-member and a placement spec while the scale-out behaviour is not installed;
-// the set's children are untouched afterwards.
-func TestEnvScaleOutRefusedOverHealthySet(t *testing.T) {
-	h := newHarness(t)
-	ctx := context.Background()
-	h.startAllMembers()
-	if set := h.fresh(); set.Status.Phase != PhaseSetReady {
-		t.Fatalf("the set must be healthy first: phase %s, %+v", set.Status.Phase, set.Status.Members)
-	}
-	before := map[string]string{}
-	for k, o := range h.childObjects() {
-		before[k] = o.GetResourceVersion()
-	}
-	for name, c := range map[string]struct {
-		mutate func(s *sqlv1alpha1.SQLInstanceSet)
-		msg    string
-	}{
-		"2 members":      {func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Members = s.Spec.Members[:2] }, "exactly 3 members"},
-		"4 members":      {func(s *sqlv1alpha1.SQLInstanceSet) { withMembers(s, 4) }, "exactly 3 members"},
-		"renamed member": {func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Members[2].Name = "x" }, "never removed or renamed"},
-		"placement":      {func(s *sqlv1alpha1.SQLInstanceSet) { s.Spec.Placement = poolPlacement() }, "spec.placement is not supported"},
-	} {
-		set := h.fresh()
-		c.mutate(set)
-		if err := k8sClient.Update(ctx, set); err == nil || !strings.Contains(err.Error(), c.msg) {
-			t.Errorf("%s: the API must refuse it with %q, got %v", name, c.msg, err)
-		}
-	}
-	h.reconcile()
-	for k, o := range h.childObjects() {
-		if o.GetResourceVersion() != before[k] {
-			t.Errorf("%s changed (%s -> %s)", k, before[k], o.GetResourceVersion())
-		}
-	}
-	if set := h.fresh(); set.Status.Phase != PhaseSetReady {
-		t.Fatalf("the set must stay healthy: phase %s", set.Status.Phase)
 	}
 }
 

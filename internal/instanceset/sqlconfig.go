@@ -41,6 +41,10 @@ type InstanceInfo struct {
 	Primaries int32
 	// Replicas is the number of availability groups with a local replica (any role).
 	Replicas int32
+	// Standalone is the number of user databases that belong to no availability group (a copy a
+	// move restores, a database between recovery and its group, a stale or test copy): a member
+	// that holds one is never Drained (design 18, 7.1).
+	Standalone int32
 }
 
 // CertificateInfo describes a certificate in master.

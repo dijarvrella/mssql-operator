@@ -279,7 +279,17 @@ func (r *Reconciler) observe(ctx context.Context, set *sqlv1alpha1.SQLInstanceSe
 		ips[ms.Name] = ms.PodIP
 	}
 	views := make([]*memberView, 0, len(set.Spec.Members))
-	for _, m := range set.Spec.Members {
+	reachable := map[string]bool{}
+	for _, ms := range set.Status.Members {
+		reachable[ms.Name] = ms.Reachable
+	}
+	for _, m := range instanceset.EffectiveMembers(set) {
+		if instanceset.IsJoining(set, m.Name) && !reachable[m.Name] {
+			// A Joining member that cannot be reached yet (its pod Pending) is left out of "every
+			// member" (design 18, 4.2); once it answers it is configured like the others before it
+			// may become Active.
+			continue
+		}
 		v := &memberView{name: m.Name}
 		views = append(views, v)
 		if ips[m.Name] == "" {

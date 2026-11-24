@@ -76,11 +76,11 @@ func moveRequest(st *state) (string, string) {
 	if off := g.Annotations[AnnotationMovePrimaryOff]; off != "" && off == g.Status.Primary {
 		// Prefer the preferred primary, then any synchronized secondary.
 		sec := st.secondaryStates()
-		if p := g.Spec.Placement.PreferredPrimary; p != off && synchronized(sec[p]) {
+		if p := g.Spec.Placement.PreferredPrimary; p != off && synchronized(sec[p]) && instanceset.Placeable(st.set, p) {
 			return p, "member " + off + " is being restarted"
 		}
 		for _, m := range st.members {
-			if m != off && synchronized(sec[m]) {
+			if m != off && synchronized(sec[m]) && instanceset.Placeable(st.set, m) {
 				return m, "member " + off + " is being restarted"
 			}
 		}
@@ -151,6 +151,9 @@ func (st *state) targetReady(from, to string) string {
 	}
 	if !st.configured[to] {
 		return fmt.Sprintf("member %s is not reachable and configured (instance set)", to)
+	}
+	if !instanceset.Placeable(st.set, to) {
+		return fmt.Sprintf("member %s is %s; a primary moves only to an Active member (design 18)", to, phaseText(st.set, to))
 	}
 	ri := st.secondaryStates()[to]
 	if !synchronized(ri) {
@@ -516,4 +519,15 @@ func (st *state) ownRecovering(m string) string {
 		return "its own database is RECOVERING"
 	}
 	return ""
+}
+
+// phaseText names a member's phase for messages.
+func phaseText(set *sqlv1alpha1.SQLInstanceSet, m string) string {
+	if instanceset.IsJoining(set, m) {
+		return "Joining (it has not passed the add-member gate)"
+	}
+	if p := instanceset.PhaseOf(set, m); p != "" {
+		return string(p)
+	}
+	return "not Active (asked to drain, or not listed by the accepted spec)"
 }
