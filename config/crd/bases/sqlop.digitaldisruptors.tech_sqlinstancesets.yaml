@@ -270,6 +270,7 @@ spec:
                       description: |-
                         Name of the member (a, b, c, d, ...). Permanent: it is part of the pod, PVC and replica names.
                         A removed member's name is never used again (status.removedMembers).
+                      maxLength: 8
                       pattern: ^[a-z]([a-z0-9]{0,7})$
                       type: string
                     nodeSelector:

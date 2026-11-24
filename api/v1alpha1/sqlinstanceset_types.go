@@ -45,6 +45,7 @@ type InstanceSetMember struct {
 	// Name of the member (a, b, c, d, ...). Permanent: it is part of the pod, PVC and replica names.
 	// A removed member's name is never used again (status.removedMembers).
 	// +kubebuilder:validation:Pattern=`^[a-z]([a-z0-9]{0,7})$`
+	// +kubebuilder:validation:MaxLength=8
 	Name string `json:"name"`
 
 	// NodeSelector of this member's pod. Without spec.placement it is required and pins the member
