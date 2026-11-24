@@ -226,10 +226,18 @@ func splitDevices(s string) []string {
 	return strings.Split(s, "|")
 }
 
+// The msdb and sys.databases times (backup_finish_date, restore_date, create_date) are the
+// instance's local time. @off converts them to UTC: -DATEPART(TZOFFSET, SYSDATETIMEOFFSET()) reads
+// the clock ONCE. The earlier DATEDIFF(minute, GETDATE(), GETUTCDATE()) read it twice and counted
+// minute boundaries between the two readings: when they fell on both sides of a minute (a busy
+// instance near hh:mm:59.99x) it returned -1 on a UTC instance and every converted time was one
+// minute early (SQLOP-21: a move's own copy, created 13:35:14.933, was read as created 13:34:14,
+// before its restore started, and reported as a StaleCopy for 2 s).
+
 // historySQL: one bounded read of msdb on one instance. @p1 database, @p2 lower LSN bound for logs
 // ('0' = the full's last LSN), @p3 days, @p4 log row limit. Uses the backup_finish_date index.
 const historySQL = `SET NOCOUNT ON; SET LOCK_TIMEOUT 5000;
-DECLARE @off int = DATEDIFF(minute, GETDATE(), GETUTCDATE());
+DECLARE @off int = -DATEPART(TZOFFSET, SYSDATETIMEOFFSET());
 DECLARE @since datetime = DATEADD(day, -CAST(@p3 AS int), GETDATE());
 DECLARE @full uniqueidentifier, @fullLast numeric(25,0);
 SELECT TOP (1) @full = backup_set_uuid, @fullLast = last_lsn FROM msdb.dbo.backupset
@@ -332,7 +340,7 @@ func (c TDS) SourceDatabase(ctx context.Context, t Target, dbName string) (*Sour
 }
 
 const targetDBSQL = `SET NOCOUNT ON;
-DECLARE @off int = DATEDIFF(minute, GETDATE(), GETUTCDATE());
+DECLARE @off int = -DATEPART(TZOFFSET, SYSDATETIMEOFFSET());
 SELECT CONVERT(varchar(33), SYSUTCDATETIME(), 126), CAST(CASE WHEN d.database_id IS NULL THEN 0 ELSE 1 END AS bit), ISNULL(d.state_desc, N''),
   ISNULL(CONVERT(varchar(33), DATEADD(minute, @off, d.create_date), 126), ''), CAST(CASE WHEN d.group_database_id IS NULL THEN 0 ELSE 1 END AS bit),
   ISNULL(d.database_id, 0), ISNULL(CONVERT(nvarchar(36), rs.database_guid), N'')
@@ -346,7 +354,7 @@ WHERE rh.destination_database_name = @p1 AND @p2 <> N'' AND bs.family_guid = TRY
 ORDER BY bs.last_lsn DESC, rh.restore_history_id DESC;`
 
 const restoreAuditSQL = `SET NOCOUNT ON; SET LOCK_TIMEOUT 5000;
-DECLARE @off int = DATEDIFF(minute, GETDATE(), GETUTCDATE());
+DECLARE @off int = -DATEPART(TZOFFSET, SYSDATETIMEOFFSET());
 DECLARE @since datetime2 = DATEADD(minute, -@off, CONVERT(datetime2, @p3, 126));
 SELECT ISNULL(bs.type, N''), ISNULL(CAST(bs.first_lsn AS nvarchar(40)), N''), ISNULL(CAST(bs.last_lsn AS nvarchar(40)), N''),
   ISNULL(CONVERT(nvarchar(36), bs.family_guid), N''), CAST(ISNULL(rh.recovery, 0) AS bit), CAST(CASE WHEN bs.backup_set_id IS NULL THEN 1 ELSE 0 END AS bit)

@@ -67,7 +67,7 @@ JOIN sys.availability_replicas ar ON ar.group_id = ag.group_id
 LEFT JOIN sys.dm_hadr_availability_replica_states ars ON ars.replica_id = ar.replica_id
 LEFT JOIN sys.dm_hadr_database_replica_states drs ON drs.replica_id = ar.replica_id;
 SELECT ag.name, ar.replica_server_name, ISNULL(s.current_state, N''),
-       CONVERT(nvarchar(30), DATEADD(minute, DATEDIFF(minute, GETDATE(), GETUTCDATE()), s.start_time), 126)
+       CONVERT(nvarchar(30), DATEADD(minute, -DATEPART(TZOFFSET, SYSDATETIMEOFFSET()), s.start_time), 126)
 FROM sys.dm_hadr_automatic_seeding s
 JOIN sys.availability_groups ag ON ag.group_id = s.ag_id
 JOIN sys.availability_replicas ar ON ar.replica_id = s.ag_remote_replica_id

@@ -335,6 +335,7 @@ func TestSQLServerMove(t *testing.T) {
 		}
 	}
 	e.setup()
+	t.Run("create-date-in-utc", func(t *testing.T) { e.createDateInUTC(t) })
 	t.Run("in-group,lost-recover-response,rollback-after-recovery", func(t *testing.T) { e.moveInGroup(t) })
 	t.Run("no-group,rollback-after-tail", func(t *testing.T) { e.moveRollbackAfterTail(t) })
 }
@@ -591,6 +592,47 @@ func (e *itEnv) target(member string) Target {
 		}
 	}
 	return Target{}
+}
+
+// createDateInUTC (SQLOP-21): the create time TargetDatabase reports is the instance's own
+// sys.databases.create_date converted with the instance's offset read once (TZOFFSET of
+// SYSDATETIMEOFFSET), to the millisecond; and TZOFFSET has the sign the conversion assumes (local
+// minus offset = UTC). The earlier two-clock offset was one minute early when its two readings fell
+// on both sides of a minute.
+func (e *itEnv) createDateInUTC(t *testing.T) {
+	const database = "OMS_CreateDateT"
+	tg := e.members[0].t
+	run(t, tg, "master", "IF DB_ID(N'"+database+"') IS NOT NULL DROP DATABASE ["+database+"]; CREATE DATABASE ["+database+"];")
+	t.Cleanup(func() { run(t, tg, "master", "IF DB_ID(N'"+database+"') IS NOT NULL DROP DATABASE ["+database+"];") })
+	db, err := openDB(tg, "master")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	var local string
+	var tz, sign int
+	if err := db.QueryRowContext(ctx, `SELECT CONVERT(varchar(33), create_date, 126), DATEPART(TZOFFSET, SYSDATETIMEOFFSET()),
+  DATEPART(TZOFFSET, CAST('2026-11-24T13:35:14.933+02:00' AS datetimeoffset)) FROM sys.databases WHERE name = @p1`, database).Scan(&local, &tz, &sign); err != nil {
+		t.Fatal(sanitize(err))
+	}
+	if sign != 120 {
+		t.Fatalf("TZOFFSET of +02:00 is %d, want 120 (the conversion subtracts it)", sign)
+	}
+	want := parseUTC(local).Add(-time.Duration(tz) * time.Minute)
+	got, err := (TDS{}).TargetDatabase(ctx, tg, database, "", time.Now().Add(-time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got.Exists || !got.CreatedUTC.Equal(want) {
+		t.Fatalf("TargetDatabase: exists %v, created %s; sys.databases create_date %s with offset %d min = %s",
+			got.Exists, got.CreatedUTC.Format(time.RFC3339Nano), local, tz, want.Format(time.RFC3339Nano))
+	}
+	if d := got.NowUTC.Sub(got.CreatedUTC); d < 0 || d > 10*time.Minute {
+		t.Fatalf("created %s is not shortly before the instance's now %s", got.CreatedUTC, got.NowUTC)
+	}
+	t.Logf("create_date %s (offset %d min) read as %s UTC", local, tz, got.CreatedUTC.Format(time.RFC3339Nano))
 }
 
 func checkRows(t *testing.T, where string, tg Target, database string, acked []int64) {
