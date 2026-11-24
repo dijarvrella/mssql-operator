@@ -511,3 +511,9 @@ func TestMoveSourceSecretRoleIsNarrow(t *testing.T) {
 		}
 	}
 }
+
+func TestAllowAutomaticScaleOutRequiresSampler(t *testing.T) {
+	if err := Controllers(nil, Options{AllowAutomaticScaleOut: true}); err == nil || !strings.Contains(err.Error(), "--capacity-sampler") {
+		t.Fatalf("expected error requiring --capacity-sampler, got %v", err)
+	}
+}

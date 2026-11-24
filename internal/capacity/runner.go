@@ -18,6 +18,7 @@ package capacity
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -54,17 +55,19 @@ var log = ctrl.Log.WithName("capacity")
 
 // Runner samples every member of every SQLInstanceSet each Interval, keeps the window in memory
 // and writes the set's condition ScaleOutRecommended. It runs on the leader only and takes no
-// action on the recommendation.
+// action unless AllowAutomaticScaleOut is set.
 type Runner struct {
-	// Reader reads the sets and the sa Secrets from the API server; Client writes set status.
+	// Reader reads the sets and the sa Secrets from the API server; Client writes set status and
+	// (when AllowAutomaticScaleOut is set) appends a member to spec.members.
 	Reader   client.Reader
 	Client   client.Client
 	Recorder events.EventRecorder
 	// SQL samples a member; nil = a Pool (one kept connection per member).
-	SQL       Sampler
-	Interval  time.Duration
-	Now       func() time.Time
-	Collector *Collector
+	SQL                    Sampler
+	Interval               time.Duration
+	Now                    func() time.Time
+	Collector              *Collector
+	AllowAutomaticScaleOut bool
 
 	mu      sync.Mutex
 	windows map[string]*Window
@@ -179,9 +182,11 @@ func (r *Runner) passSet(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet) {
 		log.Info("Reading the sa Secret failed; the set is not sampled", "set", key, "error", err.Error())
 		// Say so on the set: a True condition left as it was would claim a measurement that stopped.
 		res := Result{Reason: ReasonNotMeasured, Message: "the members are not sampled: reading the sa Secret " + ref.Name + " failed"}
-		if err := r.apply(ctx, set, key, res); err != nil {
-			log.Info("Writing condition ScaleOutRecommended failed", "set", key, "error", err.Error())
+		applied, applyErr := r.apply(ctx, set, key, res)
+		if applyErr != nil {
+			log.Info("Writing condition ScaleOutRecommended failed", "set", key, "error", applyErr.Error())
 		}
+		r.Collector.Set(set.Namespace, set.Name, Tick{}, applied)
 		return
 	}
 	pw := string(sec.Data[ref.Key])
@@ -243,10 +248,11 @@ func (r *Runner) passSet(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet) {
 		groups = nil
 	}
 	res := Decide(InputsFor(set, groups, w.Ticks, r.now()))
-	r.Collector.Set(set.Namespace, set.Name, tick, res)
-	if err := r.apply(ctx, set, key, res); err != nil {
+	applied, err := r.apply(ctx, set, key, res)
+	if err != nil {
 		log.Info("Writing condition ScaleOutRecommended failed", "set", key, "error", err.Error())
 	}
+	r.Collector.Set(set.Namespace, set.Name, tick, applied)
 }
 
 // InputsFor builds the decision's inputs from a set, its groups and its window.
@@ -332,24 +338,34 @@ func recordedCopies(set *sqlv1alpha1.SQLInstanceSet, groups *sqlv1alpha1.SQLData
 }
 
 // apply writes the condition when its status or reason changed, or its numbers are older than
-// messageRefresh, and emits a Warning event when it turns True. It reads the set again first: the
-// pass sampled for up to a minute, and the copy listed at its start may be stale.
-func (r *Runner) apply(ctx context.Context, listed *sqlv1alpha1.SQLInstanceSet, key string, res Result) error {
+// messageRefresh, emits a Warning event when it turns True, and appends a member when
+// AllowAutomaticScaleOut is set. It reads the set again first: the pass sampled for up to a
+// minute, and the copy listed at its start may be stale. Returns the effective result (keeping
+// True/Reason when KeepPrevious preserves an existing recommendation).
+func (r *Runner) apply(ctx context.Context, listed *sqlv1alpha1.SQLInstanceSet, key string, res Result) (Result, error) {
 	status := metav1.ConditionFalse
 	if res.Recommended {
 		status = metav1.ConditionTrue
 	}
 	set := &sqlv1alpha1.SQLInstanceSet{}
 	if err := r.Reader.Get(ctx, client.ObjectKeyFromObject(listed), set); err != nil {
-		return err
+		return res, err
 	}
 	prev := apimeta.FindStatusCondition(set.Status.Conditions, sqlv1alpha1.ConditionScaleOutRecommended)
+	effective := res
 	if res.KeepPrevious && prev != nil && prev.Status == metav1.ConditionTrue {
-		// Too short a window to judge: keep the recommendation rather than flip it to False and
-		// send its event again once the window is long enough.
-		return nil
+		// Too short a window to judge or no answer: keep True and the rule reason so no second
+		// Warning event fires when the rule holds again, while still keeping the gauge at 1 and
+		// refreshing stale numbers or noting that sampling paused after messageRefresh.
+		status = metav1.ConditionTrue
+		effective = Result{
+			Recommended:  true,
+			Reason:       prev.Reason,
+			Message:      keptTrueMessage(prev.Message, res.Message),
+			KeepPrevious: true,
+		}
 	}
-	changed := prev == nil || prev.Status != status || prev.Reason != res.Reason
+	changed := prev == nil || prev.Status != status || prev.Reason != effective.Reason
 	// Read before SetStatusCondition: prev points into the slice it updates in place.
 	wasTrue := prev != nil && prev.Status == metav1.ConditionTrue
 	r.mu.Lock()
@@ -358,25 +374,168 @@ func (r *Runner) apply(ctx context.Context, listed *sqlv1alpha1.SQLInstanceSet, 
 	}
 	last := r.written[key]
 	r.mu.Unlock()
-	if !changed && (prev.Message == res.Message || r.now().Sub(last) < messageRefresh) {
-		return nil
+	if !changed && (prev.Message == effective.Message || r.now().Sub(last) < messageRefresh) {
+		r.scaleOut(ctx, set, key, effective, false)
+		return effective, nil
 	}
 	orig := set.DeepCopy()
 	apimeta.SetStatusCondition(&set.Status.Conditions, metav1.Condition{Type: sqlv1alpha1.ConditionScaleOutRecommended, Status: status,
-		Reason: res.Reason, Message: res.Message, ObservedGeneration: set.Generation})
+		Reason: effective.Reason, Message: effective.Message, ObservedGeneration: set.Generation})
 	if err := r.Client.Status().Patch(ctx, set, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{})); err != nil {
-		return err
+		return effective, err
 	}
 	r.mu.Lock()
 	r.written[key] = r.now()
 	r.mu.Unlock()
-	if res.Recommended && !wasTrue {
-		log.Info("Scale-out recommended", "set", key, "rule", res.Reason)
+	if effective.Recommended && !wasTrue {
+		log.Info("Scale-out recommended", "set", key, "rule", effective.Reason)
 		if r.Recorder != nil {
-			r.Recorder.Eventf(set, nil, corev1.EventTypeWarning, sqlv1alpha1.ConditionScaleOutRecommended, "Capacity", "%s", eventNote(res))
+			r.Recorder.Eventf(set, nil, corev1.EventTypeWarning, sqlv1alpha1.ConditionScaleOutRecommended, "Capacity", "%s", eventNote(effective))
 		}
 	}
-	return nil
+	r.scaleOut(ctx, set, key, effective, effective.Recommended && !wasTrue)
+	return effective, nil
+}
+
+const keptNowSeparator = " Now: "
+
+// keptTrueMessage keeps the original rule summary of a preserved True condition while replacing
+// the trailing headroom text with either the current sample numbers or a clear notice that no
+// recent sample arrived.
+func keptTrueMessage(prevMsg, resMsg string) string {
+	prefix := trimKeptSuffix(prevMsg)
+	if measured, nowPart, ok := strings.Cut(resMsg, keptNowSeparator); ok {
+		return prefix + " (" + measured + ")" + keptNowSeparator + nowPart
+	}
+	return prefix + " (no recent sample of the members; previous recommendation kept until measured again.)"
+}
+
+func trimKeptSuffix(s string) string {
+	cut := len(s)
+	for _, sep := range []string{" (measured for ", " (no recent sample of the members", keptNowSeparator} {
+		if idx := strings.Index(s, sep); idx >= 0 && idx < cut {
+			cut = idx
+		}
+	}
+	return strings.TrimSpace(s[:cut])
+}
+
+func (r *Runner) scaleOut(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet, key string, res Result, onTransition bool) {
+	if !r.AllowAutomaticScaleOut || !res.Recommended || res.KeepPrevious || !set.DeletionTimestamp.IsZero() {
+		return
+	}
+	if set.Spec.Placement == nil {
+		log.Info("Automatic scale-out skipped: set has no spec.placement", "set", key, "rule", res.Reason)
+		if onTransition && r.Recorder != nil {
+			r.Recorder.Eventf(set, nil, corev1.EventTypeNormal, "ScaleOutSkipped", "Capacity",
+				"automatic scale-out skipped: spec.placement is unset (pinned members need a nodeSelector)")
+		}
+		return
+	}
+	valid := apimeta.FindStatusCondition(set.Status.Conditions, instanceset.CondValid)
+	if valid == nil || valid.Status != metav1.ConditionTrue || valid.ObservedGeneration != set.Generation {
+		log.Info("Automatic scale-out waiting: set spec generation is not Valid yet", "set", key, "generation", set.Generation)
+		return
+	}
+	if set.Status.Rollout != nil {
+		log.Info("Automatic scale-out waiting: rollout in progress", "set", key, "member", set.Status.Rollout.Member)
+		return
+	}
+	if why := scaleBlockedOnSet(set, r.now()); why != "" {
+		log.Info("Automatic scale-out skipped on fresh read", "set", key, "reason", why)
+		return
+	}
+	name, ok := nextMemberName(set)
+	if !ok {
+		log.Info("Automatic scale-out skipped: no unused member name available", "set", key)
+		return
+	}
+	orig := set.DeepCopy()
+	set.Spec.Members = append(set.Spec.Members, sqlv1alpha1.InstanceSetMember{Name: name})
+	if err := r.Client.Patch(ctx, set, client.MergeFromWithOptions(orig, client.MergeFromWithOptimisticLock{})); err != nil {
+		log.Info("Automatic scale-out patch failed", "set", key, "member", name, "error", err.Error())
+		return
+	}
+	maxM := min(int(instanceset.MaxMembersOf(set)), instanceset.MaxMembers)
+	log.Info("Automatic scale-out appended member", "set", key, "member", name, "rule", res.Reason,
+		"members", len(set.Spec.Members), "maxMembers", maxM)
+	if r.Recorder != nil {
+		r.Recorder.Eventf(set, nil, corev1.EventTypeNormal, "ScaleOutTriggered", "Capacity",
+			"%s held; appended member %s to spec.members (%d -> %d, maxMembers %d)",
+			res.Reason, name, len(orig.Spec.Members), len(set.Spec.Members), maxM)
+	}
+}
+
+func scaleBlockedOnSet(set *sqlv1alpha1.SQLInstanceSet, now time.Time) string {
+	inStatus := map[string]bool{}
+	var lastScale time.Time
+	nonDrained := 0
+	for _, ms := range set.Status.Members {
+		inStatus[ms.Name] = true
+		if ms.ActiveSince != nil && ms.ActiveSince.After(lastScale) {
+			lastScale = ms.ActiveSince.Time
+		}
+		if ms.Phase == sqlv1alpha1.MemberJoining || ms.Phase == sqlv1alpha1.MemberDraining {
+			return "scale in progress"
+		}
+	}
+	for _, rm := range set.Status.RemovedMembers {
+		if rm.RemovedAt.After(lastScale) {
+			lastScale = rm.RemovedAt.Time
+		}
+	}
+	for _, m := range set.Spec.Members {
+		if !inStatus[m.Name] {
+			return "member without status"
+		}
+		if instanceset.PhaseOf(set, m.Name) != sqlv1alpha1.MemberDrained {
+			nonDrained++
+		}
+	}
+	if !lastScale.IsZero() && now.Before(lastScale.Add(CoolDown)) {
+		return "cool-down"
+	}
+	maxM := min(int(instanceset.MaxMembersOf(set)), instanceset.MaxMembers)
+	if nonDrained >= maxM || len(set.Spec.Members) >= maxM {
+		return "at maxMembers"
+	}
+	return ""
+}
+
+// nextMemberName returns the next unused permanent member name after the last member (d after c),
+// never reusing a name from spec.members or status.removedMembers.
+func nextMemberName(set *sqlv1alpha1.SQLInstanceSet) (string, bool) {
+	used := map[string]bool{}
+	for _, m := range set.Spec.Members {
+		used[m.Name] = true
+	}
+	for _, rm := range set.Status.RemovedMembers {
+		used[rm.Name] = true
+	}
+	if n := len(set.Spec.Members); n > 0 {
+		last := set.Spec.Members[n-1].Name
+		if len(last) == 1 && last[0] >= 'a' && last[0] <= 'z' {
+			for ch := last[0] + 1; ch <= 'z'; ch++ {
+				cand := string(ch)
+				if !used[cand] {
+					return cand, true
+				}
+			}
+		}
+	}
+	for ch := byte('a'); ch <= 'z'; ch++ {
+		cand := string(ch)
+		if !used[cand] {
+			return cand, true
+		}
+	}
+	for i := 1; i <= 99; i++ {
+		cand := fmt.Sprintf("m%d", i)
+		if !used[cand] {
+			return cand, true
+		}
+	}
+	return "", false
 }
 
 // eventNote is the rule and its short reason, cut to maxEventNote bytes: the full numbers are on

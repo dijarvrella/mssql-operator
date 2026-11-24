@@ -42,7 +42,10 @@ import (
 )
 
 // dJoining is the running scale event the tests use.
-const dJoining = "member d is Joining"
+const (
+	dJoining       = "member d is Joining"
+	scaleOutMetric = "sqlop_capacity_scale_out_recommended"
+)
 
 // scriptedSampler answers every member with raw(host); fail lists hosts that do not answer.
 type scriptedSampler struct {
@@ -180,7 +183,7 @@ func TestRunnerWritesTheConditionAndOneEvent(t *testing.T) {
 	// Metrics of the newest tick.
 	reg := prometheus.NewPedanticRegistry()
 	reg.MustRegister(r.Collector)
-	if n, err := testutil.GatherAndCount(reg, "sqlop_capacity_copies", "sqlop_capacity_cpu_used_cores", "sqlop_capacity_scale_out_recommended"); err != nil || n != 7 {
+	if n, err := testutil.GatherAndCount(reg, "sqlop_capacity_copies", "sqlop_capacity_cpu_used_cores", scaleOutMetric); err != nil || n != 7 {
 		t.Fatalf("3 copies + 3 cpu + 1 recommendation series: %d %v", n, err)
 	}
 	if err := testutil.GatherAndCompare(reg, strings.NewReader(`
@@ -190,7 +193,7 @@ sqlop_capacity_scale_out_recommended{namespace="sqlop",reason="CopiesPerMember",
 # HELP sqlop_capacity_set_cpu_percent CPU used by all members as a percentage of the sum of their limits.
 # TYPE sqlop_capacity_set_cpu_percent gauge
 sqlop_capacity_set_cpu_percent{namespace="sqlop",set="tier1"} 25
-`), "sqlop_capacity_scale_out_recommended", "sqlop_capacity_set_cpu_percent"); err != nil {
+`), scaleOutMetric, "sqlop_capacity_set_cpu_percent"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -328,5 +331,219 @@ func TestRecordedCopies(t *testing.T) {
 	set.Status.Members[2].Phase = sqlv1alpha1.MemberDrained
 	if got := recordedCopies(set, list); len(got) != 1 || got["b"] != 2 {
 		t.Fatalf("a Draining, c Drained: %v", got)
+	}
+}
+
+// Re-review of #54: while a True condition is kept across a restart or when no member answers,
+// the Prometheus gauge stays 1 under the kept rule reason and the message refreshes after
+// messageRefresh instead of leaving stale numbers.
+func TestRunnerKeptTrueKeepsMetricAndRefreshesMessage(t *testing.T) {
+	set, sec := capacitySet()
+	copies := int64(120)
+	failMap := map[string]bool{}
+	s := &scriptedSampler{
+		raw: func(string) Raw {
+			return Raw{MaxWorkers: 576, Workers: 40, PLE: 4000, Copies: copies, DataVolumePercent: 30}
+		},
+		fail: failMap,
+	}
+	r, c, rec, now := newRunner(t, s, set, sec)
+	*now = now.Add(time.Minute)
+	r.Pass(context.Background())
+	if cnd := condOf(t, c); cnd == nil || cnd.Status != metav1.ConditionTrue || cnd.Reason != RuleCopiesPerMember {
+		t.Fatalf("expected True/CopiesPerMember, got %+v", cnd)
+	}
+	<-rec.Events // drain initial Warning
+
+	// Simulate restart with normal load (short window -> KeepPrevious=true).
+	r2 := &Runner{Reader: c, Client: c, Recorder: rec, SQL: s, Now: r.Now, Collector: NewCollector()}
+	copies = 10
+	*now = now.Add(time.Minute)
+	r2.Pass(context.Background())
+	reg := prometheus.NewPedanticRegistry()
+	reg.MustRegister(r2.Collector)
+	if err := testutil.GatherAndCompare(reg, strings.NewReader(`
+# HELP sqlop_capacity_scale_out_recommended 1 while condition ScaleOutRecommended is True; reason = the rule, or why not.
+# TYPE sqlop_capacity_scale_out_recommended gauge
+sqlop_capacity_scale_out_recommended{namespace="sqlop",reason="CopiesPerMember",set="tier1"} 1
+`), scaleOutMetric); err != nil {
+		t.Fatalf("gauge must stay 1 while True is kept: %v", err)
+	}
+	if len(rec.Events) != 0 {
+		t.Fatalf("no event while True is kept")
+	}
+
+	// Now all members stop answering; after messageRefresh the stale "Now: ..." message is
+	// replaced with a no-recent-sample notice, while True and the gauge remain.
+	failMap["10.0.0.1"], failMap["10.0.0.2"], failMap["10.0.0.3"] = true, true, true
+	*now = now.Add(messageRefresh + time.Minute)
+	r2.Pass(context.Background())
+	cnd := condOf(t, c)
+	if cnd.Status != metav1.ConditionTrue || cnd.Reason != RuleCopiesPerMember {
+		t.Fatalf("condition must stay True/CopiesPerMember: %+v", cnd)
+	}
+	if !strings.Contains(cnd.Message, "no recent sample of the members") || strings.Contains(cnd.Message, "Now:") {
+		t.Fatalf("expected stale Now numbers replaced after messageRefresh: %s", cnd.Message)
+	}
+	if err := testutil.GatherAndCompare(reg, strings.NewReader(`
+# HELP sqlop_capacity_scale_out_recommended 1 while condition ScaleOutRecommended is True; reason = the rule, or why not.
+# TYPE sqlop_capacity_scale_out_recommended gauge
+sqlop_capacity_scale_out_recommended{namespace="sqlop",reason="CopiesPerMember",set="tier1"} 1
+`), scaleOutMetric); err != nil {
+		t.Fatalf("gauge must stay 1 while members are silent: %v", err)
+	}
+	if len(rec.Events) != 0 {
+		t.Fatalf("no event while True is kept without answers")
+	}
+}
+
+func placementSet() (*sqlv1alpha1.SQLInstanceSet, *corev1.Secret) {
+	set, sec := capacitySet()
+	set.Generation = 2
+	set.Spec.Placement = &sqlv1alpha1.InstanceSetPlacement{
+		NodeSelector: map[string]string{"workload": "sql-ag"},
+	}
+	set.Status.Conditions = []metav1.Condition{
+		{Type: instanceset.CondValid, Status: metav1.ConditionTrue, ObservedGeneration: 2},
+	}
+	for i := range set.Status.Members {
+		set.Status.Members[i].Phase = sqlv1alpha1.MemberActive
+	}
+	return set, sec
+}
+
+func getSet(t *testing.T, c client.Client) *sqlv1alpha1.SQLInstanceSet {
+	t.Helper()
+	set := &sqlv1alpha1.SQLInstanceSet{}
+	if err := c.Get(context.Background(), types.NamespacedName{Name: "tier1", Namespace: "sqlop"}, set); err != nil {
+		t.Fatal(err)
+	}
+	return set
+}
+
+func TestRunnerAutomaticScaleOut(t *testing.T) {
+	// 1. Flag off (default): nothing appended even with spec.placement.
+	set, sec := placementSet()
+	copies := int64(120)
+	s := &scriptedSampler{raw: func(string) Raw {
+		return Raw{MaxWorkers: 576, Workers: 40, PLE: 4000, Copies: copies, DataVolumePercent: 30}
+	}}
+	r, c, _, now := newRunner(t, s, set, sec)
+	*now = now.Add(time.Minute)
+	r.Pass(context.Background())
+	if got := len(getSet(t, c).Spec.Members); got != 3 {
+		t.Fatalf("flag off must not scale out, got %d members", got)
+	}
+
+	// 2. Pinned set (no spec.placement) with flag on: skipped cleanly.
+	pinned, psec := capacitySet()
+	pinned.Status.Conditions = []metav1.Condition{
+		{Type: instanceset.CondValid, Status: metav1.ConditionTrue, ObservedGeneration: pinned.Generation},
+	}
+	rPin, cPin, recPin, nowPin := newRunner(t, s, pinned, psec)
+	rPin.AllowAutomaticScaleOut = true
+	*nowPin = nowPin.Add(time.Minute)
+	rPin.Pass(context.Background())
+	if got := len(getSet(t, cPin).Spec.Members); got != 3 {
+		t.Fatalf("pinned set must not scale out, got %d members", got)
+	}
+	var gotWarning, gotSkipped bool
+	for range len(recPin.Events) {
+		e := <-recPin.Events
+		if strings.Contains(e, "Warning") {
+			gotWarning = true
+		}
+		if strings.Contains(e, "ScaleOutSkipped") {
+			gotSkipped = true
+		}
+	}
+	if !gotWarning || !gotSkipped {
+		t.Fatalf("expected Warning + ScaleOutSkipped on pinned set, got warning=%v skipped=%v", gotWarning, gotSkipped)
+	}
+
+	// 3. Valid set with spec.placement and flag on: appends d (skipping removed names), then stops
+	// on next pass while d has no status; never removes a member when headroom returns.
+	set3, sec3 := placementSet()
+	set3.Status.RemovedMembers = []sqlv1alpha1.RemovedMember{{Name: "d", RemovedAt: metav1.NewTime(t0.Add(-3 * time.Hour))}}
+	rAuto, cAuto, recAuto, nowAuto := newRunner(t, s, set3, sec3)
+	rAuto.AllowAutomaticScaleOut = true
+	*nowAuto = nowAuto.Add(time.Minute)
+	rAuto.Pass(context.Background())
+	cur := getSet(t, cAuto)
+	if len(cur.Spec.Members) != 4 || cur.Spec.Members[3].Name != "e" {
+		t.Fatalf("expected member e appended (d was removed), got %+v", cur.Spec.Members)
+	}
+	var gotTriggered bool
+	for range len(recAuto.Events) {
+		if strings.Contains(<-recAuto.Events, "ScaleOutTriggered") {
+			gotTriggered = true
+		}
+	}
+	if !gotTriggered {
+		t.Fatal("expected ScaleOutTriggered event")
+	}
+	// Next pass: e is in spec without status -> ScaleInProgress, no second member added.
+	*nowAuto = nowAuto.Add(time.Minute)
+	rAuto.Pass(context.Background())
+	if got := len(getSet(t, cAuto).Spec.Members); got != 4 {
+		t.Fatalf("must not append while scale is in progress, got %d", got)
+	}
+	if cnd := condOf(t, cAuto); cnd.Status != metav1.ConditionFalse || cnd.Reason != ReasonScaleInProgress {
+		t.Fatalf("expected ScaleInProgress, got %+v", cnd)
+	}
+	// Headroom returns: never scales in.
+	copies = 10
+	*nowAuto = nowAuto.Add(61 * time.Minute)
+	rAuto.Pass(context.Background())
+	if got := len(getSet(t, cAuto).Spec.Members); got != 4 {
+		t.Fatalf("must never remove a member, got %d", got)
+	}
+
+	// 4. Guards: stale Valid generation, Rollout in progress, or Drained member hitting spec cap.
+	for name, mut := range map[string]func(*sqlv1alpha1.SQLInstanceSet){
+		"stale Valid": func(x *sqlv1alpha1.SQLInstanceSet) { x.Status.Conditions[0].ObservedGeneration = 1 },
+		"rollout":     func(x *sqlv1alpha1.SQLInstanceSet) { x.Status.Rollout = &sqlv1alpha1.RolloutStatus{Member: "a"} },
+		"drained at maxMembers": func(x *sqlv1alpha1.SQLInstanceSet) {
+			x.Spec.ScaleOut = &sqlv1alpha1.ScaleOutSpec{MaxMembers: 3}
+			x.Status.Members[2].Phase = sqlv1alpha1.MemberDrained
+		},
+	} {
+		copies = 120
+		sg, secg := placementSet()
+		mut(sg)
+		rg, cg, _, nowg := newRunner(t, s, sg, secg)
+		rg.AllowAutomaticScaleOut = true
+		*nowg = nowg.Add(time.Minute)
+		rg.Pass(context.Background())
+		if got := len(getSet(t, cg).Spec.Members); got != 3 {
+			t.Errorf("%s: expected 3 members (no scale-out), got %d", name, got)
+		}
+	}
+}
+
+func TestNextMemberName(t *testing.T) {
+	cases := []struct {
+		members []string
+		removed []string
+		want    string
+	}{
+		{[]string{"a", "b", "c"}, nil, "d"},
+		{[]string{"a", "b", "c"}, []string{"d"}, "e"},
+		{[]string{"a", "b", "c", "e"}, nil, "f"},
+		{[]string{"x", "y", "z"}, nil, "a"},
+		{[]string{"sql1", "sql2"}, []string{"a"}, "b"},
+	}
+	for _, tc := range cases {
+		set := &sqlv1alpha1.SQLInstanceSet{}
+		for _, m := range tc.members {
+			set.Spec.Members = append(set.Spec.Members, sqlv1alpha1.InstanceSetMember{Name: m})
+		}
+		for _, rm := range tc.removed {
+			set.Status.RemovedMembers = append(set.Status.RemovedMembers, sqlv1alpha1.RemovedMember{Name: rm})
+		}
+		got, ok := nextMemberName(set)
+		if !ok || got != tc.want {
+			t.Errorf("members=%v removed=%v: got %q (%v), want %q", tc.members, tc.removed, got, ok, tc.want)
+		}
 	}
 }

@@ -71,8 +71,11 @@ type Options struct {
 	// DatabaseMove lets tests replace the move controller's SQL access; nil uses the real one.
 	DatabaseMove *move.Reconciler
 	// EnableCapacitySampler is --capacity-sampler (default off): sample every member once a minute
-	// as sa and write ScaleOutRecommended (SQLOP-20; it acts on nothing).
+	// as sa and write ScaleOutRecommended (SQLOP-20).
 	EnableCapacitySampler bool
+	// AllowAutomaticScaleOut is --allow-automatic-scale-out (default off): append one member to
+	// spec.members when ScaleOutRecommended is True (requires EnableCapacitySampler).
+	AllowAutomaticScaleOut bool
 	// Capacity lets tests replace the capacity sampler; nil uses the real one. Used only with
 	// EnableCapacitySampler.
 	Capacity *capacity.Runner
@@ -80,6 +83,9 @@ type Options struct {
 
 // Controllers registers the controllers selected by opts.
 func Controllers(mgr ctrl.Manager, opts Options) error {
+	if opts.AllowAutomaticScaleOut && !opts.EnableCapacitySampler {
+		return fmt.Errorf("--allow-automatic-scale-out requires --capacity-sampler")
+	}
 	r := opts.InstanceSet
 	if r == nil {
 		r = &instanceset.Reconciler{SQL: instanceset.TDSClient{}, Resolver: net.DefaultResolver}
@@ -135,6 +141,7 @@ func Controllers(mgr ctrl.Manager, opts Options) error {
 			cr = &capacity.Runner{}
 		}
 		cr.Reader, cr.Client = mgr.GetAPIReader(), mgr.GetClient()
+		cr.AllowAutomaticScaleOut = opts.AllowAutomaticScaleOut
 		if cr.Recorder == nil {
 			cr.Recorder = mgr.GetEventRecorder("sqlinstanceset-capacity")
 		}

@@ -15,10 +15,10 @@ limitations under the License.
 */
 
 // Package capacity measures each SQL member once a minute and decides whether the set should get
-// another member (decision S6, docs/design/18-scale-out.md section 8, SQLOP-20). It only
-// recommends: the result is the SQLInstanceSet condition ScaleOutRecommended, a Warning event when
-// it turns True, and Prometheus metrics. Nothing is added or changed (that is
-// --allow-automatic-scale-out, a later step).
+// another member (decision S6, docs/design/18-scale-out.md section 8, SQLOP-20). By default it
+// only recommends: the result is the SQLInstanceSet condition ScaleOutRecommended, a Warning event
+// when it turns True, and Prometheus metrics. With --allow-automatic-scale-out it appends one
+// member to spec.members when ScaleOutRecommended holds (and never removes a member).
 package capacity
 
 import (
