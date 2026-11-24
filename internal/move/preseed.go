@@ -24,7 +24,9 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 	"github.com/dijarvrella/mssql-operator/internal/group"
@@ -146,6 +148,9 @@ func (r *Reconciler) preseed(ctx context.Context, st *state, catchUp bool) error
 			return err
 		}
 	}
+	if !catchUp {
+		st.loginProblem = r.loginPairing(ctx, st)
+	}
 	r.summarizePreseed(st, apply)
 	return nil
 }
@@ -213,10 +218,15 @@ func (r *Reconciler) summarizePreseed(st *state, apply bool) {
 		if !started {
 			mv.Status.Phase = PhasePending
 		}
-		setCond(mv, CondReadyForCutover, metav1.ConditionFalse, "Restoring", "not following the source yet: "+strings.Join(notFollowing, ", "))
+		setCond(mv, CondReadyForCutover, metav1.ConditionFalse, "Restoring", "not following the source yet: "+strings.Join(notFollowing, ", ")+alsoLogin(st))
 	case len(lagging) > 0:
 		mv.Status.Phase = PhaseFollowing
-		setCond(mv, CondReadyForCutover, metav1.ConditionFalse, "Lagging", fmt.Sprintf("above the lag bound of %ds: %s", maxLag, strings.Join(lagging, ", ")))
+		setCond(mv, CondReadyForCutover, metav1.ConditionFalse, "Lagging", fmt.Sprintf("above the lag bound of %ds: %s", maxLag, strings.Join(lagging, ", "))+alsoLogin(st))
+	case st.loginProblem != "":
+		// Every member follows, but the group could not hand the tenant its login: the cutover
+		// would stop the tenant and then wait at its Login step (SQLOP-21: 617 s of a 961 s stop).
+		mv.Status.Phase = PhaseFollowing
+		setCond(mv, CondReadyForCutover, metav1.ConditionFalse, ReasonLoginNotPaired, st.loginProblem+". "+loginNotPairedEffect)
 	default:
 		mv.Status.Phase = PhaseReadyForCutover
 		setCond(mv, CondReadyForCutover, metav1.ConditionTrue, "WithinLag", fmt.Sprintf("every member follows the source within %ds; a cutover starts only when spec.cutover.requested is set inside its window", maxLag))
@@ -226,6 +236,39 @@ func (r *Reconciler) summarizePreseed(st *state, apply bool) {
 		setCond(mv, CondReadyForCutover, metav1.ConditionFalse, "PreSeedPaused", "spec.preSeed is false; no new backup is applied")
 	}
 	st.want(historyEvery)
+}
+
+// loginNotPairedEffect is what an unpaired tenant namespace means for the move.
+const loginNotPairedEffect = "The group writes the tenant's login Secret only into a namespace paired with it: " +
+	"the cutover does not start, and the tenant is not to be stopped, until the namespace is paired"
+
+// alsoLogin appends the pairing problem to a not-ready message, so a person sees it while the
+// members still restore, long before the cutover.
+func alsoLogin(st *state) string {
+	if st.loginProblem == "" {
+		return ""
+	}
+	return ". Also: " + st.loginProblem
+}
+
+// loginPairing says why the tenant namespace of the group's login is not paired with the group
+// ("" = paired, or the group has no login): the group controller's own check (group.PairingProblem)
+// on the login the group has or will have, mv.Spec.Group.Login for a group the move creates, the
+// referenced group's spec.login otherwise.
+func (r *Reconciler) loginPairing(ctx context.Context, st *state) string {
+	mv := st.mv
+	login := mv.Spec.Group.Login
+	if !createGroup(mv) {
+		g := &sqlv1alpha1.SQLDatabaseGroup{}
+		if err := r.reader().Get(ctx, types.NamespacedName{Name: mv.Spec.Group.Name, Namespace: mv.Namespace}, g); err != nil {
+			if apierrors.IsNotFound(err) {
+				return "" // the cutover gate reports the missing group
+			}
+			return fmt.Sprintf("reading SQLDatabaseGroup %s for its login failed: %s", mv.Spec.Group.Name, apierrors.ReasonForError(err))
+		}
+		login = g.Spec.Login
+	}
+	return group.PairingProblem(ctx, r.reader(), mv.Namespace, mv.Spec.Group.Name, login)
 }
 
 // advance moves one member at most one restore further. It is the only place that sends RESTORE

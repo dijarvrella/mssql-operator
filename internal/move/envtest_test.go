@@ -470,6 +470,8 @@ func TestCutoverHappyPath(t *testing.T) {
 	h := newHarness(t, func(mv *sqlv1alpha1.SQLDatabaseMove) {
 		mv.Spec.Group.Login = &sqlv1alpha1.GroupLoginSpec{Secret: sqlv1alpha1.TenantSecretRef{Namespace: "tenant-skoolkraft"}}
 	})
+	// The tenant namespace is paired with the group before the cutover (SQLOP-21).
+	pairTenant(t, "tenant-skoolkraft", h.ns, "")
 	h.until("ready", 40, ready)
 	h.requestCutover(true)
 	// Waits for the tenant-stopped marker, then refuses while sessions remain.

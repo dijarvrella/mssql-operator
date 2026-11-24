@@ -117,8 +117,11 @@ type state struct {
 	sourceLost string
 	hist       *History
 	histOK     bool // every history host answered this read
-	now        time.Time
-	requeue    time.Duration
+	// loginProblem says why the tenant namespace of the group's login is not paired with the group
+	// ("" = paired or no login); read by pre-seed, it keeps ReadyForCutover False (SQLOP-21).
+	loginProblem string
+	now          time.Time
+	requeue      time.Duration
 }
 
 func (st *state) want(d time.Duration) {

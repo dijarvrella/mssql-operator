@@ -77,6 +77,10 @@ const ReasonSourceIdentity = "SourceIdentityChanged"
 // its availability group with no standby.
 const ReasonOutsideGroup = "SourceOutsideGroup"
 
+// ReasonLoginNotPaired: the group has spec.login and its tenant namespace is not paired with the
+// group (config/tenant-rbac); ReadyForCutover stays False and the cutover does not stop the tenant.
+const ReasonLoginNotPaired = "LoginNotPaired"
+
 // Conditions.
 const (
 	CondValid           = "Valid"

@@ -664,22 +664,34 @@ func userPreconditions(st *state, base string, c *creds, slots []string, snap *M
 	return "", false
 }
 
-// checkPairing reads the tenant Role (config/tenant-rbac) in the target namespace: it must carry
-// annotation AnnotationLoginFor = "<group namespace>/<group>" and grant update on this Secret
-// name. A person makes this pairing at onboarding; a copy-paste mistake in spec.login.secret.namespace
-// then finds no matching Role and nothing is written. Only the namespaced Role grants the read.
+// checkPairing reads the tenant Role (config/tenant-rbac) in the target namespace: see
+// PairingProblem. A person makes this pairing at onboarding; a copy-paste mistake in
+// spec.login.secret.namespace then finds no matching Role and nothing is written.
 func (r *Reconciler) checkPairing(ctx context.Context, g *sqlv1alpha1.SQLDatabaseGroup) string {
-	ns, name := g.Spec.Login.Secret.Namespace, tenantSecretName(g)
+	return PairingProblem(ctx, r.reader(), g.Namespace, g.Name, g.Spec.Login)
+}
+
+// PairingProblem says why the tenant namespace of login is not paired with the group
+// <groupNamespace>/<groupName> ("" = paired). The tenant Role (config/tenant-rbac) must exist there,
+// carry annotation AnnotationLoginFor = "<group namespace>/<group>" and grant update on the login's
+// Secret name. Only that namespaced Role grants the operator the read, so a Role that is missing or
+// not readable both mean "not paired". The move controller asks the same question before a cutover
+// (SQLOP-21): the group writes the tenant Secret only once the namespace is paired.
+func PairingProblem(ctx context.Context, rd client.Reader, groupNamespace, groupName string, login *sqlv1alpha1.GroupLoginSpec) string {
+	if login == nil {
+		return ""
+	}
+	ns, name := login.Secret.Namespace, loginSecretName(login)
 	role := &rbacv1.Role{}
-	err := r.reader().Get(ctx, types.NamespacedName{Name: TenantRoleName, Namespace: ns}, role)
+	err := rd.Get(ctx, types.NamespacedName{Name: TenantRoleName, Namespace: ns}, role)
 	switch {
 	case apierrors.IsNotFound(err), apierrors.IsForbidden(err):
 		return fmt.Sprintf("namespace %s is not paired with this group: apply config/tenant-rbac there (Role %s with annotation %s=%s/%s)",
-			ns, TenantRoleName, AnnotationLoginFor, g.Namespace, g.Name)
+			ns, TenantRoleName, AnnotationLoginFor, groupNamespace, groupName)
 	case err != nil:
 		return "reading Role " + ns + "/" + TenantRoleName + " failed: " + err.Error()
 	}
-	if want := g.Namespace + "/" + g.Name; role.Annotations[AnnotationLoginFor] != want {
+	if want := groupNamespace + "/" + groupName; role.Annotations[AnnotationLoginFor] != want {
 		return fmt.Sprintf("Role %s/%s pairs the namespace with %q, not with %s; nothing is written there", ns, TenantRoleName, role.Annotations[AnnotationLoginFor], want)
 	}
 	for _, rule := range role.Rules {
@@ -691,7 +703,11 @@ func (r *Reconciler) checkPairing(ctx context.Context, g *sqlv1alpha1.SQLDatabas
 }
 
 func tenantSecretName(g *sqlv1alpha1.SQLDatabaseGroup) string {
-	if n := g.Spec.Login.Secret.Name; n != "" {
+	return loginSecretName(g.Spec.Login)
+}
+
+func loginSecretName(l *sqlv1alpha1.GroupLoginSpec) string {
+	if n := l.Secret.Name; n != "" {
 		return n
 	}
 	return "oms-sql-login"

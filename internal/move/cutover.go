@@ -272,6 +272,14 @@ func (r *Reconciler) cutover(ctx context.Context, st *state) error {
 
 func (r *Reconciler) stepWaitTenantStopped(ctx context.Context, st *state) {
 	mv := st.mv
+	// Checked again here: the pairing may have been removed after the cutover started. Nothing on
+	// the source has changed yet; the tenant keeps running on the old tier (SQLOP-21).
+	if msg := r.loginPairing(ctx, st); msg != "" {
+		r.cutoverBlocked(st, ReasonLoginNotPaired, msg+". "+loginNotPairedEffect+
+			"; nothing on the source has changed. Pair the namespace (config/tenant-rbac) or withdraw spec.cutover.requested")
+		st.want(15 * time.Second)
+		return
+	}
 	if !mv.Spec.Cutover.TenantStopped {
 		r.cutoverBlocked(st, "WaitingForTenantStop", "waiting for spec.cutover.tenantStopped: the move does not stop the tenant; scale every tenant workload to zero, then set the marker")
 		setCond(mv, CondBlocked, metav1.ConditionFalse, "Waiting", "")
