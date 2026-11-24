@@ -762,7 +762,9 @@ func (st *state) wayBackRemoveReady(gi *GroupInfo, t string) string {
 	if t == st.g.Status.Primary {
 		return fmt.Sprintf("%s is the primary; it is never removed", t)
 	}
-	if synchronized(st.secondaryStates()[t]) {
+	// the primary's own row: on the way back the target is no longer a placement member, so
+	// secondaryStates (placement members only) does not show it
+	if ri, ok := gi.Replicas[instanceset.PodName(st.set, t)]; ok && synchronized(ri) {
 		return st.removeReady(gi, t)
 	}
 	return ""
