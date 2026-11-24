@@ -99,6 +99,10 @@ type Group struct {
 	LastAbortTo string
 	LastRefused bool
 	LastAbortAt time.Time
+	// RefusalTo / RefusalAt: its last refused request (status.placement.lastRefusal): the target it
+	// was refused for, "" for the whole group; zero RefusalAt = none.
+	RefusalTo string
+	RefusalAt time.Time
 }
 
 // Fixed reports whether the group's placement is fixed by a person.
@@ -238,8 +242,12 @@ func (l *layout) lessLoaded(a, b string) bool {
 	return a < b
 }
 
-// backedOff: m is the target of the group's last rolled-back change or refused request, recently.
+// backedOff: m is the target of the group's last rolled-back change (6 h) or of its last refused
+// request (30 min); m == "" asks for a refusal of the whole group.
 func (l *layout) backedOff(g Group, m string) bool {
+	if !g.RefusalAt.IsZero() && g.RefusalTo == m && l.in.Now.Sub(g.RefusalAt) < RetryAfterRefusal {
+		return true
+	}
 	if g.LastAbortTo != m || g.LastAbortAt.IsZero() {
 		return false
 	}

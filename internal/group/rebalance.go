@@ -236,6 +236,9 @@ func planInput(set *sqlv1alpha1.SQLInstanceSet, groups []sqlv1alpha1.SQLDatabase
 			if a := p.LastAbort; a != nil {
 				pg.LastAbortTo, pg.LastAbortAt, pg.LastRefused = a.To, a.At.Time, strings.HasPrefix(a.Reason, refusedPrefix)
 			}
+			if rf := p.LastRefusal; rf != nil {
+				pg.RefusalTo, pg.RefusalAt = rf.To, rf.At.Time
+			}
 		}
 		out = append(out, pg)
 	}

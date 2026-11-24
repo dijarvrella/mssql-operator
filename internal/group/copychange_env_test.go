@@ -704,7 +704,7 @@ func TestEnvTargetCapacityRefusals(t *testing.T) {
 		c.reconcileN("g", 2)
 		g := c.group("g")
 		p := g.Status.Placement
-		if p.Change != nil || p.LastAbort == nil || p.LastAbort.To != "d" || !strings.HasPrefix(p.LastAbort.Reason, refusedPrefix) || !strings.Contains(p.LastAbort.Reason, tc.want) {
+		if p.Change != nil || p.LastRefusal == nil || p.LastRefusal.To != "d" || !strings.Contains(p.LastRefusal.Reason, tc.want) || p.LastAbort != nil {
 			t.Fatalf("%v: placement %+v", tc.vol, p)
 		}
 	}
@@ -714,7 +714,7 @@ func TestEnvTargetCapacityRefusals(t *testing.T) {
 	c.fake.mu.Unlock()
 	c.request(sqlv1alpha1.CopyChangeMove, "c", "d")
 	c.reconcileN("g", 2)
-	if p := c.group("g").Status.Placement; p.Change != nil || !strings.Contains(p.LastAbort.Reason, "cannot be read") {
+	if p := c.group("g").Status.Placement; p.Change != nil || !strings.Contains(p.LastRefusal.Reason, "cannot be read") {
 		t.Fatalf("unknown free space accepted: %+v", p)
 	}
 	c.fake.mu.Lock()
@@ -799,7 +799,7 @@ func TestEnvRefusalScopeAndUnexpiredAbort(t *testing.T) {
 	}
 	c.request(sqlv1alpha1.CopyChangeMove, "c", "d")
 	c.reconcileN("g", 2)
-	if a := c.group("g").Status.Placement.LastAbort; a == nil || a.To != "" || !strings.Contains(a.Reason, "backup") {
+	if a := c.group("g").Status.Placement.LastRefusal; a == nil || a.To != "" || !strings.Contains(a.Reason, "backup") {
 		t.Fatalf("a group-wide refusal must name no target: %+v", a)
 	}
 	if err := k8sClient.Delete(ctx, lease); err != nil {
@@ -813,8 +813,14 @@ func TestEnvRefusalScopeAndUnexpiredAbort(t *testing.T) {
 	}
 	c.request(sqlv1alpha1.CopyChangeMove, "b", "d") // refused: b is the primary
 	c.reconcileN("g", 2)
-	if a := c.group("g").Status.Placement.LastAbort; a == nil || a.Reason != "seeding failed" {
+	p := c.group("g").Status.Placement
+	if a := p.LastAbort; a == nil || a.Reason != "seeding failed" {
 		t.Fatalf("an unexpired abort was overwritten: %+v", a)
+	}
+	// follow-up of #53: the refusal is recorded all the same, in its own slot, so the planner
+	// backs off from it while the abort's 6 h back-off runs
+	if rf := p.LastRefusal; rf == nil || rf.To != "" || !strings.Contains(rf.Reason, "is the primary") {
+		t.Fatalf("the refusal beside an unexpired abort was not recorded: %+v", rf)
 	}
 }
 
@@ -836,7 +842,7 @@ func TestEnvCapacityCountsCopiesSeedingOntoTheTarget(t *testing.T) {
 	// g2's database is not on its primary: its size is unknown
 	c.request(sqlv1alpha1.CopyChangeMove, "c", "d")
 	c.reconcileN("g", 2)
-	if a := c.group("g").Status.Placement.LastAbort; a == nil || !strings.Contains(a.Reason, "size cannot be read") {
+	if a := c.group("g").Status.Placement.LastRefusal; a == nil || !strings.Contains(a.Reason, "size cannot be read") {
 		t.Fatalf("unknown size of a copy seeding onto d: %+v", a)
 	}
 	// g2 is large: with it, d has too little room (default volume 1 TiB, half free)
@@ -845,7 +851,26 @@ func TestEnvCapacityCountsCopiesSeedingOntoTheTarget(t *testing.T) {
 	c.fake.mu.Unlock()
 	c.request(sqlv1alpha1.CopyChangeMove, "c", "d")
 	c.reconcileN("g", 2)
-	if a := c.group("g").Status.Placement.LastAbort; a == nil || !strings.Contains(a.Reason, "still seeding onto it: g2 600000 MB") {
+	if a := c.group("g").Status.Placement.LastRefusal; a == nil || !strings.Contains(a.Reason, "still seeding onto it: g2 600000 MB") {
 		t.Fatalf("the copy seeding onto d was not counted: %+v", a)
+	}
+}
+
+// Follow-up of #53, item 2: a refusal because this group's own database size cannot be read is
+// about the group, not the target: it names no target, so the planner does not try the next one.
+func TestEnvOwnSizeUnknownIsGroupWide(t *testing.T) {
+	c := newCopyHarness(t, nil)
+	c.request(sqlv1alpha1.CopyChangeMove, "c", "d")
+	c.fake.mu.Lock()
+	kept := c.fake.byHost[ipB].dbs[db]
+	delete(c.fake.byHost[ipB].dbs, db) // the primary's snapshot lacks the database in this pass
+	c.fake.mu.Unlock()
+	c.reconcile("g")
+	c.fake.mu.Lock()
+	c.fake.byHost[ipB].dbs[db] = kept
+	c.fake.mu.Unlock()
+	p := c.group("g").Status.Placement
+	if p.Change != nil || p.LastRefusal == nil || p.LastRefusal.To != "" || !strings.Contains(p.LastRefusal.Reason, "size of "+db+" cannot be read") {
+		t.Fatalf("own size unknown: %+v", p.LastRefusal)
 	}
 }

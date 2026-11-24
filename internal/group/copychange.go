@@ -33,7 +33,6 @@ import (
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
-	"github.com/dijarvrella/mssql-operator/internal/placement"
 )
 
 // Copy changes (docs/design/18-scale-out.md 5.3, 5.4; decision R6). AddCopy, MoveCopy and
@@ -885,11 +884,12 @@ func (r *Reconciler) takeCopyRequest(ctx context.Context, st *state) (time.Durat
 		// removed: the planner backs off from that target (or that group) for a while instead of
 		// asking again every pass (review of #53).
 		// A refusal about the target names it (the planner skips that target); any other refusal
-		// (the group not ready, a backup Lease, the source) names none: the whole group backs off.
-		// An unexpired real abort is never overwritten (its 6 h back-off stays).
-		if p := g.Status.Placement; valid && p != nil && len(p.Members) > 0 && !r.abortUnexpired(p.LastAbort) {
+		// (the group not ready, a backup Lease, the source, its own size unknown) names none: the
+		// whole group backs off. It has its own slot (lastRefusal): lastAbort and its 6 h back-off
+		// stay as they are (follow-up of #53).
+		if p := g.Status.Placement; valid && p != nil && len(p.Members) > 0 {
 			np := p.DeepCopy()
-			np.LastAbort = &sqlv1alpha1.CopyChangeAbort{To: st.refusalAbout, At: metav1.NewTime(r.now()), Reason: refusedPrefix + msg}
+			np.LastRefusal = &sqlv1alpha1.CopyChangeAbort{To: st.refusalAbout, At: metav1.NewTime(r.now()), Reason: msg}
 			if err := r.persistPlacement(ctx, st, np, false); err != nil {
 				return 0, true, err
 			}
@@ -923,13 +923,9 @@ func (r *Reconciler) takeCopyRequest(ctx context.Context, st *state) (time.Durat
 	return time.Second, true, r.dropAnnotations(ctx, st, sqlv1alpha1.AnnotationPlacementRequest)
 }
 
-// refusedPrefix marks a lastAbort that records a refused request (shorter back-off).
+// refusedPrefix marks a lastAbort written by an operator version that recorded refusals there
+// (#53 before its follow-up): the planner still gives it the shorter back-off.
 const refusedPrefix = "refused: "
-
-// abortUnexpired: a rolled-back change (not a refusal) whose 6 h back-off still runs.
-func (r *Reconciler) abortUnexpired(a *sqlv1alpha1.CopyChangeAbort) bool {
-	return a != nil && !strings.HasPrefix(a.Reason, refusedPrefix) && r.now().Sub(a.At.Time) < placement.RetryAfterAbort
-}
 
 // dropServedRequest removes a request annotation left beside an open change (the process stopped
 // between recording the change and removing it, or a second request arrived): one change at a time.
@@ -1031,7 +1027,9 @@ func (r *Reconciler) copyRequestRefusedFor(ctx context.Context, st *state, kind,
 		return ""
 	}
 	if msg := r.targetRefused(ctx, st, to); msg != "" {
-		st.refusalAbout = to // the refusal is about this target: back off from it only
+		if !st.refusalGroupWide {
+			st.refusalAbout = to // the refusal is about this target: back off from it only
+		}
 		return msg
 	}
 	return ""
@@ -1188,6 +1186,7 @@ func (r *Reconciler) targetCapacity(ctx context.Context, st *state, to string) s
 	}
 	sizeMB, ok := st.databaseSizeMB(st.g, st.g.Status.Primary)
 	if !ok {
+		st.refusalGroupWide = true // about this group's own database, not the target
 		return fmt.Sprintf("the size of %s cannot be read on the primary %s; a copy of unknown size is not seeded", st.g.Spec.DatabaseName, st.g.Status.Primary)
 	}
 	var others []string

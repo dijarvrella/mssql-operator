@@ -258,8 +258,10 @@ type state struct {
 	held []string
 	// crashed (tests only): a simulated process stop; the reconcile ends without another write.
 	crashed bool
-	// refusalAbout is the member a refused copy request was refused for ("" = the group as a whole).
-	refusalAbout string
+	// refusalAbout is the member a refused copy request was refused for ("" = the group as a whole);
+	// refusalGroupWide marks a refusal from the target check that is about the group itself.
+	refusalAbout     string
+	refusalGroupWide bool
 }
 
 func (r *Reconciler) now() time.Time {

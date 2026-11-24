@@ -498,3 +498,24 @@ func TestPlannerBacksOffAfterARefusal(t *testing.T) {
 		t.Fatalf("after the back-off the planner acts again (%s)", r.Reason)
 	}
 }
+
+// Follow-up of #53, item 1: a refusal has its own slot beside an unexpired abort: the planner backs
+// off from the refused target (and, for a group-wide refusal, from the whole group) for 30 minutes
+// while the abort's 6 h back-off on another target still runs.
+func TestPlannerRefusalBesideAnAbort(t *testing.T) {
+	in := open(Input{Now: t0, Members: members("a", "b", "c", "d", "e")})
+	in.Groups = []Group{{Name: "g", Members: []string{"a", "b"}, Primary: "a", Eligible: true,
+		LastAbortTo: "c", LastAbortAt: t0.Add(-time.Hour), // aborted toward c an hour ago
+		RefusalTo: "d", RefusalAt: t0.Add(-5 * time.Minute)}} // refused toward d five minutes ago
+	if r := Plan(in); r.Action == nil || r.Action.To != "e" {
+		t.Fatalf("c (aborted) and d (refused) must both be skipped: %v", r.Action)
+	}
+	in.Groups[0].RefusalTo = "" // a refusal of the whole group
+	if r := Plan(in); r.Action != nil {
+		t.Fatalf("a group refused as a whole must wait: %v", r.Action)
+	}
+	in.Now = t0.Add(31 * time.Minute)
+	if r := Plan(in); r.Action == nil || r.Action.To == "c" {
+		t.Fatalf("after 30 min the group acts again, still not toward the aborted c: %v", r.Action)
+	}
+}

@@ -612,6 +612,24 @@ spec:
                     - reason
                     - to
                     type: object
+                  lastRefusal:
+                    description: |-
+                      LastRefusal records the last refused copy request: its target, or "" when the refusal was
+                      about the group as a whole. The planner backs off from it for 30 minutes. Kept apart from
+                      lastAbort, which a refusal never overwrites.
+                    properties:
+                      at:
+                        format: date-time
+                        type: string
+                      reason:
+                        type: string
+                      to:
+                        type: string
+                    required:
+                    - at
+                    - reason
+                    - to
+                    type: object
                   members:
                     items:
                       type: string

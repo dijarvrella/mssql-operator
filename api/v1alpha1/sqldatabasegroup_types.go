@@ -173,6 +173,11 @@ type GroupPlacementStatus struct {
 	Change *GroupCopyChange `json:"change,omitempty"`
 	// +optional
 	LastAbort *CopyChangeAbort `json:"lastAbort,omitempty"`
+	// LastRefusal records the last refused copy request: its target, or "" when the refusal was
+	// about the group as a whole. The planner backs off from it for 30 minutes. Kept apart from
+	// lastAbort, which a refusal never overwrites.
+	// +optional
+	LastRefusal *CopyChangeAbort `json:"lastRefusal,omitempty"`
 }
 
 // GroupSeedingSpec configures seeding.
