@@ -91,17 +91,25 @@ func SeedSlotLeaseName(set, member string, slot int) string {
 	return fmt.Sprintf("sqlop-seedslot-%s-%s-%d", set, member, slot)
 }
 
-// Members returns the placement members, defaulting to every member of the set.
+// Members returns the group's placement members: the placement the operator recorded
+// (status.placement, docs/design/18-scale-out.md 5.1), else the members fixed in the spec. A group
+// with neither (not bootstrapped yet, or bootstrapped by an operator version that recorded nothing)
+// has no placement yet: nil. It is never "every member of the set": the set's member list may grow,
+// shrink or be renamed without any group's membership changing.
 func Members(g *sqlv1alpha1.SQLDatabaseGroup, set *sqlv1alpha1.SQLInstanceSet) []string {
+	_ = set
+	if p := g.Status.Placement; p != nil && len(p.Members) > 0 {
+		return p.Members
+	}
 	if len(g.Spec.Placement.Members) > 0 {
 		return g.Spec.Placement.Members
 	}
-	out := make([]string, 0, len(set.Spec.Members))
-	for _, m := range set.Spec.Members {
-		out = append(out, m.Name)
-	}
-	return out
+	return nil
 }
+
+// Fixed: the placement is fixed by a person (spec.placement.members set); the planner never moves
+// its copies, it executes the person's edits of the list as copy changes.
+func Fixed(g *sqlv1alpha1.SQLDatabaseGroup) bool { return len(g.Spec.Placement.Members) > 0 }
 
 // Required returns the steady-state REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT.
 func Required(g *sqlv1alpha1.SQLDatabaseGroup) int32 {

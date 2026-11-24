@@ -213,6 +213,12 @@ type state struct {
 	unclearWhy map[string]string
 	set        *sqlv1alpha1.SQLInstanceSet
 	members    []string
+	// unrecorded: the group has no placement yet (status.placement and spec list empty); members
+	// are then every member the set lists, read only (placement.go)
+	unrecorded bool
+	// extra are members read besides the placement (a copy change's target before it joins, its
+	// source after it was removed): observed, never part of the group's membership
+	extra []string
 	targets    map[string]instanceset.Target
 	snaps      map[string]*MemberSnapshot
 	ag         string
@@ -280,6 +286,10 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	st.set = set
 	st.members = Members(g, set)
+	if len(st.members) == 0 {
+		st.members, st.unrecorded = observationMembers(set), true
+	}
+	st.extra = changeExtra(g)
 	if problems := Validate(g, set); len(problems) > 0 {
 		return r.invalid(ctx, st, strings.Join(problems, "; "))
 	}
@@ -306,6 +316,12 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	st.serviceOurs = ours
 	if err := r.observe(ctx, st); err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.recordObservedPlacement(ctx, st); err != nil {
+		if apierrors.IsConflict(err) {
+			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+		}
 		return ctrl.Result{}, err
 	}
 	// The epoch is checked before drive as well: in the first pass after a restart the ladder
@@ -336,6 +352,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	} else {
 		setCond(g, CondAdoption, metav1.ConditionFalse, "None", "")
 	}
+	st.syncPreferredPrimary()
 	r.summarize(st)
 	g.Status.ObservedGeneration = g.Generation
 	if err := r.Status().Patch(ctx, g, client.MergeFromWithOptions(st.orig, client.MergeFromWithOptimisticLock{})); err != nil {
@@ -377,38 +394,46 @@ func (r *Reconciler) handleDeletion(ctx context.Context, g *sqlv1alpha1.SQLDatab
 	return r.Update(ctx, g)
 }
 
-// Validate checks the group against its instance set.
+// Validate checks the group against its instance set. Only what would make the group act wrongly
+// is invalid: the spec list itself (duplicates, its size, its preferred primary) and the copy count
+// of the recorded placement. Members that the set no longer lists (renamed or removed in
+// spec.members) do not make a group invalid: its replicas are what they are, and the group keeps
+// serving from them (docs/design/18-scale-out.md 5.1).
 func Validate(g *sqlv1alpha1.SQLDatabaseGroup, set *sqlv1alpha1.SQLInstanceSet) []string {
 	var p []string
-	setMembers := map[string]bool{}
-	for _, m := range set.Spec.Members {
-		setMembers[m.Name] = true
-	}
-	members := Members(g, set)
-	seen := map[string]bool{}
-	for _, m := range members {
-		if !setMembers[m] {
-			p = append(p, fmt.Sprintf("placement member %q is not a member of SQLInstanceSet %s", m, set.Name))
-		}
-		if seen[m] {
-			p = append(p, fmt.Sprintf("placement member %q is listed twice", m))
-		}
-		seen[m] = true
-	}
-	if !slices.Contains(members, g.Spec.Placement.PreferredPrimary) {
-		p = append(p, fmt.Sprintf("preferredPrimary %q is not a placement member", g.Spec.Placement.PreferredPrimary))
-	}
 	standard := instanceset.Edition(set).IsStandard()
-	switch {
-	case standard && len(members) != 2:
-		p = append(p, fmt.Sprintf("Standard edition (basic groups) needs exactly 2 placement members, got %d", len(members)))
-	case !standard && (len(members) < 2 || len(members) > 3):
-		p = append(p, fmt.Sprintf("Enterprise needs 2 or 3 placement members, got %d", len(members)))
+	count := func(what string, n int) {
+		switch {
+		case standard && n != 2:
+			p = append(p, fmt.Sprintf("Standard edition (basic groups) needs exactly 2 %s, got %d", what, n))
+		case !standard && (n < 2 || n > 3):
+			p = append(p, fmt.Sprintf("Enterprise needs 2 or 3 %s, got %d", what, n))
+		}
+	}
+	if spec := g.Spec.Placement.Members; len(spec) > 0 {
+		seen := map[string]bool{}
+		for _, m := range spec {
+			if seen[m] {
+				p = append(p, fmt.Sprintf("placement member %q is listed twice", m))
+			}
+			seen[m] = true
+		}
+		if !slices.Contains(spec, g.Spec.Placement.PreferredPrimary) {
+			p = append(p, fmt.Sprintf("preferredPrimary %q is not a placement member", g.Spec.Placement.PreferredPrimary))
+		}
+		count("placement members", len(spec))
+	}
+	if rec := g.Status.Placement; rec != nil && len(rec.Members) > 0 {
+		// a copy change adds one before it removes one: 4 during the overlap is expected
+		n := len(rec.Members)
+		if rec.Change == nil || n < 2 || n > 3 {
+			count("recorded placement members", n)
+		}
 	}
 	if standard && g.Spec.ReadableSecondary {
 		p = append(p, "readableSecondary is not available on Standard edition")
 	}
-	if Required(g) > int32(len(members)-1) {
+	if members := Members(g, set); len(members) > 0 && Required(g) > int32(len(members)-1) {
 		p = append(p, fmt.Sprintf("requiredSynchronizedSecondaries %d exceeds the number of secondaries %d", Required(g), len(members)-1))
 	}
 	return p
@@ -437,7 +462,8 @@ func (r *Reconciler) observe(ctx context.Context, st *state) error {
 		byName[ms.Name] = ms
 	}
 	all := true
-	for _, m := range st.members {
+	for _, m := range append(slices.Clone(st.members), st.extra...) {
+		extra := !slices.Contains(st.members, m)
 		ms := byName[m]
 		// Any member with a pod IP is observed: a member that answers SQL is read even when the
 		// instance set's last probe failed or its endpoint configuration is pending. Configured
@@ -445,14 +471,14 @@ func (r *Reconciler) observe(ctx context.Context, st *state) error {
 		st.configured[m] = ms.Reachable && ms.Configured
 		st.podIP[m] = ms.PodIP
 		if ms.PodIP == "" {
-			all = false
+			all = all && (extra || st.unrecorded)
 			continue
 		}
 		t := instanceset.Target{Host: ms.PodIP, Port: SQLPort, User: "sa", Password: pw}
 		st.targets[m] = t
 		snap, err := r.Snapshots.Snapshot(ctx, t)
 		if err != nil {
-			all = false
+			all = all && (extra || st.unrecorded)
 			continue
 		}
 		st.snaps[m] = snap
@@ -681,6 +707,9 @@ func (r *Reconciler) drive(ctx context.Context, st *state) (time.Duration, error
 		}
 	}
 
+	if st.unrecorded && g.Status.AvailabilityGroupName != "" {
+		return r.placementUnrecorded(st)
+	}
 	exists := false
 	for _, role := range st.localRoles() {
 		if role != "" {
@@ -823,6 +852,17 @@ func (r *Reconciler) bootstrap(ctx context.Context, st *state) (time.Duration, e
 		setCond(g, CondReady, metav1.ConditionFalse, "WaitingForMember", "preferred primary "+pp+" is not reachable and configured yet")
 		return 15 * time.Second, nil
 	}
+	if st.unrecorded {
+		members, _, msg, err := r.choosePlacement(ctx, st)
+		if err != nil {
+			return 0, err
+		}
+		if msg != "" {
+			setCond(g, CondReady, metav1.ConditionFalse, "WaitingForPlacement", msg)
+			return 15 * time.Second, nil
+		}
+		st.members = members // recorded right before CREATE (recordBootstrapPlacement)
+	}
 	for _, m := range st.members {
 		if msg := resourceGovernorReady(st, m); msg != "" {
 			setCond(g, CondReady, metav1.ConditionFalse, "WaitingForMember", msg)
@@ -848,6 +888,12 @@ func (r *Reconciler) bootstrap(ctx context.Context, st *state) (time.Duration, e
 	}
 	if msg := r.staleCopies(st, pp); msg != "" {
 		return r.block(st, "StaleCopy", msg)
+	}
+	if msg, err := r.recordBootstrapPlacement(ctx, st); err != nil || msg != "" {
+		if msg != "" {
+			setCond(g, CondReady, metav1.ConditionFalse, "WaitingForPlacement", msg)
+		}
+		return 15 * time.Second, err
 	}
 	if err := r.bump(ctx, st, sqlv1alpha1.GroupTransition{Kind: KindBootstrap, To: pp, Step: "Create"}); err != nil {
 		return 0, err

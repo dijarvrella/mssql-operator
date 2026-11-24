@@ -878,6 +878,10 @@ func (r *Reconciler) groupSpec(st *state) *sqlv1alpha1.SQLDatabaseGroup {
 			Login:                           gs.Login.DeepCopy(),
 		},
 	}
+	if len(gs.Members) == 0 {
+		// a managed placement: the group records the members restored onto at bootstrap
+		g.Annotations = map[string]string{sqlv1alpha1.AnnotationInitialMembers: strings.Join(recordedMembers(st), ",")}
+	}
 	return g
 }
 

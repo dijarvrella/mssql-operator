@@ -166,14 +166,44 @@ func memberKey(mv *sqlv1alpha1.SQLDatabaseMove, member string) string {
 
 func sourceKey(mv *sqlv1alpha1.SQLDatabaseMove) string { return jobPrefix(mv) + "source" }
 
-// Members are the members the move restores onto (and the group's placement members).
+// Members are the members the move restores onto (and the group's placement members): the spec
+// list, else the members recorded when the move started restoring (status.members, then
+// status.cutover.members), else min(3, Active members) of the set (2 on Standard): the preferred
+// primary and the next Active members in the set's order. Never every member of the set: a set may
+// have up to 16 (docs/design/18-scale-out.md 5.1).
 func Members(mv *sqlv1alpha1.SQLDatabaseMove, set *sqlv1alpha1.SQLInstanceSet) []string {
 	if len(mv.Spec.Group.Members) > 0 {
 		return mv.Spec.Group.Members
 	}
-	out := make([]string, 0, len(set.Spec.Members))
+	if c := mv.Status.Cutover; c != nil && len(c.Members) > 0 {
+		return c.Members
+	}
+	if len(mv.Status.Members) > 0 {
+		out := make([]string, 0, len(mv.Status.Members))
+		for _, ms := range mv.Status.Members {
+			out = append(out, ms.Member)
+		}
+		return out
+	}
+	n := 3
+	if instanceset.Edition(set).IsStandard() {
+		n = 2
+	}
+	pp := mv.Spec.Group.PreferredPrimary
+	take := map[string]bool{}
+	if group.MemberActive(set, pp) {
+		take[pp] = true
+	}
 	for _, m := range set.Spec.Members {
-		out = append(out, m.Name)
+		if len(take) < n && group.MemberActive(set, m.Name) {
+			take[m.Name] = true
+		}
+	}
+	out := []string{}
+	for _, m := range set.Spec.Members { // in the set's order
+		if take[m.Name] {
+			out = append(out, m.Name)
+		}
 	}
 	return out
 }

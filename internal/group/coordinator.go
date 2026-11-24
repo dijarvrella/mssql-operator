@@ -73,10 +73,17 @@ func (c Coordinator) primariesOn(set *sqlv1alpha1.SQLInstanceSet, groups []sqlv1
 	var unknown []string
 	for i := range groups {
 		g := &groups[i]
-		if !contains(Members(g, set), member) {
+		if len(Members(g, set)) == 0 && g.Status.AvailabilityGroupName != "" {
+			// bootstrapped, placement not recorded yet: which members hold it is not known
+			unknown = append(unknown, g.Name+" (placement not recorded yet)")
+			continue
+		}
+		if !holdsReplica(g, set, member) {
 			continue
 		}
 		switch {
+		case g.Status.Placement != nil && g.Status.Placement.Change != nil:
+			unknown = append(unknown, g.Name+" (copy change "+g.Status.Placement.Change.Kind+" in progress)")
 		case g.Status.LastObserved == nil || c.now().Sub(g.Status.LastObserved.Time) > observedFresh:
 			unknown = append(unknown, g.Name+" (state not observed recently)")
 		case g.Status.Transition != nil:
@@ -200,7 +207,11 @@ func (c Coordinator) RestartComplete(ctx context.Context, set *sqlv1alpha1.SQLIn
 	var waiting []string
 	for i := range groups {
 		g := &groups[i]
-		if !contains(Members(g, set), m.Name) {
+		if len(Members(g, set)) == 0 && g.Status.AvailabilityGroupName != "" {
+			waiting = append(waiting, g.Name+" (placement not recorded yet)")
+			continue
+		}
+		if !holdsReplica(g, set, m.Name) {
 			continue
 		}
 		if g.Status.LastObserved == nil || c.now().Sub(g.Status.LastObserved.Time) > observedFresh {
