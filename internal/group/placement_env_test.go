@@ -197,3 +197,48 @@ func (h *harness) group0Set() *sqlv1alpha1.SQLInstanceSet {
 	}
 	return s
 }
+
+// Review of PR #53, major 1: a group recorded during a rejoin, between the ladder's REMOVE and ADD
+// rungs, keeps the member being rejoined in its placement (the ladder only walks placement
+// members; leaving it out would strand the rejoin).
+func TestEnvObservedPlacementKeepsRejoiningMember(t *testing.T) {
+	h := newHarness(t, "")
+	h.healthyGroups("g0")
+	g := h.group("g0")
+	ag := AGName(g)
+	h.fake.mu.Lock()
+	p := h.fake.byHost[ipB].ags[ag]
+	p.servers = slices.DeleteFunc(slices.Clone(p.servers), func(s string) bool { return s == instanceset.PodName(h.set, "c") })
+	h.fake.mu.Unlock()
+	g.Status.Placement = nil
+	g.Status.Resync = []sqlv1alpha1.ReplicaRemedy{{Member: "c", Rung: RungRejoinDetach}}
+	if err := k8sClient.Status().Update(context.Background(), g); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile("g0")
+	g = h.group("g0")
+	if pl := g.Status.Placement; pl == nil || !slices.Equal(pl.Members, []string{"a", "b", "c"}) || pl.Source != sqlv1alpha1.PlacementObserved {
+		t.Fatalf("placement recorded during a rejoin: %+v", pl)
+	}
+	if c := cond(g, CondBlocked); c != nil && c.Status == "True" && c.Reason == "MembershipChangeNotSupported" {
+		t.Fatalf("the rejoining member reads as drift: %+v", c)
+	}
+}
+
+// Review of PR #53, minor: a member the spec lists but the set has no status for yet (just
+// appended) is Joining: a new group is not placed on it, and a move does not choose it.
+func TestEnvJustAppendedMemberIsNotChosen(t *testing.T) {
+	h := newHarness(t, "")
+	set := h.group0Set()
+	set.Spec.Members = append(set.Spec.Members, sqlv1alpha1.InstanceSetMember{Name: "a0", NodeSelector: map[string]string{"m": "a0"}})
+	if MemberActive(set, "a0") || !MemberActive(set, "a") {
+		t.Fatalf("MemberActive: a0 %v a %v", MemberActive(set, "a0"), MemberActive(set, "a"))
+	}
+	// a0 sorts before c (every member holds 0 copies) but has no status: the group goes to a, b, c
+	cur := set
+	h.overrideSet(&cur)
+	h.healthyGroups("g0")
+	if p := h.group("g0").Status.Placement; p == nil || !slices.Equal(p.Members, []string{"a", "b", "c"}) {
+		t.Fatalf("placement %+v", p)
+	}
+}

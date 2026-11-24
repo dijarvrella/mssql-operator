@@ -676,7 +676,10 @@ func TestEnvValidation(t *testing.T) {
 	own := func(name string) func(*sqlv1alpha1.SQLDatabaseGroup) {
 		return func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Spec.DatabaseName = "OMS_Validation_" + name }
 	}
-	h.newGroup("three", "b", own("three")) // Standard with 3 members (default all)
+	h.newGroup("three", "b", func(g *sqlv1alpha1.SQLDatabaseGroup) { // Standard with 3 members in its spec
+		own("three")(g)
+		g.Spec.Placement.Members = []string{"a", "b", "c"}
+	})
 	h.reconcile("three")
 	if g := h.group("three"); g.Status.Phase != PhaseInvalid || !strings.Contains(cond(g, CondValid).Message, "exactly 2") {
 		t.Fatalf("Standard needs 2 members: %+v", g.Status)
@@ -763,6 +766,9 @@ func TestEnvDeletionKeepsEverything(t *testing.T) {
 	}
 }
 
+// A person's edit of a fixed group's list is not acted on by the group itself (the planner turns it
+// into copy changes, design 18 5.1): the recorded placement, the replicas and the address stay.
+// A replica defined on the primary that the recorded placement does not know still blocks.
 func TestEnvMembershipChangeBlocks(t *testing.T) {
 	h := newHarness(t, "")
 	h.fake.addDB(ipB, stateONLINE)
@@ -775,7 +781,23 @@ func TestEnvMembershipChangeBlocks(t *testing.T) {
 	}
 	n := len(h.fake.all())
 	h.reconcileN("g", 2)
-	if c := cond(h.group("g"), CondBlocked); c == nil || c.Reason != "MembershipChangeNotSupported" || !strings.Contains(c.Message, "[c]") {
+	g = h.group("g")
+	if p := g.Status.Placement; p == nil || !slices.Equal(p.Members, []string{"a", "b"}) {
+		t.Fatalf("the recorded placement must stay until a copy change: %+v", p)
+	}
+	if c := cond(g, CondBlocked); c != nil && c.Status == metav1.ConditionTrue {
+		t.Fatalf("a spec edit alone must not block: %+v", c)
+	}
+	if len(h.fake.all()) != n {
+		t.Fatalf("no statement on a spec edit: %v", h.fake.all()[n:])
+	}
+	// a replica added behind the operator's back blocks
+	h.fake.mu.Lock()
+	p := h.fake.byHost[ipB].ags[AGName(g)]
+	p.servers = append(p.servers, instanceset.PodName(h.set, "c"))
+	h.fake.mu.Unlock()
+	h.reconcileN("g", 2)
+	if c := cond(h.group("g"), CondBlocked); c == nil || c.Reason != "MembershipChangeNotSupported" || !strings.Contains(c.Message, instanceset.PodName(h.set, "c")) {
 		t.Fatalf("membership change must block: %+v", c)
 	}
 	if len(h.fake.all()) != n {

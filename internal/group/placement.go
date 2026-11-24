@@ -59,7 +59,8 @@ func observationMembers(set *sqlv1alpha1.SQLInstanceSet) []string {
 }
 
 // MemberActive: the member may receive a copy. Members of a set whose operator predates SQLOP-19
-// have no phase and count as Active; Joining, Draining and Drained members never receive one, nor
+// have no phase and count as Active; a member the spec lists without a status entry yet was just
+// appended and counts as Joining; Joining, Draining and Drained members never receive one, nor
 // does a member that spec asks to drain or that the set no longer lists.
 func MemberActive(set *sqlv1alpha1.SQLInstanceSet, name string) bool {
 	listed := false
@@ -79,7 +80,7 @@ func MemberActive(set *sqlv1alpha1.SQLInstanceSet, name string) bool {
 			return ms.Phase == "" || ms.Phase == sqlv1alpha1.MemberActive
 		}
 	}
-	return true
+	return false // just appended: no status yet, so Joining
 }
 
 // persistPlacement writes status.placement with the optimistic lock (and, with bump, generation+1
@@ -146,6 +147,14 @@ func (r *Reconciler) recordObservedPlacement(ctx context.Context, st *state) err
 			unknown = append(unknown, server)
 		}
 	}
+	// a replica the ladder works on belongs to the group even when the primary does not define it
+	// right now (a rejoin between its REMOVE and ADD rungs): leaving it out would strand it, the
+	// ladder only walks placement members
+	for _, rem := range g.Status.Resync {
+		if _, known := byPod[instanceset.PodName(st.set, rem.Member)]; known && !slices.Contains(members, rem.Member) {
+			members = append(members, rem.Member)
+		}
+	}
 	if len(unknown) > 0 {
 		sort.Strings(unknown)
 		return notYet(fmt.Sprintf("the primary %s defines replicas that are no member of SQLInstanceSet %s (%s); the placement is not recorded and nothing is changed; a person checks them",
@@ -180,7 +189,7 @@ func (r *Reconciler) choosePlacement(ctx context.Context, st *state) ([]string, 
 	pp := g.Spec.Placement.PreferredPrimary
 	if v := strings.TrimSpace(g.Annotations[sqlv1alpha1.AnnotationInitialMembers]); v != "" {
 		var out []string
-		for _, m := range strings.Split(v, ",") {
+		for m := range strings.SplitSeq(v, ",") {
 			if m = strings.TrimSpace(m); m != "" && !slices.Contains(out, m) {
 				out = append(out, m)
 			}

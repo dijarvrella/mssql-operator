@@ -218,10 +218,10 @@ type state struct {
 	unrecorded bool
 	// extra are members read besides the placement (a copy change's target before it joins, its
 	// source after it was removed): observed, never part of the group's membership
-	extra []string
-	targets    map[string]instanceset.Target
-	snaps      map[string]*MemberSnapshot
-	ag         string
+	extra   []string
+	targets map[string]instanceset.Target
+	snaps   map[string]*MemberSnapshot
+	ag      string
 	// configured: the instance set reports the member Reachable and Configured (endpoint and peer
 	// certificates in place). Needed for JOIN and bootstrap, not for observing.
 	configured map[string]bool
@@ -286,8 +286,14 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	}
 	st.set = set
 	st.members = Members(g, set)
-	if len(st.members) == 0 {
-		st.members, st.unrecorded = observationMembers(set), true
+	if p := g.Status.Placement; p == nil || len(p.Members) == 0 {
+		// no recorded placement yet: a bootstrapped group records it from its primary's replicas
+		// (a fixed one too: its spec list may already differ from them); until then, and before
+		// bootstrap without a spec list, every member the set lists is read, never acted on
+		st.unrecorded = true
+		if g.Status.AvailabilityGroupName != "" || len(st.members) == 0 {
+			st.members = observationMembers(set)
+		}
 	}
 	st.extra = changeExtra(g)
 	if problems := Validate(g, set); len(problems) > 0 {
