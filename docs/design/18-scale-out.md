@@ -1,6 +1,6 @@
 # 18. Scale-out: more members, even layout (SQLOP-19)
 
-Status: design for review, no code yet. Date: 2026-11-24. Work item SQLOP-19, issue
+Status: reviewed by the coordinator 2026-11-24 (decisions R1-R10 below); no code yet. Date: 2026-11-24. Work item SQLOP-19, issue
 [#45](https://github.com/dijarvrella/mssql-operator/issues/45). Capacity numbers and node autoscaling are SQLOP-20
 (issue #46); this document only names the hooks it needs. Code facts are from main `57def6f`.
 
@@ -31,9 +31,30 @@ After this change:
 | S1 | 2..16 members, permanent names (a, b, c, d, ...). Copies per group = min(3, members). | Holds. Standard edition (basic groups) is capped at 2 replicas by SQL Server, so on Standard the copy count stays 2 and copy moves are refused (section 6.8). |
 | S2 | No node pinning. `spec.placement` = pool nodeSelector, tolerations, spread `OnePerNode` (required anti-affinity, default) or `Preferred` (dev only, reported). Per-member nodeSelector stays as an override. | Holds. An OVH anti-affinity pool holds at most 5 nodes, so past 5 members a second pool of the same flavor is needed; the selector names a label common to all SQL pools and spread is per node, never per pool (3.2a). Switching an existing set from per-member pins to the pool selector changes every member's pod template, so it restarts every member once through the staged rollout (section 3.3). |
 | S3 | Adding a member = appending to `spec.members`; Pending pod -> `MemberUnschedulable` with the scheduler's reason; the OVH MKS autoscaler adds a node. No cloud credentials in the operator. | Holds. Needs the SQL pool to have autoscaling on (SQLOP-20, infra `dev` branch). A Pending member must not block anything except the planner; today it would block a lot (section 4.2). |
-| S4 | Member pods carry `cluster-autoscaler.kubernetes.io/safe-to-evict: "false"`. Removal is manual: drain, then remove from `spec.members`. | Holds, with two corrections: the annotation is patched onto the live pods, never put into the pod template (that would restart every member, section 3.4); and drain is not implemented today (only `status.members[].draining` mirrors the flag, `internal/instanceset/controller.go:843`), so this design builds it (section 7). |
-| S5 | Planner: copies and primaries per member within +-1 of the mean; copy move = ADD, seed, SYNCHRONIZED, REMOVE; primary move = planned failover (T01); one move at a time per set; never during a database move, member rollout or with an unhealthy member; only in windows or on rebalance-now. | Holds. Maintenance windows and rebalance-now are not implemented today (design 4.7 only); built here. One consequence to accept: a `SQLDatabaseMove` in phase `Following` can stay open for days, which stops the planner for the whole migration wave (section 6.6). |
+| S4 | Member pods carry `cluster-autoscaler.kubernetes.io/safe-to-evict: "false"`. Removal is manual: drain, then remove from `spec.members`. | Holds. The annotation is in the pod template of sets that use `spec.placement` (review R4, section 3.4). Drain is not implemented today (only `status.members[].draining` mirrors the flag, `internal/instanceset/controller.go:843`), so this design builds it (section 7). |
+| S5 | Planner: copies and primaries per member within +-1 of the mean; copy move = ADD, seed, SYNCHRONIZED, REMOVE; primary move = planned failover (T01); one move at a time per set; never during a database move, member rollout or with an unhealthy member; only in windows or on rebalance-now. | Holds. Maintenance windows and rebalance-now are not implemented today (design 4.7 only); built here. The database-move hold is narrowed to the phases `Restoring`, `CuttingOver`, `RollingBack` of a move on the same set (review R7, section 6.6). |
 | S6 | `ScaleOutRecommended` from CPU, memory, copies, disk and HADR thread thresholds; acting on it only with `--allow-automatic-scale-out`, 2 h cool-down, `maxMembers`, never scales in. | API and condition named here (section 2); the measurements and the rule are SQLOP-20. |
+
+## Review decisions R1-R10 (coordinator, 2026-11-24, WorkLedger comment on SQLOP-19)
+
+The ten hard points of the first draft (PR #47 at `89cf44e`) were decided as follows; the sections below are written
+to them.
+
+| | Point | Decision |
+|---|---|---|
+| R1 | The API rule that member names never change forbids adding or removing a member | Accepted: the rule is dropped; the controller enforces add, remove and never-reuse with status (sections 1, 7.3) |
+| R2 | Empty placement means every member | Accepted: recorded placement in group status; empty spec list = managed by the planner; spec list = fixed; existing groups record their placement from the primary's replicas with no SQL; the planner never writes spec (5.1) |
+| R3 | A Pending member blocks peer certificates, rollouts, endpoint repair, tenant logins, Resource Governor bookkeeping | Accepted: Joining/Active lifecycle with the Joining exclusions (4.2) |
+| R4 | Where safe-to-evict lives | **Changed:** in the pod template, not a live pod patch (a live patch is lost whenever a pod is recreated and needs pod patch RBAC). The one staged restart when a set moves to `spec.placement` is accepted; sets without `spec.placement` keep today's template unchanged (3.3, 3.4) |
+| R5 | Drain, maintenance windows, rebalance-now are not built | Accepted: built here; primary moves keep needing `--allow-planned-moves` (T01 passed at main) |
+| R6 | A copy move cannot be a one-step transition | Accepted: its own long-running transition kind, like `PlannedMove` (5.3) |
+| R7 | A `SQLDatabaseMove` in `Following` holds the planner for days | Accepted the smaller rule: the planner holds only while a move on the same set is `Restoring`, `CuttingOver` or `RollingBack` (6.6) |
+| R8 | Standard edition | Accepted: 2 copies, planner off (6.8) |
+| R9 | A 2-member set stalls on losing a member | Accepted as documented; production sets start at 3 or more members |
+| R10 | Server logins in the add-member gate | Accepted: they join the gate after SQLOP-7 builds them (4.1) |
+
+Dev proof (section 10): run when the coordinator says so, after the old pair is retired or with the autoscaler
+supplying room; the coordinator decides at that time which set it runs on (a new `tier-so` or the existing dev set).
 
 ## 1. Where "exactly 3" is assumed today
 
@@ -201,19 +222,21 @@ does not care which pool a member is in:
 
 A changed `nodeSelector`, toleration or affinity is a new pod template, so every member becomes outdated and the
 staged rollout restarts them one at a time (design 1.2: primaries moved off first, `--allow-planned-moves` needed for
-a member that holds primaries). The pod may then come up on another node of the pool: its Cinder volume is reattached
-there (RWO, detach then attach). Recommendation: switch once, in a window, before the first scale-out. New sets start
-with `spec.placement`. Nothing changes for a set that does not set the field (T40 proves the templates are
-byte-identical, so no member restarts on the operator upgrade).
+a member that holds primaries). The new template also carries the safe-to-evict annotation (3.4). The pod may then
+come up on another node of the pool: its Cinder volume is reattached there (RWO, detach then attach). This one staged
+restart is accepted (R4). Recommendation: switch once, in a window, before the first scale-out. New sets start with
+`spec.placement`. Nothing changes for a set that does not set the field (T40 proves the templates are byte-identical,
+so no member restarts on the operator upgrade).
 
 ### 3.4 Autoscaler safety (S4)
 
-- `cluster-autoscaler.kubernetes.io/safe-to-evict: "false"` is **patched onto each running member pod** every
-  reconcile. It is not put into the StatefulSet template: any template change gives the StatefulSet a new revision,
-  marks every member outdated and restarts all of them (`builder.go:319`, `rollout.go:61-63`). RBAC: pods need
-  `patch` in addition to `get;list;watch;delete` (`internal/instanceset/controller.go:153`). Between pod creation and
-  the next reconcile (seconds) the pod lacks it; the PDB (`maxUnavailable: 0`) already makes the autoscaler's drain
-  simulation refuse the node, so there is no gap in protection.
+- `cluster-autoscaler.kubernetes.io/safe-to-evict: "false"` is in the **pod template** of every member of a set that
+  uses `spec.placement` (R4), so every pod the StatefulSet creates carries it from its first moment and no pod RBAC
+  change is needed. Adding it changes the template, which restarts each member once through the staged rollout
+  (`builder.go:319`, `rollout.go:61-63`); that happens together with the move to `spec.placement` (3.3), never on an
+  operator upgrade. A set without `spec.placement` keeps today's template without the annotation: its members are
+  pinned to named nodes the autoscaler did not create, and the PDB (`maxUnavailable: 0`) already makes the
+  autoscaler's drain simulation refuse those nodes.
 - The autoscaler never removes a node that holds a member. It may remove a node that held a member after the member
   was drained and removed (section 7).
 - **The annotation stops only the cluster autoscaler.** OVH's own node upgrades and reinstalls drain a node while
@@ -465,7 +488,7 @@ In this order, first that applies:
 
 `--allow-copy-moves` and `spec.rebalance.enabled` (primary moves: also the planned-move switches); Enterprise edition;
 every member Active and healthy (a Joining or Pending member stops the planner, S5); no rollout recorded
-(`status.rollout == nil`); no open `SQLDatabaseMove` on the set (6.6); fewer than `maxConcurrentMoves` changes and
+(`status.rollout == nil`); no `SQLDatabaseMove` on the set in `Restoring`, `CuttingOver` or `RollingBack` (6.6, R7); fewer than `maxConcurrentMoves` changes and
 planned moves open in the set; the per-window counters below their caps; inside a window or a valid `rebalance-now`
 (not needed for 6.3 items 1-3).
 
@@ -480,7 +503,7 @@ no new one starts after. Counters per window in `status.layout.window`.
 
 | Other operation | Rule |
 |---|---|
-| `SQLDatabaseMove` | Planner does not start while any move of the set is in a phase other than `Pending`, `CutOver`, `RolledBack`, `Finalized`, `Invalid` (S5). Hard point: `Following` can last days, so during a migration wave the layout is not corrected (protection AddCopy too is held, since a cutover creates a group). The smallest change, if the coordinator wants it: hold only during `Restoring`, `CuttingOver`, `RollingBack`. |
+| `SQLDatabaseMove` | Planner does not start while a move on the same set is `Restoring`, `CuttingOver` or `RollingBack` (R7). A move in `Following` (which can last days) does not hold it; the move's own members were chosen when it started (5.1) and its group is placed by the move, so a copy change cannot collide with it. |
 | Member rollout | Planner does not start while `status.rollout` is set. A rollout's `PrepareRestart` already treats a group with a transition as "primary unknown" (`coordinator.go:83-84`), so a running copy change holds the restart of every member that has a replica of that group until it ends. |
 | Planned move of a group | Refused while the group has an open copy change; a copy change does not start while a planned move is open. |
 | Failover (future SQLOP-6 path) and the resync ladder | A ladder rung or a role change on the group aborts a copy change before `RemoveSource` (5.4). |
@@ -558,7 +581,7 @@ shows up as `LayoutUneven/NoCandidate` plus `ScaleOutRecommended`.
 
 T27 (scale) adds: copies per member at 85, 100 and 128 to confirm `maxCopiesPerMember`.
 
-## 10. Dev proof sequence (after the code lands; each step needs the coordinator's go)
+## 10. Dev proof sequence (after the code lands; when and on which set is the coordinator's decision, see the note under the review decisions)
 
 On `oms-dev-us-east-va`, synthetic test databases only (OQ-07); the real test customer (upstateproduce-test) is not part
 of this proof; its move follows the SQLOP-18 rehearsal (OQ-09 answered 2026-11-24: merge k8s#642). The dev SQL pool `sql-ag-r3-16` is being set to autoscale 3..5 nodes with 24 h scale-down unneeded and
@@ -592,7 +615,7 @@ action, operator crash loop, a node NotReady over 2 min).
 | Part | Files | Notes |
 |---|---|---|
 | API | `api/v1alpha1/sqlinstanceset_types.go`, `sqldatabasegroup_types.go`, `sqldatabasemove_types.go`, `keys.go`; CRDs regenerated | 2.1, 2.2 |
-| Set controller | `internal/instanceset/validate.go`, `builder.go`, `controller.go`, `rollout.go`, `controller_rollout.go` | 2..16, placement rendering identical when unset, member phase, Joining exclusions, safe-to-evict patch, removal, `MemberUnschedulable`, `MembersShareNode` |
+| Set controller | `internal/instanceset/validate.go`, `builder.go`, `controller.go`, `rollout.go`, `controller_rollout.go` | 2..16, placement rendering identical when unset, member phase, Joining exclusions, safe-to-evict in the template of placement sets, removal, `MemberUnschedulable`, `MembersShareNode` |
 | Recorded placement | `internal/group/names.go` (`Members`), `controller.go` (bootstrap, `membershipDrift`), `logins.go`, `coordinator.go`; `internal/move/controller.go`, `cutover.go`; `internal/rg/controller.go` | 5.1, 5.2, Joining exclusions |
 | Copy changes | new `internal/group/placement.go` (steps), reusing `sql.go`, `seeding.go`, ladder's guarded statements | 5.3, 5.4; T32 fault points |
 | Planner | new `internal/placement` (pure), runner `internal/group/rebalance.go`, windows | 6 |
