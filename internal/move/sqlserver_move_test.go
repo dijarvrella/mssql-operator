@@ -710,16 +710,21 @@ func (e *itEnv) absenceOnTheDevice(t *testing.T) {
 	if _, err := (TDS{}).BackupHeader(ctx, tg, missing, disk); !errors.Is(err, ErrBackupAbsent) {
 		t.Fatalf("a missing file in the backup location must read as absent: %v", err)
 	}
-	unreachable := "/dev/null/sqlop21/x.trn"
-	if !disk {
-		host, _, _ := strings.Cut(strings.TrimPrefix(e.s3URL, "s3://"), "/")
-		unreachable = "s3://" + host + "/sqlop21-no-such-bucket/x.trn"
+	if disk {
+		// On disk a path that cannot exist reads exactly like a missing file (operating system
+		// error 2, run 45465100472): the move therefore trusts "no file" only from a member that
+		// reads the backup it applied last from the same location (locationReadable).
+		_, err := (TDS{}).BackupHeader(ctx, tg, "/dev/null/sqlop21/x.trn", disk)
+		t.Logf("missing file: absent; a path under /dev/null: %v (the location check decides)", err)
+		return
 	}
+	host, _, _ := strings.Cut(strings.TrimPrefix(e.s3URL, "s3://"), "/")
+	unreachable := "s3://" + host + "/sqlop21-no-such-bucket/x.trn"
 	_, err := (TDS{}).BackupHeader(ctx, tg, unreachable, disk)
 	if err == nil || errors.Is(err, ErrBackupAbsent) {
-		t.Fatalf("a device SQL Server cannot reach must not read as absent: %v", err)
+		t.Fatalf("a bucket without credential must not read as absent: %v", err)
 	}
-	t.Logf("missing file: absent; unreachable device %s: %v", unreachable, err)
+	t.Logf("missing object: absent; bucket without credential %s: %v", unreachable, err)
 }
 
 // backupRunningSeen (review 3 of #51): a BACKUP of a database started from a master connection,

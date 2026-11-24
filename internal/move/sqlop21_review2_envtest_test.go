@@ -266,3 +266,33 @@ func TestRollbackAfterTailHoldsForAnUnreadableMember(t *testing.T) {
 	})
 	h.until("rolled back", 10, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseRolledBack })
 }
+
+// Review 3 of #51: no file at the failed attempt's device is not absence when the member cannot
+// read the backup location at all (on disk an unmounted path reads like a missing file): the
+// cutover holds, no second tail.
+func TestAbsenceNeedsAReadableLocation(t *testing.T) {
+	h := newHarness(t, nil)
+	h.until("ready", 40, ready)
+	h.fake.mu.Lock()
+	h.fake.failTail, h.fake.storeUnreadable = 1, true
+	h.fake.mu.Unlock()
+	h.requestCutover(true)
+	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) { mv.Spec.Cutover.TenantStopped = true })
+	mv := h.untilNoMismatch("held", 40, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+		c := cond(mv, CondBlocked)
+		return c != nil && c.Reason == ReasonTailOutcomeUnknown
+	})
+	if m := cond(mv, CondBlocked).Message; !strings.Contains(m, "the backup location is not readable") {
+		t.Fatalf("%s", m)
+	}
+	if mv.Status.Cutover.TailAttempt != 1 {
+		t.Fatalf("no second tail may be taken: attempt %d", mv.Status.Cutover.TailAttempt)
+	}
+	// The location reads again: the absence is proven and the retry follows.
+	h.fake.mu.Lock()
+	h.fake.storeUnreadable = false
+	h.fake.mu.Unlock()
+	h.untilNoMismatch("retried", 20, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+		return mv.Status.Cutover != nil && mv.Status.Cutover.TailAttempt == 2
+	})
+}

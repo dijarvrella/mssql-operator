@@ -578,10 +578,12 @@ func (r *Reconciler) examineTails(ctx context.Context, st *state, sdb *SourceDB,
 		r.cutoverBlocked(st, "RecordUnreadable", fmt.Sprintf("the operator's record %s cannot be read; no tail is taken", ledgerName(mv)))
 		return true
 	}
-	t, ok := st.targets[recordedPrimary(mv)]
+	reader := recordedPrimary(mv)
+	t, ok := st.targets[reader]
 	if !ok {
 		for _, m := range st.members {
 			if t, ok = st.targets[m]; ok {
+				reader = m
 				break
 			}
 		}
@@ -605,6 +607,13 @@ func (r *Reconciler) examineTails(ctx context.Context, st *state, sdb *SourceDB,
 			st.want(10 * time.Second)
 			return true
 		case errors.Is(err, ErrBackupAbsent):
+			// "No file" is trusted only from a member that reads the backup location: on disk an
+			// unmounted or unreachable path reads exactly like a missing file (operating system
+			// error 2; real SQL, run 45465100472).
+			if why := r.locationReadable(ctx, st, reader, t, disk); why != "" {
+				r.cutoverBlocked(st, ReasonTailOutcomeUnknown, fmt.Sprintf("no file was found at %s, but %s; the absence is not proven and no second tail is taken", d, why))
+				return true
+			}
 			if err := r.updateLedger(ctx, mv, func(l *ledgerRecord) { l.TailExamined = append(l.TailExamined, d) }); err != nil {
 				r.cutoverBlocked(st, "RecordUnreadable", err.Error())
 				return true
@@ -666,6 +675,20 @@ func (r *Reconciler) examineTails(ctx context.Context, st *state, sdb *SourceDB,
 		return true
 	}
 	return false
+}
+
+// locationReadable says why the backup location cannot be trusted to be readable from member m
+// ("" = it reads): the backup m applied last (from the store) must verify from m.
+func (r *Reconciler) locationReadable(ctx context.Context, st *state, m string, t Target, disk bool) string {
+	ms := memberStatus(st.mv, m)
+	if ms.LastApplied == nil || len(ms.LastApplied.Devices) == 0 {
+		return m + " has applied no backup to check the backup location with"
+	}
+	control := ms.LastApplied.Devices[0]
+	if _, err := r.SQL.BackupHeader(ctx, t, control, disk); err != nil {
+		return fmt.Sprintf("%s cannot read the backup it applied last, %s (%v): the backup location is not readable from it", m, control, err)
+	}
+	return ""
 }
 
 // provesTail says why the source's RESTORING state is not proven to come from backup b ("" =

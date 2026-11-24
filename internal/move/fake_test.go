@@ -68,6 +68,9 @@ type fakeSQL struct {
 	failTail int
 	// backupRunning: the source reports a BACKUP request on the database running now.
 	backupRunning bool
+	// storeUnreadable: the backup location cannot be read from the members (an unmounted volume):
+	// every file reads as missing, as SQL Server reports it on disk.
+	storeUnreadable bool
 	// orphanRestoring: an orphaned tail (orphanTail) also leaves the source RESTORING, as a tail
 	// whose transition succeeded but whose msdb row and response were lost.
 	orphanRestoring bool
@@ -521,7 +524,7 @@ func (f *fakeSQL) BackupHeader(_ context.Context, t Target, device string, _ boo
 		return nil, err
 	}
 	b := f.store[device]
-	if b == nil {
+	if b == nil || f.storeUnreadable {
 		return nil, ErrBackupAbsent
 	}
 	return &BackupHeader{BackupSet: b.BackupSet, DatabaseName: tdb}, nil
