@@ -222,7 +222,7 @@ byte-identical, so no member restarts on the operator upgrade).
   (`maxUnavailable: 0` over the set's pods, `builder.go:176-190`), which makes OVH wait the full 10 minutes, and node
   maintenance should go through the operator's drain first (section 7.1, in a window). If a member's node is
   force-drained anyway, the member's pod is deleted: its secondary copies are lost for the time being (every group
-  keeps at least one other synchronous copy, writes continue after the session-timeout stall, design 16 D7); its
+  keeps at least one other synchronous copy; writes continue after a stall whose length is open, see 4.4); its
   primaries need a failover, which today is the manual path of design 3.6 (automatic unplanned failover is not built,
   SQLOP-6). The StatefulSet recreates the pod with the same PVC on another node with room (or it stays Pending and
   the autoscaler adds one); it returns RESOLVING, is set SECONDARY and catches up from the log, or the ladder rejoins
@@ -277,6 +277,50 @@ member's certificate installed **and** its own certificate trusted by every Acti
 `PeerCertsHash` includes d); backup credential hash current when `spec.backupCredential` is set; Resource Governor
 state `Applied` when set; edition and product version equal to the other members' (a member must not join on another
 build: version rule of design 1.2); healthy for 2 consecutive minutes.
+
+### 4.4 A member loses its network: commits held until the link comes back (input for SQLOP-6)
+
+Measured on the dev old pair (SQLOP-18 phase 2 baseline, `_work/sqlop-18/phase2/baseline.md`, 21 network cuts of
+the synchronous secondary, 0 acknowledged writes lost), `CLUSTER_TYPE = EXTERNAL`, `SYNCHRONOUS_COMMIT`,
+`REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT = 0`, two replicas:
+1. The primary holds every commit of the group in `HADR_SYNC_COMMIT` for the **whole** network loss, not only for the
+   session timeout. Both sides log the timeout at about +10 s, but commits are released only when the HADR link
+   reconnects.
+2. SQL Server reconnects at fixed points, about +27 s, +56-59 s and +80-81 s after the loss starts, the same for a
+   5022-only cut, an all-ports cut and a whole-node cut. A 25 s loss stalled writes about 27-35 s, 35 s about
+   57-67 s, 45 s about 82-88 s.
+3. The old operator's re-seats are not the cause: a 35 s node cut with no operator action stalled 59-66 s.
+
+This differs from design 16 D7 (kind, three replicas, REQUIRED 1, pod kill or 5022 cut: stalls of 10.3-10.9 s, n =
+20). Which behaviour our tier has (three replicas, REQUIRED 1, on real nodes) is not known; it must be measured
+(T45) before either number is used.
+
+**Consequence if the dev behaviour holds for our tier:** one member losing its network stalls writes on every group
+that has a synchronous copy on that member, primary or not, until the next reconnect point after the network
+returns. Scale-out reduces how many groups that is (a member holds copies of about 3/N of the groups: all of them at
+N = 3, 75 % at N = 4, 60 % at N = 5) but not how long. That is a failover-and-member-loss question for SQLOP-6, not a
+copy-move question; it is recorded here because it decides how bad a single member loss is at any N.
+
+**Remedy to evaluate (an experiment, not a fact):** after the session timeout, on each affected group's primary,
+`ALTER AVAILABILITY GROUP [ag] MODIFY REPLICA ON N'<lost member>' WITH (AVAILABILITY_MODE = ASYNCHRONOUS_COMMIT)`
+(or `REMOVE REPLICA`, or suspend), so the held commits are released; back to `SYNCHRONOUS_COMMIT` once the replica
+has reconnected and is SYNCHRONIZED again. Whether changing the mode releases commits that are already waiting, on an
+EXTERNAL group, is unproven. Consequences that hold either way:
+- A replica switched to asynchronous no longer hardens every commit: it is **not** a safe failover target and must be
+  marked `promotable: false` (generation bump first, design 3.1 mechanism 2) **before** the statement, and becomes
+  promotable again only after it is back to synchronous and SYNCHRONIZED under REQUIRED >= 1 (the same continuity rule
+  as after seeding).
+- With three copies and REQUIRED 1 the group still has one synchronous secondary carrying every commit, so the
+  no-loss rule holds. With two copies (a 2-member set) switching the only secondary to asynchronous leaves one copy:
+  that is the Exposed state of design 3.2 and needs the same order (not promotable first) and the same visibility.
+- The switch is a membership-level change sent by the operator on many groups at once (every group with a copy on
+  the lost member); it is throttled like role changes (`maxParallelRoleChanges`) and recorded per group so a restart
+  can undo it.
+- REMOVE REPLICA releases with certainty but costs a re-add and catch-up or a re-seed (design 4.4); suspend has the
+  ladder's resume problems (design 3.5.2).
+T45 measures the stall on our tier and the experiment's three variants on real SQL Server 2025 before SQLOP-6
+designs on it. During a copy move (5.3) a lost T or S is just a lost member: the move aborts or continues as in 5.4;
+the remedy, if adopted, applies to them like to any replica.
 
 ## 5. Placement of a group
 
@@ -504,8 +548,9 @@ shows up as `LayoutUneven/NoCandidate` plus `ScaleOutRecommended`.
 | T36 | Planner (unit and envtest): 85 groups over 2->3->4->5 members, random fixed groups and sizes, operator restarts between passes | Deterministic, converges to even in the minimum number of moves for the chosen rule, never oscillates, idempotent across restarts |
 | T37 | Gates: outside a window, stale rebalance-now, rollout open, a SQLDatabaseMove open, a member unhealthy, flags off | Nothing requested; the reason in `RebalanceOff` / `LayoutUneven` |
 | T38 | Autoscaler: Pending member triggers a scale-up of the SQL pool; then leave an underused node holding one member for longer than the autoscaler's scale-down delay | Node added; member scheduled; the member node is never removed (safe-to-evict on the pod and the PDB); whether another pod landed on the new node before its taint arrived is recorded |
-| T43 | Node of a member force-drained (simulate OVH: PDB held 10 min, then the pod deleted) and a member's node NotReady over 10 min | Secondaries: writes continue after the session-timeout stall; primaries: manual failover path today; the pod returns with its PVC and catches up or is rejoined; no copy change left half-done |
+| T43 | Node of a member force-drained (simulate OVH: PDB held 10 min, then the pod deleted) and a member's node NotReady over 10 min | Secondaries: writes continue after the stall of 4.4 (length recorded); primaries: manual failover path today; the pod returns with its PVC and catches up or is rejoined; no copy change left half-done |
 | T44 | Members in two pools of the same flavor (sixth member) | Scheduled in either pool, one per node; layout even regardless of pool |
+| T45 (SQLOP-6 input) | Network loss of one secondary member for 15, 25, 35, 45 s: three replicas with REQUIRED 1, and two with REQUIRED 1; real-SQL CI (`sql-integration.yml`) and dev nodes. Then the 4.4 experiment: after the session timeout switch the lost replica to `ASYNCHRONOUS_COMMIT` / `REMOVE REPLICA` / suspend on the primary | Recorded per write: commit latency and failures; whether commits are held for the whole loss or ~session timeout on our tier; whether each variant releases commits already waiting, how fast, and what it costs to return to synchronous; no acknowledged write lost |
 | T39 | Drain d and remove it; then try to re-add `d` | Primaries and copies moved, `Drained`, StatefulSet deleted, PVC retained, name refused; removing an undrained member is refused |
 | T40 | Upgrade the operator under a 3-member set whose groups have an empty placement; then add member d | No pod template change (no restart); every group records placement from its replicas; no `MembershipChangeNotSupported` |
 | T41 | Spread Preferred: two members on one node, kill that node | Recorded: groups with two of three copies there keep writing only if their primary and one copy survive; groups whose primary was there need the manual path; the condition named the risk beforehand |
