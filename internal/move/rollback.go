@@ -1310,17 +1310,38 @@ func (r *Reconciler) oldGroupReport(ctx context.Context, st *state, ag string) (
 		seeding = append(seeding, fmt.Sprintf("%s %s seeding %s", rp.Server, rp.Role, rp.SeedingMode))
 	}
 	parts = append(parts, fmt.Sprintf("old group %s: REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT=%d; replicas: %s", ag, gi.Required, strings.Join(seeding, ", ")))
+	// Each history host is described by its role in the old group NOW (SQLOP-21, dev 2026-11-24:
+	// the old group's primary was listed as an "old secondary" whose copy would fail seeding).
+	roles := map[string]string{}
+	for _, rp := range gi.Replicas {
+		roles[strings.ToLower(rp.Server)] = rp.Role
+	}
 	for i, o := range st.others {
 		d, err := r.SQL.SourceDatabase(ctx, o, mv.Spec.DatabaseName)
 		name := st.endpoint.HistoryHosts[i]
+		if err != nil {
+			parts = append(parts, fmt.Sprintf("old group replica %s not readable (%v)", name, err))
+			continue
+		}
+		role := roles[strings.ToLower(d.Server)]
+		if role == "" && d.Group != "" {
+			role = d.GroupRole
+		}
+		who := fmt.Sprintf("old group replica %s (%s)", name, d.Server)
+		switch role {
+		case rolePRIMARY:
+			who = fmt.Sprintf("old group primary %s (%s)", name, d.Server)
+		case "SECONDARY":
+			who = fmt.Sprintf("old secondary %s (%s)", name, d.Server)
+		}
 		switch {
-		case err != nil:
-			parts = append(parts, fmt.Sprintf("old secondary %s not readable (%v)", name, err))
 		case !d.Exists:
-			parts = append(parts, fmt.Sprintf("old secondary %s holds no copy of %s", name, mv.Spec.DatabaseName))
+			parts = append(parts, fmt.Sprintf("%s holds no copy of %s", who, mv.Spec.DatabaseName))
+		case role == rolePRIMARY:
+			parts = append(parts, fmt.Sprintf("%s holds %s, %s, in group %q: it is the primary, the ADD DATABASE runs there", who, mv.Spec.DatabaseName, d.State, d.Group))
 		default:
-			parts = append(parts, fmt.Sprintf("old secondary %s holds a copy of %s, %s, in group %q: automatic seeding to it will fail until a person checks and drops that copy (runbook 8.14)",
-				name, mv.Spec.DatabaseName, d.State, d.Group))
+			parts = append(parts, fmt.Sprintf("%s holds a copy of %s, %s, in group %q: automatic seeding to it will fail until a person checks and drops that copy (runbook 8.14)",
+				who, mv.Spec.DatabaseName, d.State, d.Group))
 		}
 	}
 	if gi.Required >= 1 {
