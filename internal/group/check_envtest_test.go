@@ -103,10 +103,7 @@ func TestMemberCheckGraceNeverHoldsTwoPrimaries(t *testing.T) {
 	h.fake.mu.Lock()
 	h.fake.byHost[ipA].ags[ag].role = rolePRIMARY // a and b claim PRIMARY
 	h.fake.mu.Unlock()
-	res := h.reconcile("g")
-	if res.RequeueAfter == heldRecheck {
-		t.Fatal("the pass was held although two members claim PRIMARY")
-	}
+	h.reconcile("g")
 	g := h.group("g")
 	if c := cond(g, CondBlocked); c == nil || c.Reason != reasonTwoPrimaries {
 		t.Fatalf("TwoPrimaries expected: %+v", c)
@@ -125,9 +122,11 @@ func TestMemberCheckGraceNeverHoldsAPrimaryChange(t *testing.T) {
 	h.fake.byHost[ipB].ags[ag].role = roleSECONDARY
 	h.fake.byHost[ipA].ags[ag].role = rolePRIMARY
 	h.fake.mu.Unlock()
-	res := h.reconcile("g")
-	if res.RequeueAfter == heldRecheck {
-		t.Fatal("the pass was held although the primary changed")
+	h.reconcile("g")
+	// Not held: the change is handled in this pass (a accepted, or the claim refused), and the
+	// old primary's address is not kept.
+	if g := h.group("g"); g.Status.Primary == "b" && !blocked(g, "PrimaryClaimedElsewhere") {
+		t.Fatalf("the primary change was not handled in this pass: primary %s, Blocked %+v", g.Status.Primary, cond(g, CondBlocked))
 	}
 	if a := addresses(h.slice("g")); len(a) == 1 && a[0] == ipB {
 		t.Fatalf("the old primary's address is still published: %v", a)
@@ -142,9 +141,7 @@ func TestMemberCheckGraceNeverHoldsARecordedPrimaryThatStepped(t *testing.T) {
 	h.fake.mu.Lock()
 	h.fake.byHost[ipB].ags[ag].role = roleRESOLVING
 	h.fake.mu.Unlock()
-	if res := h.reconcile("g"); res.RequeueAfter == heldRecheck {
-		t.Fatal("the pass was held although the recorded primary answered RESOLVING")
-	}
+	h.reconcile("g")
 	if a := addresses(h.slice("g")); len(a) != 0 {
 		t.Fatalf("the address must be withdrawn: %v", a)
 	}

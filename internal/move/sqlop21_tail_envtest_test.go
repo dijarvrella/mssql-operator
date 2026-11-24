@@ -71,28 +71,25 @@ func tailStatements(f *fakeSQL) []string {
 func TestTailRetryRecordsTheNewDevice(t *testing.T) {
 	h := newHarness(t, nil)
 	h.until("ready", 40, ready)
-	h.fake.setFail("BACKUP LOG [OMS_SkoolKraft]", &SQLError{Number: 3013, Numbers: []int32{1205, 3013}, Message: "BACKUP LOG is terminating abnormally."})
+	h.fake.mu.Lock()
+	h.fake.failTail = 1 // msg 3013 before anything was written
+	h.fake.mu.Unlock()
 	h.requestCutover(true)
 	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) { mv.Spec.Cutover.TenantStopped = true })
-	h.untilNoMismatch("the first tail failed", 40, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
-		c := mv.Status.Cutover
-		return c != nil && c.Step == StepTailLogBackup && c.TailAttempt == 1 && c.Attempts >= 1
-	})
-	first := h.get().Status.Cutover.TailURL
-	h.fake.setFail("BACKUP LOG [OMS_SkoolKraft]", nil)
-	h.untilNoMismatch("group created", 60, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+	h.untilNoMismatch("group created", 80, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
 		return mv.Status.Cutover != nil && mv.Status.Cutover.GroupCreated
 	})
 	h.step()
 	h.groupHealthy()
 	mv := h.untilNoMismatch("cut over", 40, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return mv.Status.Phase == PhaseCutOver })
 	c := mv.Status.Cutover
-	if c.TailURL == first || !strings.HasSuffix(c.TailURL, "_2.trn") || c.Tail == nil {
-		t.Fatalf("the tail must be the retry's device: first %s, now %s, tail %+v", first, c.TailURL, c.Tail)
-	}
 	rec := h.record()
-	if got := rec.tails(); len(got) != 2 || got[0] != first || got[1] != c.TailURL {
-		t.Fatalf("the record must hold both devices in order: %v", got)
+	got := rec.tails()
+	if len(got) != 2 || !strings.HasSuffix(got[0], "_1.trn") || got[1] != c.TailURL || !strings.HasSuffix(c.TailURL, "_2.trn") || c.Tail == nil {
+		t.Fatalf("the record must hold both devices in order and the tail be the retry's: record %v, status %s %+v", got, c.TailURL, c.Tail)
+	}
+	if len(rec.TailExamined) != 1 || rec.TailExamined[0] != got[0] || len(rec.ChainExtras) != 0 {
+		t.Fatalf("the first attempt left no file: examined %v, extras %v", rec.TailExamined, rec.ChainExtras)
 	}
 	if c := cond(mv, CondOutsideGroup); c != nil && c.Status == "True" {
 		t.Fatalf("SourceOutsideGroup still True after the tail: %s", c.Message)
@@ -218,16 +215,21 @@ func TestRollbackAfterStatusMismatchFindsTheTail(t *testing.T) {
 	h.fake.mu.Lock()
 	h.fake.orphanTail = 1
 	h.fake.mu.Unlock()
+	// Hold each tail attempt until the test lets it go.
+	block1, block := make(chan struct{}), make(chan struct{})
+	h.fake.mu.Lock()
+	h.fake.blockTail = block1
+	h.fake.mu.Unlock()
 	h.requestCutover(true)
 	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) { mv.Spec.Cutover.TenantStopped = true })
-	h.until("the first tail failed", 40, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+	h.until("the first tail started", 40, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
 		c := mv.Status.Cutover
-		return c != nil && c.TailAttempt == 1 && c.Attempts >= 1
+		return c != nil && c.TailAttempt == 1
 	})
-	block := make(chan struct{})
 	h.fake.mu.Lock()
-	h.fake.blockTail = block
+	h.fake.blockTail = block // the second attempt waits here
 	h.fake.mu.Unlock()
+	close(block1)
 	h.until("the retry started", 20, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
 		return mv.Status.Cutover != nil && mv.Status.Cutover.TailAttempt == 2
 	})

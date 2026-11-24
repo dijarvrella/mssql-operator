@@ -64,6 +64,8 @@ type fakeSQL struct {
 	// truncated) but leave no msdb row, keep the database ONLINE and fail with msg 3013 (dev
 	// 2026-11-24 15:53Z: Restore:TransitionFromOnline chosen as a deadlock victim).
 	orphanTail int
+	// failTail: this many tail batches fail with msg 3013 before anything runs (no file, no row).
+	failTail int
 	// reads counts every read per host.
 	reads map[string]int
 	// after is called (locked) after a statement was applied.
@@ -413,6 +415,15 @@ func (f *fakeSQL) ExecCapture(ctx context.Context, t Target, stmt string, timeou
 	f.mu.Unlock()
 	if block != nil {
 		<-block
+	}
+	f.mu.Lock()
+	failNow := f.failTail > 0
+	if failNow {
+		f.failTail--
+	}
+	f.mu.Unlock()
+	if failNow {
+		return nil, &SQLError{Number: 3013, Numbers: []int32{1205, 3013}, Message: "BACKUP LOG is terminating abnormally."}
 	}
 	f.mu.Lock()
 	var rows int64

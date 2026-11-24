@@ -607,13 +607,13 @@ func (r *Reconciler) examineTails(ctx context.Context, st *state, sdb *SourceDB,
 				"A person checks the file (RESTORE HEADERONLY / VERIFYONLY) and the source database's state", d, err))
 			return true
 		}
-		last := st.hist.LastLog()
+		end := chainEnd(st)
 		continues := h.Type == TypeLog && strings.EqualFold(h.FamilyGUID, mv.Status.SourceFamilyGUID) && strings.EqualFold(h.DatabaseName, mv.Spec.DatabaseName) &&
-			last != nil && group.CompareLSN(h.FirstLSN, last.LastLSN) <= 0 && group.CompareLSN(h.LastLSN, last.LastLSN) > 0
+			end != "" && group.CompareLSN(h.FirstLSN, end) <= 0 && group.CompareLSN(h.LastLSN, end) > 0
 		if !continues {
 			after := "nothing"
-			if last != nil {
-				after = last.LastLSN
+			if end != "" {
+				after = end
 			}
 			r.cutoverBlocked(st, ReasonTailOutcomeUnknown, fmt.Sprintf("the failed tail-log backup attempt left %s: a complete backup of %s, type %s, LSN %s-%s, family %s, "+
 				"which does not continue the chain after %s of family %s; no second tail is taken. A person decides",
@@ -650,6 +650,22 @@ func (r *Reconciler) examineTails(ctx context.Context, st *state, sdb *SourceDB,
 		return true
 	}
 	return false
+}
+
+// chainEnd is where the chain known to this move ends: the newest log backup read from the source's
+// history or the furthest backup a member applied (the history read starts above the members'
+// position, so a caught-up chain reads no log at all).
+func chainEnd(st *state) string {
+	end := ""
+	if l := st.hist.LastLog(); l != nil {
+		end = l.LastLSN
+	}
+	for _, ms := range st.mv.Status.Members {
+		if ms.LastApplied != nil && (end == "" || group.CompareLSN(ms.LastApplied.LastLSN, end) > 0) {
+			end = ms.LastApplied.LastLSN
+		}
+	}
+	return end
 }
 
 // recordedTails returns the tail devices in the operator's record (the status's device included).
