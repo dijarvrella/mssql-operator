@@ -141,8 +141,10 @@ spec:
                 properties:
                   members:
                     description: |-
-                      Members of the instance set that hold a replica (Enterprise: 2 or 3, default all three;
-                      Standard: exactly 2). Empty means every member of the set.
+                      Members of the instance set that hold a replica (Enterprise: 2 or 3; Standard: exactly 2).
+                      Set: the placement is fixed by a person and the planner never moves it. Empty: today every
+                      member of the set; with SQLOP-19's recorded placement (status.placement), min(3, members)
+                      members chosen and moved by the operator.
                     items:
                       type: string
                     maxItems: 3
@@ -457,6 +459,113 @@ spec:
                 description: 'Phase: Pending, Bootstrapping, Seeding, Healthy, Moving,
                   Blocked, Invalid.'
                 type: string
+              placement:
+                description: |-
+                  Placement is the recorded placement and the copy change in progress (SQLOP-19). Not written
+                  by this operator version.
+                properties:
+                  change:
+                    description: Change is the copy change in progress, if any.
+                    properties:
+                      abortReason:
+                        description: AbortReason is set when the change is being rolled
+                          back.
+                        type: string
+                      from:
+                        description: From is the member whose copy is removed (MoveCopy,
+                          RemoveCopy).
+                        type: string
+                      generation:
+                        description: Generation the current step runs under (status.generation).
+                        format: int64
+                        type: integer
+                      kind:
+                        description: 'Kind: AddCopy, MoveCopy or RemoveCopy.'
+                        enum:
+                        - AddCopy
+                        - MoveCopy
+                        - RemoveCopy
+                        type: string
+                      requestID:
+                        description: RequestID is the id of the planner's request
+                          annotation this change came from.
+                        type: string
+                      requestedBy:
+                        description: 'RequestedBy: Planner, Drain or Spec.'
+                        enum:
+                        - Planner
+                        - Drain
+                        - Spec
+                        type: string
+                      seeding:
+                        description: CopyChangeSeeding is the progress of the new
+                          copy's automatic seeding.
+                        properties:
+                          bytes:
+                            format: int64
+                            type: integer
+                          of:
+                            format: int64
+                            type: integer
+                          slot:
+                            description: Slot is the seeding-slot Lease held on the
+                              target member.
+                            type: string
+                        type: object
+                      startedAt:
+                        format: date-time
+                        type: string
+                      step:
+                        description: Step last started (resumable).
+                        type: string
+                      stepStartedAt:
+                        description: StepStartedAt is when the current step was recorded;
+                          step timeouts are measured from it.
+                        format: date-time
+                        type: string
+                      to:
+                        description: To is the member that receives the new copy (AddCopy,
+                          MoveCopy).
+                        type: string
+                    required:
+                    - generation
+                    - kind
+                    - requestedBy
+                    - step
+                    type: object
+                  lastAbort:
+                    description: |-
+                      CopyChangeAbort records the last rolled-back copy change; the planner does not choose the same
+                      target for this group again for 6 hours.
+                    properties:
+                      at:
+                        format: date-time
+                        type: string
+                      reason:
+                        type: string
+                      to:
+                        type: string
+                    required:
+                    - at
+                    - reason
+                    - to
+                    type: object
+                  members:
+                    items:
+                      type: string
+                    maxItems: 3
+                    type: array
+                  preferredPrimary:
+                    type: string
+                  source:
+                    description: PlacementSource says where a group's recorded placement
+                      came from.
+                    enum:
+                    - Spec
+                    - Planner
+                    - Observed
+                    type: string
+                type: object
               primary:
                 description: Primary is the member recorded as primary (the generation
                   holder).
@@ -2246,7 +2355,7 @@ spec:
     schema:
       openAPIV3Schema:
         description: |-
-          SQLInstanceSet is a set of three SQL Server instances, one pod per node, that host the
+          SQLInstanceSet is a set of 2 to 16 SQL Server instances, one pod per node, that host the
           per-database availability groups.
         properties:
           apiVersion:
@@ -2399,8 +2508,22 @@ spec:
                 type: array
               maintenance:
                 description: MaintenanceSpec lists the windows for automatic primary
-                  moves.
+                  and copy moves.
                 properties:
+                  maxCopyMovesPerWindow:
+                    default: 100
+                    description: MaxCopyMovesPerWindow bounds the planner's copy moves
+                      in one window.
+                    format: int32
+                    minimum: 0
+                    type: integer
+                  maxPrimaryMovesPerWindow:
+                    default: 30
+                    description: MaxPrimaryMovesPerWindow bounds the planner's primary
+                      moves in one window.
+                    format: int32
+                    minimum: 0
+                    type: integer
                   windows:
                     items:
                       description: MaintenanceWindow is a weekly time range in which
@@ -2431,14 +2554,17 @@ spec:
                     type: array
                 type: object
               members:
-                description: 'Members: exactly three, names permanent.'
+                description: |-
+                  Members: 2 to 16. A member is added by appending it; it is removed only after it was drained,
+                  and its name is never used again. The controller enforces both from status (CEL cannot see it).
                 items:
                   description: InstanceSetMember is one SQL Server instance of the
-                    set, pinned to its own node.
+                    set.
                   properties:
                     drain:
-                      description: Drain asks the operator to move every primary off
-                        this member (SQLOP-6).
+                      description: |-
+                        Drain asks the operator to move every primary and every copy off this member
+                        (docs/design/18-scale-out.md section 7); a drained member may then be removed from the list.
                       type: boolean
                     memory:
                       description: |-
@@ -2466,16 +2592,18 @@ spec:
                       - memoryLimitMB
                       type: object
                     name:
-                      description: 'Name of the member (a, b, c). Permanent: it is
-                        part of the pod, PVC and replica names.'
+                      description: |-
+                        Name of the member (a, b, c, d, ...). Permanent: it is part of the pod, PVC and replica names.
+                        A removed member's name is never used again (status.removedMembers).
                       pattern: ^[a-z]([a-z0-9]{0,7})$
                       type: string
                     nodeSelector:
                       additionalProperties:
                         type: string
                       description: |-
-                        NodeSelector that pins this member's pod to its node,
-                        for example {sqlop.digitaldisruptors.tech/member: a}.
+                        NodeSelector of this member's pod. Without spec.placement it is required and pins the member
+                        to its own node, for example {sqlop.digitaldisruptors.tech/member: a}. With spec.placement it is
+                        optional and merged over spec.placement.nodeSelector (the member's keys win).
                       minProperties: 1
                       type: object
                     resources:
@@ -2542,16 +2670,13 @@ spec:
                       type: object
                   required:
                   - name
-                  - nodeSelector
                   type: object
-                maxItems: 3
-                minItems: 3
+                maxItems: 16
+                minItems: 2
                 type: array
                 x-kubernetes-validations:
                 - message: member names must be unique
                   rule: self.all(m, self.exists_one(n, n.name == m.name))
-                - message: member names are permanent
-                  rule: self.map(m, m.name) == oldSelf.map(m, m.name)
               memory:
                 description: |-
                   Memory of SQL Server: the default of every member
@@ -2725,6 +2850,69 @@ spec:
                       condition NetworkPolicyApplied=False/Disabled and a Warning event record it.
                     type: boolean
                 type: object
+              placement:
+                description: |-
+                  Placement puts the members on a pool of nodes (selector, tolerations, spread). Unset: every
+                  member is pinned by its own nodeSelector and spec.tolerations apply, as before SQLOP-19.
+                properties:
+                  nodeSelector:
+                    additionalProperties:
+                      type: string
+                    description: 'NodeSelector that every SQL node pool carries, for
+                      example {workload: sql-ag}.'
+                    minProperties: 1
+                    type: object
+                  spread:
+                    default: OnePerNode
+                    description: Spread of the members over nodes.
+                    enum:
+                    - OnePerNode
+                    - Preferred
+                    type: string
+                  tolerations:
+                    description: Tolerations of the member pods; when empty, spec.tolerations
+                      is used.
+                    items:
+                      description: |-
+                        The pod this Toleration is attached to tolerates any taint that matches
+                        the triple <key,value,effect> using the matching operator <operator>.
+                      properties:
+                        effect:
+                          description: |-
+                            Effect indicates the taint effect to match. Empty means match all taint effects.
+                            When specified, allowed values are NoSchedule, PreferNoSchedule and NoExecute.
+                          type: string
+                        key:
+                          description: |-
+                            Key is the taint key that the toleration applies to. Empty means match all taint keys.
+                            If the key is empty, operator must be Exists; this combination means to match all values and all keys.
+                          type: string
+                        operator:
+                          description: |-
+                            Operator represents a key's relationship to the value.
+                            Valid operators are Exists, Equal, Lt, and Gt. Defaults to Equal.
+                            Exists is equivalent to wildcard for value, so that a pod can
+                            tolerate all taints of a particular category.
+                            Lt and Gt perform numeric comparisons (requires feature gate TaintTolerationComparisonOperators).
+                          type: string
+                        tolerationSeconds:
+                          description: |-
+                            TolerationSeconds represents the period of time the toleration (which must be
+                            of effect NoExecute, otherwise this field is ignored) tolerates the taint. By default,
+                            it is not set, which means tolerate the taint forever (do not evict). Zero and
+                            negative values will be treated as 0 (evict immediately) by the system.
+                          format: int64
+                          type: integer
+                        value:
+                          description: |-
+                            Value is the taint value the toleration matches to.
+                            If the operator is Exists, the value should be empty, otherwise just a regular string.
+                          type: string
+                      type: object
+                    type: array
+                required:
+                - nodeSelector
+                type: object
               productKeySecretRef:
                 description: |-
                   ProductKeySecretRef optionally holds a product key (key "productKey"); when set it is
@@ -2741,6 +2929,45 @@ spec:
                     type: string
                 type: object
                 x-kubernetes-map-type: atomic
+              rebalance:
+                description: Rebalance configures the planner that spreads copies
+                  and primaries evenly (SQLOP-19).
+                properties:
+                  enabled:
+                    description: Enabled switches the planner on for this set.
+                    type: boolean
+                  maxConcurrentMoves:
+                    default: 1
+                    description: MaxConcurrentMoves is the number of copy changes
+                      and planned moves open in the set at once.
+                    format: int32
+                    maximum: 4
+                    minimum: 1
+                    type: integer
+                  maxCopiesPerMember:
+                    default: 100
+                    description: 'MaxCopiesPerMember: a member holding this many copies
+                      never receives another.'
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  maxDataVolumePercent:
+                    default: 75
+                    description: 'MaxDataVolumePercent: a member whose data volume
+                      is fuller than this never receives a copy.'
+                    format: int32
+                    maximum: 100
+                    minimum: 1
+                    type: integer
+                  settleSeconds:
+                    default: 30
+                    description: SettleSeconds a new copy must stay SYNCHRONIZED before
+                      the old copy is removed.
+                    format: int32
+                    maximum: 600
+                    minimum: 0
+                    type: integer
+                type: object
               rejoinBackupDisk:
                 description: |-
                   RejoinBackupDisk is a directory every member can read and write (a shared volume), used for
@@ -3019,6 +3246,17 @@ spec:
                 - key
                 type: object
                 x-kubernetes-map-type: atomic
+              scaleOut:
+                description: ScaleOut bounds the number of members (SQLOP-20).
+                properties:
+                  maxMembers:
+                    default: 16
+                    description: MaxMembers is the most members the set may have.
+                    format: int32
+                    maximum: 16
+                    minimum: 2
+                    type: integer
+                type: object
               seeding:
                 description: SeedingSpec bounds automatic seeding.
                 properties:
@@ -3105,6 +3343,8 @@ spec:
                 - size
                 type: object
               tolerations:
+                description: Tolerations of the member pods (spec.placement.tolerations
+                  replaces them when set).
                 items:
                   description: |-
                     The pod this Toleration is attached to tolerates any taint that matches
@@ -3237,10 +3477,75 @@ spec:
                 x-kubernetes-list-type: map
               edition:
                 type: string
+              layout:
+                description: Layout of copies and primaries over the members (SQLOP-19
+                  planner).
+                properties:
+                  copies:
+                    additionalProperties:
+                      format: int32
+                      type: integer
+                    description: Copies per member (recorded placement of every group).
+                    type: object
+                  current:
+                    items:
+                      description: LayoutAction is the planner's change or move that
+                        is running now.
+                      properties:
+                        from:
+                          type: string
+                        group:
+                          type: string
+                        kind:
+                          description: 'Kind: AddCopy, MoveCopy, RemoveCopy or MovePrimary.'
+                          type: string
+                        since:
+                          format: date-time
+                          type: string
+                        to:
+                          type: string
+                      required:
+                      - group
+                      - kind
+                      - since
+                      type: object
+                    type: array
+                  lastAction:
+                    type: string
+                  primaries:
+                    additionalProperties:
+                      format: int32
+                      type: integer
+                    description: Primaries per member (recorded primary of every group).
+                    type: object
+                  window:
+                    description: LayoutWindow is the maintenance window the planner
+                      works in.
+                    properties:
+                      copyMoves:
+                        format: int32
+                        type: integer
+                      open:
+                        type: boolean
+                      primaryMoves:
+                        format: int32
+                        type: integer
+                      until:
+                        format: date-time
+                        type: string
+                    required:
+                    - open
+                    type: object
+                type: object
               members:
                 items:
                   description: MemberStatus is the observed state of one member.
                   properties:
+                    activeSince:
+                      description: ActiveSince is when the member first passed the
+                        add-member gate.
+                      format: date-time
+                      type: string
                     configured:
                       description: |-
                         Configured means instance-level configuration (endpoint, certificates, sp_configure,
@@ -3256,6 +3561,11 @@ spec:
                         was last applied to.
                       type: string
                     consecutiveProbeFailures:
+                      format: int32
+                      type: integer
+                    copies:
+                      description: Copies is the number of availability group replicas
+                        placed on this member (recorded placement).
                       format: int32
                       type: integer
                     credentialHash:
@@ -3289,9 +3599,24 @@ spec:
                         PeerCertsHash is the hash of the peer certificates installed on this member; when a peer's
                         certificate changes, the member is reconfigured at once and is not counted as configured.
                       type: string
+                    phase:
+                      description: |-
+                        Phase of the member's life (docs/design/18-scale-out.md section 4): Joining (added, never
+                        Active yet), Active, Draining (spec.members[].drain), Drained (holds no copy and no primary).
+                        Empty on a set whose operator predates SQLOP-19.
+                      enum:
+                      - Joining
+                      - Active
+                      - Draining
+                      - Drained
+                      type: string
                     pod:
                       type: string
                     podIP:
+                      type: string
+                    pool:
+                      description: Pool is the node pool of the member's node (informational,
+                        not used for scheduling).
                       type: string
                     primaries:
                       description: |-
@@ -3309,6 +3634,10 @@ spec:
                     revision:
                       description: Revision is the StatefulSet revision the member's
                         pod runs (controller-revision-hash).
+                      type: string
+                    scheduling:
+                      description: Scheduling is the scheduler's reason while the
+                        member's pod cannot be scheduled.
                       type: string
                     unhealthySince:
                       description: UnhealthySince is when the member last stopped
@@ -3331,6 +3660,26 @@ spec:
                 type: string
               productVersion:
                 type: string
+              removedMembers:
+                description: RemovedMembers are names that may never come back (their
+                  PVC is kept).
+                items:
+                  description: |-
+                    RemovedMember is a member that was removed from the set; its name is never used again and its
+                    PVC is kept until a person releases it.
+                  properties:
+                    name:
+                      type: string
+                    pvc:
+                      type: string
+                    removedAt:
+                      format: date-time
+                      type: string
+                  required:
+                  - name
+                  - removedAt
+                  type: object
+                type: array
               resourceGovernor:
                 description: ResourceGovernor is written by the Resource Governor
                   controller only.

@@ -61,10 +61,20 @@ func goldenChildren(t *testing.T, set *sqlv1alpha1.SQLInstanceSet) map[string]st
 }
 
 // childrenGoldenMain are the hashes of the children of newTestSet as rendered by main 57def6f
-// (before SQLOP-19), recorded by running this test there. A set that does not use the SQLOP-19
+// (before SQLOP-19), recorded by running this test there (fork CI run 45407010014, branch
+// sqlop-19-golden-main = 57def6f plus this file). A set that does not use the SQLOP-19
 // fields must render exactly these bytes, so the operator upgrade restarts no member and changes
 // no Service, PDB or NetworkPolicy.
-var childrenGoldenMain = map[string]string{}
+var childrenGoldenMain = map[string]string{
+	"configmap":        "8971c8269971befcd0eea519962bac021e37caa607b67f5cbf7683881d66cac5",
+	"headless-service": "23170cf33ede7ea9312bd7ef74b2a30b4c430816943019f52d9b179c1764ea11",
+	"netpol-egress":    "8e1274f78a210d4ab8dc79af2e478371b0173de950642e0120971a0834c7c837",
+	"netpol-ingress":   "bd71072f2970355b5d1a67b74847cd748db735ea8bc5c707b0900c357982fa98",
+	"pdb":              "324afe95a24e15336433398666b168d849249c7296a73b8b881f5e0fb4ead6b5",
+	"statefulset-a":    "5e5ea118556dce278403fbe8c3c36075ccb75432e983af404ee08d1cff69e082",
+	"statefulset-b":    "85c0533655acad1fcd88a69b4a78930c1b28575d8e54a1f6ebe595f5fd166ebb",
+	"statefulset-c":    "0762fb88a1495b21cc67a37c068d2627bc3a8a3ac8bfbc04542dd1381a53d3b4",
+}
 
 func compareGolden(t *testing.T, what string, got map[string]string) {
 	t.Helper()

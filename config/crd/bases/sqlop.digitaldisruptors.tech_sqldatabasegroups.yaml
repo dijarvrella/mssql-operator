@@ -133,8 +133,10 @@ spec:
                 properties:
                   members:
                     description: |-
-                      Members of the instance set that hold a replica (Enterprise: 2 or 3, default all three;
-                      Standard: exactly 2). Empty means every member of the set.
+                      Members of the instance set that hold a replica (Enterprise: 2 or 3; Standard: exactly 2).
+                      Set: the placement is fixed by a person and the planner never moves it. Empty: today every
+                      member of the set; with SQLOP-19's recorded placement (status.placement), min(3, members)
+                      members chosen and moved by the operator.
                     items:
                       type: string
                     maxItems: 3
@@ -449,6 +451,113 @@ spec:
                 description: 'Phase: Pending, Bootstrapping, Seeding, Healthy, Moving,
                   Blocked, Invalid.'
                 type: string
+              placement:
+                description: |-
+                  Placement is the recorded placement and the copy change in progress (SQLOP-19). Not written
+                  by this operator version.
+                properties:
+                  change:
+                    description: Change is the copy change in progress, if any.
+                    properties:
+                      abortReason:
+                        description: AbortReason is set when the change is being rolled
+                          back.
+                        type: string
+                      from:
+                        description: From is the member whose copy is removed (MoveCopy,
+                          RemoveCopy).
+                        type: string
+                      generation:
+                        description: Generation the current step runs under (status.generation).
+                        format: int64
+                        type: integer
+                      kind:
+                        description: 'Kind: AddCopy, MoveCopy or RemoveCopy.'
+                        enum:
+                        - AddCopy
+                        - MoveCopy
+                        - RemoveCopy
+                        type: string
+                      requestID:
+                        description: RequestID is the id of the planner's request
+                          annotation this change came from.
+                        type: string
+                      requestedBy:
+                        description: 'RequestedBy: Planner, Drain or Spec.'
+                        enum:
+                        - Planner
+                        - Drain
+                        - Spec
+                        type: string
+                      seeding:
+                        description: CopyChangeSeeding is the progress of the new
+                          copy's automatic seeding.
+                        properties:
+                          bytes:
+                            format: int64
+                            type: integer
+                          of:
+                            format: int64
+                            type: integer
+                          slot:
+                            description: Slot is the seeding-slot Lease held on the
+                              target member.
+                            type: string
+                        type: object
+                      startedAt:
+                        format: date-time
+                        type: string
+                      step:
+                        description: Step last started (resumable).
+                        type: string
+                      stepStartedAt:
+                        description: StepStartedAt is when the current step was recorded;
+                          step timeouts are measured from it.
+                        format: date-time
+                        type: string
+                      to:
+                        description: To is the member that receives the new copy (AddCopy,
+                          MoveCopy).
+                        type: string
+                    required:
+                    - generation
+                    - kind
+                    - requestedBy
+                    - step
+                    type: object
+                  lastAbort:
+                    description: |-
+                      CopyChangeAbort records the last rolled-back copy change; the planner does not choose the same
+                      target for this group again for 6 hours.
+                    properties:
+                      at:
+                        format: date-time
+                        type: string
+                      reason:
+                        type: string
+                      to:
+                        type: string
+                    required:
+                    - at
+                    - reason
+                    - to
+                    type: object
+                  members:
+                    items:
+                      type: string
+                    maxItems: 3
+                    type: array
+                  preferredPrimary:
+                    type: string
+                  source:
+                    description: PlacementSource says where a group's recorded placement
+                      came from.
+                    enum:
+                    - Spec
+                    - Planner
+                    - Observed
+                    type: string
+                type: object
               primary:
                 description: Primary is the member recorded as primary (the generation
                   holder).
