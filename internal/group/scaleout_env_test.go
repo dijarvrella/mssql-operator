@@ -184,4 +184,3 @@ func TestEnvGroupPassBeforeSetPass(t *testing.T) {
 		accept()
 	}
 }
-
