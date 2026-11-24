@@ -359,6 +359,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		setCond(g, CondAdoption, metav1.ConditionFalse, "None", "")
 	}
 	st.syncPreferredPrimary()
+	st.specDiffers()
 	r.summarize(st)
 	g.Status.ObservedGeneration = g.Generation
 	if err := r.Status().Patch(ctx, g, client.MergeFromWithOptions(st.orig, client.MergeFromWithOptimisticLock{})); err != nil {

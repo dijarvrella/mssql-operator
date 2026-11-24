@@ -19,7 +19,9 @@ package group
 import (
 	"context"
 	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -241,5 +243,96 @@ func TestEnvJustAppendedMemberIsNotChosen(t *testing.T) {
 	h.healthyGroups("g0")
 	if p := h.group("g0").Status.Placement; p == nil || !slices.Equal(p.Members, []string{"a", "b", "c"}) {
 		t.Fatalf("placement %+v", p)
+	}
+}
+
+// Review of PR #55, nit 1: the pass that records the placement judges the observation against the
+// recorded members: a recorded replica that was not read leaves lastObserved as it was.
+func TestEnvRecordingPassKeepsLastObservedWhenAReplicaIsUnread(t *testing.T) {
+	h := newHarness(t, "")
+	h.healthyGroups("g0")
+	g := h.group("g0")
+	before := g.Status.LastObserved.DeepCopy()
+	g.Status.Placement = nil
+	if err := k8sClient.Status().Update(context.Background(), g); err != nil {
+		t.Fatal(err)
+	}
+	h.fake.mu.Lock()
+	h.fake.byHost[ipC].down = true // c holds a replica but does not answer
+	h.fake.mu.Unlock()
+	h.now = h.now.Add(time.Hour)
+	h.reconcile("g0")
+	g = h.group("g0")
+	if p := g.Status.Placement; p == nil || !slices.Equal(p.Members, []string{"a", "b", "c"}) {
+		t.Fatalf("placement %+v", p)
+	}
+	if g.Status.LastObserved == nil || !g.Status.LastObserved.Equal(before) {
+		t.Fatalf("lastObserved moved to %v although c was not read (was %v)", g.Status.LastObserved, before)
+	}
+	h.fake.mu.Lock()
+	h.fake.byHost[ipC].down = false
+	h.fake.mu.Unlock()
+	h.reconcile("g0")
+	if lo := h.group("g0").Status.LastObserved; lo == nil || !lo.Time.Equal(h.now) {
+		t.Fatalf("lastObserved %v, want %v once every recorded replica was read", lo, h.now)
+	}
+}
+
+// Review of PR #55, nit 3: only a rejoin rung adds a member the primary does not define; a
+// leftover entry of another rung does not (the group would then block on drift).
+func TestEnvObservedPlacementIgnoresNonRejoinEntries(t *testing.T) {
+	h := newHarness(t, "")
+	h.healthyGroups("g0")
+	g := h.group("g0")
+	ag := AGName(g)
+	h.fake.mu.Lock()
+	p := h.fake.byHost[ipB].ags[ag]
+	p.servers = slices.DeleteFunc(slices.Clone(p.servers), func(s string) bool { return s == instanceset.PodName(h.set, "c") })
+	h.fake.mu.Unlock()
+	g.Status.Placement = nil
+	g.Status.Resync = []sqlv1alpha1.ReplicaRemedy{{Member: "c", Rung: RungResume}}
+	if err := k8sClient.Status().Update(context.Background(), g); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile("g0")
+	g = h.group("g0")
+	if pl := g.Status.Placement; pl == nil || !slices.Equal(pl.Members, []string{"a", "b"}) {
+		t.Fatalf("placement %+v", pl)
+	}
+	if c := cond(g, CondBlocked); c != nil && c.Status == metav1.ConditionTrue && c.Reason == "MembershipChangeNotSupported" {
+		t.Fatalf("blocked on drift: %+v", c)
+	}
+}
+
+// Review of PR #55, nit 2: an edit of a fixed group's list that the group does not act on is
+// visible: condition PlacementDiffersFromSpec with both lists, and a warning event; cleared when
+// the lists agree again.
+func TestEnvPlacementDiffersFromSpec(t *testing.T) {
+	h := newHarness(t, "")
+	h.fake.addDB(ipB, stateONLINE)
+	h.newGroup("g", "b", func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Spec.Placement.Members = []string{"a", "b"} })
+	h.reconcileN("g", 6)
+	if c := cond(h.group("g"), CondPlacementDiffersFromSpec); c != nil && c.Status == metav1.ConditionTrue {
+		t.Fatalf("set before any edit: %+v", c)
+	}
+	edit := func(ms ...string) {
+		g := h.group("g")
+		g.Spec.Placement.Members = ms
+		if err := k8sClient.Update(context.Background(), g); err != nil {
+			t.Fatal(err)
+		}
+		h.reconcileN("g", 2)
+	}
+	edit("a", "b", "c")
+	c := cond(h.group("g"), CondPlacementDiffersFromSpec)
+	if c == nil || c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, "is a, b, c") || !strings.Contains(c.Message, "recorded on a, b") {
+		t.Fatalf("condition %+v", c)
+	}
+	if !strings.Contains(h.rec.all(), CondPlacementDiffersFromSpec) {
+		t.Fatalf("no event: %s", h.rec.all())
+	}
+	edit("b", "a")
+	if c := cond(h.group("g"), CondPlacementDiffersFromSpec); c == nil || c.Status != metav1.ConditionFalse {
+		t.Fatalf("not cleared: %+v", c)
 	}
 }

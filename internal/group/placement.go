@@ -147,11 +147,12 @@ func (r *Reconciler) recordObservedPlacement(ctx context.Context, st *state) err
 			unknown = append(unknown, server)
 		}
 	}
-	// a replica the ladder works on belongs to the group even when the primary does not define it
-	// right now (a rejoin between its REMOVE and ADD rungs): leaving it out would strand it, the
-	// ladder only walks placement members
+	// a replica the ladder is rejoining belongs to the group even when the primary does not define
+	// it right now (between the rejoin's REMOVE and ADD rungs): leaving it out would strand it, the
+	// ladder only walks placement members. Only a rejoin rung counts: another (or leftover) entry
+	// of a member the primary does not define holds no replica.
 	for _, rem := range g.Status.Resync {
-		if _, known := byPod[instanceset.PodName(st.set, rem.Member)]; known && !slices.Contains(members, rem.Member) {
+		if _, known := byPod[instanceset.PodName(st.set, rem.Member)]; known && isRejoin(rem.Rung) && !slices.Contains(members, rem.Member) {
 			members = append(members, rem.Member)
 		}
 	}
@@ -173,6 +174,14 @@ func (r *Reconciler) recordObservedPlacement(ctx context.Context, st *state) err
 	r.event(g, corev1.EventTypeNormal, "PlacementRecorded", msg)
 	st.members = slices.Clone(members)
 	st.unrecorded = false
+	// the observation was judged complete against every member the set lists; judge it again
+	// against the recorded members: a recorded replica that was not read leaves lastObserved as it was
+	for _, m := range st.members {
+		if st.snaps[m] == nil {
+			g.Status.LastObserved = st.orig.Status.LastObserved.DeepCopy()
+			break
+		}
+	}
 	return nil
 }
 
@@ -319,4 +328,36 @@ func holdsReplica(g *sqlv1alpha1.SQLDatabaseGroup, set *sqlv1alpha1.SQLInstanceS
 		return p.Change.To == m || p.Change.From == m
 	}
 	return false
+}
+
+// CondPlacementDiffersFromSpec: a fixed group's spec list differs from its recorded placement; the
+// group itself changes no replica for it (the planner executes it as copy changes).
+const CondPlacementDiffersFromSpec = "PlacementDiffersFromSpec"
+
+// specDiffers reports a person's edit of a fixed group's list that is not (yet) its placement.
+func (st *state) specDiffers() {
+	g := st.g
+	spec, p := g.Spec.Placement.Members, g.Status.Placement
+	if len(spec) == 0 || p == nil || len(p.Members) == 0 {
+		if c := findCond(g, CondPlacementDiffersFromSpec); c != nil && c.Status == metav1.ConditionTrue {
+			setCond(g, CondPlacementDiffersFromSpec, metav1.ConditionFalse, "Same", "")
+		}
+		return
+	}
+	a, b := slices.Clone(spec), slices.Clone(p.Members)
+	sort.Strings(a)
+	sort.Strings(b)
+	if slices.Equal(a, b) {
+		if c := findCond(g, CondPlacementDiffersFromSpec); c != nil && c.Status == metav1.ConditionTrue {
+			setCond(g, CondPlacementDiffersFromSpec, metav1.ConditionFalse, "Same", "")
+		}
+		return
+	}
+	msg := fmt.Sprintf("spec.placement.members is %s but the group's replicas are recorded on %s; the group changes no replica for it: "+
+		"a person's edit is executed as copy changes by the rebalance planner (docs/design/18-scale-out.md 6.3 rule 1); until then nothing is changed",
+		strings.Join(a, ", "), strings.Join(b, ", "))
+	if prev := findCond(st.orig, CondPlacementDiffersFromSpec); prev == nil || prev.Status != metav1.ConditionTrue || prev.Message != msg {
+		st.events = append(st.events, [3]string{corev1.EventTypeWarning, CondPlacementDiffersFromSpec, msg})
+	}
+	setCond(g, CondPlacementDiffersFromSpec, metav1.ConditionTrue, "SpecEdited", msg)
 }
