@@ -145,10 +145,11 @@ func planInput(set *sqlv1alpha1.SQLInstanceSet, groups []sqlv1alpha1.SQLDatabase
 	for _, ms := range set.Status.Members {
 		status[ms.Name] = ms
 	}
-	var members []placement.Member
+	effective := instanceset.EffectiveMembers(set)
+	members := make([]placement.Member, 0, len(effective))
 	var notReady []string
 	// one rule for phases and eligibility: instanceset.IsJoining / Placeable (design 18, 4.2)
-	for _, m := range instanceset.EffectiveMembers(set) {
+	for _, m := range effective {
 		ms, ok := status[m.Name]
 		phase := instanceset.PhaseOf(set, m.Name)
 		joining := instanceset.IsJoining(set, m.Name)

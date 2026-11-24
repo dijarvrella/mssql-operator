@@ -268,6 +268,7 @@ func faultAt(enabled bool) string {
 	if !enabled || v == "" {
 		return ""
 	}
-	setupLog.Info("TEST FAULT INJECTION is on: the operator stops right after recording this copy change step", "SQLOP_FAULT_AT", v)
+	setupLog.Info("TEST FAULT INJECTION is on: the operator stops right after recording this copy change step",
+		"SQLOP_FAULT_AT", v)
 	return v
 }
