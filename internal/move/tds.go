@@ -739,7 +739,14 @@ func (c TDS) FullTextCatalogs(ctx context.Context, t Target, dbName string) ([]F
 // watchAbove is watched from a second connection (sys.dm_exec_requests.percent_complete of its
 // session every watchEvery); when the progress does not move for stallAfter the statement is
 // cancelled and reported as stalled, so a hung restore is not waited for until its bound.
+// DeadlockPriority is sent before every statement of the move (SQLOP-21): on dev 2026-11-24 the
+// tail-log backup's Restore:TransitionFromOnline was chosen as the deadlock victim on a key lock in
+// master.sys.sysbrickfiles against a monitoring query on sys.dm_os_volume_stats (it runs on the
+// production primaries too). A move's statements switch the state of a tenant's database and win.
+const DeadlockPriority = "SET DEADLOCK_PRIORITY HIGH;\n"
+
 func (c TDS) Exec(ctx context.Context, t Target, dbName, stmt string, timeout time.Duration) error {
+	stmt = DeadlockPriority + stmt
 	if timeout <= watchAbove {
 		db, err := c.open(t, dbName, timeout)
 		if err != nil {
@@ -758,7 +765,124 @@ func (c TDS) Exec(ctx context.Context, t Target, dbName, stmt string, timeout ti
 // ExecCapture runs a long batch whose first result set is metadata row counts (schema, table,
 // rows), e.g. the tail-log backup with the counts read in the same batch.
 func (c TDS) ExecCapture(ctx context.Context, t Target, stmt string, timeout time.Duration) ([]TableCheck, error) {
-	return c.long(ctx, t, "", stmt, timeout, true)
+	return c.long(ctx, t, "", DeadlockPriority+stmt, timeout, true)
+}
+
+// backupHeaderTimeout bounds the verify and header read of one backup file (a tail is small).
+const backupHeaderTimeout = 2 * time.Minute
+
+// absent says whether a RESTORE error means no file exists at the device (msg 3201 with operating
+// system error 2). Any other error (a file being written, damaged, not readable) is not absence.
+func absent(err error) bool {
+	var me mssql.Error
+	if !errors.As(err, &me) {
+		return false
+	}
+	for _, e := range append([]mssql.Error{me}, me.All...) {
+		if e.Number == 3201 && strings.Contains(e.Message, "error 2(") {
+			return true
+		}
+	}
+	return false
+}
+
+// BackupHeader implements SQL.
+func (c TDS) BackupHeader(ctx context.Context, t Target, device string, disk bool) (*BackupHeader, error) {
+	db, err := c.open(t, "", backupHeaderTimeout)
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx, cancel := context.WithTimeout(ctx, backupHeaderTimeout)
+	defer cancel()
+	src := devicesClause([]string{device}, disk)
+	if _, err := db.ExecContext(ctx, "RESTORE VERIFYONLY FROM "+src+" WITH CHECKSUM;"); err != nil {
+		if absent(err) {
+			return nil, ErrBackupAbsent
+		}
+		return nil, sanitize(err)
+	}
+	rows, err := db.QueryContext(ctx, "RESTORE HEADERONLY FROM "+src+";")
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	defer func() { _ = rows.Close() }()
+	cols, err := rows.Columns()
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return nil, sanitize(err)
+		}
+		return nil, errors.New("RESTORE HEADERONLY returned no backup set")
+	}
+	var typ sql.NullInt64
+	var size sql.NullInt64
+	var first, last, ckpt, name sql.NullString
+	var finished sql.NullTime
+	var family, setGUID, diffBase mssql.NullUniqueIdentifier
+	dest := make([]any, len(cols))
+	for i, col := range cols {
+		switch col {
+		case "BackupType":
+			dest[i] = &typ
+		case "FirstLSN":
+			dest[i] = &first
+		case "LastLSN":
+			dest[i] = &last
+		case "CheckpointLSN":
+			dest[i] = &ckpt
+		case "DatabaseName":
+			dest[i] = &name
+		case "BackupFinishDate":
+			dest[i] = &finished
+		case "BackupSize":
+			dest[i] = &size
+		case "FamilyGUID":
+			dest[i] = &family
+		case "BackupSetGUID":
+			dest[i] = &setGUID
+		case "DifferentialBaseGUID":
+			dest[i] = &diffBase
+		default:
+			dest[i] = new(any)
+		}
+	}
+	if err := rows.Scan(dest...); err != nil {
+		return nil, sanitize(err)
+	}
+	h := &BackupHeader{DatabaseName: name.String}
+	b := &h.BackupSet
+	b.FirstLSN, b.LastLSN, b.CheckpointLSN, b.Bytes, b.Devices, b.Host = first.String, last.String, ckpt.String, size.Int64, []string{device}, t.Host
+	switch typ.Int64 {
+	case 1:
+		b.Type = TypeFull
+	case 5:
+		b.Type = TypeDiff
+	case 2:
+		b.Type = TypeLog
+	default:
+		b.Type = fmt.Sprintf("backup type %d", typ.Int64)
+	}
+	if family.Valid {
+		b.FamilyGUID = family.UUID.String()
+	}
+	if setGUID.Valid {
+		b.UUID = setGUID.UUID.String()
+	}
+	if diffBase.Valid {
+		b.DiffBaseGUID = diffBase.UUID.String()
+	}
+	if finished.Valid {
+		// HEADERONLY reports the instance's local time; the instance's offset converts it.
+		var off int
+		if err := db.QueryRowContext(ctx, "SELECT DATEPART(TZOFFSET, SYSDATETIMEOFFSET());").Scan(&off); err == nil {
+			b.Finished = time.Date(finished.Time.Year(), finished.Time.Month(), finished.Time.Day(), finished.Time.Hour(), finished.Time.Minute(),
+				finished.Time.Second(), finished.Time.Nanosecond(), time.UTC).Add(-time.Duration(off) * time.Minute)
+		}
+	}
+	return h, nil
 }
 
 // long runs a statement that may take minutes to hours: dial and login under loginTimeout on a

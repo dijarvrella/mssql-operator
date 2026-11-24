@@ -792,6 +792,13 @@ func (r *Reconciler) choosePath(ctx context.Context, st *state) (string, string,
 		return "", "", err
 	}
 	if sdb.Exists && sdb.State == stateRESTORING {
+		if c != nil && c.Tail == nil {
+			// The cutover never got to record the tail (it was stopped before its next pass): find
+			// it in the source's msdb among the devices on record (SQLOP-21).
+			if err := r.discoverTail(ctx, st); err != nil {
+				return "", "", err
+			}
+		}
 		if c == nil || c.TailURL == "" || c.Tail == nil {
 			return "", "", fmt.Errorf("the source copy is RESTORING but this move recorded no tail-log backup; it is not recovered by the move")
 		}
@@ -805,6 +812,32 @@ func (r *Reconciler) choosePath(ctx context.Context, st *state) (string, string,
 		return PathAfterTail, "", nil
 	}
 	return PathBeforeTail, "", nil
+}
+
+// discoverTail looks in the source's msdb for a tail-log backup of this move to any device on record
+// (the record's devices and the status's) and records it in status.cutover as the cutover would
+// have. Nothing is found: the status is left as it is.
+func (r *Reconciler) discoverTail(ctx context.Context, st *state) error {
+	mv := st.mv
+	c := mv.Status.Cutover
+	devices, err := r.recordedTails(ctx, mv)
+	if err != nil || len(devices) == 0 {
+		return err
+	}
+	h, err := r.SQL.History(ctx, st.source, mv.Spec.DatabaseName, "", 60, historyLimit)
+	if err != nil {
+		return err
+	}
+	for i := len(h.Logs) - 1; i >= 0; i-- {
+		l := &h.Logs[i]
+		if len(l.Devices) == 1 && slices.Contains(devices, l.Devices[0]) && strings.EqualFold(l.FamilyGUID, mv.Status.SourceFamilyGUID) {
+			c.TailURL, c.Tail, c.StoppedAt = l.Devices[0], ref(l), mt(l.Finished)
+			r.event(mv, corev1.EventTypeNormal, "TailLogBackupFound", fmt.Sprintf("the source's msdb shows this move's tail-log backup %s (LSN %s-%s); the way back uses it",
+				c.TailURL, l.FirstLSN, l.LastLSN))
+			return nil
+		}
+	}
+	return nil
 }
 
 // tailInSourceHistory reports whether the source's msdb shows this move's own tail-log backup.

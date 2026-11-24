@@ -60,6 +60,10 @@ type fakeSQL struct {
 	// lostTail: this many tail batches run on the source and then report an error (the response
 	// was lost): the backup exists although the caller saw a failure.
 	lostTail int
+	// orphanTail: this many tail batches write their whole file (the log is backed up and
+	// truncated) but leave no msdb row, keep the database ONLINE and fail with msg 3013 (dev
+	// 2026-11-24 15:53Z: Restore:TransitionFromOnline chosen as a deadlock victim).
+	orphanTail int
 	// reads counts every read per host.
 	reads map[string]int
 	// after is called (locked) after a statement was applied.
@@ -489,6 +493,19 @@ func (f *fakeSQL) FullTextCatalogs(_ context.Context, _ Target, _ string) ([]Ful
 	return []FullTextCatalog{{Catalog: "ftc", Schema: "dbo", Table: "Items", Column: "Name"}}, nil
 }
 
+func (f *fakeSQL) BackupHeader(_ context.Context, t Target, device string, _ bool) (*BackupHeader, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if err := f.readErr(t); err != nil {
+		return nil, err
+	}
+	b := f.store[device]
+	if b == nil {
+		return nil, ErrBackupAbsent
+	}
+	return &BackupHeader{BackupSet: b.BackupSet, DatabaseName: tdb}, nil
+}
+
 func (f *fakeSQL) LoginTest(_ context.Context, t Target, db string) (string, error) {
 	return "connected as " + t.User + " to " + db + ", db_owner", nil
 }
@@ -670,6 +687,11 @@ func (f *fakeSQL) Exec(_ context.Context, t Target, dbName, stmt string, _ time.
 			return &SQLError{Number: 3101, Message: "exclusive access could not be obtained"}
 		}
 		b := f.takeBackupLocked(t.Host, db, TypeLog, dev, now)
+		if f.orphanTail > 0 {
+			f.orphanTail--
+			x.history = x.history[:len(x.history)-1] // no backupset row
+			return &SQLError{Number: 3013, Numbers: []int32{1205, 3013}, Message: "BACKUP LOG is terminating abnormally."}
+		}
 		d.state = stateRESTORING
 		d.applied = append(d.applied, fakeBackup{BackupSet: b, rows: d.rows})
 	case reRemove.MatchString(stmt):

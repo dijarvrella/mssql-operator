@@ -239,6 +239,21 @@ type faultSQL struct {
 	// failTailOnce sends the first tail-log backup to a device in a directory that does not exist:
 	// SQL Server itself fails it (msg 3201/3013) and the move retries with a new device (SQLOP-21).
 	failTailOnce bool
+	// orphanTailOnce reproduces dev 2026-11-24 15:53Z: the first tail-log backup writes its whole
+	// file (here: the same BACKUP LOG without NORECOVERY, so the database stays ONLINE and the log
+	// is truncated), msdb keeps no row for it (deleted), and the caller sees msg 3013.
+	orphanTailOnce bool
+}
+
+// orphanHistorySQL deletes msdb's rows of the backups written to one device.
+func orphanHistorySQL(device string) string {
+	q := quoteString(device)
+	return "DECLARE @ms TABLE (id int); INSERT @ms SELECT media_set_id FROM msdb.dbo.backupmediafamily WHERE physical_device_name = " + q + ";\n" +
+		"DELETE FROM msdb.dbo.backupfile WHERE backup_set_id IN (SELECT backup_set_id FROM msdb.dbo.backupset WHERE media_set_id IN (SELECT id FROM @ms));\n" +
+		"DELETE FROM msdb.dbo.backupfilegroup WHERE backup_set_id IN (SELECT backup_set_id FROM msdb.dbo.backupset WHERE media_set_id IN (SELECT id FROM @ms));\n" +
+		"DELETE FROM msdb.dbo.backupset WHERE media_set_id IN (SELECT id FROM @ms);\n" +
+		"DELETE FROM msdb.dbo.backupmediafamily WHERE media_set_id IN (SELECT id FROM @ms);\n" +
+		"DELETE FROM msdb.dbo.backupmediaset WHERE media_set_id IN (SELECT id FROM @ms);"
 }
 
 // ExecCapture runs the tail batch; see failTailOnce.
@@ -253,6 +268,24 @@ func (f *faultSQL) ExecCapture(ctx context.Context, t Target, stmt string, timeo
 		i := strings.Index(stmt, "TO DISK = N'") + len("TO DISK = N'")
 		j := strings.Index(stmt[i:], "'")
 		stmt = stmt[:i] + "/var/opt/mssql/sqlop21-no-such-dir/tail.trn" + stmt[i+j:]
+	}
+	f.mu.Lock()
+	orphan := f.orphanTailOnce && strings.Contains(stmt, "WITH NORECOVERY, ")
+	if orphan {
+		f.orphanTailOnce = false
+	}
+	f.mu.Unlock()
+	if orphan {
+		i := strings.Index(stmt, "BACKUP LOG ")
+		dev := stmt[strings.Index(stmt[i:], "N'")+i+2:]
+		dev = dev[:strings.Index(dev, "'")]
+		if _, err := f.TDS.ExecCapture(ctx, t, strings.Replace(stmt, "WITH NORECOVERY, ", "WITH ", 1), timeout); err != nil {
+			return nil, err
+		}
+		if err := f.TDS.Exec(ctx, t, "", orphanHistorySQL(dev), time.Minute); err != nil {
+			return nil, err
+		}
+		return nil, &SQLError{Number: 3013, Numbers: []int32{1205, 3013}, Message: "injected: BACKUP LOG is terminating abnormally (the file was written, msdb has no row)"}
 	}
 	return f.TDS.ExecCapture(ctx, t, stmt, timeout)
 }
@@ -778,12 +811,17 @@ func (e *itEnv) moveRollbackAfterTail(t *testing.T) {
 	e.cleanup(database, "")
 	t.Cleanup(func() { e.cleanup(database, "") })
 	w, backup := e.oldTier(t, database, "")
-	f := &faultSQL{refuse: "WITH RECOVERY;"}
+	// The first tail writes its whole file and fails without an msdb row (SQLOP-21 (4a)): the file
+	// is read, recorded as part of the chain and applied before the retry's tail.
+	f := &faultSQL{refuse: "WITH RECOVERY;", orphanTailOnce: true}
 	m := e.newMove(t, "itest-move-2", database, "", f)
 	acked := m.preseedAndStop(w, backup)
 	m.drive("cutover until recovery is refused", 10*time.Minute, nil, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
 		return mv.Status.Cutover != nil && mv.Status.Cutover.Step == StepRecover && mv.Status.Cutover.Attempts >= maxAttempts
 	})
+	if c := m.get().Status.Cutover; c.TailAttempt != 2 || c.Tail == nil || !strings.HasSuffix(c.TailURL, "_2.trn") || c.TailAppliedAt == nil {
+		t.Fatalf("after an orphaned first tail: attempt %d, tail %s %+v, applied %v", c.TailAttempt, c.TailURL, c.Tail, c.TailAppliedAt)
+	}
 	f.mu.Lock()
 	f.refuse = ""
 	f.mu.Unlock()

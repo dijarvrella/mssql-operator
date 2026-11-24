@@ -61,7 +61,14 @@ type ledgerRecord struct {
 	// TailURLs are the devices of every tail-log backup attempt of this cutover attempt, in order,
 	// each written before its statement was sent (TailURL is the first; SQLOP-21: a retry's new
 	// device was never recorded and the next pass stopped the cutover with StatusMismatch).
-	TailURLs      []string `json:"tailURLs,omitempty"`
+	TailURLs []string `json:"tailURLs,omitempty"`
+	// ChainExtras are log backups msdb does not know that this cutover found complete and
+	// continuing the chain: a tail-log backup attempt that wrote its whole file and then failed
+	// (dev 2026-11-24 15:53Z: msg 3013 after a deadlock, the file complete on S3, no backupset
+	// row; the next tail started where it ended). They are part of the chain the members apply.
+	ChainExtras []BackupSet `json:"chainExtras,omitempty"`
+	// TailExamined are tail devices whose failed attempt was read and found to hold no backup.
+	TailExamined  []string `json:"tailExamined,omitempty"`
 	RecoverSentTo string   `json:"recoverSentTo,omitempty"`
 	LostMembers   []string `json:"lostMembers,omitempty"`
 	// Entry is the non-secret part of the allowlist entry held at the cutover gate (audit only;
@@ -388,6 +395,25 @@ func (r *Reconciler) writeLedger(ctx context.Context, mv *sqlv1alpha1.SQLDatabas
 	}
 	if cm.Data[ledgerKey] == string(raw) {
 		return nil
+	}
+	cm.Data = map[string]string{ledgerKey: string(raw)}
+	return r.Update(ctx, cm)
+}
+
+// updateLedger changes the record of the move with fn and writes it (the record leads: callers
+// write it before the status and before any statement that depends on it).
+func (r *Reconciler) updateLedger(ctx context.Context, mv *sqlv1alpha1.SQLDatabaseMove, fn func(*ledgerRecord)) error {
+	cm, rec, err := r.readLedger(ctx, mv)
+	if err != nil {
+		return err
+	}
+	if cm == nil || rec == nil || rec.UID != mv.UID {
+		return fmt.Errorf("the operator's record %s is missing or belongs to another move; nothing is sent", ledgerName(mv))
+	}
+	fn(rec)
+	raw, err := json.Marshal(rec)
+	if err != nil {
+		return err
 	}
 	cm.Data = map[string]string{ledgerKey: string(raw)}
 	return r.Update(ctx, cm)

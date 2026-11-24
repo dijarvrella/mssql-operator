@@ -18,6 +18,7 @@ package move
 
 import (
 	"context"
+	"errors"
 	"time"
 )
 
@@ -185,4 +186,17 @@ type SQL interface {
 	Exec(ctx context.Context, t Target, db, stmt string, timeout time.Duration) error
 	// LoginTest connects as t's login to db and reports db_owner membership.
 	LoginTest(ctx context.Context, t Target, db string) (string, error)
+	// BackupHeader verifies a backup file (RESTORE VERIFYONLY) and reads its header (RESTORE
+	// HEADERONLY): the backup msdb may not know (a tail-log backup that wrote its file and then
+	// failed, SQLOP-21). ErrBackupAbsent when no file exists at the device.
+	BackupHeader(ctx context.Context, t Target, device string, disk bool) (*BackupHeader, error)
 }
+
+// BackupHeader is a verified backup file's header.
+type BackupHeader struct {
+	BackupSet
+	DatabaseName string
+}
+
+// ErrBackupAbsent: no backup file exists at the device (msg 3201, operating system error 2).
+var ErrBackupAbsent = errors.New("no backup file at the device")

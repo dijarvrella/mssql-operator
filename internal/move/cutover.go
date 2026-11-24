@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"slices"
 	"sort"
@@ -553,6 +554,111 @@ func (t *tailResults) take(uid types.UID) ([]TableCheck, bool) {
 
 // tailOnRecord checks whether the tail attempt on record completed (the source's msdb is the
 // truth). done=true: the step has decided for this pass (moved on or blocked).
+// ReasonTailOutcomeUnknown: a failed tail-log backup attempt left a file that could not be read or
+// does not continue the chain; no second tail is taken until a person decides.
+const ReasonTailOutcomeUnknown = "TailOutcomeUnknown"
+
+// examineTails reads, for every recorded tail device that msdb does not know and that was not
+// examined yet, what the failed attempt left there (RESTORE VERIFYONLY and HEADERONLY on a member):
+//   - no file: recorded as examined; a retry may follow;
+//   - a complete log backup of this database continuing the chain: recorded in the operator's
+//     record as part of the chain (ChainExtras, before anything else), so the members apply it
+//     before the next tail; when the source is RESTORING it IS the tail;
+//   - anything else (unreadable, being written, not continuing the chain): the cutover holds for a
+//     person; no second tail is taken that would depend on an unrecorded first.
+//
+// It returns true when the step is decided for this pass.
+func (r *Reconciler) examineTails(ctx context.Context, st *state, sdb *SourceDB, devices []string) bool {
+	mv := st.mv
+	c := mv.Status.Cutover
+	_, rec, err := r.readLedger(ctx, mv)
+	if err != nil || rec == nil {
+		r.cutoverBlocked(st, "RecordUnreadable", fmt.Sprintf("the operator's record %s cannot be read; no tail is taken", ledgerName(mv)))
+		return true
+	}
+	t, ok := st.targets[recordedPrimary(mv)]
+	if !ok {
+		for _, m := range st.members {
+			if t, ok = st.targets[m]; ok {
+				break
+			}
+		}
+	}
+	disk := IsDisk(mv.Spec.Backup.URLPrefix)
+	var adopted *BackupSet
+	for _, d := range devices {
+		if slices.Contains(rec.TailExamined, d) || slices.ContainsFunc(rec.ChainExtras, func(b BackupSet) bool { return slices.Contains(b.Devices, d) }) {
+			continue
+		}
+		if !ok {
+			r.cutoverBlocked(st, ReasonTailOutcomeUnknown, fmt.Sprintf("the tail-log backup attempt to %s failed and no member is reachable to read what it left there; no second tail is taken", d))
+			return true
+		}
+		h, err := r.SQL.BackupHeader(ctx, t, d, disk)
+		switch {
+		case errors.Is(err, ErrBackupAbsent):
+			if err := r.updateLedger(ctx, mv, func(l *ledgerRecord) { l.TailExamined = append(l.TailExamined, d) }); err != nil {
+				r.cutoverBlocked(st, "RecordUnreadable", err.Error())
+				return true
+			}
+			continue
+		case err != nil:
+			r.cutoverBlocked(st, ReasonTailOutcomeUnknown, fmt.Sprintf("the tail-log backup attempt to %s failed and what it left there cannot be read (%v); no second tail is taken. "+
+				"A person checks the file (RESTORE HEADERONLY / VERIFYONLY) and the source database's state", d, err))
+			return true
+		}
+		last := st.hist.LastLog()
+		continues := h.Type == TypeLog && strings.EqualFold(h.FamilyGUID, mv.Status.SourceFamilyGUID) && strings.EqualFold(h.DatabaseName, mv.Spec.DatabaseName) &&
+			last != nil && group.CompareLSN(h.FirstLSN, last.LastLSN) <= 0 && group.CompareLSN(h.LastLSN, last.LastLSN) > 0
+		if !continues {
+			after := "nothing"
+			if last != nil {
+				after = last.LastLSN
+			}
+			r.cutoverBlocked(st, ReasonTailOutcomeUnknown, fmt.Sprintf("the failed tail-log backup attempt left %s: a complete backup of %s, type %s, LSN %s-%s, family %s, "+
+				"which does not continue the chain after %s of family %s; no second tail is taken. A person decides",
+				d, h.DatabaseName, h.Type, h.FirstLSN, h.LastLSN, h.FamilyGUID, after, mv.Status.SourceFamilyGUID))
+			return true
+		}
+		b := h.BackupSet
+		if err := r.updateLedger(ctx, mv, func(l *ledgerRecord) { l.ChainExtras = append(l.ChainExtras, b) }); err != nil {
+			r.cutoverBlocked(st, "RecordUnreadable", err.Error())
+			return true
+		}
+		r.event(mv, corev1.EventTypeWarning, "TailFileAdopted", fmt.Sprintf("the failed tail-log backup attempt wrote a complete log backup %s (LSN %s-%s) that msdb does not know; "+
+			"it is recorded as part of the chain and applied on every member before the next backup", d, b.FirstLSN, b.LastLSN))
+		r.forgetHistory(mv)
+		if err := r.readHistory(ctx, st, true); err != nil {
+			r.cutoverBlocked(st, sourceReason(err), err.Error())
+			return true
+		}
+		adopted = &b
+	}
+	if adopted != nil && sdb.State == stateRESTORING {
+		// The attempt took effect (the source is RESTORING): its file is the tail.
+		c.TailURL = adopted.Devices[0]
+		c.Tail = ref(adopted)
+		c.StoppedAt = mt(adopted.Finished)
+		c.HaltedAt = nil
+		if c.RemoveSentAt != nil && !adopted.Finished.IsZero() {
+			c.OutsideGroupSeconds = int64(adopted.Finished.Sub(c.RemoveSentAt.Time).Seconds())
+		}
+		r.event(mv, corev1.EventTypeNormal, "TailLogBackupTaken", fmt.Sprintf("tail-log backup %s (LSN %s-%s, read from the file; msdb does not know it); the source copy is RESTORING",
+			c.TailURL, adopted.FirstLSN, adopted.LastLSN))
+		outsideGroupAlarm(mv, st.now)
+		r.setStep(st, StepApplyTail)
+		return true
+	}
+	return false
+}
+
+// forgetHistory drops the cached source history of a move (the next read goes to the source).
+func (r *Reconciler) forgetHistory(mv *sqlv1alpha1.SQLDatabaseMove) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.history, mv.UID)
+}
+
 // recordedTails returns the tail devices in the operator's record (the status's device included).
 func (r *Reconciler) recordedTails(ctx context.Context, mv *sqlv1alpha1.SQLDatabaseMove) ([]string, error) {
 	_, rec, err := r.readLedger(ctx, mv)
@@ -599,6 +705,11 @@ func (r *Reconciler) tailOnRecord(ctx context.Context, st *state, sdb *SourceDB,
 			r.setStep(st, StepApplyTail)
 			return true
 		}
+	}
+	// No recorded device is in msdb. Before anything else, a retry above all, read what each failed
+	// attempt left at its device (SQLOP-21: an attempt can write its whole file and then fail).
+	if done := r.examineTails(ctx, st, sdb, devices); done {
+		return true
 	}
 	if sdb.State == stateRESTORING {
 		r.cutoverBlocked(st, "SourceRestoringWithoutTail", fmt.Sprintf("the source copy is RESTORING but the source's history has no backup to the recorded devices (%s); something else changed it. "+
@@ -652,6 +763,11 @@ func (r *Reconciler) stepTail(ctx context.Context, st *state) error {
 		}
 		r.cutoverBlocked(st, sourceReason(err), err.Error())
 		return nil
+	}
+	if removed && sdb.State == stateRESTORING && c.Tail == nil {
+		// Not writable: the alarm says what is known (SQLOP-21), whatever the tail's record shows.
+		setCond(mv, CondOutsideGroup, metav1.ConditionTrue, ReasonOutsideGroup, "the source copy is RESTORING (not writable), outside its availability group "+
+			mv.Spec.Source.AvailabilityGroup+"; the tail-log backup that made it so is being matched to the record")
 	}
 	if c.TailURL != "" {
 		if done := r.tailOnRecord(ctx, st, sdb, job, finished); done {

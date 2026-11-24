@@ -375,8 +375,15 @@ func (r *Reconciler) drive(ctx context.Context, st *state) (ctrl.Result, error) 
 	if reason, msg, err := r.ensureLedger(ctx, mv); err != nil {
 		return ctrl.Result{}, err
 	} else if reason != "" {
-		setCond(mv, CondBlocked, metav1.ConditionTrue, reason, msg)
-		return ctrl.Result{RequeueAfter: time.Minute}, nil
+		if reason != "StatusMismatch" || !mv.Spec.Rollback.Requested {
+			setCond(mv, CondBlocked, metav1.ConditionTrue, reason, msg)
+			return ctrl.Result{RequeueAfter: time.Minute}, nil
+		}
+		// SQLOP-21 (dev 2026-11-24): a mismatch must not keep the tenant's database stuck when a
+		// person asked for the way back. The rollback goes on: it decides from the source and the
+		// members themselves (msdb, the database states, the recorded facts are only added to),
+		// and every statement it sends carries its own guard.
+		r.event(mv, corev1.EventTypeWarning, reason, msg+" The requested rollback goes on; it decides from what the source and the members show")
 	}
 	st.ledgerOK = true
 	if err := r.targets(ctx, st); err != nil {
@@ -709,6 +716,12 @@ func (r *Reconciler) readHistory(ctx context.Context, st *state, force bool) err
 			continue
 		}
 		hs = append(hs, oh)
+	}
+	if mv.Status.Cutover != nil || mv.Status.Rollback != nil {
+		// Log backups of this cutover that msdb does not know (ChainExtras) are part of the chain.
+		if _, rec, err := r.readLedger(ctx, mv); err == nil && rec != nil && len(rec.ChainExtras) > 0 {
+			hs = append(hs, &History{Logs: slices.Clone(rec.ChainExtras)})
+		}
 	}
 	st.hist, st.histOK = Merge(hs...), complete
 	mv.Status.HistoryReadAt = mt(st.now)
