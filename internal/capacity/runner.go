@@ -242,6 +242,8 @@ func (r *Runner) apply(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet, key
 	}
 	prev := apimeta.FindStatusCondition(set.Status.Conditions, sqlv1alpha1.ConditionScaleOutRecommended)
 	changed := prev == nil || prev.Status != status || prev.Reason != res.Reason
+	// Read before SetStatusCondition: prev points into the slice it updates in place.
+	wasTrue := prev != nil && prev.Status == metav1.ConditionTrue
 	r.mu.Lock()
 	last := r.written[key]
 	r.mu.Unlock()
@@ -257,7 +259,7 @@ func (r *Runner) apply(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet, key
 	r.mu.Lock()
 	r.written[key] = r.now()
 	r.mu.Unlock()
-	if res.Recommended && (prev == nil || prev.Status != metav1.ConditionTrue) {
+	if res.Recommended && !wasTrue {
 		log.Info("Scale-out recommended", "set", key, "rule", res.Reason)
 		if r.Recorder != nil {
 			r.Recorder.Eventf(set, nil, corev1.EventTypeWarning, sqlv1alpha1.ConditionScaleOutRecommended, "Capacity", "%s", res.Message)
