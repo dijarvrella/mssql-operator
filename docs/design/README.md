@@ -116,6 +116,7 @@ tenant moves.
 | [15-resource-governor.md](15-resource-governor.md) | Resource Governor in the operator; the GOV-130 hotfix on the old tier (SQLOP-14) |
 | [16-dev-cluster-findings.md](16-dev-cluster-findings.md) | Findings from the first runs on Kubernetes (SQLOP-15) |
 | [17-dev-rehearsal.md](17-dev-rehearsal.md) | Rehearsing the production migration on the dev cluster, new tier beside the old pair (SQLOP-18) |
+| [18-scale-out.md](18-scale-out.md) | Scale-out: 2..16 members, pool placement, copy moves and the even-layout planner, drain and removal (SQLOP-19, design for review) |
 
 ## Conventions
 
