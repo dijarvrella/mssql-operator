@@ -852,6 +852,46 @@ jobs:
           if-no-files-found: ignore
 
   # The label asks for one labelled run; remove it so later pushes do not repeat the full set.
+  # Deletes this run's itest-binaries artifact (~160 MB, only an intermediate between build and the
+  # sql jobs; retention 1 day) once every sql job is done, so a busy day of runs does not fill the
+  # repository's artifact storage quota (run 45500550696 stopped in build on "Artifact storage quota
+  # has been hit"). The sql-integration-* reports are kept. A token that may not delete (a pull
+  # request from a fork) leaves a warning, never a red run.
+  cleanup:
+    needs: [build, sql]
+    if: ${{ always() && needs.build.result == 'success' }}
+    runs-on: ${{ vars.CI_LIGHT_RUNNER || 'ubuntu-24.04' }}
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Tools the runner image may lack (self-hosted)
+        if: ${{ runner.environment == 'self-hosted' }}
+        run: |
+          command -v gh >/dev/null && { echo "nothing to install"; exit 0; }
+          for i in 1 2 3; do
+            sudo apt-get update -qq && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gh && break
+            [ "$i" = 3 ] && { echo "::error::apt-get failed three times"; exit 1; }
+            sleep $((i * 10))
+          done
+
+      - name: Delete this run's itest-binaries artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          ids=$(gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts" --jq '.artifacts[] | select(.name == "itest-binaries") | .id') || {
+            echo "::warning::the run's artifacts cannot be listed; itest-binaries expires after its 1-day retention"; exit 0; }
+          [ -n "$ids" ] || { echo "no itest-binaries artifact in this run"; exit 0; }
+          for id in $ids; do
+            if gh api -X DELETE "repos/$REPO/actions/artifacts/$id" >/dev/null; then
+              echo "deleted artifact $id (itest-binaries)"
+            else
+              echo "::warning::artifact $id (itest-binaries) could not be deleted; it expires after its 1-day retention"
+            fi
+          done
+
   unlabel:
     needs: [gate, sql]
     if: ${{ always() && github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name == 'sql-integration' }}
