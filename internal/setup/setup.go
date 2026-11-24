@@ -26,6 +26,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	ctrl "sigs.k8s.io/controller-runtime"
 
+	"github.com/dijarvrella/mssql-operator/internal/capacity"
 	"github.com/dijarvrella/mssql-operator/internal/controller"
 	"github.com/dijarvrella/mssql-operator/internal/group"
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
@@ -69,6 +70,9 @@ type Options struct {
 	MoveSourcesFile string
 	// DatabaseMove lets tests replace the move controller's SQL access; nil uses the real one.
 	DatabaseMove *move.Reconciler
+	// Capacity lets tests replace the capacity sampler (SQLOP-20); nil uses the real one, which
+	// samples every member once a minute and writes ScaleOutRecommended (it acts on nothing).
+	Capacity *capacity.Runner
 }
 
 // Controllers registers the controllers selected by opts.
@@ -121,6 +125,17 @@ func Controllers(mgr ctrl.Manager, opts Options) error {
 	}
 	if err := mr.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("SQLDatabaseMove controller: %w", err)
+	}
+	cr := opts.Capacity
+	if cr == nil {
+		cr = &capacity.Runner{}
+	}
+	cr.Reader, cr.Client = mgr.GetAPIReader(), mgr.GetClient()
+	if cr.Recorder == nil {
+		cr.Recorder = mgr.GetEventRecorder("sqlinstanceset-capacity")
+	}
+	if err := mgr.Add(cr); err != nil {
+		return fmt.Errorf("capacity sampler: %w", err)
 	}
 
 	if !opts.EnableLegacyControllers {
