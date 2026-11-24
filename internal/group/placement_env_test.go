@@ -21,6 +21,7 @@ import (
 	"slices"
 	"testing"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
@@ -151,7 +152,7 @@ func TestEnvRecordedPlacementSurvivesSetMemberEdits(t *testing.T) {
 		}
 		for _, n := range names {
 			if got := h.view(n); !slices.Equal(got.members, want[n].members) || got.phase != want[n].phase || got.primary != want[n].primary ||
-				!slices.Equal(got.addrs, want[n].addrs) || got.valid != "True" {
+				!slices.Equal(got.addrs, want[n].addrs) || got.valid != string(metav1.ConditionTrue) {
 				t.Fatalf("%s: group %s changed: %+v, was %+v", what, n, got, want[n])
 			}
 		}
@@ -220,7 +221,7 @@ func TestEnvObservedPlacementKeepsRejoiningMember(t *testing.T) {
 	if pl := g.Status.Placement; pl == nil || !slices.Equal(pl.Members, []string{"a", "b", "c"}) || pl.Source != sqlv1alpha1.PlacementObserved {
 		t.Fatalf("placement recorded during a rejoin: %+v", pl)
 	}
-	if c := cond(g, CondBlocked); c != nil && c.Status == "True" && c.Reason == "MembershipChangeNotSupported" {
+	if c := cond(g, CondBlocked); c != nil && c.Status == metav1.ConditionTrue && c.Reason == "MembershipChangeNotSupported" {
 		t.Fatalf("the rejoining member reads as drift: %+v", c)
 	}
 }
