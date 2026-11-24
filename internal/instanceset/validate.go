@@ -205,26 +205,8 @@ func Validate(set *sqlv1alpha1.SQLInstanceSet) []string {
 		}
 	}
 
-	if len(set.Spec.Members) != 3 {
-		add("exactly 3 members are required, got %d", len(set.Spec.Members))
-	}
-	seenNames := map[string]bool{}
-	seenSelectors := map[string]string{}
-	for _, m := range set.Spec.Members {
-		if seenNames[m.Name] {
-			add("member name %q is used twice", m.Name)
-		}
-		seenNames[m.Name] = true
-		if len(m.NodeSelector) == 0 {
-			add("member %q needs a nodeSelector", m.Name)
-			continue
-		}
-		key := hashOf(m.NodeSelector)
-		if other, dup := seenSelectors[key]; dup {
-			add("members %q and %q have the same nodeSelector; each member needs its own node", other, m.Name)
-		}
-		seenSelectors[key] = m.Name
-	}
+	problems = append(problems, ValidateMembers(set)...)
+	problems = append(problems, NotActedOnYet(set)...)
 
 	for _, c := range set.Spec.Network.Clients {
 		if c.NamespaceSelector == nil && c.PodSelector == nil {
@@ -245,6 +227,137 @@ func Validate(set *sqlv1alpha1.SQLInstanceSet) []string {
 		add("backupCredential.url must not contain ] or '")
 	}
 	return problems
+}
+
+// Member counts of a set (SQLOP-19, docs/design/18-scale-out.md).
+const (
+	MinMembers = 2
+	MaxMembers = 16
+	// ActedOnMembers is the only member count this operator version runs: the instance-set
+	// behaviour of scale-out (Joining members, recorded group placement, copy changes) is not built
+	// yet, so a set with another count, or with spec.placement, is accepted by the API and reported
+	// invalid here, exactly as before SQLOP-19.
+	ActedOnMembers = 3
+)
+
+// ValidateMembers checks the member list against the scale-out rules the CRD schema cannot express:
+// 2..16 members within spec.scaleOut.maxMembers, unique names, no name of status.removedMembers, no
+// member removed from the list (removal needs a drained member, which this version cannot tell),
+// and node selection: without spec.placement every member needs its own nodeSelector (pinned to its
+// own node); with spec.placement a member's nodeSelector is an optional override.
+func ValidateMembers(set *sqlv1alpha1.SQLInstanceSet) []string {
+	var problems []string
+	add := func(format string, args ...any) { problems = append(problems, fmt.Sprintf(format, args...)) }
+	n := len(set.Spec.Members)
+	if n < MinMembers || n > MaxMembers {
+		add("a set has %d to %d members, got %d", MinMembers, MaxMembers, n)
+	}
+	if limit := MaxMembersOf(set); n > int(limit) {
+		add("%d members exceed spec.scaleOut.maxMembers (%d)", n, limit)
+	}
+	removed := map[string]bool{}
+	for _, r := range set.Status.RemovedMembers {
+		removed[r.Name] = true
+	}
+	inSpec := map[string]bool{}
+	seenSelectors := map[string]string{}
+	for _, m := range set.Spec.Members {
+		if inSpec[m.Name] {
+			add("member name %q is used twice", m.Name)
+		}
+		inSpec[m.Name] = true
+		if removed[m.Name] {
+			add("member name %q belonged to a removed member (status.removedMembers); its PVC still holds old copies and a name is never used again", m.Name)
+		}
+		if set.Spec.Placement != nil {
+			continue
+		}
+		if len(m.NodeSelector) == 0 {
+			add("member %q needs a nodeSelector (or the set needs spec.placement)", m.Name)
+			continue
+		}
+		key := hashOf(m.NodeSelector)
+		if other, dup := seenSelectors[key]; dup {
+			add("members %q and %q have the same nodeSelector; each member needs its own node", other, m.Name)
+		}
+		seenSelectors[key] = m.Name
+	}
+	for _, ms := range set.Status.Members {
+		if !inSpec[ms.Name] {
+			add("member %q was removed from spec.members; a member is removed only after it was drained (spec.members[].drain, "+
+				"status.members[].phase Drained): put it back", ms.Name)
+		}
+	}
+	return problems
+}
+
+// NotActedOnYet lists the scale-out fields the API accepts but this operator version does not act
+// on in a way that changes the children: a member count other than ActedOnMembers and
+// spec.placement. Such a set is reported invalid (nothing is created or changed), so behaviour is
+// exactly that of the version before SQLOP-19. spec.rebalance, spec.scaleOut and the window
+// counters are read by nobody yet and are not refused.
+func NotActedOnYet(set *sqlv1alpha1.SQLInstanceSet) []string {
+	var problems []string
+	if n := len(set.Spec.Members); n != ActedOnMembers {
+		problems = append(problems, fmt.Sprintf("this operator version runs exactly %d members, got %d; 2..16 members are accepted by the API "+
+			"and acted on once the scale-out instance-set behaviour is installed (SQLOP-19)", ActedOnMembers, n))
+	}
+	if set.Spec.Placement != nil {
+		problems = append(problems, "spec.placement is accepted by the API but not acted on by this operator version; "+
+			"pin each member with spec.members[].nodeSelector until the scale-out instance-set behaviour is installed (SQLOP-19)")
+	}
+	return problems
+}
+
+// Spread returns the set's spread with the default applied (OnePerNode).
+func Spread(set *sqlv1alpha1.SQLInstanceSet) sqlv1alpha1.PlacementSpread {
+	if set.Spec.Placement == nil || set.Spec.Placement.Spread == "" {
+		return sqlv1alpha1.SpreadOnePerNode
+	}
+	return set.Spec.Placement.Spread
+}
+
+// MaxMembersOf returns spec.scaleOut.maxMembers with the default applied (MaxMembers).
+func MaxMembersOf(set *sqlv1alpha1.SQLInstanceSet) int32 {
+	if set.Spec.ScaleOut == nil || set.Spec.ScaleOut.MaxMembers == 0 {
+		return MaxMembers
+	}
+	return set.Spec.ScaleOut.MaxMembers
+}
+
+// Rebalance returns spec.rebalance with every default applied (disabled when unset).
+func Rebalance(set *sqlv1alpha1.SQLInstanceSet) sqlv1alpha1.RebalanceSpec {
+	out := sqlv1alpha1.RebalanceSpec{}
+	if set.Spec.Rebalance != nil {
+		out = *set.Spec.Rebalance.DeepCopy()
+	}
+	if out.MaxConcurrentMoves == 0 {
+		out.MaxConcurrentMoves = 1
+	}
+	if out.SettleSeconds == nil {
+		v := int32(30)
+		out.SettleSeconds = &v
+	}
+	if out.MaxDataVolumePercent == 0 {
+		out.MaxDataVolumePercent = 75
+	}
+	if out.MaxCopiesPerMember == 0 {
+		out.MaxCopiesPerMember = 100
+	}
+	return out
+}
+
+// WindowMoveLimits returns spec.maintenance.maxPrimaryMovesPerWindow and maxCopyMovesPerWindow with
+// the defaults applied (30, 100).
+func WindowMoveLimits(set *sqlv1alpha1.SQLInstanceSet) (primaries, copies int32) {
+	primaries, copies = 30, 100
+	if v := set.Spec.Maintenance.MaxPrimaryMovesPerWindow; v != nil {
+		primaries = *v
+	}
+	if v := set.Spec.Maintenance.MaxCopyMovesPerWindow; v != nil {
+		copies = *v
+	}
+	return primaries, copies
 }
 
 // emptySelector reports a selector that is present but selects everything.

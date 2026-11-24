@@ -58,6 +58,45 @@ const (
 	AnnotationLoginFor             = KeyPrefix + "login-for"
 )
 
+// Annotation keys of scale-out (SQLOP-19, docs/design/18-scale-out.md). Accepted by the API; acted
+// on only once the instance-set and planner behaviour is built.
+const (
+	// AnnotationRebalanceNow on a SQLInstanceSet, set by a person to an RFC 3339 time, lets the
+	// planner move copies and primaries outside a maintenance window for one hour from that time.
+	AnnotationRebalanceNow = KeyPrefix + "rebalance-now"
+	// AnnotationPlacementRequest on a SQLDatabaseGroup, written by the planner:
+	// <kind>:<from>:<to>:<id>. The group reconciler takes it and records status.placement.change.
+	AnnotationPlacementRequest = KeyPrefix + "placement-request"
+	// AnnotationAbortCopyMove on a SQLDatabaseGroup, set by a person to the generation of the running
+	// copy change, rolls it back (allowed until its Settle step ends).
+	AnnotationAbortCopyMove = KeyPrefix + "abort-copy-move"
+	// AnnotationInitialMembers on a SQLDatabaseGroup created by a SQLDatabaseMove: the members the
+	// move restored onto (comma separated), recorded as the group's placement at bootstrap.
+	AnnotationInitialMembers = KeyPrefix + "initial-members"
+)
+
+// Condition types of scale-out on SQLInstanceSet (SQLOP-19).
+const (
+	// ConditionMemberUnschedulable: a member's pod cannot be scheduled; the message is the
+	// scheduler's reason.
+	ConditionMemberUnschedulable = "MemberUnschedulable"
+	// ConditionMembersShareNode: two members run on one node (spread Preferred).
+	ConditionMembersShareNode = "MembersShareNode"
+	// ConditionLayoutUneven: an Active member's copies or primaries are outside the mean +-1.
+	ConditionLayoutUneven = "LayoutUneven"
+	// ConditionRebalanceOff: the planner would act but is off (flag, spec, edition), with the reason.
+	ConditionRebalanceOff = "RebalanceOff"
+	// ConditionScaleOutRecommended: SQLOP-20's capacity rule fired; numbers in the message.
+	ConditionScaleOutRecommended = "ScaleOutRecommended"
+	// ConditionMemberRemovalRefused: a member was removed from spec.members while it still holds
+	// copies or primaries (or before it was drained).
+	ConditionMemberRemovalRefused = "MemberRemovalRefused"
+)
+
+// ConditionCopyMove on SQLDatabaseGroup reports the group's copy change (SQLOP-19).
+const ConditionCopyMove = "CopyMove"
+
+
 // Finalizers.
 const (
 	FinalizerInstanceSet = KeyPrefix + "instance-set"

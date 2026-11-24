@@ -45,14 +45,133 @@ const (
 
 // GroupPlacement lists the members that hold a replica and the member that should be primary.
 type GroupPlacement struct {
-	// Members of the instance set that hold a replica (Enterprise: 2 or 3, default all three;
-	// Standard: exactly 2). Empty means every member of the set.
+	// Members of the instance set that hold a replica (Enterprise: 2 or 3; Standard: exactly 2).
+	// Set: the placement is fixed by a person and the planner never moves it. Empty: today every
+	// member of the set; with SQLOP-19's recorded placement (status.placement), min(3, members)
+	// members chosen and moved by the operator.
 	// +optional
 	// +kubebuilder:validation:MaxItems=3
 	Members []string `json:"members,omitempty"`
 	// PreferredPrimary is the member that holds the primary when the group is created (from the
 	// placement plan). Rebalancing to it later is SQLOP-6.
 	PreferredPrimary string `json:"preferredPrimary"`
+}
+
+// PlacementSource says where a group's recorded placement came from.
+// +kubebuilder:validation:Enum=Spec;Planner;Observed
+type PlacementSource string
+
+// Placement sources.
+const (
+	// PlacementFromSpec: spec.placement.members (a fixed placement).
+	PlacementFromSpec PlacementSource = "Spec"
+	// PlacementFromPlanner: chosen by the operator (at bootstrap, or by a completed copy change).
+	PlacementFromPlanner PlacementSource = "Planner"
+	// PlacementObserved: recorded on upgrade from the replicas the primary defines (no SQL sent).
+	PlacementObserved PlacementSource = "Observed"
+)
+
+// Copy change kinds (status.placement.change.kind).
+const (
+	CopyChangeAdd    = "AddCopy"
+	CopyChangeMove   = "MoveCopy"
+	CopyChangeRemove = "RemoveCopy"
+)
+
+// Copy change requesters (status.placement.change.requestedBy).
+const (
+	CopyChangeByPlanner = "Planner"
+	CopyChangeByDrain   = "Drain"
+	CopyChangeBySpec    = "Spec"
+)
+
+// Copy change steps (docs/design/18-scale-out.md 5.3 and 5.4). Each is recorded before it runs.
+const (
+	CopyStepPlanned        = "Planned"
+	CopyStepAddReplica     = "AddReplica"
+	CopyStepJoin           = "Join"
+	CopyStepSeeding        = "Seeding"
+	CopyStepSettle         = "Settle"
+	CopyStepRemoveSource   = "RemoveSource"
+	CopyStepDetachSource   = "DetachSource"
+	CopyStepDropSourceCopy = "DropSourceCopy"
+	CopyStepDone           = "Done"
+	// The way back, allowed up to and including Settle.
+	CopyStepAbortRemoveTarget   = "AbortRemoveTarget"
+	CopyStepAbortDetachTarget   = "AbortDetachTarget"
+	CopyStepAbortDropTargetCopy = "AbortDropTargetCopy"
+)
+
+// CopyChangeSeeding is the progress of the new copy's automatic seeding.
+type CopyChangeSeeding struct {
+	// +optional
+	Bytes int64 `json:"bytes,omitempty"`
+	// +optional
+	Of int64 `json:"of,omitempty"`
+	// Slot is the seeding-slot Lease held on the target member.
+	// +optional
+	Slot string `json:"slot,omitempty"`
+}
+
+// GroupCopyChange is one copy change in progress: a long-running membership change of the group,
+// recorded before each of its steps and resumed from its step after an operator restart. It is its
+// own record (not status.transition) because the join and REQUIRED transitions of the group keep
+// running while the new copy seeds.
+type GroupCopyChange struct {
+	// Kind: AddCopy, MoveCopy or RemoveCopy.
+	// +kubebuilder:validation:Enum=AddCopy;MoveCopy;RemoveCopy
+	Kind string `json:"kind"`
+	// From is the member whose copy is removed (MoveCopy, RemoveCopy).
+	// +optional
+	From string `json:"from,omitempty"`
+	// To is the member that receives the new copy (AddCopy, MoveCopy).
+	// +optional
+	To string `json:"to,omitempty"`
+	// RequestedBy: Planner, Drain or Spec.
+	// +kubebuilder:validation:Enum=Planner;Drain;Spec
+	RequestedBy string `json:"requestedBy"`
+	// RequestID is the id of the planner's request annotation this change came from.
+	// +optional
+	RequestID string `json:"requestID,omitempty"`
+	// Step last started (resumable).
+	Step string `json:"step"`
+	// Generation the current step runs under (status.generation).
+	Generation int64 `json:"generation"`
+	// +optional
+	StartedAt *metav1.Time `json:"startedAt,omitempty"`
+	// StepStartedAt is when the current step was recorded; step timeouts are measured from it.
+	// +optional
+	StepStartedAt *metav1.Time `json:"stepStartedAt,omitempty"`
+	// +optional
+	Seeding *CopyChangeSeeding `json:"seeding,omitempty"`
+	// AbortReason is set when the change is being rolled back.
+	// +optional
+	AbortReason string `json:"abortReason,omitempty"`
+}
+
+// CopyChangeAbort records the last rolled-back copy change; the planner does not choose the same
+// target for this group again for 6 hours.
+type CopyChangeAbort struct {
+	To     string      `json:"to"`
+	At     metav1.Time `json:"at"`
+	Reason string      `json:"reason"`
+}
+
+// GroupPlacementStatus is the placement the operator records for the group: the members meant to
+// hold its replicas (docs/design/18-scale-out.md 5.1).
+type GroupPlacementStatus struct {
+	// +kubebuilder:validation:MaxItems=3
+	// +optional
+	Members []string `json:"members,omitempty"`
+	// +optional
+	PreferredPrimary string `json:"preferredPrimary,omitempty"`
+	// +optional
+	Source PlacementSource `json:"source,omitempty"`
+	// Change is the copy change in progress, if any.
+	// +optional
+	Change *GroupCopyChange `json:"change,omitempty"`
+	// +optional
+	LastAbort *CopyChangeAbort `json:"lastAbort,omitempty"`
 }
 
 // GroupSeedingSpec configures seeding.
@@ -544,6 +663,10 @@ type SQLDatabaseGroupStatus struct {
 	// operation), saved before each statement it sends.
 	// +optional
 	Resync []ReplicaRemedy `json:"resync,omitempty"`
+	// Placement is the recorded placement and the copy change in progress (SQLOP-19). Not written
+	// by this operator version.
+	// +optional
+	Placement *GroupPlacementStatus `json:"placement,omitempty"`
 	// Login is the tenant login state (spec.login).
 	// +optional
 	Login *GroupLoginStatus `json:"login,omitempty"`

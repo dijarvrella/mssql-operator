@@ -40,18 +40,22 @@ func (e SQLEdition) IsStandard() bool {
 	return e == EditionStandard || e == EditionStandardDeveloper
 }
 
-// InstanceSetMember is one SQL Server instance of the set, pinned to its own node.
+// InstanceSetMember is one SQL Server instance of the set.
 type InstanceSetMember struct {
-	// Name of the member (a, b, c). Permanent: it is part of the pod, PVC and replica names.
+	// Name of the member (a, b, c, d, ...). Permanent: it is part of the pod, PVC and replica names.
+	// A removed member's name is never used again (status.removedMembers).
 	// +kubebuilder:validation:Pattern=`^[a-z]([a-z0-9]{0,7})$`
 	Name string `json:"name"`
 
-	// NodeSelector that pins this member's pod to its node,
-	// for example {sqlop.digitaldisruptors.tech/member: a}.
+	// NodeSelector of this member's pod. Without spec.placement it is required and pins the member
+	// to its own node, for example {sqlop.digitaldisruptors.tech/member: a}. With spec.placement it is
+	// optional and merged over spec.placement.nodeSelector (the member's keys win).
 	// +kubebuilder:validation:MinProperties=1
-	NodeSelector map[string]string `json:"nodeSelector"`
+	// +optional
+	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
 
-	// Drain asks the operator to move every primary off this member (SQLOP-6).
+	// Drain asks the operator to move every primary and every copy off this member
+	// (docs/design/18-scale-out.md section 7); a drained member may then be removed from the list.
 	// +optional
 	Drain bool `json:"drain,omitempty"`
 
@@ -205,10 +209,92 @@ type MaintenanceWindow struct {
 	TimeZone string `json:"timeZone,omitempty"`
 }
 
-// MaintenanceSpec lists the windows for automatic primary moves.
+// MaintenanceSpec lists the windows for automatic primary and copy moves.
 type MaintenanceSpec struct {
 	// +optional
 	Windows []MaintenanceWindow `json:"windows,omitempty"`
+	// MaxPrimaryMovesPerWindow bounds the planner's primary moves in one window.
+	// +kubebuilder:default=30
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	MaxPrimaryMovesPerWindow *int32 `json:"maxPrimaryMovesPerWindow,omitempty"`
+	// MaxCopyMovesPerWindow bounds the planner's copy moves in one window.
+	// +kubebuilder:default=100
+	// +kubebuilder:validation:Minimum=0
+	// +optional
+	MaxCopyMovesPerWindow *int32 `json:"maxCopyMovesPerWindow,omitempty"`
+}
+
+// PlacementSpread says how members are spread over nodes.
+// +kubebuilder:validation:Enum=OnePerNode;Preferred
+type PlacementSpread string
+
+const (
+	// SpreadOnePerNode never puts two members of the set on one node (required pod anti-affinity).
+	// The default and the production setting.
+	SpreadOnePerNode PlacementSpread = "OnePerNode"
+	// SpreadPreferred lets two members share a node when no other node has room (preferred pod
+	// anti-affinity); reported with condition MembersShareNode. For dev clusters.
+	SpreadPreferred PlacementSpread = "Preferred"
+)
+
+// InstanceSetPlacement puts the members on a pool of nodes instead of pinning each to a named node
+// (docs/design/18-scale-out.md section 3). Members may be in any pool whose nodes match the
+// selector; the operator only keeps one member per node (OnePerNode).
+type InstanceSetPlacement struct {
+	// NodeSelector that every SQL node pool carries, for example {workload: sql-ag}.
+	// +kubebuilder:validation:MinProperties=1
+	NodeSelector map[string]string `json:"nodeSelector"`
+	// Tolerations of the member pods; when empty, spec.tolerations is used.
+	// +optional
+	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
+	// Spread of the members over nodes.
+	// +kubebuilder:default=OnePerNode
+	// +optional
+	Spread PlacementSpread `json:"spread,omitempty"`
+}
+
+// RebalanceSpec configures the planner that keeps copies and primaries even over the members
+// (docs/design/18-scale-out.md section 6). It acts only when enabled here and the operator runs
+// with --allow-copy-moves; primary moves also need the planned-move switches. Moves run inside
+// spec.maintenance.windows or on the rebalance-now annotation.
+type RebalanceSpec struct {
+	// Enabled switches the planner on for this set.
+	// +optional
+	Enabled bool `json:"enabled,omitempty"`
+	// MaxConcurrentMoves is the number of copy changes and planned moves open in the set at once.
+	// +kubebuilder:default=1
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=4
+	// +optional
+	MaxConcurrentMoves int32 `json:"maxConcurrentMoves,omitempty"`
+	// SettleSeconds a new copy must stay SYNCHRONIZED before the old copy is removed.
+	// +kubebuilder:default=30
+	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=600
+	// +optional
+	SettleSeconds *int32 `json:"settleSeconds,omitempty"`
+	// MaxDataVolumePercent: a member whose data volume is fuller than this never receives a copy.
+	// +kubebuilder:default=75
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=100
+	// +optional
+	MaxDataVolumePercent int32 `json:"maxDataVolumePercent,omitempty"`
+	// MaxCopiesPerMember: a member holding this many copies never receives another.
+	// +kubebuilder:default=100
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	MaxCopiesPerMember int32 `json:"maxCopiesPerMember,omitempty"`
+}
+
+// ScaleOutSpec bounds scale-out (SQLOP-20 decides when to recommend or add a member).
+type ScaleOutSpec struct {
+	// MaxMembers is the most members the set may have.
+	// +kubebuilder:default=16
+	// +kubebuilder:validation:Minimum=2
+	// +kubebuilder:validation:Maximum=16
+	// +optional
+	MaxMembers int32 `json:"maxMembers,omitempty"`
 }
 
 // NetworkClient is one allowed source of client connections on 1433.
@@ -274,13 +360,19 @@ type SQLInstanceSetSpec struct {
 	// SAPasswordSecretRef is the sa password, used by the operator only.
 	SAPasswordSecretRef corev1.SecretKeySelector `json:"saPasswordSecretRef"`
 
-	// Members: exactly three, names permanent.
-	// +kubebuilder:validation:MinItems=3
-	// +kubebuilder:validation:MaxItems=3
+	// Members: 2 to 16. A member is added by appending it; it is removed only after it was drained,
+	// and its name is never used again. The controller enforces both from status (CEL cannot see it).
+	// +kubebuilder:validation:MinItems=2
+	// +kubebuilder:validation:MaxItems=16
 	// +kubebuilder:validation:XValidation:rule="self.all(m, self.exists_one(n, n.name == m.name))",message="member names must be unique"
-	// +kubebuilder:validation:XValidation:rule="self.map(m, m.name) == oldSelf.map(m, m.name)",message="member names are permanent"
 	Members []InstanceSetMember `json:"members"`
 
+	// Placement puts the members on a pool of nodes (selector, tolerations, spread). Unset: every
+	// member is pinned by its own nodeSelector and spec.tolerations apply, as before SQLOP-19.
+	// +optional
+	Placement *InstanceSetPlacement `json:"placement,omitempty"`
+
+	// Tolerations of the member pods (spec.placement.tolerations replaces them when set).
 	// +optional
 	Tolerations []corev1.Toleration `json:"tolerations,omitempty"`
 
@@ -332,6 +424,14 @@ type SQLInstanceSetSpec struct {
 
 	// +optional
 	Seeding SeedingSpec `json:"seeding,omitempty"`
+
+	// Rebalance configures the planner that spreads copies and primaries evenly (SQLOP-19).
+	// +optional
+	Rebalance *RebalanceSpec `json:"rebalance,omitempty"`
+
+	// ScaleOut bounds the number of members (SQLOP-20).
+	// +optional
+	ScaleOut *ScaleOutSpec `json:"scaleOut,omitempty"`
 
 	// +optional
 	Network InstanceNetworkSpec `json:"network,omitempty"`
@@ -612,6 +712,83 @@ type MemberStatus struct {
 	// UnhealthySince is when the member last stopped passing the health gate (cleared when healthy).
 	// +optional
 	UnhealthySince *metav1.Time `json:"unhealthySince,omitempty"`
+	// Phase of the member's life (docs/design/18-scale-out.md section 4): Joining (added, never
+	// Active yet), Active, Draining (spec.members[].drain), Drained (holds no copy and no primary).
+	// Empty on a set whose operator predates SQLOP-19.
+	// +kubebuilder:validation:Enum=Joining;Active;Draining;Drained
+	// +optional
+	Phase MemberPhase `json:"phase,omitempty"`
+	// ActiveSince is when the member first passed the add-member gate.
+	// +optional
+	ActiveSince *metav1.Time `json:"activeSince,omitempty"`
+	// Pool is the node pool of the member's node (informational, not used for scheduling).
+	// +optional
+	Pool string `json:"pool,omitempty"`
+	// Scheduling is the scheduler's reason while the member's pod cannot be scheduled.
+	// +optional
+	Scheduling string `json:"scheduling,omitempty"`
+	// Copies is the number of availability group replicas placed on this member (recorded placement).
+	// +optional
+	Copies *int32 `json:"copies,omitempty"`
+}
+
+// MemberPhase is a member's place in its life cycle.
+type MemberPhase string
+
+// Member phases.
+const (
+	MemberJoining  MemberPhase = "Joining"
+	MemberActive   MemberPhase = "Active"
+	MemberDraining MemberPhase = "Draining"
+	MemberDrained  MemberPhase = "Drained"
+)
+
+// RemovedMember is a member that was removed from the set; its name is never used again and its
+// PVC is kept until a person releases it.
+type RemovedMember struct {
+	Name      string      `json:"name"`
+	RemovedAt metav1.Time `json:"removedAt"`
+	// +optional
+	PVC string `json:"pvc,omitempty"`
+}
+
+// LayoutAction is the planner's change or move that is running now.
+type LayoutAction struct {
+	Group string `json:"group"`
+	// Kind: AddCopy, MoveCopy, RemoveCopy or MovePrimary.
+	Kind string `json:"kind"`
+	// +optional
+	From string `json:"from,omitempty"`
+	// +optional
+	To    string      `json:"to,omitempty"`
+	Since metav1.Time `json:"since"`
+}
+
+// LayoutWindow is the maintenance window the planner works in.
+type LayoutWindow struct {
+	Open bool `json:"open"`
+	// +optional
+	Until *metav1.Time `json:"until,omitempty"`
+	// +optional
+	CopyMoves int32 `json:"copyMoves,omitempty"`
+	// +optional
+	PrimaryMoves int32 `json:"primaryMoves,omitempty"`
+}
+
+// LayoutStatus is how copies and primaries are spread over the members, written by the planner.
+type LayoutStatus struct {
+	// Copies per member (recorded placement of every group).
+	// +optional
+	Copies map[string]int32 `json:"copies,omitempty"`
+	// Primaries per member (recorded primary of every group).
+	// +optional
+	Primaries map[string]int32 `json:"primaries,omitempty"`
+	// +optional
+	Current []LayoutAction `json:"current,omitempty"`
+	// +optional
+	Window *LayoutWindow `json:"window,omitempty"`
+	// +optional
+	LastAction string `json:"lastAction,omitempty"`
 }
 
 // RolloutStatus records the member currently being restarted by the staged rollout.
@@ -658,6 +835,12 @@ type SQLInstanceSetStatus struct {
 	Rollout *RolloutStatus `json:"rollout,omitempty"`
 	// +optional
 	BackupAddresses []ResolvedAddress `json:"backupAddresses,omitempty"`
+	// Layout of copies and primaries over the members (SQLOP-19 planner).
+	// +optional
+	Layout *LayoutStatus `json:"layout,omitempty"`
+	// RemovedMembers are names that may never come back (their PVC is kept).
+	// +optional
+	RemovedMembers []RemovedMember `json:"removedMembers,omitempty"`
 	// ResourceGovernor is written by the Resource Governor controller only.
 	// +optional
 	ResourceGovernor *ResourceGovernorStatus `json:"resourceGovernor,omitempty"`
@@ -674,7 +857,7 @@ type SQLInstanceSetStatus struct {
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
-// SQLInstanceSet is a set of three SQL Server instances, one pod per node, that host the
+// SQLInstanceSet is a set of 2 to 16 SQL Server instances, one pod per node, that host the
 // per-database availability groups.
 type SQLInstanceSet struct {
 	metav1.TypeMeta `json:",inline"`

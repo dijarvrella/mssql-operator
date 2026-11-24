@@ -48,7 +48,7 @@ spec:
   imagePullSecrets:
   - name: ghcr-pull-secret
   saPasswordSecretRef: {name: sqlop-tier1-sa, key: password}   # operator use only
-  members:                         # exactly 3 in this design; names are permanent
+  members:                         # 3 in this design; 2..16 with scale-out (18-scale-out.md); names are permanent
   - name: a
     nodeSelector: {sqlop.digitaldisruptors.tech/member: a}
   - name: b
@@ -150,7 +150,10 @@ status:
 ```
 
 Rules enforced by validation (CEL in the CRD, plus controller checks):
-- `members` has exactly 3 entries, names immutable.
+- `members` has exactly 3 entries, names immutable. Scale-out (SQLOP-19, [18-scale-out.md](18-scale-out.md)): the API
+  accepts 2..16 members, `spec.placement`, `spec.rebalance`, `spec.scaleOut`; the name rule moved from CEL to the
+  controller (no removal of an undrained member, no reuse of a removed name); until the instance-set behaviour is
+  installed the controller still runs exactly 3 pinned members and reports any other set invalid.
 - Sizing (owner decision 2026-11-23, OQ-06/OQ-08 quoted in [16-dev-cluster-findings.md](16-dev-cluster-findings.md)
   D6, SQLOP-18: the user's CPU/memory are taken as given and never rewritten), checked on the set-wide
   default (even when every member overrides it) and on every member's effective size
