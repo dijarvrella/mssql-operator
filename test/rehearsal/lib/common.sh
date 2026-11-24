@@ -197,6 +197,19 @@ export SQLCMDPASSWORD
 s=$(cat)
 exec bash -c "$s" "$@"'
 
+# RH_KILL_IF_MARKED: a POSIX sh snippet, args PID MARKER1 MARKER2: TERM PID only when its command line
+# still contains both markers (the loop's own text and its run token). A PID remembered from an old stream
+# can have been reused by another process of the same user in the SQL container (worst case sqlservr);
+# then nothing is sent. /proc first (Linux), else ps (other systems, the offline test on macOS).
+# shellcheck disable=SC2016,SC2034 # expanded where it runs; used by hadr-sampler.sh
+RH_KILL_IF_MARKED='p=$1 m1=$2 m2=$3
+case "$p" in "" | *[!0-9]*) exit 0 ;; esac
+c=$(tr "\000" " " <"/proc/$p/cmdline" 2>/dev/null) || c=""
+[ -n "$c" ] || c=$(ps -ww -p "$p" -o args= 2>/dev/null) || c=""
+case "$c" in *"$m1"*) ;; *) echo "not ours: pid $p"; exit 0 ;; esac
+case "$c" in *"$m2"*) ;; *) echo "not ours: pid $p"; exit 0 ;; esac
+kill "$p" 2>/dev/null && echo "killed $p"'
+
 # rh_remote NS POD CONTAINER SCRIPT_TEXT NAME ARGS...: run SCRIPT_TEXT with bash in the pod.
 rh_remote() {
   local ns="$1" pod="$2" c="$3" script="$4"

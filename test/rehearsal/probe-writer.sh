@@ -166,8 +166,11 @@ DECLARE @m nvarchar(300) = CONCAT(N'"'"'ACK|'"'"', $seq, N'"'"'|'"'"', DATEDIFF_
 RAISERROR(@m, 0, 1) WITH NOWAIT;"
   ack="" err="" rc=1
   if printf "%s\nGO\n" "$q" >&"$w" 2>/dev/null; then
+    dl=$(( $(now_ms) + (qt + lt + 5) * 1000 ))
     while :; do
-      IFS= read -r -t $((qt + lt + 5)) l <&"$r"; x=$?
+      rem=$(( (dl - $(now_ms) + 999) / 1000 ))
+      if [ "$rem" -le 0 ]; then rc=124; err="$err no answer in $((qt + lt + 5)) s"; break; fi
+      IFS= read -r -t "$rem" l <&"$r"; x=$?
       if [ "$x" -gt 128 ]; then rc=124; err="$err no answer in $((qt + lt + 5)) s"; break; fi
       [ "$x" = 0 ] || { [ -n "$l" ] || break; }
       case "$l" in "ACK|$seq|"*) ack=${l#ACK|$seq|}; break ;; "") ;; *) err="$err $l" ;; esac

@@ -316,6 +316,19 @@ run "hadr sampler 2 s" 0 "$R/hadr-sampler.sh" --duration 2 --tier old
 has "hadr sampler: rows summarised" "OMS_Test"
 sleep 1
 if pgrep -f 'END_SAMPLE' >/dev/null 2>&1; then fail "hadr sampler: an in-pod loop is still running after the end"; pgrep -fl 'END_SAMPLE' | head -3; else pass "hadr sampler: no in-pod loop left after the end"; fi
+# kill_loop sends TERM only to a pid that is still the sampler's loop (PID reuse: never another process)
+KIM=$(bash -c '. "$1/lib/common.sh" >/dev/null 2>&1; printf "%s" "$RH_KILL_IF_MARKED"' _ "$R")
+sleep 300 & decoy=$!
+bash -c 'sleep 300; : END_SAMPLE' kim-test 1795000000123 & ours=$!
+sleep 0.5
+sh -c "$KIM" kill-if-marked "$decoy" END_SAMPLE 1795000000123 >"$T/kim1" 2>&1
+sh -c "$KIM" kill-if-marked "$ours" END_SAMPLE 1795000000999 >"$T/kim2" 2>&1
+sh -c "$KIM" kill-if-marked "$ours" END_SAMPLE 1795000000123 >"$T/kim3" 2>&1
+sleep 0.5
+if kill -0 "$decoy" 2>/dev/null && grep -q 'not ours' "$T/kim1"; then pass "hadr sampler: a reused pid (other process) is not killed"; else fail "hadr sampler: a reused pid was killed"; fi
+grep -q 'not ours' "$T/kim2" && pass "hadr sampler: a loop of another run (other end time) is not killed" || fail "hadr sampler: another run's loop was killed"
+if ! kill -0 "$ours" 2>/dev/null && grep -q 'killed' "$T/kim3"; then pass "hadr sampler: its own replaced loop is killed"; else fail "hadr sampler: own loop not killed"; cat "$T/kim3"; fi
+kill "$decoy" "$ours" 2>/dev/null; wait "$decoy" "$ours" 2>/dev/null
 # a hung stream (node-level cut): killed after the stale time, GAP row, reconnect
 t0=$(secs)
 # (stale time 3 s: a slow CI runner may need up to about 2 s for the first row of a new stream)

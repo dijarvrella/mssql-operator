@@ -47,7 +47,7 @@ if [ "$MODE" = netns ]; then
   [ -n "$PID" ] || { echo "NO CUT: no process matching $TARGET_PATTERN in pod $TARGET_UID"; exit 3; }
 fi
 ipt() { if [ -n "$PID" ]; then nsenter -t "$PID" -n iptables "$@"; else iptables "$@"; fi; }
-probe() { if [ -n "$PID" ]; then nsenter -t "$PID" -n nc -z -w 2 "${1%:*}" "${1##*:}"; else nc -z -w 2 "${1%:*}" "${1##*:}"; fi >/dev/null 2>&1; }
+probe() { w=${2:-2}; if [ -n "$PID" ]; then nsenter -t "$PID" -n nc -z -w "$w" "${1%:*}" "${1##*:}"; else nc -z -w "$w" "${1%:*}" "${1##*:}"; fi >/dev/null 2>&1; }
 pinned() { ipt -S "$1" 1 2>/dev/null | grep -q -- "-j $2\$"; }
 repin() {
   for pair in INPUT:$CH_IN OUTPUT:$CH_OUT FORWARD:$CH_FWD; do
@@ -100,10 +100,21 @@ half=$((now + CUT_SECONDS / 2)) mid=0 reached=0 probes=0
 # One probe round as soon as the cut is hooked, then a check (re-pin, probes) at most every 5 s and at
 # least 1 s before the end: a short cut, or a slow start that ate into the cut, still gets measured
 # (the earlier loop slept up to 5 s first and skipped every check when the end came within that sleep).
-for t in $live; do
-  probes=$((probes + 1))
-  if probe "$t"; then reached=$((reached + 1)); echo "PROBE $t CONNECTED during the cut at $(date -u +%H:%M:%SZ)"; fi
-done
+# probe_round: each target once, only while the cut lasts: the clock is checked before each probe, nc waits
+# at most the time left, and a connection counts only when it completed before the end (a short cut must
+# not report a connection made after the rules expired as "CUT NOT EFFECTIVE").
+probe_round() {
+  for t in $live; do
+    tl=$((end - $(date +%s)))
+    [ "$tl" -gt 0 ] || return 0
+    [ "$tl" -le 2 ] || tl=2
+    probes=$((probes + 1))
+    if probe "$t" "$tl" && [ "$(date +%s)" -lt "$end" ]; then
+      reached=$((reached + 1)); echo "PROBE $t CONNECTED during the cut at $(date -u +%H:%M:%SZ)"
+    fi
+  done
+}
+probe_round
 while :; do
   left=$((end - $(date +%s)))
   [ "$left" -gt 1 ] || break
@@ -114,10 +125,7 @@ while :; do
   [ "$(date +%s)" -lt "$end" ] || break
   repin
   if [ "$mid" = 0 ] && [ "$(date +%s)" -ge "$half" ]; then mid=1; counters middle; fi
-  for t in $live; do
-    probes=$((probes + 1))
-    if probe "$t"; then reached=$((reached + 1)); echo "PROBE $t CONNECTED during the cut at $(date -u +%H:%M:%SZ)"; fi
-  done
+  probe_round
 done
 counters end
 if [ -z "$live" ]; then echo "CUT EFFECT NOT MEASURED (no probe target)"

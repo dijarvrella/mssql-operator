@@ -31,11 +31,21 @@ esac
 exit 0
 STUB
 chmod +x "$work/bin/iptables"
-# nc: connects unless the cut is hooked (NC_LEAK: always connects; NC_DOWN: never connects)
+# nc: connects unless the cut is hooked (NC_LEAK: always connects; NC_DOWN: never connects; NC_EXPIRY: during
+# the cut a probe waits up to its -w and connects only once the rules' --datestop (the kernel expiry) has
+# passed, as the real kernel would let it through)
 cat > "$work/bin/nc" <<'STUB'
 #!/bin/sh
 [ -n "${NC_DOWN:-}" ] && exit 1
 [ -n "${NC_LEAK:-}" ] && exit 0
+if [ -n "${NC_EXPIRY:-}" ] && [ -f "$IPT_LOG.cut" ]; then
+  w=2; while [ $# -gt 0 ]; do [ "$1" = -w ] && w=$2; shift; done
+  stop=$(sed -n 's/.*--datestop \([^ ]*\).*/\1/p' "$IPT_LOG" | head -1)
+  end=$(python3 -c 'import sys,calendar,time; print(calendar.timegm(time.strptime(sys.argv[1], "%Y-%m-%dT%H:%M:%S")))' "$stop")
+  give=$(( $(date +%s) + w ))
+  while [ "$(date +%s)" -lt "$give" ]; do [ "$(date +%s)" -ge "$end" ] && exit 0; sleep 0.2; done
+  exit 1
+fi
 [ -f "$IPT_LOG.cut" ] && exit 1
 exit 0
 STUB
@@ -90,6 +100,13 @@ out=$(NC_DOWN=1 PROBES="10.0.0.1:10250" CUT_SECONDS=1 RULES='IN -s 10.0.0.1 -j D
 if [[ "$out" == *"PROBE BASELINE 10.0.0.1:10250 unreachable before the cut"* ]] && [[ "$out" == *"CUT EFFECT NOT MEASURED"* ]]; then
   ok "helper: a probe target unreachable before the cut is not used"
 else bad "helper baseline (rc $rc): $out"; fi
+# a probe whose wait would run past the cut's end (the rules expire and it connects) is not a leak:
+# the helper caps nc -w at the time left and counts only connections completed before the end
+: > "$work/ipt.log"
+out=$(NC_EXPIRY=1 PROBES="10.0.0.1:10250 10.0.0.2:10250 10.0.0.3:10250" CUT_SECONDS=3 RULES='IN -s 10.0.0.1 -j DROP' helper 2>&1) && rc=0 || rc=$?
+if [ "$rc" = 0 ] && [[ "$out" != *"CUT NOT EFFECTIVE"* ]] && [[ "$out" != *"CONNECTED during the cut"* ]] && [[ "$out" == *RESTORED* ]]; then
+  ok "helper: probes are bounded by the time left; a connection after the end is not a leak"
+else bad "helper probe clock (rc $rc): $out"; fi
 
 # ---- 2./3. the scripts against a stubbed kubectl ------------------------------------------------
 cat > "$work/bin/kubectl" <<'STUB'

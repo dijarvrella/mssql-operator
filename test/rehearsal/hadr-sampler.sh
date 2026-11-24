@@ -96,7 +96,8 @@ while [ "$(now_ms)" -lt "$end" ]; do
   t=$(now_ms) rows="" err="" done=""
   { [ -n "$sqp" ] && kill -0 "$sqp" 2>/dev/null; } || { sq_close; sq_open; }
   if printf "%s\nRAISERROR(N'"'"'END_SAMPLE'"'"', 0, 1) WITH NOWAIT;\nGO\n" "$q" >&"$w" 2>/dev/null; then
-    while IFS= read -r -t 5 l <&"$r"; do
+    dl=$(( $(now_ms) + 5000 ))
+    while rem=$(( (dl - $(now_ms) + 999) / 1000 )); [ "$rem" -gt 0 ] && IFS= read -r -t "$rem" l <&"$r"; do
       case "$l" in END_SAMPLE) done=1; break ;; "") ;; *"|"*) rows="$rows$t|$l
 " ;; *) err="$err $l" ;; esac
     done
@@ -129,7 +130,8 @@ kill_loop() {
   pid=$(cat "$4.loop-pid" 2>/dev/null) || return 0
   rm -f "$4.loop-pid"
   [[ "$pid" =~ ^[0-9]+$ ]] || return 0
-  rh_k -n "$1" exec "$2" ${3:+-c "$3"} -- kill "$pid" >/dev/null 2>&1 </dev/null &
+  # Only if that pid is still this run's loop: its command line holds END_SAMPLE and this run's end time.
+  rh_k -n "$1" exec "$2" ${3:+-c "$3"} -- sh -c "$RH_KILL_IF_MARKED" kill-if-marked "$pid" END_SAMPLE "$end" >/dev/null 2>&1 </dev/null &
 }
 
 sample_pod() { # sample_pod NS POD CONTAINER END_MS FILE
