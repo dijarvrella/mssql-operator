@@ -145,6 +145,8 @@ func (r *Runner) window(key string) *Window {
 	defer r.mu.Unlock()
 	if r.windows == nil {
 		r.windows = map[string]*Window{}
+	}
+	if r.written == nil {
 		r.written = map[string]time.Time{}
 	}
 	w, ok := r.windows[key]
@@ -351,6 +353,9 @@ func (r *Runner) apply(ctx context.Context, listed *sqlv1alpha1.SQLInstanceSet, 
 	// Read before SetStatusCondition: prev points into the slice it updates in place.
 	wasTrue := prev != nil && prev.Status == metav1.ConditionTrue
 	r.mu.Lock()
+	if r.written == nil {
+		r.written = map[string]time.Time{}
+	}
 	last := r.written[key]
 	r.mu.Unlock()
 	if !changed && (prev.Message == res.Message || r.now().Sub(last) < messageRefresh) {

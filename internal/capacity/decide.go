@@ -313,13 +313,14 @@ func Decide(in Inputs) Result {
 			return Result{Reason: ReasonLayoutUneven, Finding: gated[0], Message: fmt.Sprintf("%s; not recommended: the layout is uneven (%s) and the planner is on, so spreading the copies evenly may fix it. %s",
 				describe(gated[0]), unevenWhy, head)}
 		}
-		if covered := in.Now.Sub(in.Ticks[0].At); covered < SetCPUWindow {
+		covered := in.Now.Sub(in.Ticks[0].At)
+		if covered < SetCPUWindow {
 			// Headroom is a claim about every rule's window; before the longest one is measured it
 			// is not known (review of #54).
 			return Result{Reason: ReasonNotMeasured, KeepPrevious: true, Message: fmt.Sprintf("measured for %s of the %s the longest rule needs; no rule holds so far. %s",
 				covered.Round(time.Minute), SetCPUWindow, head)}
 		}
-		return Result{Reason: ReasonHeadroom, Message: head}
+		return Result{Reason: ReasonHeadroom, Message: fmt.Sprintf("%s Measured over the last %s.", head, covered.Round(time.Minute))}
 	}
 	f := found[0]
 	what := describe(f)
@@ -421,6 +422,5 @@ func headroom(in Inputs, last Tick) string {
 	if len(noLimit) > 0 {
 		p = append(p, "no CPU limit on "+strings.Join(noLimit, ", ")+" (the CPU rules are judged against limits only, so not for them)")
 	}
-	measured := in.Now.Sub(in.Ticks[0].At).Round(time.Minute)
-	return fmt.Sprintf("Now: %s; measured over the last %s.", strings.Join(p, "; "), measured)
+	return fmt.Sprintf("Now: %s.", strings.Join(p, "; "))
 }

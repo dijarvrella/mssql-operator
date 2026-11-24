@@ -241,7 +241,7 @@ func TestHeadroomAndNotMeasured(t *testing.T) {
 		t.Fatalf("%+v", r)
 	}
 	for _, want := range []string{"set CPU 20% of limits", "busiest member", "lowest page life expectancy 5000 s", "10.0 copies per member (max 100)",
-		"fullest data volume 40%", "most worker threads 9% of max", "measured over the last 1h30m0s"} {
+		"fullest data volume 40%", "most worker threads 9% of max", "Measured over the last 1h30m0s"} {
 		if !strings.Contains(r.Message, want) {
 			t.Errorf("headroom message lacks %q: %s", want, r.Message)
 		}
@@ -251,7 +251,7 @@ func TestHeadroomAndNotMeasured(t *testing.T) {
 	}
 	// Just after a restart or a leader change: a few quiet minutes are not headroom.
 	r = decide(series(t0, 0, nil), nil)
-	if r.Reason != ReasonNotMeasured || !r.KeepPrevious || strings.Contains(r.Message, "measured over the last 0s") {
+	if r.Reason != ReasonNotMeasured || !r.KeepPrevious || strings.Contains(r.Message, "easured over the last") {
 		t.Fatalf("an empty window: %+v", r)
 	}
 	if r := decide(series(t0, 5, nil), nil); r.Reason != ReasonNotMeasured || !strings.Contains(r.Message, "measured for 5m0s of the 1h0m0s") {
