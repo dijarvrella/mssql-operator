@@ -138,6 +138,10 @@ func (c *fakeCluster) Query(_ context.Context, t instanceset.Target, batch strin
 	if batch == LogBackupsSQL {
 		return c.queryLogBackups(m, args), nil
 	}
+	if batch == CopySeedingSQL {
+		v := c.copySeed[args[1].(string)]
+		return [][]string{{v[0], v[1]}}, nil
+	}
 	if batch == RestoredFilesSQL {
 		var out [][]string
 		for _, f := range c.restoredFiles[m.server] {

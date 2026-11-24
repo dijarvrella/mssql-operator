@@ -240,6 +240,9 @@ func (r *Reconciler) maybeStartMove(ctx context.Context, st *state) (time.Durati
 	if ok, msg := r.plannedMovesAllowed(st.set); !ok {
 		return refuse(msg + ": " + why)
 	}
+	if c := st.copyChange(); c != nil {
+		return refuse(fmt.Sprintf("a copy change (%s, step %s) is open; a planned move waits until it ends: %s", copyLabel(c), c.Step, why))
+	}
 	if to == "-" {
 		return refuse(why)
 	}

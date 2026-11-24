@@ -64,6 +64,8 @@ func main() {
 	var enableHTTP2 bool
 	var enableLegacy bool
 	var allowPlannedMoves bool
+	var allowCopyMoves bool
+	var testFaultInjection bool
 	var allowAutomaticResync, allowAutomaticRejoin bool
 	var moveSourcesFile string
 	var capacitySampler bool
@@ -92,6 +94,13 @@ func main() {
 		"Allow SQLInstanceSet spec.failover.plannedMoves=true to take effect. Off by default and set by no manifest: "+
 			"the planned move (OFFLINE, FORCE_FAILOVER_ALLOW_DATA_LOSS, SET ROLE, RESUME) is enabled only after design "+
 			"tests T01 and T03 pass in the test environment.")
+	flag.BoolVar(&allowCopyMoves, "allow-copy-moves", false,
+		"Let the operator add, move and remove copies of databases between members (copy changes: ADD REPLICA, "+
+			"seeding, REMOVE REPLICA, drop of the old copy) and run the rebalance planner for sets with "+
+			"spec.rebalance.enabled. Off by default: an open copy change pauses and the planner only reports.")
+	flag.BoolVar(&testFaultInjection, "test-fault-injection", false,
+		"TEST ONLY (dev failure test T32): honour SQLOP_FAULT_AT=<copy change step>, which stops the process right after "+
+			"that step is recorded. Without this flag SQLOP_FAULT_AT is ignored. Never set in production.")
 	flag.BoolVar(&allowAutomaticResync, "allow-automatic-resync", false,
 		"Let the operator send SET (ROLE = SECONDARY) / RESUME by itself outside a move it made (a replica its "+
 			"primary shows SUSPEND_FROM_PARTNER) and demote a returned stale primary. Off by default: it only reports.")
@@ -223,6 +232,8 @@ func main() {
 		EnableLegacyControllers: enableLegacy,
 		EnableLegacyWebhooks:    enableLegacy && os.Getenv("ENABLE_WEBHOOKS") != "false",
 		AllowPlannedMoves:       allowPlannedMoves,
+		AllowCopyMoves:          allowCopyMoves,
+		CopyMoveFaultAt:         faultAt(testFaultInjection),
 		AllowAutomaticResync:    allowAutomaticResync,
 		AllowAutomaticRejoin:    allowAutomaticRejoin,
 		MemberCheckGrace:        memberCheckGrace,
@@ -249,4 +260,14 @@ func main() {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}
+}
+
+// faultAt is SQLOP_FAULT_AT, honoured only with --test-fault-injection (inert otherwise).
+func faultAt(enabled bool) string {
+	v := os.Getenv("SQLOP_FAULT_AT")
+	if !enabled || v == "" {
+		return ""
+	}
+	setupLog.Info("TEST FAULT INJECTION is on: the operator stops right after recording this copy change step", "SQLOP_FAULT_AT", v)
+	return v
 }

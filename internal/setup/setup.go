@@ -59,6 +59,10 @@ type Options struct {
 	// --member-check-slow (default 2 s): a check answered after more than this is reported slow.
 	MemberCheckGrace time.Duration
 	MemberCheckSlow  time.Duration
+	// AllowCopyMoves is --allow-copy-moves (default false): copy changes and the rebalance planner.
+	AllowCopyMoves bool
+	// CopyMoveFaultAt is SQLOP_FAULT_AT (dev failure test T32 only): stop after recording that step.
+	CopyMoveFaultAt string
 	// InstanceSet lets tests replace the SQL client and resolver; nil uses the production ones.
 	InstanceSet *instanceset.Reconciler
 	// DatabaseGroup lets tests replace the group controller's SQL access; nil uses the real one.
@@ -106,8 +110,13 @@ func Controllers(mgr ctrl.Manager, opts Options) error {
 	gr.AllowAutomaticResync = opts.AllowAutomaticResync
 	gr.AllowAutomaticRejoin = opts.AllowAutomaticRejoin
 	gr.CheckGrace, gr.CheckSlow = opts.MemberCheckGrace, opts.MemberCheckSlow
+	gr.AllowCopyMoves = opts.AllowCopyMoves
+	gr.FaultAt = opts.CopyMoveFaultAt
 	if err := gr.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("SQLDatabaseGroup controller: %w", err)
+	}
+	if err := (&group.Rebalancer{AllowCopyMoves: opts.AllowCopyMoves, AllowPlannedMoves: opts.AllowPlannedMoves}).SetupWithManager(mgr); err != nil {
+		return fmt.Errorf("rebalance planner: %w", err)
 	}
 	rr := opts.ResourceGovernor
 	if rr == nil {

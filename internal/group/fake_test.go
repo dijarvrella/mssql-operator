@@ -63,6 +63,8 @@ type fakeAG struct {
 	joinedAt time.Time
 	// groupID is sys.availability_groups.group_id (CREATE assigns it, JOIN copies the primary's)
 	groupID string
+	// seedPending: joined while its server was in holdSeed; it stays being seeded until cleared
+	seedPending bool
 }
 
 // err41180 is the error a JOIN returned in run 44322899497.
@@ -178,6 +180,12 @@ type fakeCluster struct {
 	// the same sys.availability_replicas.session_timeout). A replica without an entry has SQL
 	// Server's default, 10.
 	timeouts map[string]map[string]int32
+	// copySeed answers CopySeedingSQL per replica server: the automatic seeding row
+	// ("STATE|failure|error") and the physical progress ("bytes|size"); unset = empty strings.
+	copySeed map[string][2]string
+	// holdSeed: replicas JOINed on these servers stay being seeded (seedPending) whatever seedDone
+	// says, while the other replicas stay SYNCHRONIZED.
+	holdSeed map[string]bool
 }
 
 func newFakeCluster() *fakeCluster {
@@ -228,6 +236,7 @@ var (
 	reFile     = regexp.MustCompile(`(?:URL|DISK) = N'([^']+)'`)
 	reLogDB    = regexp.MustCompile(`(?:BACKUP|RESTORE) LOG \[([^\]]+)\]`)
 	reReq      = regexp.MustCompile(`REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT = (\d+)`)
+	reDropDB   = regexp.MustCompile(`DROP DATABASE \[([^\]]+)\]`)
 	// a replica definition (CREATE, ADD REPLICA) carrying SESSION_TIMEOUT, and MODIFY REPLICA of it
 	reDefTimeout    = regexp.MustCompile(`N'([^']+)' WITH \(ENDPOINT_URL[^)]*?SESSION_TIMEOUT = (\d+)`)
 	reModifyTimeout = regexp.MustCompile(`MODIFY REPLICA ON N'([^']+)' WITH \(SESSION_TIMEOUT = (\d+)\)`)
@@ -351,7 +360,7 @@ func (c *fakeCluster) execJoin(m *fakeMember, batch string) error {
 		m.ags[ag] = &fakeAG{role: roleSECONDARY, seq: pa.seq, servers: pa.servers, lsn: 0, db: pa.db, awaitingDB: true, groupID: pa.groupID}
 		return nil
 	}
-	m.ags[ag] = &fakeAG{role: roleSECONDARY, seq: pa.seq, servers: pa.servers, lsn: pa.lsn, db: pa.db, joinedAt: c.clock(), groupID: pa.groupID}
+	m.ags[ag] = &fakeAG{role: roleSECONDARY, seq: pa.seq, servers: pa.servers, lsn: pa.lsn, db: pa.db, joinedAt: c.clock(), groupID: pa.groupID, seedPending: c.holdSeed[m.server]}
 	if c.joinErrResolving[m.server] > 0 {
 		c.joinErrResolving[m.server]--
 		m.ags[ag].role = roleRESOLVING
@@ -643,8 +652,18 @@ func (c *fakeCluster) execReseed(m *fakeMember, k, batch string) error {
 				}
 			}
 		}
+		m.dropDatabase(batch)
 	}
 	return nil
+}
+
+// dropDatabase: the batch drops the database when it exists and is not ONLINE, group or not.
+func (m *fakeMember) dropDatabase(batch string) {
+	if mm := reDropDB.FindStringSubmatch(batch); mm != nil {
+		if d, ok := m.dbs[mm[1]]; ok && d.State != stateONLINE {
+			delete(m.dbs, mm[1])
+		}
+	}
 }
 
 // execTimeout applies MODIFY REPLICA ... WITH (SESSION_TIMEOUT = n): on the primary only, at
@@ -758,7 +777,7 @@ func (c *fakeCluster) settle() {
 
 // seedTarget: a secondary joined with automatic seeding while seeding has not finished.
 func (c *fakeCluster) seedTarget(a *fakeAG) bool {
-	return a != nil && !c.seedDone && a.role == roleSECONDARY && !a.awaitingDB && !a.suspended
+	return a != nil && (!c.seedDone || a.seedPending) && a.role == roleSECONDARY && !a.awaitingDB && !a.suspended
 }
 
 // seedRow is one open sys.dm_hadr_automatic_seeding row (no completion_time) on the source, as
@@ -852,7 +871,7 @@ func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*Member
 						ri.SyncState = syncNOT
 					} else if o.ags[name].suspended {
 						ri.Suspended, ri.SyncState, ri.SuspendReason = true, syncNOT, nz(o.ags[name].suspendReason, suspendFromPartner)
-					} else if c.seedDone && o.ags[name].role == roleSECONDARY {
+					} else if c.seedDone && !o.ags[name].seedPending && o.ags[name].role == roleSECONDARY {
 						ri.SyncState = stateSYNCED
 					} else if c.seedTarget(o.ags[name]) {
 						ri.SyncState, ri.LastHardened = syncNOT, "0"

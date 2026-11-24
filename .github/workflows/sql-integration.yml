@@ -165,6 +165,7 @@ jobs:
             {"part":"stale-primary","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServer(StalePrimaryWait|LargeRejoin)$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"disk":8,"timeout":20},
             {"part":"move-disk","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"pkg":"move","tests":"^TestSQLServerMove$","instanceset":"","rg":false,"envtest":true,"host":false,"longname":false,"disk":4,"timeout":20},
             {"part":"move-s3","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"pkg":"move","s3":true,"tests":"^TestSQLServerMove$","instanceset":"","rg":false,"envtest":true,"host":false,"longname":false,"disk":4,"timeout":25},
+            {"part":"copy-move","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerCopyMoves$","instanceset":"","rg":false,"envtest":true,"host":false,"longname":false,"disk":4,"timeout":20},
             {"part":"failover-boundary","set":"dispatch","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerFailoverBoundary$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"disk":4,"timeout":30}
           ]'
           pick() { printf '%s' "$catalogue" | jq -c "$1"; }

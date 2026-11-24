@@ -185,6 +185,12 @@ type Reconciler struct {
 
 	// crashAt (tests only) simulates a process stop at a named point: true = return there.
 	crashAt func(point string) bool
+	// AllowCopyMoves is --allow-copy-moves: copy changes (AddCopy, MoveCopy, RemoveCopy) are taken
+	// and driven only with it (docs/design/18-scale-out.md 5.3); off, an open change pauses.
+	AllowCopyMoves bool
+	// FaultAt (SQLOP_FAULT_AT, dev failure tests T32 only) stops the process right after a copy
+	// change step of that name is recorded, before its statement.
+	FaultAt string
 
 	jobsMu sync.Mutex
 	jobs   *jobRunner
@@ -203,6 +209,8 @@ type Reconciler struct {
 // +kubebuilder:rbac:groups=sqlop.digitaldisruptors.tech,resources=sqldatabasegroups/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=sqlop.digitaldisruptors.tech,resources=sqldatabasegroups/finalizers,verbs=update
 // +kubebuilder:rbac:groups=sqlop.digitaldisruptors.tech,resources=sqlinstancesets,verbs=get;list;watch
+// +kubebuilder:rbac:groups=sqlop.digitaldisruptors.tech,resources=sqlinstancesets/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=sqlop.digitaldisruptors.tech,resources=sqldatabasemoves,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=discovery.k8s.io,resources=endpointslices,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;list;create;update;delete
@@ -244,6 +252,8 @@ type state struct {
 	// held are the members whose check failed in this pass but which are within the member check
 	// grace (SnapshotCache.Held): the pass decides nothing and changes no condition (SQLOP-21).
 	held []string
+	// crashed (tests only): a simulated process stop; the reconcile ends without another write.
+	crashed bool
 }
 
 func (r *Reconciler) now() time.Time {
@@ -295,7 +305,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, err
 	}
 	st.set = set
-	st.members = Members(g, set)
+	st.members = changeMembers(g, Members(g, set))
 	if p := g.Status.Placement; p == nil || len(p.Members) == 0 {
 		// no recorded placement yet: a bootstrapped group records it from its primary's replicas
 		// (a fixed one too: its spec list may already differ from them); until then, and before
@@ -305,7 +315,11 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			st.members = observationMembers(set)
 		}
 	}
-	st.extra = changeExtra(g)
+	for _, m := range changeExtra(g) {
+		if !slices.Contains(st.members, m) {
+			st.extra = append(st.extra, m)
+		}
+	}
 	if problems := Validate(g, set); len(problems) > 0 {
 		return r.invalid(ctx, st, strings.Join(problems, "; "))
 	}
@@ -358,6 +372,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		r.beforeDrive(st)
 	}
 	requeue, err := r.drive(ctx, st)
+	if st.crashed {
+		return ctrl.Result{}, nil // a simulated process stop: nothing more is written
+	}
 	if err != nil {
 		if apierrors.IsConflict(err) {
 			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
@@ -781,7 +798,7 @@ func (r *Reconciler) drive(ctx context.Context, st *state) (time.Duration, error
 		g.Status.AvailabilityGroupName = st.ag
 	}
 	bootstrapped := g.Status.AvailabilityGroupName != ""
-	unobserved := len(st.snaps) < len(st.members)
+	unobserved := !st.membersObserved()
 	switch {
 	case !exists && !bootstrapped:
 		return r.bootstrap(ctx, st)
@@ -795,8 +812,8 @@ func (r *Reconciler) drive(ctx context.Context, st *state) (time.Duration, error
 		}
 		return r.block(st, "NoPrimary", "no member that answered reports PRIMARY for "+st.ag+". "+manualRecovery(st, ""))
 	}
-	if msg := st.membershipDrift(); msg != "" {
-		return r.block(st, reasonMembershipDrift, msg)
+	if d, done, err := r.membership(ctx, st); done || err != nil {
+		return d, err
 	}
 	if d, done, err := r.joinNext(ctx, st); done || err != nil {
 		return d, err
@@ -816,7 +833,30 @@ func (r *Reconciler) drive(ctx context.Context, st *state) (time.Duration, error
 	return r.maybeStartMove(ctx, st)
 }
 
+// membersObserved: every placement member's snapshot was read in this pass.
+func (st *state) membersObserved() bool {
+	for _, m := range st.members {
+		if st.snaps[m] == nil {
+			return false
+		}
+	}
+	return true
+}
+
+// membership blocks on replicas that differ from the placement (outside a copy change), then runs
+// the open copy change or takes a new request (copychange.go).
+func (r *Reconciler) membership(ctx context.Context, st *state) (time.Duration, bool, error) {
+	if msg := st.membershipDrift(); msg != "" {
+		d, err := r.block(st, reasonMembershipDrift, msg)
+		return d, true, err
+	}
+	return r.runCopyChange(ctx, st)
+}
+
 func (r *Reconciler) primaryUnobserved(st *state) (time.Duration, error) {
+	if c := st.copyChange(); c != nil {
+		setCond(st.g, sqlv1alpha1.ConditionCopyMove, metav1.ConditionTrue, "Paused", fmt.Sprintf("%s paused at step %s: the primary %s is not observed", copyLabel(c), c.Step, st.g.Status.Primary))
+	}
 	st.g.Status.Phase = PhasePending
 	setCond(st.g, CondReady, metav1.ConditionUnknown, "PrimaryUnobserved",
 		"the recorded primary "+st.g.Status.Primary+" cannot be read; nothing is changed and the address is kept; automatic failover is SQLOP-6")
@@ -1305,18 +1345,20 @@ func (st *state) membershipDrift() string {
 	}
 	var missing, extra []string
 	want := map[string]bool{}
+	// a copy change's target and source may or may not be defined while it runs (copychange.go)
+	ignore := st.copyDriftIgnores()
 	for _, m := range st.members {
 		pod := instanceset.PodName(st.set, m)
 		want[pod] = true
 		if i := st.remedyIndex(m); i >= 0 && isRejoin(st.g.Status.Resync[i].Rung) {
 			continue // removed and re-added by the ladder's rejoin
 		}
-		if !defined[pod] {
+		if !defined[pod] && !ignore[m] {
 			missing = append(missing, m)
 		}
 	}
 	for server := range defined {
-		if !want[server] {
+		if !want[server] && !ignore[server] {
 			extra = append(extra, server)
 		}
 	}
@@ -1325,7 +1367,7 @@ func (st *state) membershipDrift() string {
 	}
 	sort.Strings(extra)
 	return fmt.Sprintf("placement members and the replicas of %s differ (not defined: %v; not in placement: %v); "+
-		"adding or removing a replica is not implemented yet, nothing is changed", st.ag, missing, extra)
+		"a replica is added or removed only by a copy change (status.placement.change); nothing is changed", st.ag, missing, extra)
 }
 
 // secondaryStates returns the primary's view of each secondary.
