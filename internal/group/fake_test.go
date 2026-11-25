@@ -648,7 +648,12 @@ func (c *fakeCluster) execReseed(m *fakeMember, k, batch string) error {
 		c.restored[m.server][db] = b.last
 		c.restoredFiles[m.server] = append(c.restoredFiles[m.server], b.path)
 	case kModify:
-		delete(c.manualSeed, reAdd.FindStringSubmatch(strings.Replace(batch, "MODIFY REPLICA", "ADD REPLICA", 1))[1])
+		srv := reAdd.FindStringSubmatch(strings.Replace(batch, "MODIFY REPLICA", "ADD REPLICA", 1))[1]
+		if strings.Contains(batch, "SEEDING_MODE = MANUAL") {
+			c.manualSeed[srv] = true
+		} else {
+			delete(c.manualSeed, srv)
+		}
 	case kDropCopy:
 		for name, a := range m.ags {
 			if strings.Contains(batch, "N'"+name+"'") {

@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -151,17 +152,27 @@ func groupOpen(g *sqlv1alpha1.SQLDatabaseGroup) (sqlv1alpha1.LayoutAction, bool)
 // most this long for disk numbers (a member that does not answer is "unknown").
 const volumeReadBound = 5 * time.Second
 
-// volumes reads each reachable member's data volume use in percent (absent = unknown), in
-// parallel, each read bounded. Read only; called only when the planner is about to act.
-func (b *Rebalancer) volumes(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet) map[string]int32 {
+// memberReadings is what the planner reads from the members over SQL before it acts: each
+// member's data volume use in percent and the size of each database it holds (MB, as
+// DatabaseInfo.SizeMB of the member check: data and log files). Absent = unknown.
+type memberReadings struct {
+	volumes map[string]int32
+	sizes   map[string]map[string]int64
+}
+
+// readings reads each reachable member's data volume use and database sizes, in parallel, each
+// member bounded. Read only; called only when the planner is about to act.
+func (b *Rebalancer) readings(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet) memberReadings {
 	out := map[string]int32{}
+	sizes := map[string]map[string]int64{}
+	res := memberReadings{volumes: out, sizes: sizes}
 	if b.Query == nil {
-		return out
+		return res
 	}
 	ref := set.Spec.SAPasswordSecretRef
 	sec := &corev1.Secret{}
 	if err := b.reader().Get(ctx, client.ObjectKey{Namespace: set.Namespace, Name: ref.Name}, sec); err != nil {
-		return out
+		return res
 	}
 	pw := string(sec.Data[ref.Key])
 	var mu sync.Mutex
@@ -175,15 +186,48 @@ func (b *Rebalancer) volumes(ctx context.Context, set *sqlv1alpha1.SQLInstanceSe
 			defer wg.Done()
 			cctx, cancel := context.WithTimeout(ctx, volumeReadBound)
 			defer cancel()
-			total, avail, ok := ReadVolume(cctx, b.Query, instanceset.Target{Host: ip, Port: SQLPort, User: "sa", Password: pw})
+			t := instanceset.Target{Host: ip, Port: SQLPort, User: "sa", Password: pw}
+			total, avail, ok := ReadVolume(cctx, b.Query, t)
+			dbs := ReadDatabaseSizes(cctx, b.Query, t)
+			mu.Lock()
 			if ok {
-				mu.Lock()
 				out[name] = int32((total - avail) * 100 / total)
-				mu.Unlock()
 			}
+			if dbs != nil {
+				sizes[name] = dbs
+			}
+			mu.Unlock()
 		}(ms.Name, ms.PodIP)
 	}
 	wg.Wait()
+	return res
+}
+
+// DatabaseSizesSQL reads the size of every user database of an instance in MB (data and log
+// files, sys.master_files: the SizeMB of the member check's databases).
+const DatabaseSizesSQL = `SET NOCOUNT ON;
+SELECT d.name, CAST(SUM(CAST(mf.size AS bigint)) * 8 / 1024 AS nvarchar(30))
+FROM sys.databases d JOIN sys.master_files mf ON mf.database_id = d.database_id
+WHERE d.database_id > 4 GROUP BY d.name;`
+
+// ReadDatabaseSizes returns database name -> size in MB of a member (nil when unknown).
+func ReadDatabaseSizes(ctx context.Context, q Querier, t instanceset.Target) map[string]int64 {
+	if q == nil {
+		return nil
+	}
+	rows, err := q.Query(ctx, t, DatabaseSizesSQL)
+	if err != nil {
+		return nil
+	}
+	out := map[string]int64{}
+	for _, r := range rows {
+		if len(r) < 2 {
+			continue
+		}
+		if mb, err := strconv.ParseInt(r[1], 10, 64); err == nil && mb > 0 {
+			out[r[0]] = mb
+		}
+	}
 	return out
 }
 
@@ -195,7 +239,8 @@ func volumePercent(v map[string]int32, m string) int32 {
 }
 
 // planInput builds the planner's members and groups from recorded state.
-func planInput(set *sqlv1alpha1.SQLInstanceSet, groups []sqlv1alpha1.SQLDatabaseGroup, volumes map[string]int32, now time.Time) ([]placement.Member, []placement.Group, []string) {
+func planInput(set *sqlv1alpha1.SQLInstanceSet, groups []sqlv1alpha1.SQLDatabaseGroup, rd memberReadings, now time.Time) ([]placement.Member, []placement.Group, []string) {
+	volumes := rd.volumes
 	status := map[string]sqlv1alpha1.MemberStatus{}
 	for _, ms := range set.Status.Members {
 		status[ms.Name] = ms
@@ -228,6 +273,9 @@ func planInput(set *sqlv1alpha1.SQLInstanceSet, groups []sqlv1alpha1.SQLDatabase
 	for i := range groups {
 		g := &groups[i]
 		pg := placement.Group{Name: g.Name, Primary: g.Status.Primary, Spec: g.Spec.Placement.Members, Eligible: groupEligible(g, now)}
+		// the database size as its recorded primary reports it (0 = unknown: ordered after every
+		// known size, then by name; the first, read-free pass knows no size)
+		pg.SizeMB = rd.sizes[g.Status.Primary][g.Spec.DatabaseName]
 		if p := g.Status.Placement; p != nil {
 			pg.Members = append(pg.Members, p.Members...)
 			if p.Change != nil && p.Change.To != "" && !contains(pg.Members, p.Change.To) && !copyAborting(p.Change.Step) {
@@ -289,9 +337,9 @@ func (b *Rebalancer) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// Plan first without disk numbers: only when the switches are on and the gates pass is any
 	// member read over SQL (review of #53: the planner sends nothing to SQL while it is off or
 	// held), then plan again with them.
-	pass := b.plan(set, groups, holding, nil, now)
+	pass := b.plan(set, groups, holding, memberReadings{}, now)
 	if pass.gate == "" && pass.result.Action != nil {
-		pass = b.plan(set, groups, holding, b.volumes(ctx, set), now)
+		pass = b.plan(set, groups, holding, b.readings(ctx, set), now)
 	}
 	// the request first: a window slot and lastAction are recorded only for a request really sent
 	sent := false
@@ -322,8 +370,8 @@ type rebalancePass struct {
 }
 
 // plan decides one pass: gates, window, planner (design 6.3-6.5). Pure apart from the clock.
-func (b *Rebalancer) plan(set *sqlv1alpha1.SQLInstanceSet, groups []sqlv1alpha1.SQLDatabaseGroup, holding []string, volumes map[string]int32, now time.Time) rebalancePass {
-	members, pgroups, notReady := planInput(set, groups, volumes, now)
+func (b *Rebalancer) plan(set *sqlv1alpha1.SQLInstanceSet, groups []sqlv1alpha1.SQLDatabaseGroup, holding []string, rd memberReadings, now time.Time) rebalancePass {
+	members, pgroups, notReady := planInput(set, groups, rd, now)
 	standard := instanceset.Edition(set).IsStandard()
 	rb := set.Spec.Rebalance
 	if rb == nil {

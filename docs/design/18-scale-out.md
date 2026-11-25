@@ -390,10 +390,10 @@ move's state.
 | Step | Action | Preconditions (checked from a fresh read) | Done when |
 |---|---|---|---|
 | `Planned` | record change, generation +1 | group `Healthy`, no transition, no ladder rung, every replica `SYNCHRONIZED` and promotable, REQUIRED in effect = spec, no backup Lease, T has no database or group of that name (stale-copy check, `controller.go:883`), T below `maxCopiesPerMember`, and T's data volume, read from T itself (`sys.dm_os_volume_stats`), known, with at least 1.5 x the database's size free and not above `maxDataVolumePercent` with the copy (as built, review of #53) | recorded; a refusal is recorded as `lastAbort` ("refused: ...", T or none) and the planner backs off from that target (or, without one, that group) for 30 min |
-| `AddReplica` | on the primary: `ADD REPLICA ON T` with `SEEDING_MODE = AUTOMATIC`, `SYNCHRONOUS_COMMIT`, `FAILOVER_MODE = EXTERNAL`, `SESSION_TIMEOUT` of the set (`AddReplicaSQL`, `sql.go:186`) | as above | the primary defines T |
+| `AddReplica` | on the primary: `ADD REPLICA ON T` with `SEEDING_MODE = AUTOMATIC` whatever `spec.seeding.mode` says (as built after dev 2026-11-25: a group created by a SQLDatabaseMove is `Manual`, its copy move added T with `MANUAL` and waited for a restored copy nobody makes; `seedingModeFor`), `SYNCHRONOUS_COMMIT`, `FAILOVER_MODE = EXTERNAL`, `SESSION_TIMEOUT` of the set (`AddReplicaSQL`, `sql.go:186`) | as above | the primary defines T |
 | `Join` | take a seeding slot on T (`sqlop-seedslot-<set>-T-<n>`, `seeding.go:68`) and the seed Lease; on T: `JOIN WITH (CLUSTER_TYPE = EXTERNAL)` + `GRANT CREATE ANY DATABASE` (`JoinSQL`), then `SET (ROLE = SECONDARY)` if RESOLVING | tenant login on T (`loginOnMember`) | T's local role is SECONDARY |
 | `Seeding` | watch `sys.dm_hadr_automatic_seeding` / `sys.dm_hadr_physical_seeding_stats` on the primary | | the primary shows T `SYNCHRONIZED`, connected, not suspended |
-| `Settle` | none | | T stayed so for `settleSeconds` (30 s); slot and seed Lease released |
+| `Settle` | for a `Manual` group, once T has settled: on the primary `MODIFY REPLICA ON T WITH (SEEDING_MODE = MANUAL)` (`SeedingModeSQL`), before the change ends (`AddCopy`) or S is removed (`MoveCopy`); idempotent, sent again on failure | | T stayed so for `settleSeconds` (30 s); slot and seed Lease released |
 | `RemoveSource` | generation +1; on the primary: `REMOVE REPLICA ON S` (`RemoveReplicaSQL`, `sql.go:120`); `status.placement.members` = members - S + T in the same status write that records the step | S is not the primary; without S at least REQUIRED (1) secondaries are `SYNCHRONIZED` (T counts); for `MoveCopy` also every other replica of the group (the placement and T, besides the primary and S) `SYNCHRONIZED` on the primary, else it waits and takes the way back after 1 h (as built, review of #53: with a third replica down T alone would meet REQUIRED and S's removal would leave one healthy secondary); no planned move open | the primary no longer defines S |
 | `DetachSource` | generation +1; on S: `DROP AVAILABILITY GROUP` (`DropGroupSQL`, guarded in the batch: refuses on a PRIMARY or a writable database, `sql.go:129-150`) | S reachable (else deferred, below) | S has no group of that name |
 | `DropSourceCopy` | on S: `DROP DATABASE` of the RESTORING copy (`DropCopySQL`, guarded; never an ONLINE copy) | S reachable | no copy on S |
@@ -432,6 +432,11 @@ is impossible on Standard (6.8).
   `sys.dm_hadr_automatic_seeding`), no progress in `sys.dm_hadr_physical_seeding_stats` for 15 min, seeding longer than
   `max(30 min, 3 x size / 20 MB/s)`, T unhealthy for 10 min, the `abort-copy-move` annotation, a ladder rung started on
   another replica of the group. The group never had fewer than its copies at any point, so the abort loses nothing.
+  To let the planner try that target again before the 6 h (or a refused target before its 30 min) are over, once the
+  cause is fixed, a person removes the record from the group's status:
+  `kubectl patch sqldatabasegroup <g> --subresource=status --type=json -p '[{"op":"remove","path":"/status/placement/lastAbort"}]'`
+  (and `/status/placement/lastRefusal` for a refusal). The group's reconciler writes status with a merge patch from
+  what it read and never restores either field from memory; the next planner pass sees no back-off.
 - **After `RemoveSource` there is no way back**, only forward: the new layout is complete (T is SYNCHRONIZED); the
   remaining steps only clean S.
 - **The primary changes during a change** (a person's planned move, a manual failover): every step reads and acts on
@@ -486,7 +491,12 @@ In this order, first that applies:
 4. Copies: if not even, source = member with most copies (ties: most primaries, then name), target = member with
    fewest copies (ties: fewest primaries, then name). Candidate groups: managed, eligible (5.3 `Planned`
    preconditions), holding a **secondary** on the source and nothing on the target, no `lastAbort` for that target in
-   6 h. Pick the smallest database (`SizeMB` from the primary's snapshot, `observe.go:41`), then name. A move is
+   6 h. Pick the smallest database, then name. As built (dev 2026-11-25): the runner reads every database's size
+   (`DatabaseSizesSQL`, data and log files, the same as `SizeMB` of the member check) from each member before it
+   acts, together with the data volumes, and takes a group's size from its recorded primary; a size it could not read
+   counts as unknown and sorts after every known size. Before, no size reached the planner and "smallest" was "first
+   by name". Ties between sources are broken by name ascending (`a` before `b`; the code took `b` first by reversing
+   the target comparator), also for rule 5. A move is
    planned only when copies(source) - copies(target) >= 2; then it strictly lowers the spread, so the planner
    converges and never oscillates. No candidate: next target, then next source; none at all: `LayoutUneven` reason
    `NoCandidate`.

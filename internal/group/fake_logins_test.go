@@ -206,6 +206,13 @@ func (c *fakeCluster) Query(_ context.Context, t instanceset.Target, batch strin
 		}
 		return [][]string{{strconv.FormatInt(v[0], 10), strconv.FormatInt(v[1], 10)}}, nil
 	}
+	if batch == DatabaseSizesSQL {
+		var out [][]string
+		for name, d := range m.dbs {
+			out = append(out, []string{name, strconv.FormatInt(max(d.SizeMB, 1), 10)})
+		}
+		return out, nil
+	}
 	if batch == CopySeedingSQL {
 		v := c.copySeed[args[1].(string)]
 		return [][]string{{v[0], v[1]}}, nil

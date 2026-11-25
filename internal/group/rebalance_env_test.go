@@ -245,3 +245,24 @@ func (q *countingQuerier) calls() int {
 	defer q.mu.Unlock()
 	return q.n
 }
+
+// dev 2026-11-25: the planner never received database sizes, so "smallest first" was "first by
+// name". The runner reads them from the recorded primary (DatabaseSizesSQL) before it acts: of
+// two groups short of a copy, the smaller (g1) gets its copy first although g0 sorts first by name.
+func TestEnvRebalanceSmallestDatabaseFirst(t *testing.T) {
+	h := newHarness(t, "")
+	h.recordedGroup("g0", "a", "a", "b")
+	h.recordedGroup("g1", "a", "a", "b")
+	h.fake.mu.Lock()
+	h.fake.byHost[ipA].dbs["OMS_g0"] = DatabaseInfo{Name: "OMS_g0", State: stateONLINE, SizeMB: 9000}
+	h.fake.byHost[ipA].dbs["OMS_g1"] = DatabaseInfo{Name: "OMS_g1", State: stateONLINE, SizeMB: 40}
+	h.fake.mu.Unlock()
+	h.patchSet(func(s *sqlv1alpha1.SQLInstanceSet) {
+		s.Spec.Rebalance = &sqlv1alpha1.RebalanceSpec{Enabled: true, MaxConcurrentMoves: 1}
+	}, false)
+	b := &Rebalancer{Client: k8sClient, Now: func() time.Time { return h.now }, Query: h.fake, AllowCopyMoves: true}
+	h.rebalance(b)
+	if r := requests(h, "g0", "g1"); len(r) != 1 || !strings.HasPrefix(r[0], "g1=AddCopy::c:planner-") {
+		t.Fatalf("the smaller database first: %v", r)
+	}
+}

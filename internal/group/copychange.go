@@ -45,7 +45,7 @@ import (
 // way back removes the new copy); from RemoveSource on it only goes forward.
 //
 // MoveCopy S -> T: Planned, AddReplica (ADD REPLICA ON T on the primary, the set's SESSION_TIMEOUT
-// and the group's seeding mode), Join (the group's own join path JOINs T with a seeding slot and the
+// and SEEDING_MODE = AUTOMATIC whatever the group's mode: seedingModeFor), Join (the group's own join path JOINs T with a seeding slot and the
 // seed Lease), Seeding (until the primary shows T SYNCHRONIZED), Settle (T stays SYNCHRONIZED for
 // spec.rebalance.settleSeconds), RemoveSource (REMOVE REPLICA ON S; the placement becomes
 // members - S + T in the same write), DetachSource (DROP AVAILABILITY GROUP on S), DropSourceCopy
@@ -394,7 +394,9 @@ func (r *Reconciler) copyAddReplica(ctx context.Context, st *state, gi *GroupInf
 		}
 	}
 	def := ReplicaDef{ServerName: instanceset.PodName(st.set, t), EndpointURL: instanceset.EndpointURL(st.set, t), SessionTimeout: SessionTimeout(st.set)}
-	if err := r.exec(ctx, st, st.g.Status.Primary, AddReplicaSQL(st.ag, string(seedingMode(st.g)), st.g.Spec.ReadableSecondary, def)); err != nil {
+	// Always automatic seeding (seedingModeFor): JOIN then grants CREATE ANY DATABASE on the target
+	// (JoinSQL) and the primary seeds it under a seeding slot and the seed Lease.
+	if err := r.exec(ctx, st, st.g.Status.Primary, AddReplicaSQL(st.ag, string(st.seedingModeFor(t)), st.g.Spec.ReadableSecondary, def)); err != nil {
 		r.copyCond(st, metav1.ConditionTrue, "Running", fmt.Sprintf("%s: ADD REPLICA ON %s on %s returned %v; the next pass reads the primary again", copyLabel(c), t, st.g.Status.Primary, err))
 	}
 	return 2 * time.Second, true, nil
@@ -456,6 +458,9 @@ func (r *Reconciler) copySettle(ctx context.Context, st *state, gi *GroupInfo, c
 	}
 	members := slices.Clone(st.g.Status.Placement.Members)
 	if c.Kind == sqlv1alpha1.CopyChangeAdd {
+		if d, wait := r.copySeedingModeBack(ctx, st, c); wait {
+			return d, false, nil
+		}
 		return r.finishChange(ctx, st, append(members, t), nil, copyDone, fmt.Sprintf("%s holds a SYNCHRONIZED copy; placement %s", t, strings.Join(append(members, t), ", ")))
 	}
 	msg := st.removeReady(gi, c.From)
@@ -469,7 +474,31 @@ func (r *Reconciler) copySettle(ctx context.Context, st *state, gi *GroupInfo, c
 		r.copyCond(st, metav1.ConditionTrue, "Waiting", fmt.Sprintf("%s: step Settle done; RemoveSource waits: %s", copyLabel(c), msg))
 		return 15 * time.Second, false, nil
 	}
+	if d, wait := r.copySeedingModeBack(ctx, st, c); wait {
+		return d, false, nil
+	}
 	return r.copyRemoveSource(ctx, st, gi, c)
+}
+
+// copySeedingModeBack: the target was added with automatic seeding (seedingModeFor). Once it has
+// settled SYNCHRONIZED, a group whose mode is Manual gets the target's replica set back to
+// SEEDING_MODE = MANUAL on the primary, before the change ends (AddCopy) or the source is removed
+// (MoveCopy), so every replica of the group is seeded the way its spec says. Left AUTOMATIC, SQL
+// Server would seed that replica again by itself whenever its database goes missing (a member
+// rebuilt on an empty disk): a seed of the whole database outside the operator's seeding slots and
+// seed Lease, which a Manual group's owner did not ask for. The statement is idempotent; a failure
+// waits and is sent again on the next pass (nothing is recorded for it).
+func (r *Reconciler) copySeedingModeBack(ctx context.Context, st *state, c *sqlv1alpha1.GroupCopyChange) (time.Duration, bool) {
+	if seedingMode(st.g) != sqlv1alpha1.SeedingManual {
+		return 0, false
+	}
+	pod := instanceset.PodName(st.set, c.To)
+	if err := r.exec(ctx, st, st.g.Status.Primary, SeedingModeSQL(st.ag, pod, "MANUAL")); err != nil {
+		r.copyCond(st, metav1.ConditionTrue, "Waiting", fmt.Sprintf("%s: step Settle done; setting %s back to SEEDING_MODE = MANUAL (the group's mode) on %s returned %v; sent again on the next pass",
+			copyLabel(c), c.To, st.g.Status.Primary, err))
+		return 15 * time.Second, true
+	}
+	return 0, false
 }
 
 // othersSynchronized: a MoveCopy removes its source only while every other replica of the group

@@ -34,6 +34,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
+	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 	"github.com/dijarvrella/mssql-operator/internal/sqltest"
 )
 
@@ -41,7 +42,9 @@ import (
 // 5.4) against three real SQL Server instances with a ledger writer that follows the published
 // address: AddCopy (2 -> 3 copies), RemoveCopy (3 -> 2), MoveCopy with the operator stopped right
 // after recording AddReplica and RemoveSource (T32: a new process continues from the recorded
-// step), and a MoveCopy taken back by the abort annotation. After every reconcile it reads the
+// step), a MoveCopy of the group switched to seeding mode Manual (the target is still seeded
+// automatically and set back to MANUAL once settled; dev 2026-11-25), and a MoveCopy taken back by
+// the abort annotation. After every reconcile it reads the
 // primary: the replicas it defines never fall below the copies before the change, and
 // REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT stays 1. At the end no acknowledged write is missing.
 func TestSQLServerCopyMoves(t *testing.T) {
@@ -297,10 +300,44 @@ func TestSQLServerCopyMoves(t *testing.T) {
 		k.Number("statements "+kind+" on the primary (whole case)", "%d", n)
 	}
 
-	// MoveCopy c -> b, taken back by the abort annotation once the target is being joined.
+	// dev 2026-11-25: a group created by a SQLDatabaseMove has seeding mode Manual, and its copy
+	// move added the target with SEEDING_MODE = MANUAL and waited for a restored copy nobody makes.
+	// The group is switched to Manual here: MoveCopy c -> b must seed b automatically (nothing is
+	// restored on b) and leave b's replica on MANUAL, the group's mode, once it settled.
+	update(func(cur *sqlv1alpha1.SQLDatabaseGroup) { cur.Spec.Seeding.Mode = sqlv1alpha1.SeedingManual })
 	request(sqlv1alpha1.CopyChangeMove, c, b)
+	drive("MoveCopy "+c+" -> "+b+" of a Manual-mode group", 10*time.Minute, nil, placementIs(a, b))
+	checkLayer("MoveCopy of a Manual-mode group", 2)
+	clean(c)
+	bPod := instanceset.PodName(set, b)
+	rows, err := pool.Query(ctx, tgt(e.Member(get().Status.Primary)), sqltest.SeedingModesSQL, ag)
+	if err != nil {
+		k.Failf("seeding modes on the primary: %v", err)
+	}
+	modes := map[string]string{}
+	for _, row := range rows {
+		if len(row) >= 2 {
+			modes[row[0]] = row[1]
+		}
+	}
+	k.Number("seeding modes after the Manual-mode MoveCopy", "%v", modes)
+	if modes[bPod] != "MANUAL" {
+		k.Failf("the new copy %s is on seeding mode %q after the change, want MANUAL (the group's mode)", bPod, modes[bPod])
+	}
+	joinDB := 0
+	for _, s := range rec.records() {
+		if s.Kind == kJoinDB && s.Member == b {
+			joinDB++
+		}
+	}
+	if joinDB != 0 {
+		k.Failf("SET HADR AVAILABILITY GROUP sent to %s (manual seeding path) %d times; the copy change seeds automatically", b, joinDB)
+	}
+
+	// MoveCopy b -> c, taken back by the abort annotation once the target is being joined.
+	request(sqlv1alpha1.CopyChangeMove, b, c)
 	aborted := false
-	drive("MoveCopy "+c+" -> "+b+" aborted", 10*time.Minute, func(cur *sqlv1alpha1.SQLDatabaseGroup) {
+	drive("MoveCopy "+b+" -> "+c+" aborted", 10*time.Minute, func(cur *sqlv1alpha1.SQLDatabaseGroup) {
 		p := cur.Status.Placement
 		if aborted || p == nil || p.Change == nil || (p.Change.Step != sqlv1alpha1.CopyStepJoin && p.Change.Step != sqlv1alpha1.CopyStepSeeding && p.Change.Step != sqlv1alpha1.CopyStepSettle) {
 			return
@@ -316,10 +353,10 @@ func TestSQLServerCopyMoves(t *testing.T) {
 		k.Note("abort requested at step %s", p.Change.Step)
 	}, func(cur *sqlv1alpha1.SQLDatabaseGroup) bool {
 		cc := cond(cur, sqlv1alpha1.ConditionCopyMove)
-		return placementIs(a, c)(cur) && cc != nil && cc.Reason == "RolledBack"
+		return placementIs(a, b)(cur) && cc != nil && cc.Reason == "RolledBack"
 	})
 	checkLayer("aborted MoveCopy", 2)
-	clean(b)
+	clean(c)
 
 	w.Stop()
 	prim := e.Member(get().Status.Primary)
@@ -330,6 +367,6 @@ func TestSQLServerCopyMoves(t *testing.T) {
 	k.Number("acknowledged writes", "%d", len(w.Acks()))
 	k.Number("lost acknowledged writes", "%d", len(missing))
 	if !t.Failed() {
-		k.Pass("AddCopy, RemoveCopy, MoveCopy (two operator stops) and an aborted MoveCopy driven by the controller; replicas never below the copies before each change, REQUIRED stayed 1, no acknowledged write lost")
+		k.Pass("AddCopy, RemoveCopy, MoveCopy (two operator stops), MoveCopy of a Manual-mode group (seeded automatically) and an aborted MoveCopy driven by the controller; replicas never below the copies before each change, REQUIRED stayed 1, no acknowledged write lost")
 	}
 }

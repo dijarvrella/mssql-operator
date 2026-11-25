@@ -519,3 +519,41 @@ func TestPlannerRefusalBesideAnAbort(t *testing.T) {
 		t.Fatalf("after 30 min the group acts again, still not toward the aborted c: %v", r.Action)
 	}
 }
+
+// dev 2026-11-25: the planner's first copy move took the first group by name because no size
+// reached it. Smallest known size first, unknown sizes after every known one, then name.
+func TestPlannerSmallestDatabaseFirst(t *testing.T) {
+	groups := []Group{
+		{Name: "a-unknown", Members: []string{"a", "b", "c"}, Primary: "a", Eligible: true},
+		{Name: "b-large", Members: []string{"a", "b", "c"}, Primary: "a", SizeMB: 9000, Eligible: true},
+		{Name: "c-small", Members: []string{"a", "b", "c"}, Primary: "a", SizeMB: 12, Eligible: true},
+		{Name: "d-small", Members: []string{"a", "b", "c"}, Primary: "a", SizeMB: 12, Eligible: true},
+	}
+	l := &layout{in: Input{Now: t0}}
+	var order []string
+	for _, g := range l.groupsBySize(groups, func(Group) bool { return true }) {
+		order = append(order, g.Name)
+	}
+	if want := []string{"c-small", "d-small", "b-large", "a-unknown"}; !slices.Equal(order, want) {
+		t.Fatalf("order %v, want %v", order, want)
+	}
+	in := open(Input{Now: t0, Members: members("a", "b", "c", "d"), Groups: groups})
+	if r := Plan(in); r.Action == nil || r.Action.Kind != KindMoveCopy || r.Action.Group != "c-small" || r.Action.To != "d" {
+		t.Fatalf("first copy move %+v, want c-small to d", r.Action)
+	}
+}
+
+// Design 6.3 rule 4: sources with equal copies and primaries are taken by name ascending (a
+// before b); the old reverse comparator took b first.
+func TestPlannerSourceTieBreakByName(t *testing.T) {
+	in := open(Input{Now: t0, Members: members("a", "b", "c", "d")})
+	// a and b: 2 copies and 1 primary each; c: 2 copies, 0 primaries; d: none.
+	in.Groups = []Group{
+		{Name: "g1", Members: []string{"a", "b", "c"}, Primary: "a", Eligible: true, SizeMB: 10},
+		{Name: "g2", Members: []string{"a", "b", "c"}, Primary: "b", Eligible: true, SizeMB: 10},
+	}
+	r := Plan(in)
+	if r.Action == nil || r.Action.Kind != KindMoveCopy || r.Action.From != "a" || r.Action.To != "d" {
+		t.Fatalf("got %+v, want a MoveCopy from a (ties: most primaries, then name) to d", r.Action)
+	}
+}

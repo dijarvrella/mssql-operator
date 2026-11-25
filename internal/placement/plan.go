@@ -89,7 +89,8 @@ type Group struct {
 	Primary string
 	// Spec: spec.placement.members; non-empty = a fixed placement.
 	Spec []string
-	// SizeMB of the database (from the primary's snapshot); smaller moves first.
+	// SizeMB of the database as its recorded primary reports it; smaller moves first. 0 = unknown:
+	// after every known size (a database nothing is known about is never preferred), then by name.
 	SizeMB int64
 	// Eligible: healthy, every replica SYNCHRONIZED, no transition, no change, no ladder, no
 	// request pending: it may be the subject of a new action.
@@ -232,6 +233,26 @@ func (l *layout) bestTarget(g Group) string {
 	return cands[0]
 }
 
+// moreLoaded orders sources: most copies, then most primaries, then name ascending (design 6.3,
+// rule 4). Not the reverse of lessLoaded: that would also reverse the names (b before a).
+func (l *layout) moreLoaded(a, b string) bool {
+	if l.copies[a] != l.copies[b] {
+		return l.copies[a] > l.copies[b]
+	}
+	if l.primaries[a] != l.primaries[b] {
+		return l.primaries[a] > l.primaries[b]
+	}
+	return a < b
+}
+
+// morePrimaries orders the sources of rule 5: most primaries, then name ascending.
+func (l *layout) morePrimaries(a, b string) bool {
+	if l.primaries[a] != l.primaries[b] {
+		return l.primaries[a] > l.primaries[b]
+	}
+	return a < b
+}
+
 func (l *layout) lessLoaded(a, b string) bool {
 	if l.copies[a] != l.copies[b] {
 		return l.copies[a] < l.copies[b]
@@ -258,8 +279,8 @@ func (l *layout) backedOff(g Group, m string) bool {
 	return l.in.Now.Sub(g.LastAbortAt) < d
 }
 
-// groupsBySize: eligible groups, smallest first, then by name; a group whose last request was
-// refused without a target (a RemoveCopy) waits RetryAfterRefusal.
+// groupsBySize: eligible groups, smallest first (unknown sizes last), then by name; a group whose
+// last request was refused without a target (a RemoveCopy) waits RetryAfterRefusal.
 func (l *layout) groupsBySize(gs []Group, keep func(Group) bool) []Group {
 	var out []Group
 	for _, g := range gs {
@@ -268,8 +289,12 @@ func (l *layout) groupsBySize(gs []Group, keep func(Group) bool) []Group {
 		}
 	}
 	sort.Slice(out, func(i, j int) bool {
-		if out[i].SizeMB != out[j].SizeMB {
-			return out[i].SizeMB < out[j].SizeMB
+		a, b := out[i].SizeMB, out[j].SizeMB
+		if (a > 0) != (b > 0) {
+			return a > 0 // a known size before an unknown one
+		}
+		if a != b {
+			return a < b
 		}
 		return out[i].Name < out[j].Name
 	})
@@ -453,7 +478,7 @@ func (l *layout) ruleCopies() (*Action, string) {
 		return nil, ReasonWindowCap
 	}
 	srcs := slices.Clone(l.layoutM)
-	sort.SliceStable(srcs, func(i, j int) bool { return l.lessLoaded(srcs[j], srcs[i]) })
+	sort.SliceStable(srcs, func(i, j int) bool { return l.moreLoaded(srcs[i], srcs[j]) })
 	tgts := slices.Clone(l.layoutM)
 	sort.SliceStable(tgts, func(i, j int) bool { return l.lessLoaded(tgts[i], tgts[j]) })
 	for _, s := range srcs {
@@ -489,7 +514,7 @@ func (l *layout) rulePrimaries() (*Action, string) {
 		return nil, ReasonWindowCap
 	}
 	srcs := slices.Clone(l.layoutM)
-	sort.SliceStable(srcs, func(i, j int) bool { return l.lessPrimaries(srcs[j], srcs[i]) })
+	sort.SliceStable(srcs, func(i, j int) bool { return l.morePrimaries(srcs[i], srcs[j]) })
 	tgts := slices.Clone(l.layoutM)
 	sort.SliceStable(tgts, func(i, j int) bool { return l.lessPrimaries(tgts[i], tgts[j]) })
 	for _, s := range srcs {

@@ -45,6 +45,15 @@ type copyHarness struct {
 
 func newCopyHarness(t *testing.T, mutate func(*sqlv1alpha1.SQLDatabaseGroup)) *copyHarness {
 	h := newHarness(t, "")
+	probe := &sqlv1alpha1.SQLDatabaseGroup{}
+	if mutate != nil {
+		mutate(probe)
+	}
+	if probe.Spec.Seeding.Mode == sqlv1alpha1.SeedingManual {
+		// a group created by a SQLDatabaseMove: the migration restored the copies on a and c
+		h.fake.addDB(ipA, stateRESTORING)
+		h.fake.addDB(ipC, stateRESTORING)
+	}
 	set := h.group0Set()
 	set.Spec.Members = append(set.Spec.Members, sqlv1alpha1.InstanceSetMember{Name: "d", NodeSelector: map[string]string{"m": "d"}})
 	set.Status.Members = append(set.Status.Members, sqlv1alpha1.MemberStatus{Name: "d", PodIP: ipD, Ready: true, Reachable: true, Configured: true})
@@ -872,5 +881,91 @@ func TestEnvOwnSizeUnknownIsGroupWide(t *testing.T) {
 	p := c.group("g").Status.Placement
 	if p.Change != nil || p.LastRefusal == nil || p.LastRefusal.To != "" || !strings.Contains(p.LastRefusal.Reason, "size of "+db+" cannot be read") {
 		t.Fatalf("own size unknown: %+v", p.LastRefusal)
+	}
+}
+
+// dev 2026-11-25 (main e699336): a copy move of a group created by a SQLDatabaseMove (seeding mode
+// Manual) added its target with SEEDING_MODE = MANUAL and waited for a restored copy nobody makes.
+// A copy change always seeds its target automatically (design 18, 5.3): ADD REPLICA ... AUTOMATIC,
+// JOIN with GRANT CREATE ANY DATABASE and a seeding slot, no SET HADR AVAILABILITY GROUP; once the
+// target settled SYNCHRONIZED its replica is set back to the group's MANUAL before the source goes.
+func TestEnvCopyMoveManualGroupSeedsAutomatically(t *testing.T) {
+	c := newCopyHarness(t, func(g *sqlv1alpha1.SQLDatabaseGroup) {
+		g.Spec.Seeding.Mode = sqlv1alpha1.SeedingManual
+		g.Spec.Placement.Members = []string{"a", "b", "c"}
+	})
+	g := c.group("g")
+	g.Spec.Placement.Members = nil
+	if err := k8sClient.Update(context.Background(), g); err != nil {
+		t.Fatal(err)
+	}
+	c.reconcileN("g", 2)
+	n := len(c.fake.all())
+	c.fake.mu.Lock()
+	sent0 := len(c.fake.sent)
+	c.fake.mu.Unlock()
+	c.request(sqlv1alpha1.CopyChangeMove, "c", "d")
+	g = c.run(60)
+	if p := g.Status.Placement; p.Change != nil || !slices.Equal(p.Members, []string{"a", "b", "d"}) {
+		t.Fatalf("the move did not end on a, b, d: steps %v, placement %+v, CopyMove %+v", c.steps, p, cond(g, sqlv1alpha1.ConditionCopyMove))
+	}
+	if cc := cond(g, sqlv1alpha1.ConditionCopyMove); cc == nil || cc.Reason != copyDone {
+		t.Fatalf("condition %+v", cc)
+	}
+	var kinds []string
+	for _, l := range c.fake.all()[n:] {
+		if strings.HasPrefix(l, ipD+": ") {
+			kinds = append(kinds, strings.TrimPrefix(l, ipD+": "))
+		}
+	}
+	if slices.Contains(kinds, kJoinDB) || !slices.Contains(kinds, kJoin) {
+		t.Fatalf("d must be joined for automatic seeding (JOIN, no SET HADR AVAILABILITY GROUP): %v", kinds)
+	}
+	c.fake.mu.Lock()
+	sent := slices.Clone(c.fake.sent[sent0:])
+	c.fake.mu.Unlock()
+	pod := instanceset.PodName(c.set, "d")
+	add, join, back := -1, -1, -1
+	for i, b := range sent {
+		switch {
+		case strings.Contains(b, "ADD REPLICA ON N'"+pod+"'"):
+			if !strings.Contains(b, "SEEDING_MODE = AUTOMATIC") {
+				t.Fatalf("ADD REPLICA of the target without automatic seeding: %s", b)
+			}
+			add = i
+		case strings.Contains(b, " JOIN WITH") && join < 0:
+			if !strings.Contains(b, "GRANT CREATE ANY DATABASE") {
+				t.Fatalf("JOIN of the target without GRANT CREATE ANY DATABASE: %s", b)
+			}
+			join = i
+		case strings.Contains(b, "MODIFY REPLICA ON N'"+pod+"' WITH (SEEDING_MODE = MANUAL)"):
+			back = i
+		}
+	}
+	if add < 0 || join < add || back < join {
+		t.Fatalf("ADD REPLICA AUTOMATIC (%d) < JOIN (%d) < SEEDING_MODE = MANUAL (%d) expected", add, join, back)
+	}
+	c.fake.mu.Lock()
+	manual := c.fake.manualSeed[pod]
+	c.fake.mu.Unlock()
+	if !manual {
+		t.Fatal("the target's replica is not back on the group's MANUAL seeding mode")
+	}
+	if g.Status.Phase != PhaseHealthy {
+		t.Fatalf("not Healthy after the move: %s", g.Status.Phase)
+	}
+}
+
+// An Automatic group's copy change sends no seeding-mode change.
+func TestEnvCopyMoveAutomaticGroupKeepsItsMode(t *testing.T) {
+	c := newCopyHarness(t, nil)
+	c.request(sqlv1alpha1.CopyChangeMove, "c", "d")
+	c.run(60)
+	c.fake.mu.Lock()
+	defer c.fake.mu.Unlock()
+	for _, b := range c.fake.sent {
+		if strings.Contains(b, "SEEDING_MODE = MANUAL") {
+			t.Fatalf("a MANUAL seeding mode was sent for an Automatic group: %s", b)
+		}
 	}
 }

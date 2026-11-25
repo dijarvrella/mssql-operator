@@ -1077,6 +1077,19 @@ func seedingMode(g *sqlv1alpha1.SQLDatabaseGroup) sqlv1alpha1.SeedingMode {
 	return g.Spec.Seeding.Mode
 }
 
+// seedingModeFor is how member m is seeded when it joins: the target of a copy change (AddCopy,
+// MoveCopy, until its Settle ends) is always seeded automatically, whatever spec.seeding.mode says
+// (design 18, 5.3). Manual seeding means a person or the migration restored the copy WITH
+// NORECOVERY, and nobody does that for a copy the planner moves: on dev (2026-11-25) a copy move of
+// a group created by a SQLDatabaseMove (mode Manual) added its target with SEEDING_MODE = MANUAL and
+// then waited for a restored database that never came. Every other member follows the group's mode.
+func (st *state) seedingModeFor(m string) sqlv1alpha1.SeedingMode {
+	if c := st.copyChange(); c != nil && c.To == m && c.Kind != sqlv1alpha1.CopyChangeRemove && copyPreRemove(c.Step) {
+		return sqlv1alpha1.SeedingAutomatic
+	}
+	return seedingMode(st.g)
+}
+
 // staleCopies reports a same-named database on a non-primary placement member that is not part
 // of this group: the silent trap of our incident history. With automatic seeding any such copy
 // blocks; with manual seeding only a RESTORING copy (prepared by the migration) is expected.
@@ -1097,7 +1110,7 @@ func (r *Reconciler) staleCopies(st *state, primary string) string {
 		if !ok {
 			continue
 		}
-		if seedingMode(st.g) == sqlv1alpha1.SeedingManual && db.State == stateRESTORING && !db.InGroup {
+		if st.seedingModeFor(m) == sqlv1alpha1.SeedingManual && db.State == stateRESTORING && !db.InGroup {
 			continue
 		}
 		found = append(found, fmt.Sprintf("%s (%s)", m, db.State))
@@ -1160,7 +1173,7 @@ func (r *Reconciler) joinNext(ctx context.Context, st *state) (time.Duration, bo
 				}
 				continue
 			}
-			if seedingMode(g) == sqlv1alpha1.SeedingAutomatic {
+			if st.seedingModeFor(m) == sqlv1alpha1.SeedingAutomatic {
 				if wait, why, err := r.seedingSlot(ctx, st, m); err != nil {
 					return 0, true, err
 				} else if wait {
@@ -1180,7 +1193,7 @@ func (r *Reconciler) joinNext(ctx context.Context, st *state) (time.Duration, bo
 				}
 			}
 			st.clearJoinAttempt(m)
-			if seedingMode(g) == sqlv1alpha1.SeedingManual {
+			if st.seedingModeFor(m) == sqlv1alpha1.SeedingManual {
 				if err := r.exec(ctx, st, m, JoinRestoredDatabaseSQL(st.ag, g.Spec.DatabaseName)); err != nil {
 					d, e := r.block(st, "JoinFailed", "joining the restored copy on "+m+" failed: "+err.Error())
 					return d, true, e
