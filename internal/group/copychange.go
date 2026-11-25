@@ -795,6 +795,15 @@ func (r *Reconciler) startAbort(ctx context.Context, st *state, why string) (tim
 		// nothing was added: the way back is ending the change
 		return r.finishChange(ctx, st, nil, &sqlv1alpha1.CopyChangeAbort{To: c.To, At: metav1.NewTime(r.now()), Reason: why}, copyRolledBack, why)
 	}
+	if pressure, _ := IsSeedPressureAbort(why); pressure {
+		if la := st.g.Status.Placement.LastAbort; la != nil && la.To == c.To {
+			if prev, _ := IsSeedPressureAbort(la.Reason); prev {
+				// the second way back for pressure onto this target: the planner stops planning it
+				why = SeedPressureRepeatPrefix + strings.TrimPrefix(why, SeedPressureAbortPrefix) +
+					"; the second for this group and target: the planner does not plan it again until a person sizes the member's data volume for the I/O (Cinder IOPS scale with size) and removes lastAbort"
+			}
+		}
+	}
 	seeding := c.Step == sqlv1alpha1.CopyStepJoin || c.Step == sqlv1alpha1.CopyStepSeeding
 	crashed, err := r.recordStep(ctx, st, sqlv1alpha1.CopyStepAbortRemoveTarget, true, func(p *sqlv1alpha1.GroupPlacementStatus) {
 		p.Change.AbortReason = why

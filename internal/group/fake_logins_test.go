@@ -231,6 +231,15 @@ func (c *fakeCluster) Query(_ context.Context, t instanceset.Target, batch strin
 		c.seedPressureReads[t.Host]++
 		return [][]string{{strconv.FormatInt(m.io[0], 10), strconv.FormatInt(m.io[1], 10), strconv.FormatInt(m.io[2], 10), strconv.FormatInt(m.io[3], 10)}}, nil
 	}
+	if batch == CommitWaitSQL {
+		ms := m.commitWaitMs
+		if ms == 0 {
+			ms = 1
+		}
+		m.commitWait[0] += 50 * ms
+		m.commitWait[1] += 50
+		return [][]string{{strconv.FormatInt(m.commitWait[0], 10), strconv.FormatInt(m.commitWait[1], 10)}}, nil
+	}
 	if batch == CopySeedingSQL {
 		v := c.copySeed[args[1].(string)]
 		return [][]string{{v[0], v[1]}}, nil

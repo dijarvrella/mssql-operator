@@ -491,11 +491,17 @@ func readSessions(rows *sql.Rows, snap *MemberSnapshot) error {
 
 // Query runs a batch and returns every row of its first result set as strings.
 func (p *Pool) Query(ctx context.Context, t instanceset.Target, batch string, args ...any) ([][]string, error) {
-	db, err := p.db(t, queryTimeout)
+	return p.QueryWithin(ctx, t, queryTimeout, batch, args...)
+}
+
+// QueryWithin is Query bounded by bound instead of queryTimeout, on a connection whose per-read
+// cap is bound plus the margin (a hung member ends the call in about bound, the login too).
+func (p *Pool) QueryWithin(ctx context.Context, t instanceset.Target, bound time.Duration, batch string, args ...any) ([][]string, error) {
+	db, err := p.db(t, bound)
 	if err != nil {
 		return nil, sanitize(err)
 	}
-	ctx, cancel := context.WithTimeout(ctx, queryTimeout)
+	ctx, cancel := context.WithTimeout(ctx, bound)
 	defer cancel()
 	rows, err := db.QueryContext(ctx, batch, args...)
 	if err != nil {

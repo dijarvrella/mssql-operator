@@ -73,6 +73,22 @@ func (r *Reconciler) seedingSlot(ctx context.Context, st *state, member string) 
 	if held {
 		return true, "the backup job holds " + BackupLeaseName(st.g) + "; seeding starts after the backup", nil
 	}
+	// SQLOP-24: no seed of any kind starts onto a member this process saw under pressure, and a
+	// copy change's seed only when no other group seeds onto it (one at a time, whatever
+	// maxConcurrentPerInstance allows: the slot Leases serialise two changes that passed seedGate
+	// together)
+	if why := r.underPressure(st, member); why != "" {
+		return true, fmt.Sprintf("member %s is under pressure (%s); seeding onto it waits", member, why), nil
+	}
+	if c := st.copyChange(); c != nil && c.To == member {
+		who, name, err := r.otherSlotHolder(ctx, st, member)
+		if err != nil {
+			return false, "", err
+		}
+		if who != "" {
+			return true, fmt.Sprintf("%s holds seeding slot %s on %s; a copy change seeds onto a member only alone", who, name, member), nil
+		}
+	}
 	max := maxSeeds(st.set)
 	now := metav1.NewMicroTime(r.now())
 	dur := int32(SeedLeaseDuration / time.Second)

@@ -428,30 +428,42 @@ every group with a synchronous copy on d stalled its commits for 46-71 s (oms-de
 no write was lost. The planner was turned off and the move aborted by hand. The 10 min "target unhealthy" rule of 5.4
 was far too slow.
 
-While a copy change is at `Join` or `Seeding` the group reconciler watches the target T (`seedpressure.go`):
+While a copy change is at `Join` or `Seeding` the group reconciler watches the target T (`seedpressure.go`), every
+pass; each read is bounded by 3 s (`Pool.QueryWithin`; `Pool.Query`'s 30 s bound would slow a pass on a hung member):
 
-| Signal | Read how | Pressure when |
-|---|---|---|
-| T's member check | the check every pass already runs (`SnapshotCache.CheckState`) | the last check failed, or answered in more than 5 s |
-| T's log write latency | `SeedPressureSQL` on T, at most every 10 s: deltas of `sys.dm_io_virtual_file_stats` over log files (`sys.master_files.type = 1`) | average log write over 200 ms (at least 20 writes in the interval) |
-| T's I/O latency | the same read, all files | average I/O over 1000 ms (at least 20 I/Os) |
+| Signal | Class | Read how | Pressure when |
+|---|---|---|---|
+| T's member check fails | commit | the check every pass already runs (`SnapshotCache.CheckState`) | the last check failed |
+| T's log write latency | commit | `SeedPressureSQL` on T, at most every 10 s: deltas of `sys.dm_io_virtual_file_stats` over log files (`sys.master_files.type = 1`) | average log write over 200 ms (at least 20 writes) |
+| Commit wait on the set's primaries | commit | `CommitWaitSQL` on every member of the set, at most every 10 s: deltas of `HADR_SYNC_COMMIT` in `sys.dm_os_wait_stats` | average wait over 200 ms (at least 5 waits) on any member |
+| T's check is slow | load | as above | answered in more than 5 s |
+| T's I/O latency | load | `SeedPressureSQL`, all files | average I/O over 1000 ms (at least 20 I/Os) |
 
-The log write latency on T is what every group with a synchronous copy on T waits for at commit (the secondary
-hardens the log before the primary's commit returns: `HADR_SYNC_COMMIT` on that group's primary). It is read on T
-itself, with one query, so the groups that stall are protected first without reading every other group's primary.
+The commit class is what the other groups feel: a group with a synchronous copy on T waits at commit for T to harden
+the log (`HADR_SYNC_COMMIT` on its primary). The wait is read on every member, so the groups whose primaries are
+elsewhere are covered without listing them; a wait caused by another slow secondary in the same seconds also pauses
+the seed, which is the safe side.
 
-- **Pause.** Pressure is reported on the change's `CopyMove` condition ("paused: T is under pressure (...)") and keeps
-  every other seed off T (below). SQL Server cannot pause an automatic seed, only cancel it.
-- **Way back early.** Pressure that lasts 90 s, or a T whose member check has failed for 30 s, takes the way back
-  (5.4): `REMOVE REPLICA ON T` on the primary cancels the seed. A pass whose only held member (SQLOP-21 grace) is that
-  T is not held once T has not answered for 30 s, so the way back does not wait for the 60 s grace. The group never
-  had fewer copies than before, so nothing is lost; `lastAbort` keeps the planner off T for this group for 6 h.
+- **Pause.** Any pressure is reported on the change's `CopyMove` condition ("paused: T is under pressure (...)") and
+  keeps every other seed off T (below). SQL Server cannot pause an automatic seed, only cancel it.
+- **Way back early.** Commit pressure for 30 s, load pressure for 90 s, or a T whose member check has failed for 30 s
+  takes the way back (5.4): `REMOVE REPLICA ON T` on the primary cancels the seed. With 10 s samples and 5 s passes the
+  other groups' commits stall at most about 40 s, against 46-71 s on dev with a manual abort. A pass whose only held
+  member (SQLOP-21 grace) is that T is not held once T has not answered for 30 s, so the way back does not wait for
+  the 60 s grace. The group never had fewer copies than before, so nothing is lost.
+- **After a way back for pressure.** The reason starts with `seeding back-pressure: `. The planner then sends no copy
+  of any group onto T for 6 h (not only this group's). A second way back for pressure for the same group and T is
+  recorded as `seeding back-pressure again: `: the planner never plans that move again, and `LayoutUneven` has reason
+  `SeedPressure` naming T, until a person sizes T's data volume for the I/O and removes the group's `lastAbort`.
 - **One seed onto a member at a time, and a cool-down.** A copy change does not send `ADD REPLICA` (it waits at
   `Planned`, condition `Waiting`) while another seed onto T is open: another group's change at `AddReplica`, `Join` or
   `Seeding` toward T, or another group's valid seeding slot Lease on T (any automatic seed). Nor while T is under
   pressure (read in the last 2 min), nor within 5 min of the last seed onto T ending (`Settle` reached or the way back
-  taken). The cool-down is kept in the operator process: after a restart only the other rules apply. Two groups that
-  pass the gate in the same instant are still bounded by the seeding slots (`maxConcurrentPerInstance`).
+  taken; kept in the operator process: after a restart only the other rules apply). At `Join` the change takes T's
+  seeding slot only when no other group holds one (`seedingSlot`), whatever `maxConcurrentPerInstance` allows: two
+  changes that passed the gate together are serialised by the slot Leases. Every other seed (a group's own joins, the
+  ladder's re-seed) keeps `maxConcurrentPerInstance` but does not start onto a member under pressure. The default stays
+  2 per member (a CRD default; onboarding many groups seeds in parallel); a set that wants strict serialisation sets 1.
 - **Not done here:** throttling the seed itself (no SQL Server control for it) and seeding only outside heavy write
   periods (a maintenance window already bounds the planner's copy moves, 6.5).
 
@@ -551,10 +563,12 @@ In this order, first that applies:
    `status.placement.preferredPrimary`. Needs `spec.failover.plannedMoves` and `--allow-planned-moves`, else
    `LayoutUneven` reason `PrimaryMovesDisabled` and nothing is sent.
 
-**No primary onto a copy target (SQLOP-24, #63).** No rule (1, 2 or 5) moves a primary onto a member that is the
-target of an open copy change (not on its way back) or of a request not taken yet, or onto which a copy is still
-pending: a managed group short of copies whose best target is that member (rule 3), or a group rule 4 could move onto
-it (eligible now or not). The primary goes to the next candidate; with none, nothing is sent and the reason is
+**No primary onto a copy target (SQLOP-24, #63).** Rule 5 moves no primary onto a member that is the target of an
+open copy change (not on its way back) or of a request not taken yet, or onto which a copy is still pending: an
+eligible managed group short of copies whose best target is that member (rule 3), or an eligible group rule 4 could
+move onto it. Only eligible groups that are not backed off count, so a group that stays ineligible cannot block
+primary moves for ever. Rules 1 and 2 (a person's request) avoid only open targets and fall back to waiting for those
+changes, which always end; a speculative pending copy never blocks a drain. With no candidate the reason is
 `CopyPending`. Dev 2026-11-25: the planner moved a primary onto the new member d at 22:09 while d's copy moves were
 still pending, so d took primary load during its own seeding.
 

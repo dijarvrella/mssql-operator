@@ -97,6 +97,10 @@ type fakeMember struct {
 	// 2 and 5 ms; SQLOP-24).
 	io               [4]int64
 	ioLogMs, ioAllMs int64
+	// commitWait: cumulative HADR_SYNC_COMMIT (ms, waits); every CommitWaitSQL read advances it by
+	// 50 waits at commitWaitMs each (default 1 ms).
+	commitWait   [2]int64
+	commitWaitMs int64
 }
 
 // fakeCluster simulates enough of SQL Server availability groups for the controller: CREATE,

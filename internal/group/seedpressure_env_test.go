@@ -58,9 +58,15 @@ func (c *copyHarness) setDown(ip string, down bool) {
 	c.fake.byHost[ip].down = down
 }
 
-// SQLOP-24: slow log writes on the seed's target pause it (the condition says so, no way back
-// yet); pressure that lasts seedPressureAbort takes the way back, minutes before the 10 min
-// unhealthy rule. Pressure that clears in time lets the seed finish.
+func (c *copyHarness) setCommitWait(ip string, ms int64) {
+	c.fake.mu.Lock()
+	defer c.fake.mu.Unlock()
+	c.fake.byHost[ip].commitWaitMs = ms
+}
+
+// SQLOP-24: slow log writes on the seed's target pause it (the condition says so) and, as commit
+// pressure, take the way back after seedCommitAbort (review of #64: other groups' commits stall
+// no more than about 30 s), minutes before the 10 min unhealthy rule.
 func TestEnvSeedPressurePausesThenAborts(t *testing.T) {
 	c := seedingHarness(t, 0)
 	c.setIO(ipD, 400, 5) // log writes average 400 ms on d
@@ -79,14 +85,13 @@ func TestEnvSeedPressurePausesThenAborts(t *testing.T) {
 	if !paused {
 		t.Fatalf("no pause reported before the way back (steps %v)", c.steps)
 	}
-	took := c.now.Sub(start)
-	if took > 3*time.Minute {
+	if took := c.now.Sub(start); took > 60*time.Second {
 		t.Fatalf("the way back started %s after the pressure began", took)
 	}
 	g := c.run(80)
 	p := g.Status.Placement
-	if p.Change != nil || p.LastAbort == nil || p.LastAbort.To != "d" || !strings.Contains(p.LastAbort.Reason, "under pressure") ||
-		!slices.Equal(p.Members, []string{"a", "b", "c"}) {
+	if p.Change != nil || p.LastAbort == nil || p.LastAbort.To != "d" || !strings.HasPrefix(p.LastAbort.Reason, SeedPressureAbortPrefix) ||
+		!strings.Contains(p.LastAbort.Reason, "commits stall") || !slices.Equal(p.Members, []string{"a", "b", "c"}) {
 		t.Fatalf("placement %+v (steps %v)", p, c.steps)
 	}
 	if c.count(ipB, kRemove) == 0 || c.minCopies < 3 || c.requiredLow {
@@ -94,11 +99,54 @@ func TestEnvSeedPressurePausesThenAborts(t *testing.T) {
 	}
 }
 
+// Commits on another member wait for their synchronous secondaries (HADR_SYNC_COMMIT read on
+// every member of the set): commit pressure, the way back after seedCommitAbort. A second way back
+// for pressure onto the same target is recorded as repeated (the planner stops planning it).
+func TestEnvSeedCommitWaitAbortsAndRepeats(t *testing.T) {
+	c := newCopyHarness(t, nil)
+	c.cache.Now = func() time.Time { return c.now }
+	g := c.group("g")
+	g.Status.Placement.LastAbort = &sqlv1alpha1.CopyChangeAbort{To: "d", At: metav1.NewTime(c.now.Add(-7 * time.Hour)),
+		Reason: SeedPressureAbortPrefix + "an earlier seed onto d"}
+	if err := k8sClient.Status().Update(context.Background(), g); err != nil {
+		t.Fatal(err)
+	}
+	c.holdSeeding()
+	c.request(sqlv1alpha1.CopyChangeMove, "c", "d")
+	for range 30 {
+		if c.step().Status.Placement.Change.Step == sqlv1alpha1.CopyStepSeeding {
+			break
+		}
+	}
+	c.setCommitWait(ipA, 400)
+	start := c.now
+	for range 40 {
+		if ch := c.step().Status.Placement.Change; ch == nil || ch.AbortReason != "" {
+			break
+		}
+	}
+	if took := c.now.Sub(start); took > 60*time.Second {
+		t.Fatalf("the way back started %s after commits began to wait", took)
+	}
+	g = c.run(80)
+	a := g.Status.Placement.LastAbort
+	if a == nil || a.To != "d" || !strings.HasPrefix(a.Reason, SeedPressureRepeatPrefix) || !strings.Contains(a.Reason, "commits on a wait 400 ms") {
+		t.Fatalf("lastAbort %+v (steps %v)", a, c.steps)
+	}
+	if p, rep := IsSeedPressureAbort(a.Reason); !p || !rep {
+		t.Fatalf("not a repeated pressure abort: %q", a.Reason)
+	}
+}
+
 func TestEnvSeedPressureThatClearsLetsTheSeedFinish(t *testing.T) {
 	c := seedingHarness(t, 0)
-	c.setIO(ipD, 400, 5)
-	for range 10 { // 50 s of pressure, below seedPressureAbort
+	// load pressure (I/O averages 1500 ms), not commit pressure, for 50 s: below seedPressureAbort
+	c.setIO(ipD, 2, 1500)
+	for range 10 {
 		c.step()
+	}
+	if cc := cond(c.group("g"), sqlv1alpha1.ConditionCopyMove); cc == nil || !strings.Contains(cc.Message, "I/O averages 1500 ms") {
+		t.Fatalf("no pause reported: %+v", cc)
 	}
 	c.setIO(ipD, 2, 5)
 	for range 6 {
@@ -125,7 +173,7 @@ func TestEnvSeedTargetSilentAborts(t *testing.T) {
 		}
 	}
 	ch := c.group("g").Status.Placement.Change
-	if ch == nil || !strings.Contains(ch.AbortReason, "has not answered the member check") {
+	if ch == nil || !strings.HasPrefix(ch.AbortReason, SeedPressureAbortPrefix) || !strings.Contains(ch.AbortReason, "has not answered the member check") {
 		t.Fatalf("change %+v (steps %v)", ch, c.steps)
 	}
 	if took := c.now.Sub(start); took > 60*time.Second {

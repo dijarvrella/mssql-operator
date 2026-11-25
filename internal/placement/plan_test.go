@@ -23,6 +23,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strings"
 	"testing"
 	"time"
 
@@ -588,11 +589,12 @@ func TestPlannerNoPrimaryOntoACopyTarget(t *testing.T) {
 	} else if r.Action == nil && r.Reason != ReasonCopyPending {
 		t.Fatalf("reason: %q", r.Reason)
 	}
-	// copies uneven: rule 4 would still move a copy onto e; e receives no primary meanwhile
+	// copies uneven: rule 4 would still move a copy (of an eligible group) onto e; e receives no
+	// primary meanwhile
 	in = open(Input{Now: t0, Members: members("a", "b", "c", "e")})
 	in.Groups = []Group{
-		{Name: "g1", Members: []string{"a", "b", "c"}, Primary: "a", Eligible: false},
-		{Name: "g2", Members: []string{"a", "b", "c"}, Primary: "a", Eligible: false},
+		{Name: "g1", Members: []string{"a", "b", "c"}, Primary: "a", Eligible: true},
+		{Name: "g2", Members: []string{"a", "b", "c"}, Primary: "a", Eligible: true},
 		{Name: "g3", Members: []string{"a", "b", "e"}, Primary: "a", Eligible: true},
 	}
 	l := newLayout(in)
@@ -609,5 +611,59 @@ func TestPlannerNoPrimaryOntoACopyTarget(t *testing.T) {
 	r := Plan(in)
 	if r.Action == nil || r.Action.Kind != KindMovePrimary || r.Action.To == "d" {
 		t.Fatalf("drain: %+v (reason %q)", r.Action, r.Reason)
+	}
+}
+
+// Review of #64, major 1: a drain is a person's request; a copy the layout would still move onto
+// its candidates (speculative) never blocks it. Only an open change's target is avoided.
+func TestPlannerDrainNotBlockedBySpeculativePending(t *testing.T) {
+	in := open(Input{Now: t0, Members: members("a", "b", "c", "d", "e", "f")})
+	in.Members[0].Draining = true
+	in.Groups = []Group{
+		{Name: "g1", Members: []string{"a", "b", "c"}, Primary: "a", Eligible: true},
+		{Name: "g3", Members: []string{"d", "e", "f"}, Primary: "d", Eligible: true},
+		{Name: "g4", Members: []string{"d", "e", "f"}, Primary: "e", Eligible: true},
+		{Name: "g5", Members: []string{"d", "e", "f"}, Primary: "f", Eligible: true},
+	}
+	l := newLayout(in)
+	if !l.copyPending("b") || !l.copyPending("c") {
+		t.Fatalf("setup: b and c are speculative copy targets: %v %v", l.copyPending("b"), l.copyPending("c"))
+	}
+	r := Plan(in)
+	if r.Action == nil || r.Action.Kind != KindMovePrimary || r.Action.From != "a" || (r.Action.To != "b" && r.Action.To != "c") {
+		t.Fatalf("drain blocked: %+v (reason %q)", r.Action, r.Reason)
+	}
+	// a group that stays ineligible does not make a member pending for rule 5 either
+	for i := 1; i < len(in.Groups); i++ {
+		in.Groups[i].Eligible = false
+	}
+	if l := newLayout(in); l.copyPending("b") {
+		t.Fatal("an ineligible group made b pending")
+	}
+}
+
+// Review of #64, major 2: after a way back for seeding back-pressure onto d, no group receives a
+// copy on d for 6 h; after the second for a group and d, that move is never planned again and
+// LayoutUneven says the member needs sizing.
+func TestPlannerSeedPressureBackOff(t *testing.T) {
+	in := open(Input{Now: t0, Members: members("a", "b", "c", "d")})
+	in.Groups = []Group{
+		{Name: "g1", Members: []string{"a", "b", "c"}, Primary: "a", Eligible: true,
+			LastAbortTo: "d", LastAbortAt: t0.Add(-time.Hour), LastAbortPressure: true},
+		{Name: "g2", Members: []string{"a", "b"}, Primary: "a", Eligible: true},
+	}
+	if r := Plan(in); r.Action == nil || r.Action.Kind != KindAddCopy || r.Action.Group != "g2" || r.Action.To != "c" {
+		t.Fatalf("within 6 h no group seeds onto d: %+v", r.Action)
+	}
+	in.Now = t0.Add(6 * time.Hour)
+	if r := Plan(in); r.Action == nil || r.Action.To != "d" {
+		t.Fatalf("after 6 h d is a target again: %+v", r.Action)
+	}
+	in = open(Input{Now: t0.Add(30 * 24 * time.Hour), Members: members("a", "b", "d")})
+	in.Groups = []Group{{Name: "g1", Members: []string{"a", "b"}, Primary: "a", Eligible: true,
+		LastAbortTo: "d", LastAbortAt: t0, LastAbortPressure: true, LastAbortRepeated: true}}
+	r := Plan(in)
+	if r.Action != nil || r.Reason != ReasonSeedPressure || !strings.Contains(r.Uneven, "seeding onto d was rolled back twice") {
+		t.Fatalf("a repeated pressure abort is terminal: %+v %q %q", r.Action, r.Reason, r.Uneven)
 	}
 }

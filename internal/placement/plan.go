@@ -56,6 +56,9 @@ const (
 	// ReasonCopyPending: the only primary moves possible would go onto a member that is the target
 	// of an open or pending copy change (SQLOP-24).
 	ReasonCopyPending = "CopyPending"
+	// ReasonSeedPressure: a move is not planned because seeding onto its target was rolled back
+	// twice for I/O back-pressure: the member's volume needs sizing (SQLOP-24).
+	ReasonSeedPressure = "SeedPressure"
 )
 
 // RetryAfterRefusal: the planner does not ask a group again for the same target (or, for a refusal
@@ -107,8 +110,14 @@ type Group struct {
 	// was refused for, "" for the whole group; zero RefusalAt = none.
 	RefusalTo string
 	RefusalAt time.Time
-	// ChangeTo: the target of the group's open copy change (not on its way back); "" = none.
+	// ChangeTo: the target of the group's open copy change (not on its way back) or of its
+	// request not taken yet; "" = none.
 	ChangeTo string
+	// LastAbortPressure: the last rolled-back change was taken for seeding back-pressure on its
+	// target (SQLOP-24): no group receives a copy on that member for RetryAfterAbort.
+	// LastAbortRepeated: it was the second for this group and that target: the planner never plans
+	// it again (a person sizes the member's volume and removes lastAbort).
+	LastAbortPressure, LastAbortRepeated bool
 }
 
 // Fixed reports whether the group's placement is fixed by a person.
@@ -217,10 +226,21 @@ func (l *layout) target(g Group, m string) bool {
 	if l.in.MaxDataVolumePercent > 0 && mm.DataVolumePercent > l.in.MaxDataVolumePercent {
 		return false
 	}
-	if l.backedOff(g, m) {
+	if l.backedOff(g, m) || l.pressured(m) {
 		return false
 	}
 	return true
+}
+
+// pressured: some group's last change onto m was rolled back for seeding back-pressure within
+// RetryAfterAbort, or twice: m receives no copy of any group meanwhile (SQLOP-24).
+func (l *layout) pressured(m string) bool {
+	for _, g := range l.in.Groups {
+		if g.LastAbortPressure && g.LastAbortTo == m && (g.LastAbortRepeated || l.in.Now.Sub(g.LastAbortAt) < RetryAfterAbort) {
+			return true
+		}
+	}
+	return false
 }
 
 // bestTarget: fewest copies, then fewest primaries, then name.
@@ -276,6 +296,9 @@ func (l *layout) backedOff(g Group, m string) bool {
 	}
 	if g.LastAbortTo != m || g.LastAbortAt.IsZero() {
 		return false
+	}
+	if g.LastAbortRepeated {
+		return true // twice rolled back for seeding back-pressure: never again by itself
 	}
 	d := RetryAfterAbort
 	if g.LastRefused {
@@ -340,38 +363,66 @@ func Plan(in Input) Result {
 	}
 	if res.Even {
 		res.Reason = ""
-	} else if res.Reason == "" {
-		res.Reason = ReasonNoCandidate
+	} else {
+		if note := l.pressureNote(); note != "" {
+			res.Reason = ReasonSeedPressure
+			res.Uneven += "; " + note
+		}
+		if res.Reason == "" {
+			res.Reason = ReasonNoCandidate
+		}
 	}
 	return res
 }
 
-// copyPending: m is the target of an open copy change, or of a copy change the layout still asks
-// for (a group short of copies whose best target is m, or a copy rule 4 could move onto m). The planner never moves a primary onto such a member (SQLOP-24, dev
-// 2026-11-25: a primary moved onto the new member d while d's copy moves were pending, so d took
-// primary load during its own seeding).
-func (l *layout) copyPending(m string) bool {
+// pressureNote names the members whose seeds were rolled back twice for I/O back-pressure.
+func (l *layout) pressureNote() string {
+	var ms []string
+	for _, g := range l.in.Groups {
+		if g.LastAbortPressure && g.LastAbortRepeated && !slices.Contains(ms, g.LastAbortTo) {
+			ms = append(ms, g.LastAbortTo)
+		}
+	}
+	if len(ms) == 0 {
+		return ""
+	}
+	sort.Strings(ms)
+	return fmt.Sprintf("seeding onto %s was rolled back twice for I/O back-pressure: those moves are not planned again until a person sizes the member's data volume for the I/O (Cinder IOPS scale with size) and removes the groups' lastAbort", strings.Join(ms, ", "))
+}
+
+// openTarget: m is the target of an open copy change or of a request not taken yet.
+func (l *layout) openTarget(m string) bool {
 	for _, g := range l.in.Groups {
 		if g.ChangeTo == m {
 			return true
 		}
 	}
+	return false
+}
+
+// copyPending: m is an open target, or a copy the layout still asks for would go onto m: a managed
+// group short of copies, or one rule 4 could move, that is eligible now and not backed off from m.
+// Rule 5 never moves a primary onto such a member (SQLOP-24, dev 2026-11-25: a primary moved onto
+// the new member d while d's copy moves were pending, so d took primary load during its own
+// seeding). Only eligible groups count, so a group that stays ineligible cannot block primaries.
+func (l *layout) copyPending(m string) bool {
+	if l.openTarget(m) {
+		return true
+	}
 	for _, g := range l.in.Groups {
-		if !g.Fixed() && len(g.Members) > 0 && len(g.Members) < l.count && l.bestTarget(g) == m {
+		if g.Eligible && !g.Fixed() && len(g.Members) > 0 && len(g.Members) < l.count && l.bestTarget(g) == m {
 			return true
 		}
 	}
 	if !l.copiesUneven() {
 		return false
 	}
-	// rule 4 would move a copy onto m (eligible now or not: a group that is busy for a moment is
-	// still a pending move); none possible (fixed groups keep copies uneven) is not pending
 	for _, s := range l.layoutM {
 		if l.copies[s]-l.copies[m] < 2 {
 			continue
 		}
 		for _, g := range l.in.Groups {
-			if !g.Fixed() && slices.Contains(g.Members, s) && g.Primary != s && l.target(g, m) {
+			if g.Eligible && !g.Fixed() && slices.Contains(g.Members, s) && g.Primary != s && l.target(g, m) {
 				return true
 			}
 		}
@@ -379,10 +430,13 @@ func (l *layout) copyPending(m string) bool {
 	return false
 }
 
-// notPending drops the members copyPending holds; pending reports whether any was dropped.
-func (l *layout) notPending(ms []string) (out []string, pending bool) {
+// preferNotOpen orders a person's primary move (drain, fixed list): members that are not the target
+// of an open copy change first; a pending (speculative) copy never blocks it, and when every
+// candidate is an open target it waits for those changes to end (they always end). pending reports
+// that candidates were held back.
+func (l *layout) preferNotOpen(ms []string) (out []string, pending bool) {
 	for _, m := range ms {
-		if l.copyPending(m) {
+		if l.openTarget(m) {
 			pending = true
 			continue
 		}
@@ -406,7 +460,7 @@ func (l *layout) ruleFixed() (*Action, string) {
 				reason = ReasonPrimaryMovesOff
 				continue
 			}
-			stay, pending := l.notPending(stay)
+			stay, pending := l.preferNotOpen(stay)
 			if pending && len(stay) == 0 && reason == "" {
 				reason = ReasonCopyPending
 			}
@@ -479,7 +533,7 @@ func (l *layout) ruleDrain() (*Action, string) {
 				}
 			}
 			sort.Slice(to, func(i, j int) bool { return l.lessPrimaries(to[i], to[j]) })
-			to, pending := l.notPending(to)
+			to, pending := l.preferNotOpen(to)
 			if len(to) > 0 {
 				return &Action{Kind: KindMovePrimary, Group: g.Name, From: d, To: to[0], Rule: RuleDrain, Why: "member " + d + " is draining"}, ""
 			}
