@@ -189,48 +189,92 @@ type Desired struct {
 	Enabled  bool
 	HideDBs  bool
 	Database string
+	// SamePassword, when set, says whether a stored hash other than Hash is this slot's password
+	// all the same (another salt or a format the server upgraded to). nil = any other hash differs.
+	SamePassword func(stored []byte) bool
 }
 
 // ErrSIDConflict means a login of that name exists with another SID: it is never altered or
 // dropped by the operator (a person resolves it).
 var ErrSIDConflict = errors.New("a login of that name exists with a different SID")
 
+// Step is one statement of a plan and why it is sent. SQL carries the hash and SID as literals and
+// is never logged; Kind and Reason are (they name no secret).
+type Step struct {
+	SQL    string
+	Kind   string // CREATE LOGIN, ALTER LOGIN PASSWORD, ALTER LOGIN ENABLE, ALTER LOGIN DISABLE, DENY, REVOKE
+	Reason string
+}
+
+// HashVersion is the format of a stored password hash: its first two bytes (0x0100 SHA-1,
+// 0x0200 SHA2-512 since SQL Server 2012, 0x0300 on SQL Server 2025, which upgrades a 0x0200 hash
+// to it at the login's next successful login). 0 when too short.
+func HashVersion(h []byte) uint16 {
+	if len(h) < 2 {
+		return 0
+	}
+	return uint16(h[0])<<8 | uint16(h[1])
+}
+
 // Plan compares the desired login with what a member reports and returns the statements that
 // bring it there, in order; none when nothing differs. The statements carry the hash and SID as
 // literals and must never be logged.
 func Plan(d Desired, o *Observed) ([]string, error) {
-	var out []string
+	steps, err := PlanSteps(d, o)
+	out := make([]string, 0, len(steps))
+	for _, st := range steps {
+		out = append(out, st.SQL)
+	}
+	return out, err
+}
+
+// PlanSteps is Plan with the reason of each statement. A stored hash other than d.Hash is a
+// difference only when d.SamePassword is nil or says it is not d's password: a hash the server
+// upgraded at a login (SQL Server 2025: 0x0200 -> 0x0300) is the same password in another format,
+// and rewriting it made the server upgrade it again at the next login, every pass (#58).
+func PlanSteps(d Desired, o *Observed) ([]Step, error) {
+	var out []Step
+	add := func(kind, reason, sql string) { out = append(out, Step{SQL: sql, Kind: kind, Reason: reason}) }
 	if o == nil {
-		out = append(out, fmt.Sprintf("CREATE LOGIN %s WITH PASSWORD = %s HASHED, SID = %s, DEFAULT_DATABASE = [master], CHECK_POLICY = OFF, CHECK_EXPIRATION = OFF;",
-			quoteName(d.Name), Hex(d.Hash), Hex(d.SID)))
+		add("CREATE LOGIN", "the login does not exist on the member",
+			fmt.Sprintf("CREATE LOGIN %s WITH PASSWORD = %s HASHED, SID = %s, DEFAULT_DATABASE = [master], CHECK_POLICY = OFF, CHECK_EXPIRATION = OFF;",
+				quoteName(d.Name), Hex(d.Hash), Hex(d.SID)))
 		if !d.Enabled {
-			out = append(out, fmt.Sprintf("ALTER LOGIN %s DISABLE;", quoteName(d.Name)))
+			add("ALTER LOGIN DISABLE", "created for a slot that is disabled", fmt.Sprintf("ALTER LOGIN %s DISABLE;", quoteName(d.Name)))
 		}
 		if d.HideDBs {
-			out = append(out, fmt.Sprintf("DENY VIEW ANY DATABASE TO %s;", quoteName(d.Name)))
+			add("DENY", "hideOtherDatabases", fmt.Sprintf("DENY VIEW ANY DATABASE TO %s;", quoteName(d.Name)))
 		}
 		return out, nil
 	}
 	if !bytes.Equal(o.SID, d.SID) {
 		return nil, ErrSIDConflict
 	}
-	if !bytes.Equal(o.Hash, d.Hash) {
-		out = append(out, fmt.Sprintf("ALTER LOGIN %s WITH PASSWORD = %s HASHED;", quoteName(d.Name), Hex(d.Hash)))
+	if !bytes.Equal(o.Hash, d.Hash) && (d.SamePassword == nil || !d.SamePassword(o.Hash)) {
+		add("ALTER LOGIN PASSWORD", fmt.Sprintf("the stored hash (format 0x%04X) is not the slot's password", HashVersion(o.Hash)),
+			fmt.Sprintf("ALTER LOGIN %s WITH PASSWORD = %s HASHED;", quoteName(d.Name), Hex(d.Hash)))
 	}
 	switch {
 	case d.Enabled && o.Disabled:
-		out = append(out, fmt.Sprintf("ALTER LOGIN %s ENABLE;", quoteName(d.Name)))
+		add("ALTER LOGIN ENABLE", "the slot is in use and the login is disabled", fmt.Sprintf("ALTER LOGIN %s ENABLE;", quoteName(d.Name)))
 	case !d.Enabled && !o.Disabled:
-		out = append(out, fmt.Sprintf("ALTER LOGIN %s DISABLE;", quoteName(d.Name)))
+		add("ALTER LOGIN DISABLE", "the slot is not in use and the login is enabled", fmt.Sprintf("ALTER LOGIN %s DISABLE;", quoteName(d.Name)))
 	}
 	switch {
 	case d.HideDBs && !o.DenyViewDB:
-		out = append(out, fmt.Sprintf("DENY VIEW ANY DATABASE TO %s;", quoteName(d.Name)))
+		add("DENY", "hideOtherDatabases is on", fmt.Sprintf("DENY VIEW ANY DATABASE TO %s;", quoteName(d.Name)))
 	case !d.HideDBs && o.DenyViewDB:
-		out = append(out, fmt.Sprintf("REVOKE VIEW ANY DATABASE FROM %s;", quoteName(d.Name)))
+		add("REVOKE", "hideOtherDatabases is off", fmt.Sprintf("REVOKE VIEW ANY DATABASE FROM %s;", quoteName(d.Name)))
 	}
 	return out, nil
 }
+
+// StoredHashCheckSQL asks a member whether the password (@p1) is the one a stored hash (@p2, as
+// 0x... text) was made from: one row, 1 or 0. PWDCOMPARE knows every hash format of that server
+// version, so a hash the server upgraded is judged by the server itself; it reads no catalog (the
+// hash is a parameter), so it takes no login lock. The password and the hash travel as parameters
+// of the encrypted connection and are never logged.
+const StoredHashCheckSQL = "SET NOCOUNT ON; SET LOCK_TIMEOUT 2000; SELECT CAST(PWDCOMPARE(@p1, CONVERT(varbinary(256), @p2, 1)) AS int);"
 
 // UserRow is a database principal found by UserQuerySQL.
 type UserRow struct {

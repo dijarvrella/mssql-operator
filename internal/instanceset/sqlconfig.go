@@ -23,6 +23,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 )
 
 // Target is one SQL Server instance the operator connects to over TDS.
@@ -354,7 +356,16 @@ func ConfigureMember(ctx context.Context, c SQLClient, t Target, cfg MemberConfi
 		if p == cfg.Member || len(cfg.PeerCerts[p]) == 0 {
 			continue
 		}
-		if err := c.Exec(ctx, t, PeerSQL(p, cfg.PeerCerts[p])); err != nil {
+		err := c.Exec(ctx, t, PeerSQL(p, cfg.PeerCerts[p]))
+		// Every login statement the operator sends is logged with its reason (#58).
+		kv := []any{"member", cfg.Member, "login", PeerLoginName(p), "statement",
+			"CREATE LOGIN FROM CERTIFICATE if missing (DROP LOGIN and recreate if the peer's certificate changed)",
+			"reason", "endpoint authentication of peer " + p}
+		if err != nil {
+			kv = append(kv, "error", err.Error())
+		}
+		logf.FromContext(ctx).Info("Login statement sent", kv...)
+		if err != nil {
 			return res, fmt.Errorf("peer %s: %w", p, err)
 		}
 		res.PeersConfigured++

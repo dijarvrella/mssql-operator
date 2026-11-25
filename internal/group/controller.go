@@ -194,6 +194,9 @@ type Reconciler struct {
 
 	jobsMu sync.Mutex
 	jobs   *jobRunner
+	// hashSeen: PWDCOMPARE answers per member and login for the stored hash last seen (#58).
+	hashMu   sync.Mutex
+	hashSeen map[string]hashCheck
 	// ResumeWaits are the waits between SET (ROLE = SECONDARY) and RESUME of the ladder's attempts;
 	// nil = DefaultResumeWaits. Success is only ever judged from the primary's rows.
 	ResumeWaits []time.Duration

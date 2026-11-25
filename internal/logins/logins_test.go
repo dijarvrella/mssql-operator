@@ -128,6 +128,49 @@ func TestPlanCreatesOnceAndComparesBeforeAltering(t *testing.T) {
 	}
 }
 
+// #58: SQL Server 2025 upgrades the 0x0200 hash we set to 0x0300 at the login's next login. A
+// stored hash that the server (PWDCOMPARE) or our own check says is the slot's password is not a
+// difference: no ALTER LOGIN for a format change. Every step says why it is sent, without a secret.
+func TestPlanStepsKeepsAServerUpgradedHash(t *testing.T) {
+	sid := bytes.Repeat([]byte{0xAB}, 16)
+	hash := Hash("pw", []byte{9, 9, 9, 9})
+	upgraded := append([]byte{0x03, 0x00, 1, 2, 3, 4}, bytes.Repeat([]byte{7}, 64)...)
+	asked := 0
+	d := Desired{Name: "oms_x", SID: sid, Hash: hash, Enabled: true,
+		SamePassword: func(stored []byte) bool { asked++; return bytes.Equal(stored, upgraded) }}
+	if HashVersion(upgraded) != 0x0300 || HashVersion(hash) != 0x0200 || HashVersion(nil) != 0 {
+		t.Fatal("hash versions")
+	}
+	steps, err := PlanSteps(d, &Observed{Name: "oms_x", SID: sid, Hash: upgraded})
+	if err != nil || len(steps) != 0 || asked != 1 {
+		t.Fatalf("an upgraded hash of the same password: %+v %v (asked %d)", steps, err, asked)
+	}
+	if steps, _ := PlanSteps(d, &Observed{Name: "oms_x", SID: sid, Hash: hash}); len(steps) != 0 || asked != 1 {
+		t.Fatalf("our own hash is equal without asking: %+v (asked %d)", steps, asked)
+	}
+	other := append([]byte{0x03, 0x00, 1, 2, 3, 4}, bytes.Repeat([]byte{8}, 64)...)
+	steps, _ = PlanSteps(d, &Observed{Name: "oms_x", SID: sid, Hash: other})
+	if len(steps) != 1 || steps[0].Kind != "ALTER LOGIN PASSWORD" || !strings.Contains(steps[0].Reason, "format 0x0300") {
+		t.Fatalf("another password is rewritten: %+v", steps)
+	}
+	for _, st := range steps {
+		if strings.Contains(st.Reason+st.Kind, Hex(hash)[2:10]) || strings.Contains(st.Reason+st.Kind, "pw") {
+			t.Fatalf("a reason names a secret: %+v", st)
+		}
+	}
+	d.SamePassword = nil
+	if steps, _ := PlanSteps(d, &Observed{Name: "oms_x", SID: sid, Hash: upgraded}); len(steps) != 1 {
+		t.Fatalf("without a check any other hash differs: %+v", steps)
+	}
+	steps, _ = PlanSteps(Desired{Name: "oms_y", SID: sid, Hash: hash, HideDBs: true}, nil)
+	if len(steps) != 3 || steps[0].Kind != "CREATE LOGIN" || steps[1].Kind != "ALTER LOGIN DISABLE" || steps[2].Kind != "DENY" {
+		t.Fatalf("create steps: %+v", steps)
+	}
+	if !strings.Contains(StoredHashCheckSQL, "PWDCOMPARE(@p1, CONVERT(varbinary(256), @p2, 1))") || strings.Contains(StoredHashCheckSQL, "sys.sql_logins") {
+		t.Fatalf("the stored-hash check reads the hash it is given, no catalog: %s", StoredHashCheckSQL)
+	}
+}
+
 func TestUserMapAndRolePlan(t *testing.T) {
 	sid := []byte{1, 2, 3}
 	// No user: create, no role yet.

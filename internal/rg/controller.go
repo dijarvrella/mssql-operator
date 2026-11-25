@@ -598,11 +598,25 @@ func (r *Reconciler) probeTenantPath(ctx context.Context, sess Session, v *membe
 			"\nALTER LOGIN [%[1]s] WITH PASSWORD = N'%[2]s';\nALTER LOGIN [%[1]s] ENABLE;"+
 			"\nEXEC (N'USE [%[3]s]; IF USER_ID(N''%[1]s'') IS NULL CREATE USER [%[1]s] FOR LOGIN [%[1]s];');", l, pw, ProbeDatabase)
 	}
-	if err := sess.Exec(ctx, setup.String()); err != nil {
-		return "preparing the tenant-path probe failed (" + err.Error() + "); no tenant-path result, so the change is not kept"
+	setupErr := sess.Exec(ctx, setup.String())
+	// Every login statement the operator sends is logged with its reason (#58); never the password.
+	probeLogins := ProbeLogin + ", " + ProbeLogin + logins.SlotBSuffix
+	kv := []any{"member", v.name, "login", probeLogins, "statement", "CREATE LOGIN if missing, ALTER LOGIN PASSWORD, ALTER LOGIN ENABLE",
+		"reason", "Resource Governor tenant-path probe (fresh password per probe)"}
+	if setupErr != nil {
+		kv = append(kv, "error", setupErr.Error())
+	}
+	ctrl.Log.WithName("logins").Info("Login statement sent", kv...)
+	if setupErr != nil {
+		return "preparing the tenant-path probe failed (" + setupErr.Error() + "); no tenant-path result, so the change is not kept"
 	}
 	defer func() {
-		_ = sess.Exec(ctx, fmt.Sprintf("ALTER LOGIN [%[1]s] DISABLE; ALTER LOGIN [%[1]s%[2]s] DISABLE;", ProbeLogin, logins.SlotBSuffix))
+		err := sess.Exec(ctx, fmt.Sprintf("ALTER LOGIN [%[1]s] DISABLE; ALTER LOGIN [%[1]s%[2]s] DISABLE;", ProbeLogin, logins.SlotBSuffix))
+		kv := []any{"member", v.name, "login", probeLogins, "statement", "ALTER LOGIN DISABLE", "reason", "the tenant-path probe ended"}
+		if err != nil {
+			kv = append(kv, "error", err.Error())
+		}
+		ctrl.Log.WithName("logins").Info("Login statement sent", kv...)
 	}()
 	for _, l := range []string{ProbeLogin, ProbeLogin + logins.SlotBSuffix} {
 		app := "sqlop-rg-probe-" + nonce()

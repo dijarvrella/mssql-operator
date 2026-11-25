@@ -19,6 +19,7 @@ package group
 import (
 	"bytes"
 	"context"
+	"crypto/sha512"
 	"errors"
 	"fmt"
 	"regexp"
@@ -55,6 +56,29 @@ var (
 )
 
 func hexb(s string) []byte { b, _ := logins.ParseHex(s); return b }
+
+// fakeV3Hash stands for the 0x0300 format SQL Server 2025 upgrades a 0x0200 hash to at a login
+// (its real algorithm does not matter to the operator: only the server's PWDCOMPARE judges it).
+func fakeV3Hash(password string, salt []byte) []byte {
+	sum := sha512.Sum512(append(append([]byte("v3:"+password+":"), salt...), 3))
+	return append(append([]byte{0x03, 0x00}, salt...), sum[:]...)
+}
+
+// fakePwdCompare is the fake server's PWDCOMPARE: both formats.
+func fakePwdCompare(password string, h []byte) bool {
+	if logins.HashVersion(h) == 0x0300 && len(h) == 70 {
+		return bytes.Equal(fakeV3Hash(password, h[2:6]), h)
+	}
+	return logins.Verify(password, h)
+}
+
+// serverUpgrade does what SQL Server 2025 does at a successful login with a 0x0200 hash: it stores
+// the same password as 0x0300 (a new salt).
+func (c *fakeCluster) serverUpgrade(host, login, password string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.byHost[host].logins[strings.ToLower(login)].Hash = fakeV3Hash(password, []byte{9, 8, 7, 6})
+}
 
 func (c *fakeCluster) execLogins(m *fakeMember, batch string) error {
 	for line := range strings.SplitSeq(batch, "\n") {
@@ -162,10 +186,17 @@ func (c *fakeCluster) Query(_ context.Context, t instanceset.Target, batch strin
 		if l == nil {
 			return nil, nil
 		}
-		if c.brokenHash || !logins.Verify(args[0].(string), l.Hash) {
+		if c.brokenHash || !fakePwdCompare(args[0].(string), l.Hash) {
 			return [][]string{{"0"}}, nil
 		}
 		return [][]string{{"1"}}, nil
+	}
+	if batch == logins.StoredHashCheckSQL {
+		c.hashChecks++
+		if fakePwdCompare(args[0].(string), hexb(args[1].(string))) {
+			return [][]string{{"1"}}, nil
+		}
+		return [][]string{{"0"}}, nil
 	}
 	db := reQueryDB.FindStringSubmatch(batch)[1]
 	names := map[string]bool{}

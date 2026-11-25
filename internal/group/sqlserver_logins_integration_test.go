@@ -278,3 +278,88 @@ func TestSQLServerTenantLogin(t *testing.T) {
 	}
 	t.Logf("rotation statements ok; sessions per login read: %v", snap.Sessions)
 }
+
+// #58: the tenant logs in with the hash the operator set (0x0200); SQL Server 2025 stores the same
+// password in its own format (0x0300). Three login passes afterwards plan no ALTER LOGIN: the
+// stored hash is judged by the server's PWDCOMPARE against the slot's password. A second login
+// holding the operator's 0x0200 hash (as on a member the tenant never logged in to) accepts the
+// same password, so a failover finds the same credentials everywhere. A hash of another password
+// is still planned for a rewrite.
+func TestSQLServerTenantLoginHashUpgrade(t *testing.T) {
+	a := loginTarget(t)
+	ctx := context.Background()
+	const login, twin = "oms_itest_upgrade", "oms_itest_upgrade_twin"
+	cleanup := func() {
+		for _, n := range []string{login, twin} {
+			_ = execIn(t, a.target, "master", fmt.Sprintf("IF SUSER_ID(N'%[1]s') IS NOT NULL DROP LOGIN [%[1]s];", n))
+		}
+	}
+	cleanup()
+	t.Cleanup(cleanup)
+	p := &Pool{}
+	pw, _ := logins.NewPassword()
+	hash, _ := logins.NewHash(pw)
+	for _, n := range []string{login, twin} {
+		sid, _ := logins.NewSID()
+		stmts, _ := logins.Plan(logins.Desired{Name: n, SID: sid, Hash: hash, Enabled: true}, nil)
+		if err := p.Exec(ctx, a.target, strings.Join(stmts, "\n")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	samePassword := func(stored []byte) bool {
+		rows, err := p.Query(ctx, a.target, logins.StoredHashCheckSQL, pw, logins.Hex(stored))
+		if err != nil {
+			t.Fatalf("PWDCOMPARE against the stored hash: %v", err)
+		}
+		return len(rows) == 1 && rows[0][0] == "1"
+	}
+	loginOnce := func(n string) {
+		db, err := connectAs(t, a.target, n, pw, "master")
+		if err == nil {
+			err = db.PingContext(ctx)
+			_ = db.Close()
+		}
+		if err != nil {
+			t.Fatalf("login as %s: %v", n, err)
+		}
+	}
+	version := func(n string) uint16 {
+		snap, err := p.Snapshot(ctx, a.target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return logins.HashVersion(snap.Logins[n].Hash)
+	}
+	loginOnce(login)
+	t.Logf("stored hash format after the tenant's first login: 0x%04X (set: 0x0200)", version(login))
+	for pass := range 3 {
+		snap, err := p.Snapshot(ctx, a.target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		o := snap.Logins[login]
+		d := logins.Desired{Name: login, SID: o.SID, Hash: hash, Enabled: true, SamePassword: samePassword}
+		steps, err := logins.PlanSteps(d, &o)
+		if err != nil || len(steps) != 0 {
+			kinds := make([]string, 0, len(steps))
+			for _, s := range steps {
+				kinds = append(kinds, s.Kind+" ("+s.Reason+")")
+			}
+			t.Fatalf("pass %d after the tenant's login (stored format 0x%04X): planned %v %v", pass+1, logins.HashVersion(o.Hash), kinds, err)
+		}
+		loginOnce(login)
+	}
+	// The twin still holds the operator's own hash: same password, so both members would accept it.
+	if v := version(twin); v != 0x0200 {
+		t.Fatalf("the twin was never logged in to: format 0x%04X", v)
+	}
+	if !samePassword(hash) {
+		t.Fatal("PWDCOMPARE of the slot password against the operator's own 0x0200 hash")
+	}
+	loginOnce(twin)
+	other, _ := logins.NewHash("another-password-1A!")
+	if samePassword(other) {
+		t.Fatal("a hash of another password must not compare equal")
+	}
+	t.Logf("3 passes after the tenant's logins planned no ALTER LOGIN; final format 0x%04X", version(login))
+}

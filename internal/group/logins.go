@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -35,6 +36,7 @@ import (
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
@@ -494,17 +496,42 @@ func (r *Reconciler) applyLogins(ctx context.Context, st *state, c *creds, base 
 			sc := c.slots[slot]
 			d := logins.Desired{Name: logins.SlotName(base, slot), SID: sc.sid, Hash: sc.hash, HideDBs: hide, Database: g.Spec.DatabaseName,
 				Enabled: slot == c.active || !disableOther}
+			var verifyErr error
+			d.SamePassword = func(stored []byte) bool {
+				same, err := r.samePassword(ctx, st, m.Name, d.Name, sc.password, stored)
+				verifyErr = err
+				return same
+			}
 			var obs *logins.Observed
 			if o, ok := snap.Logins[strings.ToLower(d.Name)]; ok {
 				obs = &o
 			}
-			stmts, err := logins.Plan(d, obs)
+			steps, err := logins.PlanSteps(d, obs)
 			if errors.Is(err, logins.ErrSIDConflict) {
 				problems = append(problems, fmt.Sprintf("login %s exists with another SID; the operator never alters or drops it, a person resolves it", d.Name))
 				continue
 			}
-			if len(stmts) > 0 {
-				if err := r.exec(ctx, st, m.Name, strings.Join(stmts, "\n")); err != nil {
+			if verifyErr != nil {
+				// Not known whether the stored hash is the slot's password: nothing is rewritten
+				// (a rewrite of an upgraded hash is what looped, #58); the next pass checks again.
+				problems = append(problems, fmt.Sprintf("login %s: the stored password hash could not be checked: %s", d.Name, verifyErr))
+				continue
+			}
+			if len(steps) > 0 {
+				sqls := make([]string, 0, len(steps))
+				for _, step := range steps {
+					sqls = append(sqls, step.SQL)
+				}
+				err := r.exec(ctx, st, m.Name, strings.Join(sqls, "\n"))
+				for _, step := range steps {
+					// Every login statement the operator sends, with its reason; never the hash.
+					kv := []any{"group", g.Namespace + "/" + g.Name, "member", m.Name, "login", d.Name, "statement", step.Kind, "reason", step.Reason}
+					if err != nil {
+						kv = append(kv, "error", err.Error())
+					}
+					loginLog.Info("Login statement sent", kv...)
+				}
+				if err != nil {
 					problems = append(problems, fmt.Sprintf("login %s: %s", d.Name, err))
 					continue
 				}
@@ -521,6 +548,56 @@ func (r *Reconciler) applyLogins(ctx context.Context, st *state, c *creds, base 
 	}
 	g.Status.Login.Members = members
 	return readyAll, otherDisabledAll
+}
+
+var loginLog = ctrl.Log.WithName("logins")
+
+// samePassword says whether stored, a member's hash of login that is not the slot's own hash, was
+// made from password: a 0x0200 hash (SHA2-512) is checked here; any other format (SQL Server 2025
+// upgrades 0x0200 to 0x0300 at a login) by the member itself with PWDCOMPARE against the stored
+// hash passed as a parameter. Answers are kept per member, login and stored hash, so a hash is
+// checked once, not every pass.
+func (r *Reconciler) samePassword(ctx context.Context, st *state, member, login, password string, stored []byte) (bool, error) {
+	if logins.HashVersion(stored) == 0x0200 {
+		return logins.Verify(password, stored), nil
+	}
+	sum := sha256.Sum256(append(append([]byte(password), 0), stored...))
+	key := st.memberID(member) + "|" + strings.ToLower(login)
+	r.hashMu.Lock()
+	if v, ok := r.hashSeen[key]; ok && v.sum == sum {
+		r.hashMu.Unlock()
+		return v.same, nil
+	}
+	r.hashMu.Unlock()
+	t, ok := st.targets[member]
+	if !ok {
+		return false, fmt.Errorf("member %s has no address", member)
+	}
+	if r.Query == nil {
+		return false, errors.New("no SQL query access configured")
+	}
+	rows, err := r.Query.Query(ctx, t, logins.StoredHashCheckSQL, password, logins.Hex(stored))
+	if err != nil {
+		return false, err
+	}
+	if len(rows) != 1 || len(rows[0]) != 1 || (rows[0][0] != "0" && rows[0][0] != "1") {
+		return false, errors.New("PWDCOMPARE gave no answer")
+	}
+	same := rows[0][0] == "1"
+	r.hashMu.Lock()
+	if r.hashSeen == nil {
+		r.hashSeen = map[string]hashCheck{}
+	}
+	r.hashSeen[key] = hashCheck{sum: sum, same: same}
+	r.hashMu.Unlock()
+	return same, nil
+}
+
+// hashCheck is a PWDCOMPARE answer for one stored hash (sum: SHA-256 of password and hash, so the
+// map holds neither).
+type hashCheck struct {
+	sum  [32]byte
+	same bool
 }
 
 // ensureUsers maps each slot's login to a user in db_owner of the group database, on the primary

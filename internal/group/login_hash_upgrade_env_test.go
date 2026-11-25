@@ -1,0 +1,75 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package group
+
+import (
+	"testing"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+// #58 (dev 2026-11-25): SQL Server 2025 stored the tenant's 0x0200 hash as 0x0300 at the tenant's
+// login on member c; the operator saw another hash and sent ALTER LOGIN ... HASHED every pass (28
+// times in 90 s), and every tenant login upgraded it again. A hash the server upgraded from the
+// slot's password is not a difference: no ALTER LOGIN, LoginsReady stays True, and the stored hash
+// is checked once (PWDCOMPARE), not every pass. A hash of another password is still rewritten.
+func TestEnvServerUpgradedHashIsNotRewritten(t *testing.T) {
+	h := newHarness(t, "")
+	h.loginGroup(nil)
+	h.reconcileN("g", 10)
+	if c := cond(h.group("g"), CondLogins); c == nil || c.Status != metav1.ConditionTrue {
+		t.Fatalf("setup: LoginsReady %+v", c)
+	}
+	pw := string(h.credSecret().Data["A_PASSWORD"])
+	h.fake.serverUpgrade(ipC, loginName, pw)
+	upgraded := h.fake.loginOn(ipC, loginName).Hash
+	before := h.count(ipC, kLogin)
+	h.fake.mu.Lock()
+	checks := h.fake.hashChecks
+	h.fake.mu.Unlock()
+	h.reconcileN("g", 3)
+	if n := h.count(ipC, kLogin) - before; n != 0 {
+		t.Fatalf("login statements on c after the server upgraded the hash: %d", n)
+	}
+	if got := h.fake.loginOn(ipC, loginName).Hash; string(got) != string(upgraded) {
+		t.Fatal("the upgraded hash was rewritten")
+	}
+	h.fake.mu.Lock()
+	checks = h.fake.hashChecks - checks
+	h.fake.mu.Unlock()
+	if checks != 1 {
+		t.Fatalf("the upgraded hash is checked once, not every pass: %d checks", checks)
+	}
+	if c := cond(h.group("g"), CondLogins); c.Status != metav1.ConditionTrue {
+		t.Fatalf("LoginsReady after the upgrade: %+v", c)
+	}
+	// Failover: every member still holds the same password (a and b 0x0200, c 0x0300).
+	for _, ip := range []string{ipA, ipB, ipC} {
+		if !fakePwdCompare(pw, h.fake.loginOn(ip, loginName).Hash) {
+			t.Fatalf("member %s does not accept the tenant password", ip)
+		}
+	}
+	// A 0x0300 hash of ANOTHER password is a real difference: rewritten once.
+	h.fake.serverUpgrade(ipC, loginName, "someone-else")
+	h.reconcileN("g", 2)
+	if n := h.count(ipC, kLogin) - before; n != 1 {
+		t.Fatalf("a hash of another password is rewritten once: %d statements", n)
+	}
+	if !fakePwdCompare(pw, h.fake.loginOn(ipC, loginName).Hash) {
+		t.Fatal("c holds the slot's password again")
+	}
+}
