@@ -481,3 +481,101 @@ func TestSQLServerTenantLoginLockedCheck(t *testing.T) {
 		t.Fatalf("login read again after the locks: present %v", ok)
 	}
 }
+
+// Review of #57: a lock timeout (1222) ends only its statement unless XACT_ABORT is on. Here a
+// statement is put into the check batch right before its sixth result set (sessions per login): a
+// dynamic batch (compiled when it is reached, after five result sets were sent) that waits for a
+// Sch-M lock another session holds on a user table. The check must return "contended", never a
+// snapshot with result sets missing or shifted. The same batch without XACT_ABORT ON is run as well
+// and its outcome logged, to show what the driver returns without it.
+func TestSQLServerTenantLoginCheckLaterStatementLocked(t *testing.T) {
+	a := loginTarget(t)
+	ctx := context.Background()
+	const dbName = "OMS_ItestLaterLock"
+	cleanup := func() {
+		_ = execIn(t, a.target, "master", fmt.Sprintf("IF DB_ID(N'%[1]s') IS NOT NULL BEGIN ALTER DATABASE [%[1]s] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [%[1]s]; END", dbName))
+	}
+	cleanup()
+	t.Cleanup(cleanup)
+	if err := execIn(t, a.target, "master", fmt.Sprintf("CREATE DATABASE [%[1]s];", dbName)); err != nil {
+		t.Fatal(err)
+	}
+	if err := execIn(t, a.target, dbName, "CREATE TABLE dbo.t (id int);"); err != nil {
+		t.Fatal(err)
+	}
+	const sessions = "SELECT login_name, COUNT(*) FROM sys.dm_exec_sessions"
+	if strings.Count(SnapshotSQL, sessions) != 1 {
+		t.Fatal("SnapshotSQL changed: the sessions statement is not found once")
+	}
+	locked := strings.Replace(SnapshotSQL, sessions,
+		fmt.Sprintf("EXEC(N'DECLARE @n int; SELECT @n = COUNT(*) FROM [%s].dbo.t;');\n%s", dbName, sessions), 1)
+	noAbort := strings.Replace(locked, " SET XACT_ABORT ON;", "", 1)
+	if noAbort == locked {
+		t.Fatal("SnapshotSQL does not set XACT_ABORT ON")
+	}
+
+	holder, err := open(a.target, dbName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holder.Close() }()
+	tx, err := holder.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, "ALTER TABLE dbo.t ADD c int;"); err != nil { // Sch-M on dbo.t until rollback
+		t.Fatal(err)
+	}
+
+	db, err := open(a.target, "master")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	run := func(batch string) (*MemberSnapshot, time.Duration, error) {
+		t.Helper()
+		cctx, cancel := context.WithTimeout(ctx, snapshotTimeout)
+		defer cancel()
+		conn, err := db.Conn(cctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = conn.Close() }()
+		start := time.Now()
+		snap, err := readBatch(cctx, conn, batch)
+		took := time.Since(start)
+		if err != nil {
+			return nil, took, queryError(cctx, err, took)
+		}
+		return snap, took, nil
+	}
+
+	snap, took, err := run(locked)
+	if err == nil {
+		t.Fatalf("the check returned a snapshot while its sixth statement was locked out (sessions %v, RG %+v, instance time %s)",
+			snap.Sessions, snap.RG, snap.NowUTC)
+	}
+	if !IsContended(err) {
+		t.Fatalf("a later statement's lock timeout must be contended: %v (after %s)", err, took)
+	}
+	if took >= snapshotTimeout {
+		t.Fatalf("the check took %s, bound %s", took, snapshotTimeout)
+	}
+	t.Logf("XACT_ABORT ON: contended after %s: %v", took.Round(time.Millisecond), err)
+
+	snap, took, err = run(noAbort)
+	switch {
+	case err != nil:
+		reason, _ := checkReason(err)
+		t.Logf("without XACT_ABORT the driver returned an error after %s (reason %s): %v", took.Round(time.Millisecond), reason, err)
+	default:
+		t.Logf("without XACT_ABORT the driver returned a snapshot after %s: %d databases, sessions %v, RG enabled %v, instance time %s (the shape XACT_ABORT ON prevents)",
+			took.Round(time.Millisecond), len(snap.Databases), snap.Sessions, snap.RG.Enabled, snap.NowUTC)
+	}
+
+	_ = tx.Rollback()
+	if snap, _, err := run(SnapshotSQL); err != nil || snap.NowUTC.IsZero() {
+		t.Fatalf("after the lock: %v", err)
+	}
+}

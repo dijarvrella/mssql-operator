@@ -164,6 +164,39 @@ func TestAlternatingTimeoutAndContentionRunsOutOfGrace(t *testing.T) {
 	}
 }
 
+// Review of #57: a contended answer proves the server is up. After an operator restart (an empty
+// history, no success yet) a busy member's first contended check starts the grace, and it is
+// reported once the grace has passed; a member whose first check failed is still reported at once.
+func TestFirstContendedCheckStartsTheGrace(t *testing.T) {
+	c, obs, clock, _ := newCheckCache(60 * time.Second)
+	ctx := context.Background()
+	check := func(member string, tg instanceset.Target) error {
+		c.Invalidate(tg.Host)
+		_, err := c.SnapshotMember(ctx, tg, member)
+		return err
+	}
+	busy, tb := "sqlop/dev/restart-busy", instanceset.Target{Host: "10.2.1.10"}
+	obs.err = contendedErr
+	if err := check(busy, tb); !IsContended(err) || !c.Held(busy, tb.Host) {
+		t.Fatal("a first contended check after a restart is held")
+	}
+	clock.add(30 * time.Second)
+	obs.err = timeoutErr
+	if err := check(busy, tb); err == nil || !c.Held(busy, tb.Host) {
+		t.Fatal("a timeout 30 s into the run is still within the grace")
+	}
+	clock.add(31 * time.Second)
+	obs.err = contendedErr
+	if err := check(busy, tb); !IsContended(err) || c.Held(busy, tb.Host) {
+		t.Fatal("61 s after the first contended check: past the grace")
+	}
+	down, td := "sqlop/dev/restart-down", instanceset.Target{Host: "10.2.1.11"}
+	obs.err = timeoutErr
+	if err := check(down, td); err == nil || c.Held(down, td.Host) {
+		t.Fatal("a member whose first check failed never answered: reported at once")
+	}
+}
+
 // #49: the member check reads no login rows and resolves no principal (the statement that was
 // chosen as deadlock victim on dev); both batches never win a deadlock and wait at most 2 s.
 func TestCheckBatchesAvoidLoginLocks(t *testing.T) {
@@ -173,7 +206,7 @@ func TestCheckBatchesAvoidLoginLocks(t *testing.T) {
 		}
 	}
 	for name, b := range map[string]string{"SnapshotSQL": SnapshotSQL, "LoginsSQL": LoginsSQL} {
-		if !strings.HasPrefix(b, "SET NOCOUNT ON; SET DEADLOCK_PRIORITY LOW; SET LOCK_TIMEOUT 2000;") {
+		if !strings.HasPrefix(b, "SET NOCOUNT ON; SET XACT_ABORT ON; SET DEADLOCK_PRIORITY LOW; SET LOCK_TIMEOUT 2000;") {
 			t.Errorf("%s does not start with the low-priority, short lock-timeout settings", name)
 		}
 	}
@@ -226,7 +259,7 @@ func TestContendedPrimaryHeldOnlyWithinTheGrace(t *testing.T) {
 		t.Fatalf("past the grace: PrimaryUnobserved %+v", c)
 	}
 	if c := cond(g, CondMemberCheckContended); c == nil || c.Status != metav1.ConditionTrue ||
-		c.Reason != "ContendedPastGrace" || !strings.HasPrefix(c.Message, "the member check of b ") {
+		c.Reason != "ContendedPastGrace" || !strings.HasPrefix(c.Message, "the member checks of b failed or lost a lock") {
 		t.Fatalf("past the grace: MemberCheckContended %+v", c)
 	}
 	h.fake.mu.Lock()
@@ -239,6 +272,32 @@ func TestContendedPrimaryHeldOnlyWithinTheGrace(t *testing.T) {
 	}
 	if c := cond(g, CondMemberCheckContended); c == nil || c.Status != metav1.ConditionFalse {
 		t.Fatalf("answers again: MemberCheckContended %+v", c)
+	}
+}
+
+// Review of #57: after an operator restart (a new cache, no success recorded) the busy primary's
+// first contended check holds the group; nothing is reported until the grace has passed.
+func TestContendedPrimaryAfterRestartIsHeld(t *testing.T) {
+	h, _ := graceHarness(t)
+	h.cache = &SnapshotCache{Observer: h.fake, TTL: time.Nanosecond, Now: func() time.Time { return h.now }, Grace: 60 * time.Second}
+	h.r.Snapshots = h.cache
+	h.fake.mu.Lock()
+	h.fake.byHost[ipB].contended = true
+	h.fake.mu.Unlock()
+	if res := h.reconcile("g"); res.RequeueAfter != heldRecheck {
+		t.Fatalf("first pass after the restart: requeue %s, want %s (held)", res.RequeueAfter, heldRecheck)
+	}
+	g := h.group("g")
+	if c := cond(g, CondPrimaryUnobserved); c.Status != metav1.ConditionFalse {
+		t.Fatalf("after the restart: PrimaryUnobserved %+v", c)
+	}
+	if c := cond(g, CondMemberCheckContended); c != nil {
+		t.Fatalf("after the restart: MemberCheckContended %+v", c)
+	}
+	h.now = h.now.Add(61 * time.Second)
+	h.reconcile("g")
+	if c := cond(h.group("g"), CondMemberCheckContended); c == nil || c.Status != metav1.ConditionTrue {
+		t.Fatalf("past the grace: MemberCheckContended %+v", c)
 	}
 }
 

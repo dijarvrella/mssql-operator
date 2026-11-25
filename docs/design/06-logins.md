@@ -223,6 +223,21 @@ SQL namespace are updated through a Role confined to that namespace and limited 
 `secrets update` was rejected: it would let the operator rewrite every Secret in the cluster. Narrowing
 the existing cluster-wide `get`/`create` to namespaced Roles is the RBAC follow-up recorded in 09.
 
+**A contended logins read holds the logins pass of the whole group, bounded by the grace (SQLOP-21,
+#49, review of #57).** The logins are read in a second batch after the member check (`LoginsSQL`,
+`DEADLOCK_PRIORITY LOW`, `LOCK_TIMEOUT 2000`, `XACT_ABORT ON`). When that read loses a lock (deadlock
+victim 1205, lock timeout 1222) on any member, the member's logins are unknown for that pass and,
+while that has lasted less than the member-check grace (`--member-check-grace`, default 60 s), the
+logins pass of the group decides nothing at all: no CREATE or ALTER LOGIN on any member, no rotation
+prepared or switched, no tenant Secret written, no user created, and `LoginsReady` keeps its status
+(one log line per pass, `sqlop_member_check_contended_total{phase="logins"}`). Once the member's
+logins reads have been contended for the grace or longer, the member counts as not readable for
+logins: the other members are reconciled, nothing is sent to that member, no rotation switches and the
+previous slot is not disabled, and `LoginsReady=False` with reason `LoginsReadContended` names it,
+until its logins are read again. A grace of 0 skips the wait. The member check itself (the first
+batch) contended holds the group's pass under the same grace and, past it, reports the member as not
+observed with `MemberCheckContended=True`.
+
 ### Divergences from the design (sections 6.1 to 6.4)
 
 - `DEFAULT_DATABASE = [master]` instead of the tenant database: the database does not exist yet on a

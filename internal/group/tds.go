@@ -39,8 +39,11 @@ import (
 
 // checkSessionSQL starts both batches of the member check: the check never wins a deadlock
 // against a tenant (DEADLOCK_PRIORITY LOW) and waits at most 2 s for a lock (error 1222), well
-// inside its 10 s bound (SQLOP-21 #49).
-const checkSessionSQL = `SET NOCOUNT ON; SET DEADLOCK_PRIORITY LOW; SET LOCK_TIMEOUT 2000;
+// inside its 10 s bound (SQLOP-21 #49). A lock timeout ends only its statement, and the batch would
+// go on with the next one, so a later result set could be missing while the readers accept an
+// absent optional set: XACT_ABORT ON makes 1222 abort the whole batch, so a check that lost a lock
+// is "contended", never a partial snapshot (review of #57; TestSQLServerTenantLoginCheckLaterStatementLocked).
+const checkSessionSQL = `SET NOCOUNT ON; SET XACT_ABORT ON; SET DEADLOCK_PRIORITY LOW; SET LOCK_TIMEOUT 2000;
 `
 
 // SnapshotSQL is the member check: databases, groups, replicas, open seeding rows, sessions per
@@ -324,7 +327,12 @@ func (p *Pool) Snapshot(ctx context.Context, t instanceset.Target) (*MemberSnaps
 }
 
 func checkBatch(ctx context.Context, conn *sql.Conn) (*MemberSnapshot, error) {
-	rows, err := conn.QueryContext(ctx, SnapshotSQL)
+	return readBatch(ctx, conn, SnapshotSQL)
+}
+
+// readBatch runs batch (SnapshotSQL, or a test's variant of it) and reads it as the member check.
+func readBatch(ctx context.Context, conn *sql.Conn, batch string) (*MemberSnapshot, error) {
+	rows, err := conn.QueryContext(ctx, batch)
 	if err != nil {
 		return nil, err
 	}

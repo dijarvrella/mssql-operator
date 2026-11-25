@@ -418,15 +418,18 @@ func (c *SnapshotCache) log(msg string, kv ...any) {
 	logf(msg, kv...)
 }
 
-// held: the member's checks fail or are contended, it answered before at this address, and the
-// first failed or contended check since its last success is less than Grace ago.
+// held: the member's checks fail or are contended, it answered at this address (a success, or a
+// contended check: a server that lost a lock is up, so after an operator restart a busy primary's
+// first contended check starts the grace instead of being reported at once; review of #57), and
+// the first failed or contended check since its last success is less than Grace ago.
 func (c *SnapshotCache) held(e *checkHistory, now time.Time) bool {
 	since := e.runStart()
-	return c.Grace > 0 && !since.IsZero() && !e.lastGood.IsZero() && now.Sub(since) < c.Grace
+	answered := !e.lastGood.IsZero() || e.contended > 0
+	return c.Grace > 0 && !since.IsZero() && answered && now.Sub(since) < c.Grace
 }
 
 // Held says whether member at host is within its grace: its last check failed or was contended,
-// it answered before at this address, and its checks have failed or been contended for less than
+// it answered at this address (a success, or any contended check), and its checks have failed or been contended for less than
 // Grace. A member that never answered at this address, or whose checks have failed or been
 // contended for Grace or longer, is not held: it is reported as not observed (a contended one also
 // as MemberCheckContended).

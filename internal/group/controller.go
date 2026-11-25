@@ -587,7 +587,7 @@ func (r *Reconciler) contendedCondition(st *state) {
 	g := st.g
 	if len(st.contendedPast) > 0 {
 		setCond(g, CondMemberCheckContended, metav1.ConditionTrue, "ContendedPastGrace", fmt.Sprintf(
-			"the member check of %s lost a lock (deadlock victim or lock timeout) on every read for the member-check grace (%s) or longer; the member is treated as not observed until a check answers",
+			"the member checks of %s failed or lost a lock (deadlock victim or lock timeout) for the member-check grace (%s) or longer, the last one lost a lock; the member is treated as not observed until a check answers",
 			strings.Join(st.contendedPast, ", "), r.Snapshots.Grace))
 		return
 	}
