@@ -191,14 +191,21 @@ func TestVerifyStoredV3(t *testing.T) {
 	if ok, err := VerifyStored("Ab1-test.pw", v2); !ok || err != nil {
 		t.Fatalf("0x0200: %v %v", ok, err)
 	}
-	// A format the server never upgrades a hash to (empty, 0x0100, a known format of the wrong
-	// length) is simply another password: rewritten. Only a newer format is unknown (not rewritten).
-	for _, other := range [][]byte{nil, {}, append([]byte{0x01, 0x00}, h[2:]...), h[:69], v2[:10]} {
+	// A format the server never upgrades a hash to (0x0100, 0x0200 of the wrong length) is simply
+	// another password: rewritten. 0x0300 of another length and newer formats are unknown, an empty
+	// hash is not readable: neither is rewritten.
+	for _, other := range [][]byte{append([]byte{0x01, 0x00}, h[2:]...), v2[:69], v2[:10], {0x02}} {
 		if ok, err := VerifyStored("Ab1-test.pw", other); ok || err != nil {
 			t.Fatalf("format 0x%04X len %d is another password: %v %v", HashVersion(other), len(other), ok, err)
 		}
 	}
-	for _, newer := range [][]byte{append([]byte{0x04, 0x00}, h[2:]...), {0x03, 0x01}, {0xFF, 0xFF, 1}} {
+	for _, unreadable := range [][]byte{nil, {}} {
+		if ok, err := VerifyStored("Ab1-test.pw", unreadable); ok || !errors.Is(err, ErrHashNotReadable) {
+			t.Fatalf("empty hash: %v %v", ok, err)
+		}
+	}
+	for _, newer := range [][]byte{append([]byte{0x04, 0x00}, h[2:]...), {0x03, 0x01}, {0xFF, 0xFF, 1},
+		append([]byte{0x03, 0x00}, make([]byte, 65)...), h[:69], {0x03, 0x00}} {
 		if ok, err := VerifyStored("Ab1-test.pw", newer); ok || !errors.Is(err, ErrUnknownHashFormat) {
 			t.Fatalf("newer format 0x%04X: %v %v", HashVersion(newer), ok, err)
 		}

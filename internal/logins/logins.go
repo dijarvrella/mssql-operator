@@ -183,7 +183,7 @@ func HashV3(password string, salt []byte) ([]byte, error) {
 }
 
 // ErrUnknownHashFormat means a stored hash is in a format newer than the ones Verify knows (above
-// 0x0300): the caller cannot tell whether it is the slot's password, and must not rewrite it (a
+// 0x0300, or 0x0300 of a length other than 70 bytes): the caller cannot tell whether it is the slot's password, and must not rewrite it (a
 // server that upgrades to that format would undo every rewrite, as #58 did with 0x0300).
 var ErrUnknownHashFormat = errors.New("stored password hash format unknown to the operator")
 
@@ -194,15 +194,23 @@ func Verify(password string, hash []byte) bool {
 	return ok && err == nil
 }
 
+// ErrHashNotReadable means a member reported no password hash: sys.sql_logins shows password_hash
+// as NULL to a reader without CONTROL SERVER, so the hash was not readable, not another password.
+var ErrHashNotReadable = errors.New("password_hash not readable")
+
 // VerifyStored says whether a stored hash was made from password. 0x0200 (SHA2-512) and 0x0300
-// (PBKDF2-SHA512, SQL Server 2025) are checked; an empty hash, 0x0100 (SHA-1) or a known format of
-// the wrong length is simply not the password (the server never upgrades a hash to any of them, so
-// rewriting it cannot loop). Only a format above 0x0300 is ErrUnknownHashFormat. Comparisons are
-// constant-time.
+// (PBKDF2-SHA512, SQL Server 2025) of 70 bytes are checked. 0x0100 (SHA-1) and a 0x0200 of another
+// length are simply not the password (the server never upgrades a hash to them, so rewriting cannot
+// loop). An empty hash is ErrHashNotReadable; 0x0300 of another length or any format above 0x0300
+// is ErrUnknownHashFormat: 0x0300 and above are what the server upgrades TO, so a rewrite of one it
+// made would be undone at the next login, every pass (#58). Neither error is rewritten. Comparisons
+// are constant-time.
 func VerifyStored(password string, hash []byte) (bool, error) {
 	v := HashVersion(hash)
 	switch {
-	case v > 0x0300:
+	case len(hash) == 0:
+		return false, ErrHashNotReadable
+	case v > 0x0300, v == 0x0300 && len(hash) != 70:
 		return false, ErrUnknownHashFormat
 	case len(hash) != 70:
 		return false, nil

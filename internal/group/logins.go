@@ -960,10 +960,13 @@ func sameSecret(s *corev1.Secret, data map[string][]byte, ann map[string]string)
 }
 
 // checkPassword checks the password against the hash the primary (or the first readable member)
-// reported for login in this pass (snaps, as read by loginSnaps), locally (logins.VerifyStored); "" when it matches. The password
-// is never sent to SQL Server. That the server accepts the operator's hash algorithm for a login is
-// proven by the real-SQL tests (a login with the password after CREATE LOGIN ... HASHED). The
-// message never contains the password or the hash.
+// reported for login in this pass (snaps, as read by loginSnaps), locally (logins.VerifyStored); ""
+// when it matches. The password is never sent to SQL Server (#60). This is a local consistency
+// check (the member holds a hash of this password), not the server accepting a login: that SQL
+// Server accepts the operator's hash for the password is covered by the real-SQL tests
+// (TestSQLServerTenantLogin: CREATE LOGIN ... HASHED, then a login with the password;
+// TestSQLServerTenantLoginHashUpgrade: the same after the server's 0x0300 upgrade). The message
+// never contains the password or the hash.
 func checkPassword(st *state, snaps map[string]*MemberSnapshot, login, password string) string {
 	members := []string{st.g.Status.Primary}
 	for _, m := range instanceset.EffectiveMembers(st.set) {
