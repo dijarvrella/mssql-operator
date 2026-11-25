@@ -498,8 +498,14 @@ func (r *Reconciler) applyLogins(ctx context.Context, st *state, c *creds, base 
 				Enabled: slot == c.active || !disableOther}
 			var verifyErr error
 			d.SamePassword = func(stored []byte) bool {
-				same, err := r.samePassword(ctx, st, m.Name, d.Name, sc.password, stored)
-				verifyErr = err
+				same, err := r.samePassword(st, g, m.Name, d.Name, sc.password, stored)
+				if err != nil {
+					// Not known whether the stored hash is the slot's password: it is not
+					// rewritten (a rewrite of an upgraded hash is what looped, #58), the member is
+					// not ready, and the other steps (ENABLE, DISABLE, DENY, REVOKE) still run.
+					verifyErr = err
+					return true
+				}
 				return same
 			}
 			var obs *logins.Observed
@@ -512,10 +518,7 @@ func (r *Reconciler) applyLogins(ctx context.Context, st *state, c *creds, base 
 				continue
 			}
 			if verifyErr != nil {
-				// Not known whether the stored hash is the slot's password: nothing is rewritten
-				// (a rewrite of an upgraded hash is what looped, #58); the next pass checks again.
 				problems = append(problems, fmt.Sprintf("login %s: the stored password hash could not be checked: %s", d.Name, verifyErr))
-				continue
 			}
 			if len(steps) > 0 {
 				sqls := make([]string, 0, len(steps))
@@ -553,48 +556,49 @@ func (r *Reconciler) applyLogins(ctx context.Context, st *state, c *creds, base 
 var loginLog = ctrl.Log.WithName("logins")
 
 // samePassword says whether stored, a member's hash of login that is not the slot's own hash, was
-// made from password: a 0x0200 hash (SHA2-512) is checked here; any other format (SQL Server 2025
-// upgrades 0x0200 to 0x0300 at a login) by the member itself with PWDCOMPARE against the stored
-// hash passed as a parameter. Answers are kept per member, login and stored hash, so a hash is
-// checked once, not every pass.
-func (r *Reconciler) samePassword(ctx context.Context, st *state, member, login, password string, stored []byte) (bool, error) {
+// made from password. It is computed here (logins.VerifyStored: 0x0200 SHA2-512, 0x0300
+// PBKDF2-SHA512 that SQL Server 2025 upgrades 0x0200 to at a login), never by the server: the
+// password is not sent. A 0x0300 check costs 100k SHA-512 rounds, so answers are kept per group,
+// member, login and stored hash: a hash is checked once, not every pass. An unknown format is an
+// error (not rewritten: a server that upgrades to it would loop as #58 did).
+func (r *Reconciler) samePassword(st *state, g *sqlv1alpha1.SQLDatabaseGroup, member, login, password string, stored []byte) (bool, error) {
 	if logins.HashVersion(stored) == 0x0200 {
-		return logins.Verify(password, stored), nil
+		return logins.VerifyStored(password, stored)
 	}
 	sum := sha256.Sum256(append(append([]byte(password), 0), stored...))
+	gk := g.Namespace + "/" + g.Name
 	key := st.memberID(member) + "|" + strings.ToLower(login)
 	r.hashMu.Lock()
-	if v, ok := r.hashSeen[key]; ok && v.sum == sum {
+	if v, ok := r.hashSeen[gk][key]; ok && v.sum == sum {
 		r.hashMu.Unlock()
 		return v.same, nil
 	}
 	r.hashMu.Unlock()
-	t, ok := st.targets[member]
-	if !ok {
-		return false, fmt.Errorf("member %s has no address", member)
-	}
-	if r.Query == nil {
-		return false, errors.New("no SQL query access configured")
-	}
-	rows, err := r.Query.Query(ctx, t, logins.StoredHashCheckSQL, password, logins.Hex(stored))
+	same, err := logins.VerifyStored(password, stored)
 	if err != nil {
-		return false, err
+		return false, fmt.Errorf("format 0x%04X: %w", logins.HashVersion(stored), err)
 	}
-	if len(rows) != 1 || len(rows[0]) != 1 || (rows[0][0] != "0" && rows[0][0] != "1") {
-		return false, errors.New("PWDCOMPARE gave no answer")
-	}
-	same := rows[0][0] == "1"
 	r.hashMu.Lock()
 	if r.hashSeen == nil {
-		r.hashSeen = map[string]hashCheck{}
+		r.hashSeen = map[string]map[string]hashCheck{}
 	}
-	r.hashSeen[key] = hashCheck{sum: sum, same: same}
+	if r.hashSeen[gk] == nil {
+		r.hashSeen[gk] = map[string]hashCheck{}
+	}
+	r.hashSeen[gk][key] = hashCheck{sum: sum, same: same}
 	r.hashMu.Unlock()
 	return same, nil
 }
 
-// hashCheck is a PWDCOMPARE answer for one stored hash (sum: SHA-256 of password and hash, so the
-// map holds neither).
+// forgetHashes drops the kept hash answers of a group (deleted, or gone).
+func (r *Reconciler) forgetHashes(key types.NamespacedName) {
+	r.hashMu.Lock()
+	delete(r.hashSeen, key.Namespace+"/"+key.Name)
+	r.hashMu.Unlock()
+}
+
+// hashCheck is a hash answer for one stored hash (sum: SHA-256 of password and hash, so the map
+// holds neither).
 type hashCheck struct {
 	sum  [32]byte
 	same bool

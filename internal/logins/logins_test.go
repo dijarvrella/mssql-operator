@@ -166,8 +166,35 @@ func TestPlanStepsKeepsAServerUpgradedHash(t *testing.T) {
 	if len(steps) != 3 || steps[0].Kind != "CREATE LOGIN" || steps[1].Kind != "ALTER LOGIN DISABLE" || steps[2].Kind != "DENY" {
 		t.Fatalf("create steps: %+v", steps)
 	}
-	if !strings.Contains(StoredHashCheckSQL, "PWDCOMPARE(@p1, CONVERT(varbinary(256), @p2, 1))") || strings.Contains(StoredHashCheckSQL, "sys.sql_logins") {
-		t.Fatalf("the stored-hash check reads the hash it is given, no catalog: %s", StoredHashCheckSQL)
+}
+
+// The 0x0300 format of SQL Server 2025 is PBKDF2-HMAC-SHA512 over UTF-16LE with the 4-byte salt,
+// 100000 iterations (layout checked against a hash SQL Server 2025 stored on dev member c and in
+// TestSQLServerTenantLoginHashUpgrade). The vector is Python's hashlib.pbkdf2_hmac for a dummy
+// password. VerifyStored tells an unknown format from another password.
+func TestVerifyStoredV3(t *testing.T) {
+	const want = "0x03000102030454BD319B245321789B433A497EB83E1F2C7D38985E6517B0FA9ADF38A4A1AE77A3DC9CF226D6E59EFF9578933006F304C1AA81A4B329A12C588A3FFDA5A6D4C1"
+	h, err := HashV3("Ab1-test.pw", []byte{1, 2, 3, 4})
+	if err != nil || Hex(h) != want {
+		t.Fatalf("HashV3: %s %v", Hex(h), err)
+	}
+	if ok, err := VerifyStored("Ab1-test.pw", h); !ok || err != nil {
+		t.Fatalf("own 0x0300 hash: %v %v", ok, err)
+	}
+	if ok, err := VerifyStored("Ab1-test.pX", h); ok || err != nil {
+		t.Fatalf("another password: %v %v", ok, err)
+	}
+	if !Verify("Ab1-test.pw", h) || Verify("x", h) {
+		t.Fatal("Verify with 0x0300")
+	}
+	v2 := Hash("Ab1-test.pw", []byte{1, 2, 3, 4})
+	if ok, err := VerifyStored("Ab1-test.pw", v2); !ok || err != nil {
+		t.Fatalf("0x0200: %v %v", ok, err)
+	}
+	for _, bad := range [][]byte{append([]byte{0x04, 0x00}, h[2:]...), h[:69], append([]byte{0x01, 0x00}, h[2:]...), nil} {
+		if ok, err := VerifyStored("Ab1-test.pw", bad); ok || !errors.Is(err, ErrUnknownHashFormat) {
+			t.Fatalf("unknown format 0x%04X len %d: %v %v", HashVersion(bad), len(bad), ok, err)
+		}
 	}
 }
 

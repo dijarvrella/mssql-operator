@@ -19,7 +19,6 @@ package group
 import (
 	"bytes"
 	"context"
-	"crypto/sha512"
 	"errors"
 	"fmt"
 	"regexp"
@@ -57,19 +56,31 @@ var (
 
 func hexb(s string) []byte { b, _ := logins.ParseHex(s); return b }
 
-// fakeV3Hash stands for the 0x0300 format SQL Server 2025 upgrades a 0x0200 hash to at a login
-// (its real algorithm does not matter to the operator: only the server's PWDCOMPARE judges it).
+// fakeV3Hash is the 0x0300 format SQL Server 2025 upgrades a 0x0200 hash to at a login (the real
+// algorithm: the operator checks it locally, logins.VerifyStored).
 func fakeV3Hash(password string, salt []byte) []byte {
-	sum := sha512.Sum512(append(append([]byte("v3:"+password+":"), salt...), 3))
-	return append(append([]byte{0x03, 0x00}, salt...), sum[:]...)
+	h, err := logins.HashV3(password, salt)
+	if err != nil {
+		panic(err)
+	}
+	return h
 }
 
 // fakePwdCompare is the fake server's PWDCOMPARE: both formats.
-func fakePwdCompare(password string, h []byte) bool {
-	if logins.HashVersion(h) == 0x0300 && len(h) == 70 {
-		return bytes.Equal(fakeV3Hash(password, h[2:6]), h)
-	}
-	return logins.Verify(password, h)
+func fakePwdCompare(password string, h []byte) bool { return logins.Verify(password, h) }
+
+// setStoredHash puts a hash on a member's login as the server would store it.
+func (c *fakeCluster) setStoredHash(host, login string, h []byte) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.byHost[host].logins[strings.ToLower(login)].Hash = h
+}
+
+// setDisabled flips a member's login enabled/disabled as a person would.
+func (c *fakeCluster) setDisabled(host, login string, disabled bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.byHost[host].logins[strings.ToLower(login)].Disabled = disabled
 }
 
 // serverUpgrade does what SQL Server 2025 does at a successful login with a 0x0200 hash: it stores
@@ -182,6 +193,7 @@ func (c *fakeCluster) Query(_ context.Context, t instanceset.Target, batch strin
 		return out, nil
 	}
 	if batch == logins.PasswordCheckSQL {
+		c.pwdCompares++
 		l := m.logins[strings.ToLower(args[1].(string))]
 		if l == nil {
 			return nil, nil
@@ -190,13 +202,6 @@ func (c *fakeCluster) Query(_ context.Context, t instanceset.Target, batch strin
 			return [][]string{{"0"}}, nil
 		}
 		return [][]string{{"1"}}, nil
-	}
-	if batch == logins.StoredHashCheckSQL {
-		c.hashChecks++
-		if fakePwdCompare(args[0].(string), hexb(args[1].(string))) {
-			return [][]string{{"1"}}, nil
-		}
-		return [][]string{{"0"}}, nil
 	}
 	db := reQueryDB.FindStringSubmatch(batch)[1]
 	names := map[string]bool{}

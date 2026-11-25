@@ -280,11 +280,12 @@ func TestSQLServerTenantLogin(t *testing.T) {
 }
 
 // #58: the tenant logs in with the hash the operator set (0x0200); SQL Server 2025 stores the same
-// password in its own format (0x0300). Three login passes afterwards plan no ALTER LOGIN: the
-// stored hash is judged by the server's PWDCOMPARE against the slot's password. A second login
-// holding the operator's 0x0200 hash (as on a member the tenant never logged in to) accepts the
-// same password, so a failover finds the same credentials everywhere. A hash of another password
-// is still planned for a rewrite.
+// password in its own format (0x0300, required here: the CI image is SQL Server 2025). The operator's
+// local check (logins.VerifyStored: PBKDF2-SHA512) accepts that real server-made hash with the slot's
+// password and refuses another password, so three login passes afterwards plan no ALTER LOGIN and
+// no statement carries the password. A second login holding the operator's 0x0200 hash (as on a
+// member the tenant never logged in to) accepts the same password, so a failover finds the same
+// credentials everywhere. A hash of another password is still planned for a rewrite.
 func TestSQLServerTenantLoginHashUpgrade(t *testing.T) {
 	a := loginTarget(t)
 	ctx := context.Background()
@@ -307,11 +308,11 @@ func TestSQLServerTenantLoginHashUpgrade(t *testing.T) {
 		}
 	}
 	samePassword := func(stored []byte) bool {
-		rows, err := p.Query(ctx, a.target, logins.StoredHashCheckSQL, pw, logins.Hex(stored))
+		same, err := logins.VerifyStored(pw, stored)
 		if err != nil {
-			t.Fatalf("PWDCOMPARE against the stored hash: %v", err)
+			t.Fatalf("local check of the stored hash (format 0x%04X): %v", logins.HashVersion(stored), err)
 		}
-		return len(rows) == 1 && rows[0][0] == "1"
+		return same
 	}
 	loginOnce := func(n string) {
 		db, err := connectAs(t, a.target, n, pw, "master")
@@ -331,7 +332,28 @@ func TestSQLServerTenantLoginHashUpgrade(t *testing.T) {
 		return logins.HashVersion(snap.Logins[n].Hash)
 	}
 	loginOnce(login)
-	t.Logf("stored hash format after the tenant's first login: 0x%04X (set: 0x0200)", version(login))
+	got := version(login)
+	for i := 0; got != 0x0300 && i < 10; i++ { // the upgrade is written by the login; allow it 5 s
+		time.Sleep(500 * time.Millisecond)
+		got = version(login)
+	}
+	t.Logf("stored hash format after the tenant's first login: 0x%04X (set: 0x0200)", got)
+	if got != 0x0300 {
+		t.Fatalf("SQL Server 2025 stores the hash as 0x0300 at a login; got 0x%04X (is the image 2025?)", got)
+	}
+	{
+		snap, err := p.Snapshot(ctx, a.target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored := snap.Logins[login].Hash
+		if !samePassword(stored) {
+			t.Fatal("the local 0x0300 check does not accept the hash SQL Server 2025 made from the slot's password")
+		}
+		if ok, _ := logins.VerifyStored(pw+"x", stored); ok {
+			t.Fatal("the local 0x0300 check accepts another password")
+		}
+	}
 	for pass := range 3 {
 		snap, err := p.Snapshot(ctx, a.target)
 		if err != nil {
@@ -354,7 +376,7 @@ func TestSQLServerTenantLoginHashUpgrade(t *testing.T) {
 		t.Fatalf("the twin was never logged in to: format 0x%04X", v)
 	}
 	if !samePassword(hash) {
-		t.Fatal("PWDCOMPARE of the slot password against the operator's own 0x0200 hash")
+		t.Fatal("the slot password against the operator's own 0x0200 hash")
 	}
 	loginOnce(twin)
 	other, _ := logins.NewHash("another-password-1A!")

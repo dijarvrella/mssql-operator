@@ -194,9 +194,10 @@ type Reconciler struct {
 
 	jobsMu sync.Mutex
 	jobs   *jobRunner
-	// hashSeen: PWDCOMPARE answers per member and login for the stored hash last seen (#58).
+	// hashSeen: per group (namespace/name), per member and login, whether the stored hash last
+	// seen is the slot's password (#58); dropped when the group is deleted or gone.
 	hashMu   sync.Mutex
-	hashSeen map[string]hashCheck
+	hashSeen map[string]map[string]hashCheck
 	// ResumeWaits are the waits between SET (ROLE = SECONDARY) and RESUME of the ladder's attempts;
 	// nil = DefaultResumeWaits. Success is only ever judged from the primary's rows.
 	ResumeWaits []time.Duration
@@ -289,9 +290,13 @@ func setCond(g *sqlv1alpha1.SQLDatabaseGroup, typ string, s metav1.ConditionStat
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	g := &sqlv1alpha1.SQLDatabaseGroup{}
 	if err := r.reader().Get(ctx, req.NamespacedName, g); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.forgetHashes(req.NamespacedName)
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if !g.DeletionTimestamp.IsZero() {
+		r.forgetHashes(req.NamespacedName)
 		return ctrl.Result{}, r.handleDeletion(ctx, g)
 	}
 	if !controllerutil.ContainsFinalizer(g, Finalizer) {

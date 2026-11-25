@@ -174,8 +174,9 @@ type fakeCluster struct {
 	users map[string]map[string]*fakeUser
 	// brokenHash makes PWDCOMPARE fail (a wrong hash format).
 	brokenHash bool
-	// hashChecks counts StoredHashCheckSQL queries (#58).
-	hashChecks int
+	// pwdCompares counts PasswordCheckSQL queries: the only statement that carries a plain
+	// password (#58: a stored hash is checked locally, never by the server).
+	pwdCompares int
 	// createUserSID, when set, is the SID CREATE USER binds to (simulates a mapping that went wrong).
 	createUserSID []byte
 	// timeouts: SESSION_TIMEOUT per group and replica server (group metadata: every member shows

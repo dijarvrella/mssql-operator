@@ -17,6 +17,7 @@ limitations under the License.
 package group
 
 import (
+	"context"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -25,8 +26,9 @@ import (
 // #58 (dev 2026-11-25): SQL Server 2025 stored the tenant's 0x0200 hash as 0x0300 at the tenant's
 // login on member c; the operator saw another hash and sent ALTER LOGIN ... HASHED every pass (28
 // times in 90 s), and every tenant login upgraded it again. A hash the server upgraded from the
-// slot's password is not a difference: no ALTER LOGIN, LoginsReady stays True, and the stored hash
-// is checked once (PWDCOMPARE), not every pass. A hash of another password is still rewritten.
+// slot's password is not a difference: no ALTER LOGIN, LoginsReady stays True. The stored hash is
+// checked locally (0x0300 = PBKDF2-SHA512), so no statement carries the password, and once, not
+// every pass. A hash of another password is still rewritten. A deleted group's answers are dropped.
 func TestEnvServerUpgradedHashIsNotRewritten(t *testing.T) {
 	h := newHarness(t, "")
 	h.loginGroup(nil)
@@ -39,7 +41,7 @@ func TestEnvServerUpgradedHashIsNotRewritten(t *testing.T) {
 	upgraded := h.fake.loginOn(ipC, loginName).Hash
 	before := h.count(ipC, kLogin)
 	h.fake.mu.Lock()
-	checks := h.fake.hashChecks
+	compares := h.fake.pwdCompares
 	h.fake.mu.Unlock()
 	h.reconcileN("g", 3)
 	if n := h.count(ipC, kLogin) - before; n != 0 {
@@ -49,10 +51,17 @@ func TestEnvServerUpgradedHashIsNotRewritten(t *testing.T) {
 		t.Fatal("the upgraded hash was rewritten")
 	}
 	h.fake.mu.Lock()
-	checks = h.fake.hashChecks - checks
+	compares = h.fake.pwdCompares - compares
 	h.fake.mu.Unlock()
-	if checks != 1 {
-		t.Fatalf("the upgraded hash is checked once, not every pass: %d checks", checks)
+	if compares != 0 {
+		t.Fatalf("the upgraded hash is checked locally; %d PWDCOMPARE queries carried the password", compares)
+	}
+	gk := h.ns + "/g"
+	h.r.hashMu.Lock()
+	kept := len(h.r.hashSeen[gk])
+	h.r.hashMu.Unlock()
+	if kept != 1 {
+		t.Fatalf("one answer kept for c's upgraded hash: %d", kept)
 	}
 	if c := cond(h.group("g"), CondLogins); c.Status != metav1.ConditionTrue {
 		t.Fatalf("LoginsReady after the upgrade: %+v", c)
@@ -71,5 +80,42 @@ func TestEnvServerUpgradedHashIsNotRewritten(t *testing.T) {
 	}
 	if !fakePwdCompare(pw, h.fake.loginOn(ipC, loginName).Hash) {
 		t.Fatal("c holds the slot's password again")
+	}
+	// Deleted: the group's kept answers go with it.
+	if err := k8sClient.Delete(context.Background(), h.group("g")); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile("g")
+	h.r.hashMu.Lock()
+	_, left := h.r.hashSeen[gk]
+	h.r.hashMu.Unlock()
+	if left {
+		t.Fatal("the deleted group's hash answers are kept")
+	}
+}
+
+// A stored hash in a format the operator does not know is not rewritten (a server that upgrades to
+// it would loop as #58 did) and the member is not ready, but the login's other steps still run: a
+// login that must be enabled is enabled in the same pass.
+func TestEnvUnknownHashFormatStillPlansOtherSteps(t *testing.T) {
+	h := newHarness(t, "")
+	h.loginGroup(nil)
+	h.reconcileN("g", 10)
+	if c := cond(h.group("g"), CondLogins); c == nil || c.Status != metav1.ConditionTrue {
+		t.Fatalf("setup: LoginsReady %+v", c)
+	}
+	unknown := append([]byte{0x04, 0x00, 1, 2, 3, 4}, make([]byte, 64)...)
+	h.fake.setStoredHash(ipC, loginName, unknown)
+	h.fake.setDisabled(ipC, loginName, true)
+	h.reconcile("g")
+	o := h.fake.loginOn(ipC, loginName)
+	if o.Disabled {
+		t.Fatal("the active slot's login on c is enabled although its hash could not be checked")
+	}
+	if string(o.Hash) != string(unknown) {
+		t.Fatal("a hash of an unknown format was rewritten")
+	}
+	if c := cond(h.group("g"), CondLogins); c.Status == metav1.ConditionTrue {
+		t.Fatalf("LoginsReady with an unchecked hash on c: %+v", c)
 	}
 }
