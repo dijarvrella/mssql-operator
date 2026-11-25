@@ -251,11 +251,11 @@ func (q *countingQuerier) calls() int {
 // two groups short of a copy, the smaller (g1) gets its copy first although g0 sorts first by name.
 func TestEnvRebalanceSmallestDatabaseFirst(t *testing.T) {
 	h := newHarness(t, "")
-	h.recordedGroup("g0", "a", "a", "b")
-	h.recordedGroup("g1", "a", "a", "b")
+	h.recordedGroup("g0", "b", "a", "b")
+	h.recordedGroup("g1", "b", "a", "b")
 	h.fake.mu.Lock()
-	h.fake.byHost[ipA].dbs["OMS_g0"] = DatabaseInfo{Name: "OMS_g0", State: stateONLINE, SizeMB: 9000}
-	h.fake.byHost[ipA].dbs["OMS_g1"] = DatabaseInfo{Name: "OMS_g1", State: stateONLINE, SizeMB: 40}
+	h.fake.byHost[ipB].dbs["OMS_g0"] = DatabaseInfo{Name: "OMS_g0", State: stateONLINE, SizeMB: 9000}
+	h.fake.byHost[ipB].dbs["OMS_g1"] = DatabaseInfo{Name: "OMS_g1", State: stateONLINE, SizeMB: 40}
 	h.fake.mu.Unlock()
 	h.patchSet(func(s *sqlv1alpha1.SQLInstanceSet) {
 		s.Spec.Rebalance = &sqlv1alpha1.RebalanceSpec{Enabled: true, MaxConcurrentMoves: 1}

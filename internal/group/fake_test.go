@@ -648,12 +648,7 @@ func (c *fakeCluster) execReseed(m *fakeMember, k, batch string) error {
 		c.restored[m.server][db] = b.last
 		c.restoredFiles[m.server] = append(c.restoredFiles[m.server], b.path)
 	case kModify:
-		srv := reAdd.FindStringSubmatch(strings.Replace(batch, "MODIFY REPLICA", "ADD REPLICA", 1))[1]
-		if strings.Contains(batch, "SEEDING_MODE = MANUAL") {
-			c.manualSeed[srv] = true
-		} else {
-			delete(c.manualSeed, srv)
-		}
+		c.modifySeeding(batch)
 	case kDropCopy:
 		for name, a := range m.ags {
 			if strings.Contains(batch, "N'"+name+"'") {
@@ -1031,4 +1026,14 @@ func (c *fakeCluster) queryLogBackups(m *fakeMember, args []any) [][]string {
 		out = append(out, []string{strconv.FormatInt(b.first, 10), strconv.FormatInt(b.last, 10), co, "2", b.path, "1048576", b.path})
 	}
 	return out
+}
+
+// modifySeeding applies MODIFY REPLICA ... WITH (SEEDING_MODE = ...) to the replica's mode.
+func (c *fakeCluster) modifySeeding(batch string) {
+	srv := reAdd.FindStringSubmatch(strings.Replace(batch, "MODIFY REPLICA", "ADD REPLICA", 1))[1]
+	if strings.Contains(batch, "SEEDING_MODE = MANUAL") {
+		c.manualSeed[srv] = true
+		return
+	}
+	delete(c.manualSeed, srv)
 }

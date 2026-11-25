@@ -914,8 +914,8 @@ func TestEnvCopyMoveManualGroupSeedsAutomatically(t *testing.T) {
 	}
 	var kinds []string
 	for _, l := range c.fake.all()[n:] {
-		if strings.HasPrefix(l, ipD+": ") {
-			kinds = append(kinds, strings.TrimPrefix(l, ipD+": "))
+		if k, ok := strings.CutPrefix(l, ipD+": "); ok {
+			kinds = append(kinds, k)
 		}
 	}
 	if slices.Contains(kinds, kJoinDB) || !slices.Contains(kinds, kJoin) {

@@ -530,7 +530,7 @@ func TestPlannerSmallestDatabaseFirst(t *testing.T) {
 		{Name: "d-small", Members: []string{"a", "b", "c"}, Primary: "a", SizeMB: 12, Eligible: true},
 	}
 	l := &layout{in: Input{Now: t0}}
-	var order []string
+	order := make([]string, 0, len(groups))
 	for _, g := range l.groupsBySize(groups, func(Group) bool { return true }) {
 		order = append(order, g.Name)
 	}
