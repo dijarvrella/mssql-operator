@@ -418,6 +418,49 @@ SQL Server 2019 and later allow five synchronous-commit replicas, so 4 during th
 [verified: Microsoft, "Differences between availability modes"]. Basic groups allow only 2 replicas, so add-then-remove
 is impossible on Standard (6.8).
 
+### 5.3a Seeding back-pressure on the target (SQLOP-24, #63; as built)
+
+Dev 2026-11-25 (4th-server test, operator e699336): four copies and a primary moved onto the new member d cleanly
+(1.4-7.9 GB each, about 50 MB/s). During the fifth (oms-devsynthb, 10.6 GB) d's data disk (80 Gi
+`csi-cinder-high-speed-gen2`) saturated: seeding fell to about 6 MB/s while full-text indexing of the newly seeded
+databases ran on d; CPU was not the limit (0.35 of 1 core). From 22:21:09Z d stopped answering the member check and
+every group with a synchronous copy on d stalled its commits for 46-71 s (oms-devsmall1, primary on d: 70.6 s);
+no write was lost. The planner was turned off and the move aborted by hand. The 10 min "target unhealthy" rule of 5.4
+was far too slow.
+
+While a copy change is at `Join` or `Seeding` the group reconciler watches the target T (`seedpressure.go`):
+
+| Signal | Read how | Pressure when |
+|---|---|---|
+| T's member check | the check every pass already runs (`SnapshotCache.CheckState`) | the last check failed, or answered in more than 5 s |
+| T's log write latency | `SeedPressureSQL` on T, at most every 10 s: deltas of `sys.dm_io_virtual_file_stats` over log files (`sys.master_files.type = 1`) | average log write over 200 ms (at least 20 writes in the interval) |
+| T's I/O latency | the same read, all files | average I/O over 1000 ms (at least 20 I/Os) |
+
+The log write latency on T is what every group with a synchronous copy on T waits for at commit (the secondary
+hardens the log before the primary's commit returns: `HADR_SYNC_COMMIT` on that group's primary). It is read on T
+itself, with one query, so the groups that stall are protected first without reading every other group's primary.
+
+- **Pause.** Pressure is reported on the change's `CopyMove` condition ("paused: T is under pressure (...)") and keeps
+  every other seed off T (below). SQL Server cannot pause an automatic seed, only cancel it.
+- **Way back early.** Pressure that lasts 90 s, or a T whose member check has failed for 30 s, takes the way back
+  (5.4): `REMOVE REPLICA ON T` on the primary cancels the seed. A pass whose only held member (SQLOP-21 grace) is that
+  T is not held once T has not answered for 30 s, so the way back does not wait for the 60 s grace. The group never
+  had fewer copies than before, so nothing is lost; `lastAbort` keeps the planner off T for this group for 6 h.
+- **One seed onto a member at a time, and a cool-down.** A copy change does not send `ADD REPLICA` (it waits at
+  `Planned`, condition `Waiting`) while another seed onto T is open: another group's change at `AddReplica`, `Join` or
+  `Seeding` toward T, or another group's valid seeding slot Lease on T (any automatic seed). Nor while T is under
+  pressure (read in the last 2 min), nor within 5 min of the last seed onto T ending (`Settle` reached or the way back
+  taken). The cool-down is kept in the operator process: after a restart only the other rules apply. Two groups that
+  pass the gate in the same instant are still bounded by the seeding slots (`maxConcurrentPerInstance`).
+- **Not done here:** throttling the seed itself (no SQL Server control for it) and seeding only outside heavy write
+  periods (a maintenance window already bounds the planner's copy moves, 6.5).
+
+**Sizing note (issue #63, item 4).** Volume I/O capacity is part of member sizing for scale-out. OVH Cinder volumes'
+IOPS and throughput scale with their size; d's 80 Gi `high-speed-gen2` volume sustained about 50 MB/s of seeding but
+saturated when a 10.6 GB seed met full-text indexing of the databases seeded just before. A new member that will
+receive many copies needs a data volume sized for the I/O of seeding plus its tenants, not only for their bytes;
+the thresholds above are a guard, not a substitute.
+
 ### 5.4 Failure and restart during a change
 
 - **Operator restart, leader change.** The new leader reads `status.placement.change` and continues from its step.
@@ -507,6 +550,13 @@ In this order, first that applies:
    the existing planned move (annotation `move-primary-to`, `move.go:69-90`) and record the target as
    `status.placement.preferredPrimary`. Needs `spec.failover.plannedMoves` and `--allow-planned-moves`, else
    `LayoutUneven` reason `PrimaryMovesDisabled` and nothing is sent.
+
+**No primary onto a copy target (SQLOP-24, #63).** No rule (1, 2 or 5) moves a primary onto a member that is the
+target of an open copy change (not on its way back) or of a request not taken yet, or onto which a copy is still
+pending: a managed group short of copies whose best target is that member (rule 3), or a group rule 4 could move onto
+it (eligible now or not). The primary goes to the next candidate; with none, nothing is sent and the reason is
+`CopyPending`. Dev 2026-11-25: the planner moved a primary onto the new member d at 22:09 while d's copy moves were
+still pending, so d took primary load during its own seeding.
 
 ### 6.4 Gates (all must hold before any request; the reason goes to `RebalanceOff` or `LayoutUneven`)
 

@@ -389,6 +389,18 @@ func (r *Reconciler) copyAddReplica(ctx context.Context, st *state, gi *GroupInf
 		return 15 * time.Second, false, nil
 	}
 	if fresh {
+		// one seed onto a member at a time, a cool-down between seeds, none while it is under
+		// pressure (SQLOP-24)
+		why, err := r.seedGate(ctx, st, t)
+		if err != nil {
+			return 0, true, err
+		}
+		if why != "" {
+			r.copyCond(st, metav1.ConditionTrue, "Waiting", fmt.Sprintf("%s: ADD REPLICA waits: %s", copyLabel(c), why))
+			return 30 * time.Second, false, nil
+		}
+	}
+	if fresh {
 		if crashed, err := r.recordStep(ctx, st, sqlv1alpha1.CopyStepAddReplica, true, nil); err != nil || crashed {
 			return time.Second, true, err
 		}
@@ -424,7 +436,11 @@ func (r *Reconciler) copyJoin(ctx context.Context, st *state, c *sqlv1alpha1.Gro
 			return 5 * time.Second, true, nil
 		}
 	}
-	r.copyCond(st, metav1.ConditionTrue, "Running", fmt.Sprintf("%s: step Join: joining %s", copyLabel(c), t))
+	msg := fmt.Sprintf("%s: step Join: joining %s", copyLabel(c), t)
+	if st.seedPaused != "" {
+		msg += "; paused: " + st.seedPaused
+	}
+	r.copyCond(st, metav1.ConditionTrue, "Running", msg)
 	return 0, false, nil
 }
 
@@ -433,11 +449,17 @@ func (r *Reconciler) copySeeding(ctx context.Context, st *state, c *sqlv1alpha1.
 	t := c.To
 	if ri := st.secondaryStates()[t]; synchronized(ri) {
 		crashed, err := r.recordStep(ctx, st, sqlv1alpha1.CopyStepSettle, false, nil)
+		if err == nil && !crashed {
+			r.markSeedEnd(st, t)
+		}
 		return time.Second, crashed || err == nil, err
 	}
 	msg := fmt.Sprintf("%s: step Seeding: %s", copyLabel(c), nz(st.seedingStatus(st.g.Status.Primary, t), "waiting for "+t+" to be SYNCHRONIZED"))
 	if s := c.Seeding; s != nil && s.Of > 0 {
 		msg += fmt.Sprintf(" (%d of %d bytes)", s.Bytes, s.Of)
+	}
+	if st.seedPaused != "" {
+		msg += "; paused: " + st.seedPaused
 	}
 	r.copyCond(st, metav1.ConditionTrue, "Running", msg)
 	return 5 * time.Second, false, nil
@@ -648,6 +670,12 @@ func (r *Reconciler) abortCause(ctx context.Context, st *state, c *sqlv1alpha1.G
 	if why := r.targetUnhealthy(st, c); why != "" {
 		return why
 	}
+	if c.Step == sqlv1alpha1.CopyStepJoin || c.Step == sqlv1alpha1.CopyStepSeeding {
+		// back-pressure on the target (SQLOP-24): long before the 10 min unhealthy rule
+		if why := r.seedPressureCause(ctx, st, c); why != "" {
+			return why
+		}
+	}
 	if c.Step == sqlv1alpha1.CopyStepSeeding {
 		return r.seedingAbortCause(ctx, st, c)
 	}
@@ -767,9 +795,13 @@ func (r *Reconciler) startAbort(ctx context.Context, st *state, why string) (tim
 		// nothing was added: the way back is ending the change
 		return r.finishChange(ctx, st, nil, &sqlv1alpha1.CopyChangeAbort{To: c.To, At: metav1.NewTime(r.now()), Reason: why}, copyRolledBack, why)
 	}
+	seeding := c.Step == sqlv1alpha1.CopyStepJoin || c.Step == sqlv1alpha1.CopyStepSeeding
 	crashed, err := r.recordStep(ctx, st, sqlv1alpha1.CopyStepAbortRemoveTarget, true, func(p *sqlv1alpha1.GroupPlacementStatus) {
 		p.Change.AbortReason = why
 	})
+	if seeding && err == nil && !crashed {
+		r.markSeedEnd(st, c.To) // the seed is cancelled: the target gets its cool-down
+	}
 	return time.Second, crashed || err == nil, err
 }
 

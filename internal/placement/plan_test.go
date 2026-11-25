@@ -557,3 +557,57 @@ func TestPlannerSourceTieBreakByName(t *testing.T) {
 		t.Fatalf("got %+v, want a MoveCopy from a (ties: most primaries, then name) to d", r.Action)
 	}
 }
+
+// SQLOP-24 (dev 2026-11-25): the planner moved a primary onto the new member d while copies were
+// still to move onto d, so d took primary load during its own seeding. A member that is the target
+// of an open copy change (or a request not taken yet), or onto which rule 4 would still move a
+// copy, receives no primary; the primary goes elsewhere or waits (CopyPending).
+func TestPlannerNoPrimaryOntoACopyTarget(t *testing.T) {
+	// primaries a=3, b=1, c=1, d=0; copies even (a, b, c 4, d 3): rule 5 wants a primary from a
+	// onto d, which holds a copy of g1 and g2
+	base := func() Input {
+		in := open(Input{Now: t0, Members: members("a", "b", "c", "d")})
+		in.Groups = []Group{
+			{Name: "g1", Members: []string{"a", "b", "d"}, Primary: "a", Eligible: true},
+			{Name: "g2", Members: []string{"a", "c", "d"}, Primary: "a", Eligible: true},
+			{Name: "g3", Members: []string{"a", "b", "c"}, Primary: "a", Eligible: true},
+			{Name: "g4", Members: []string{"b", "c", "d"}, Primary: "b", Eligible: true},
+			{Name: "g6", Members: []string{"a", "b", "c"}, Primary: "c", Eligible: true},
+		}
+		return in
+	}
+	in := base()
+	if r := Plan(in); r.Action == nil || r.Action.Kind != KindMovePrimary || r.Action.To != "d" {
+		t.Fatalf("setup: a primary moves onto d: %+v", r.Action)
+	}
+	// an open copy change onto d (another group, not eligible while it runs)
+	in = base()
+	in.Groups = append(in.Groups, Group{Name: "g5", Members: []string{"b", "c", "d"}, Primary: "b", ChangeTo: "d"})
+	if r := Plan(in); r.Action != nil && r.Action.Kind == KindMovePrimary && r.Action.To == "d" {
+		t.Fatalf("a primary moved onto d while a copy seeds onto it: %+v", r.Action)
+	} else if r.Action == nil && r.Reason != ReasonCopyPending {
+		t.Fatalf("reason: %q", r.Reason)
+	}
+	// copies uneven: rule 4 would still move a copy onto e; e receives no primary meanwhile
+	in = open(Input{Now: t0, Members: members("a", "b", "c", "e")})
+	in.Groups = []Group{
+		{Name: "g1", Members: []string{"a", "b", "c"}, Primary: "a", Eligible: false},
+		{Name: "g2", Members: []string{"a", "b", "c"}, Primary: "a", Eligible: false},
+		{Name: "g3", Members: []string{"a", "b", "e"}, Primary: "a", Eligible: true},
+	}
+	l := newLayout(in)
+	if !l.copyPending("e") || l.copyPending("b") {
+		t.Fatalf("pending: e %v, b %v", l.copyPending("e"), l.copyPending("b"))
+	}
+	if r := Plan(in); r.Action != nil && r.Action.Kind == KindMovePrimary && r.Action.To == "e" {
+		t.Fatalf("a primary moved onto e while copies are still to move onto it: %+v", r.Action)
+	}
+	// a drain does not move a primary onto a pending target either: it takes another member
+	in = base()
+	in.Members[0].Draining = true
+	in.Groups = append(in.Groups, Group{Name: "g5", Members: []string{"b", "c", "d"}, Primary: "b", ChangeTo: "d"})
+	r := Plan(in)
+	if r.Action == nil || r.Action.Kind != KindMovePrimary || r.Action.To == "d" {
+		t.Fatalf("drain: %+v (reason %q)", r.Action, r.Reason)
+	}
+}

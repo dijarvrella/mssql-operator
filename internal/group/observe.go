@@ -240,6 +240,9 @@ type checkHistory struct {
 	// loginsUnknownSince is the start of the run of checks that answered with a contended logins
 	// read (zero once the logins are read).
 	loginsUnknownSince time.Time
+	// lastElapsed is how long the last check that answered took (SQLOP-24: seeding back-pressure
+	// reads it for the target of a copy change).
+	lastElapsed time.Duration
 }
 
 // histForget: a member/address pair not checked for this long is forgotten (pod gone, IP changed).
@@ -376,6 +379,7 @@ func (c *SnapshotCache) record(e *checkHistory, member string, snap *MemberSnaps
 	}
 	e.failures, e.failingSince, e.lastGood = 0, time.Time{}, end
 	e.contended, e.contendedSince = 0, time.Time{}
+	e.lastElapsed = elapsed
 	if snap != nil && snap.LoginsUnknown {
 		if e.loginsUnknownSince.IsZero() {
 			e.loginsUnknownSince = start
@@ -441,6 +445,31 @@ func (c *SnapshotCache) Held(member, host string) bool {
 		return false
 	}
 	return c.held(h, c.now())
+}
+
+// CheckState is a member's member-check state at host: whether its last check failed and for how
+// long its checks have failed (false, 0 while the last check answered; a contended check is an answer here: the member's engine schedules),
+// measured on the cache's clock, how long the last check that answered took, and whether the
+// member was checked at this address at all.
+func (c *SnapshotCache) CheckState(member, host string) (failing bool, failingFor, lastElapsed time.Duration, known bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	h, ok := c.hist[member+"|"+host]
+	if !ok {
+		return false, 0, 0, false
+	}
+	if h.failures > 0 {
+		failing, failingFor = true, c.now().Sub(h.failingSince)
+	}
+	return failing, failingFor, h.lastElapsed, true
+}
+
+// SlowThreshold is the time over which a check that answered counts as slow.
+func (c *SnapshotCache) SlowThreshold() time.Duration {
+	if c.Slow > 0 {
+		return c.Slow
+	}
+	return DefaultCheckSlow
 }
 
 // LoginsHeld says whether a snapshot whose logins read was contended is within the member-check

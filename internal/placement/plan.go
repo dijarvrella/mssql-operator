@@ -53,6 +53,9 @@ const (
 	ReasonOutsideWindow   = "OutsideWindow"
 	ReasonWindowCap       = "WindowCapReached"
 	ReasonPrimaryMovesOff = "PrimaryMovesDisabled"
+	// ReasonCopyPending: the only primary moves possible would go onto a member that is the target
+	// of an open or pending copy change (SQLOP-24).
+	ReasonCopyPending = "CopyPending"
 )
 
 // RetryAfterRefusal: the planner does not ask a group again for the same target (or, for a refusal
@@ -104,6 +107,8 @@ type Group struct {
 	// was refused for, "" for the whole group; zero RefusalAt = none.
 	RefusalTo string
 	RefusalAt time.Time
+	// ChangeTo: the target of the group's open copy change (not on its way back); "" = none.
+	ChangeTo string
 }
 
 // Fixed reports whether the group's placement is fixed by a person.
@@ -341,6 +346,51 @@ func Plan(in Input) Result {
 	return res
 }
 
+// copyPending: m is the target of an open copy change, or of a copy change the layout still asks
+// for (a group short of copies whose best target is m, or a copy rule 4 could move onto m). The planner never moves a primary onto such a member (SQLOP-24, dev
+// 2026-11-25: a primary moved onto the new member d while d's copy moves were pending, so d took
+// primary load during its own seeding).
+func (l *layout) copyPending(m string) bool {
+	for _, g := range l.in.Groups {
+		if g.ChangeTo == m {
+			return true
+		}
+	}
+	for _, g := range l.in.Groups {
+		if !g.Fixed() && len(g.Members) > 0 && len(g.Members) < l.count && l.bestTarget(g) == m {
+			return true
+		}
+	}
+	if !l.copiesUneven() {
+		return false
+	}
+	// rule 4 would move a copy onto m (eligible now or not: a group that is busy for a moment is
+	// still a pending move); none possible (fixed groups keep copies uneven) is not pending
+	for _, s := range l.layoutM {
+		if l.copies[s]-l.copies[m] < 2 {
+			continue
+		}
+		for _, g := range l.in.Groups {
+			if !g.Fixed() && slices.Contains(g.Members, s) && g.Primary != s && l.target(g, m) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// notPending drops the members copyPending holds; pending reports whether any was dropped.
+func (l *layout) notPending(ms []string) (out []string, pending bool) {
+	for _, m := range ms {
+		if l.copyPending(m) {
+			pending = true
+			continue
+		}
+		out = append(out, m)
+	}
+	return out, pending
+}
+
 // ruleFixed: a fixed group whose spec list differs from its recorded placement (a person's request).
 func (l *layout) ruleFixed() (*Action, string) {
 	reason := ""
@@ -355,6 +405,10 @@ func (l *layout) ruleFixed() (*Action, string) {
 			if !l.in.PrimaryMoves {
 				reason = ReasonPrimaryMovesOff
 				continue
+			}
+			stay, pending := l.notPending(stay)
+			if pending && len(stay) == 0 && reason == "" {
+				reason = ReasonCopyPending
 			}
 			if len(stay) > 0 {
 				return &Action{Kind: KindMovePrimary, Group: g.Name, From: g.Primary, To: stay[0], Rule: RuleFixed, Why: "the spec list no longer holds the primary"}, ""
@@ -425,8 +479,12 @@ func (l *layout) ruleDrain() (*Action, string) {
 				}
 			}
 			sort.Slice(to, func(i, j int) bool { return l.lessPrimaries(to[i], to[j]) })
+			to, pending := l.notPending(to)
 			if len(to) > 0 {
 				return &Action{Kind: KindMovePrimary, Group: g.Name, From: d, To: to[0], Rule: RuleDrain, Why: "member " + d + " is draining"}, ""
+			}
+			if pending && reason == "" {
+				reason = ReasonCopyPending
 			}
 		}
 		if reason != "" {
@@ -517,6 +575,7 @@ func (l *layout) rulePrimaries() (*Action, string) {
 	sort.SliceStable(srcs, func(i, j int) bool { return l.morePrimaries(srcs[i], srcs[j]) })
 	tgts := slices.Clone(l.layoutM)
 	sort.SliceStable(tgts, func(i, j int) bool { return l.lessPrimaries(tgts[i], tgts[j]) })
+	reason := ReasonNoCandidate
 	for _, s := range srcs {
 		for _, t := range tgts {
 			if l.primaries[s]-l.primaries[t] < 2 {
@@ -526,13 +585,17 @@ func (l *layout) rulePrimaries() (*Action, string) {
 			if !mt.Healthy {
 				continue
 			}
+			if l.copyPending(t) {
+				reason = ReasonCopyPending
+				continue
+			}
 			for _, g := range l.groupsBySize(l.in.Groups, func(g Group) bool { return g.Primary == s && slices.Contains(g.Members, t) }) {
 				return &Action{Kind: KindMovePrimary, Group: g.Name, From: s, To: t, Rule: RulePrimaries,
 					Why: fmt.Sprintf("primaries %s=%d, %s=%d", s, l.primaries[s], t, l.primaries[t])}, ""
 			}
 		}
 	}
-	return nil, ReasonNoCandidate
+	return nil, reason
 }
 
 // copiesUneven / primariesUneven use the one "even" rule (instanceset.CountsEven) over the layout

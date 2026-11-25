@@ -281,11 +281,20 @@ func planInput(set *sqlv1alpha1.SQLInstanceSet, groups []sqlv1alpha1.SQLDatabase
 			if p.Change != nil && p.Change.To != "" && !contains(pg.Members, p.Change.To) && !copyAborting(p.Change.Step) {
 				pg.Members = append(pg.Members, p.Change.To) // a copy on its way counts
 			}
+			if p.Change != nil && p.Change.To != "" && !copyAborting(p.Change.Step) {
+				pg.ChangeTo = p.Change.To // no primary moves onto it meanwhile (SQLOP-24)
+			}
 			if a := p.LastAbort; a != nil {
 				pg.LastAbortTo, pg.LastAbortAt, pg.LastRefused = a.To, a.At.Time, strings.HasPrefix(a.Reason, refusedPrefix)
 			}
 			if rf := p.LastRefusal; rf != nil {
 				pg.RefusalTo, pg.RefusalAt = rf.To, rf.At.Time
+			}
+		}
+		if pg.ChangeTo == "" {
+			// a request not taken yet is a pending change too
+			if _, _, to, _, ok := parseCopyRequest(g.Annotations[sqlv1alpha1.AnnotationPlacementRequest]); ok && to != "" {
+				pg.ChangeTo = to
 			}
 		}
 		out = append(out, pg)

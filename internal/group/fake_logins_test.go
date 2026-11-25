@@ -213,6 +213,24 @@ func (c *fakeCluster) Query(_ context.Context, t instanceset.Target, batch strin
 		}
 		return out, nil
 	}
+	if batch == SeedPressureSQL {
+		logMs, allMs := m.ioLogMs, m.ioAllMs
+		if logMs == 0 {
+			logMs = 2
+		}
+		if allMs == 0 {
+			allMs = 5
+		}
+		m.io[0] += 100 * logMs
+		m.io[1] += 100
+		m.io[2] += 100 * allMs
+		m.io[3] += 100
+		if c.seedPressureReads == nil {
+			c.seedPressureReads = map[string]int{}
+		}
+		c.seedPressureReads[t.Host]++
+		return [][]string{{strconv.FormatInt(m.io[0], 10), strconv.FormatInt(m.io[1], 10), strconv.FormatInt(m.io[2], 10), strconv.FormatInt(m.io[3], 10)}}, nil
+	}
 	if batch == CopySeedingSQL {
 		v := c.copySeed[args[1].(string)]
 		return [][]string{{v[0], v[1]}}, nil

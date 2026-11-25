@@ -92,6 +92,11 @@ type fakeMember struct {
 	logins   map[string]*logins.Observed
 	sessions map[string]int
 	rg       ResourceGovernorInfo
+	// io: cumulative file I/O (SeedPressureSQL: log stall ms, log writes, all stall ms, all I/Os);
+	// every read advances it by 100 log writes and 100 I/Os at ioLogMs / ioAllMs each (defaults
+	// 2 and 5 ms; SQLOP-24).
+	io               [4]int64
+	ioLogMs, ioAllMs int64
 }
 
 // fakeCluster simulates enough of SQL Server availability groups for the controller: CREATE,
@@ -186,6 +191,8 @@ type fakeCluster struct {
 	// the same sys.availability_replicas.session_timeout). A replica without an entry has SQL
 	// Server's default, 10.
 	timeouts map[string]map[string]int32
+	// seedPressureReads counts SeedPressureSQL reads per host (SQLOP-24).
+	seedPressureReads map[string]int
 	// copySeed answers CopySeedingSQL per replica server: the automatic seeding row
 	// ("STATE|failure|error") and the physical progress ("bytes|size"); unset = empty strings.
 	copySeed map[string][2]string

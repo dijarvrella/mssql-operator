@@ -202,6 +202,10 @@ type Reconciler struct {
 	// seen is the slot's password (#58); dropped when the group is deleted or gone.
 	hashMu   sync.Mutex
 	hashSeen map[string]map[string]hashCheck
+	// pressure: per member (memberID) as the target of seeds, its pressure run, I/O samples and
+	// the end of its last seed (SQLOP-24, seedpressure.go).
+	pressureMu sync.Mutex
+	pressure   map[string]*targetPressure
 	// ResumeWaits are the waits between SET (ROLE = SECONDARY) and RESUME of the ladder's attempts;
 	// nil = DefaultResumeWaits. Success is only ever judged from the primary's rows.
 	ResumeWaits []time.Duration
@@ -263,6 +267,9 @@ type state struct {
 	// contendedPast are the members whose check in this pass was contended past the grace: not
 	// held, not observed (MemberCheckContended).
 	contendedPast []string
+	// seedPaused: the target of the group's seed is under pressure (not yet long enough for the way
+	// back); the copy change's condition says so (SQLOP-24).
+	seedPaused string
 	// crashed (tests only): a simulated process stop; the reconcile ends without another write.
 	crashed bool
 	// refusalAbout is the member a refused copy request was refused for ("" = the group as a whole);
@@ -353,7 +360,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	if err := r.observe(ctx, st); err != nil {
 		return ctrl.Result{}, err
 	}
-	if len(st.held) > 0 && g.Status.Transition == nil && st.holdSafe() {
+	if len(st.held) > 0 && g.Status.Transition == nil && st.holdSafe() && !r.heldSeedTargetSilent(st) {
 		// SQLOP-21: a member that answered before failed its check, for less than the grace
 		// (--member-check-grace). One failed check is not evidence (a CPU-throttled member answers
 		// late now and then while every copy stays SYNCHRONIZED): this pass decides nothing and
@@ -361,7 +368,8 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// appear only once the checks have failed for the whole grace. A transition in progress is
 		// not held: its steps judge a missing reading themselves. Nor is a pass in which the members
 		// that answered already show a primary question (holdSafe): drive and the endpoint act on
-		// it at once.
+		// it at once. Nor is a pass whose only held member is the target of the group's seed and
+		// has not answered for seedTargetSilent (SQLOP-24): the way back cancels the seed now.
 		return ctrl.Result{RequeueAfter: heldRecheck}, nil
 	}
 	r.contendedCondition(st)
