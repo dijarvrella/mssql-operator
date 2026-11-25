@@ -130,8 +130,11 @@ shared member snapshot (`sys.sql_logins`, `sys.server_permissions`; no per-group
 dropped: the member is reported not ready. Logins go on every member of the set (also members that
 hold no replica of the group), and a member is JOINed only after the last pass found its login in
 place, so a member rebuilt from an empty volume gets the login first. Before the tenant Secret is
-written or changed, SQL Server itself confirms the password against the computed hash (`PWDCOMPARE`,
-password sent as a parameter); a mismatch keeps the Secret unwritten.
+written or changed, the hash a member reports for the login is checked against the password in the
+operator (`logins.VerifyStored`: `0x0200` SHA2-512, `0x0300` PBKDF2-SHA512 of SQL Server 2025); a
+mismatch keeps the Secret unwritten. No plain tenant password is ever sent to SQL Server (#60):
+parameter values can be kept in cached plans and Extended Events. That the server accepts the
+operator's hash for the password is proven by the real-SQL tests (a login after CREATE LOGIN ... HASHED).
 
 **Credentials store.** One operator-only Secret per group, `sqlop-login-<group>` in the group's
 namespace: SID, hash and password of slots A and B, the active slot, the last rotation token.
@@ -230,7 +233,8 @@ the existing cluster-wide `get`/`create` to namespaced Roles is the RBAC follow-
   `confirmAfterMinutes` after the switch, and with no session left (design: after `graceMinutes` and no
   session).
 - The password is checked with the stored hash (computed by the operator) instead of a periodic
-  `PWDCOMPARE` drift query; `PWDCOMPARE` runs once before each tenant Secret write.
+  `PWDCOMPARE` drift query; no `PWDCOMPARE` runs at all (#60): the stored hash is verified in the
+  operator, also before each tenant Secret write.
 - One credential Secret per group with both slots instead of one per slot.
 - Login names `oms_<slug>[__h<8 hex>]` / `...__b` (design: `oms_<slug>_b`): collision-free by
   construction and unambiguous for SQLOP-14.

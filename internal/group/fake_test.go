@@ -172,11 +172,11 @@ type fakeCluster struct {
 	nullLocalLSN map[string]bool
 	// users simulates database users, which live in the database and replicate: db -> name -> user.
 	users map[string]map[string]*fakeUser
-	// brokenHash makes PWDCOMPARE fail (a wrong hash format).
+	// brokenHash makes the server store another hash than the one sent (a wrong hash format).
 	brokenHash bool
-	// pwdCompares counts PasswordCheckSQL queries: the only statement that carries a plain
-	// password (#58: a stored hash is checked locally, never by the server).
-	pwdCompares int
+	// sent records every batch Exec and Query received, with Query's arguments (#60: no
+	// statement may carry a plain password).
+	sent []string
 	// createUserSID, when set, is the SID CREATE USER binds to (simulates a mapping that went wrong).
 	createUserSID []byte
 	// timeouts: SESSION_TIMEOUT per group and replica server (group metadata: every member shows
@@ -297,6 +297,7 @@ func kind(batch string) string {
 func (c *fakeCluster) Exec(_ context.Context, t instanceset.Target, batch string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.sent = append(c.sent, batch)
 	m := c.byHost[t.Host]
 	if m == nil || m.down {
 		return errors.New("connection refused")

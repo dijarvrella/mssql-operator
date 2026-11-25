@@ -26,6 +26,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/sha512"
+	"crypto/subtle"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -129,10 +130,9 @@ func NewSID() ([]byte, error) {
 
 // Hash returns the SQL Server 2012+ password hash: 0x0200, a 4-byte salt, then
 // SHA2-512(UTF-16LE(password) + salt). CREATE LOGIN / ALTER LOGIN ... WITH PASSWORD = <hash>
-// HASHED stores it as is, so every member holds the same hash and no statement that creates or
-// changes a login carries the plain password. The plain password reaches SQL Server in exactly one
-// place: PasswordCheckSQL, run once before a tenant Secret is written, as a parameter of the
-// encrypted connection. A stored hash is otherwise checked here, never by the server (Verify).
+// HASHED stores it as is, so every member holds the same hash. No plain password reaches SQL Server:
+// statements carry only this hash, and a stored hash is checked here (VerifyStored), never by the
+// server (#58, #60).
 func Hash(password string, salt []byte) []byte {
 	buf := append(utf16le(password), salt...)
 	sum := sha512.Sum512(buf)
@@ -168,7 +168,9 @@ const V3Iterations = 100000
 // stores a login's 0x0200 hash in this format at the login's next successful login (#58). The
 // layout was checked against a hash SQL Server 2025 itself stored (dev member c, 2026-11-25, and
 // TestSQLServerTenantLoginHashUpgrade on every sql-integration run). It costs about 100k SHA-512
-// rounds: callers that check it every pass keep the answer.
+// rounds: callers that check it every pass keep the answer. Under GODEBUG=fips140=only, PBKDF2 may
+// refuse the 4-byte salt (FIPS asks for at least 16 bytes): the error makes the member not ready
+// for that login, and nothing is rewritten, so it cannot loop.
 func HashV3(password string, salt []byte) ([]byte, error) {
 	sum, err := pbkdf2.Key(sha512.New, string(utf16le(password)), salt, V3Iterations, sha512.Size)
 	if err != nil {
@@ -180,35 +182,44 @@ func HashV3(password string, salt []byte) ([]byte, error) {
 	return append(out, sum...), nil
 }
 
-// ErrUnknownHashFormat means a stored hash is in a format Verify does not know: the caller cannot
-// tell whether it is the slot's password.
+// ErrUnknownHashFormat means a stored hash is in a format newer than the ones Verify knows (above
+// 0x0300): the caller cannot tell whether it is the slot's password, and must not rewrite it (a
+// server that upgrades to that format would undo every rewrite, as #58 did with 0x0300).
 var ErrUnknownHashFormat = errors.New("stored password hash format unknown to the operator")
 
 // Verify reports whether hash (as stored by SQL Server) matches password, computed locally: the
-// password never leaves the operator. 0x0200 (SHA2-512) and 0x0300 (PBKDF2-SHA512, SQL Server
-// 2025) are known; any other format, or a known one of the wrong length, is ErrUnknownHashFormat.
+// password never leaves the operator.
 func Verify(password string, hash []byte) bool {
 	ok, err := VerifyStored(password, hash)
 	return ok && err == nil
 }
 
-// VerifyStored is Verify that tells an unknown format (ErrUnknownHashFormat) from another password.
+// VerifyStored says whether a stored hash was made from password. 0x0200 (SHA2-512) and 0x0300
+// (PBKDF2-SHA512, SQL Server 2025) are checked; an empty hash, 0x0100 (SHA-1) or a known format of
+// the wrong length is simply not the password (the server never upgrades a hash to any of them, so
+// rewriting it cannot loop). Only a format above 0x0300 is ErrUnknownHashFormat. Comparisons are
+// constant-time.
 func VerifyStored(password string, hash []byte) (bool, error) {
-	if len(hash) != 70 {
+	v := HashVersion(hash)
+	switch {
+	case v > 0x0300:
 		return false, ErrUnknownHashFormat
-	}
-	switch HashVersion(hash) {
-	case 0x0200:
-		return bytes.Equal(Hash(password, hash[2:6]), hash), nil
-	case 0x0300:
+	case len(hash) != 70:
+		return false, nil
+	case v == 0x0200:
+		return Equal(Hash(password, hash[2:6]), hash), nil
+	case v == 0x0300:
 		h, err := HashV3(password, hash[2:6])
 		if err != nil {
 			return false, err
 		}
-		return bytes.Equal(h, hash), nil
+		return Equal(h, hash), nil
 	}
-	return false, ErrUnknownHashFormat
+	return false, nil
 }
+
+// Equal compares two hashes in constant time.
+func Equal(a, b []byte) bool { return subtle.ConstantTimeCompare(a, b) == 1 }
 
 // Hex renders bytes as a T-SQL binary literal (0x...).
 func Hex(b []byte) string { return "0x" + strings.ToUpper(hex.EncodeToString(b)) }
@@ -302,7 +313,7 @@ func PlanSteps(d Desired, o *Observed) ([]Step, error) {
 	if !bytes.Equal(o.SID, d.SID) {
 		return nil, ErrSIDConflict
 	}
-	if !bytes.Equal(o.Hash, d.Hash) && (d.SamePassword == nil || !d.SamePassword(o.Hash)) {
+	if !Equal(o.Hash, d.Hash) && (d.SamePassword == nil || !d.SamePassword(o.Hash)) {
 		add("ALTER LOGIN PASSWORD", fmt.Sprintf("the stored hash (format 0x%04X) is not the slot's password", HashVersion(o.Hash)),
 			fmt.Sprintf("ALTER LOGIN %s WITH PASSWORD = %s HASHED;", quoteName(d.Name), Hex(d.Hash)))
 	}
@@ -397,7 +408,3 @@ func ConnectionString(host string, port int, database, user, password string) st
 	return fmt.Sprintf("Server=%s,%d;Database=%s;User Id=%s;Password=%s;TrustServerCertificate=True;Encrypt=False;",
 		host, port, database, user, password)
 }
-
-// PasswordCheckSQL asks a member whether the password (parameter @p1) matches the stored hash of
-// login @p2: one row, 1 or 0. The password travels as a parameter of the encrypted connection.
-const PasswordCheckSQL = "SELECT CAST(PWDCOMPARE(@p1, password_hash) AS int) FROM sys.sql_logins WHERE name = @p2;"

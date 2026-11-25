@@ -66,7 +66,7 @@ func fakeV3Hash(password string, salt []byte) []byte {
 	return h
 }
 
-// fakePwdCompare is the fake server's PWDCOMPARE: both formats.
+// fakePwdCompare says whether a hash was made from password (both formats; local, as the operator).
 func fakePwdCompare(password string, h []byte) bool { return logins.Verify(password, h) }
 
 // setStoredHash puts a hash on a member's login as the server would store it.
@@ -91,6 +91,30 @@ func (c *fakeCluster) serverUpgrade(host, login, password string) {
 	c.byHost[host].logins[strings.ToLower(login)].Hash = fakeV3Hash(password, []byte{9, 8, 7, 6})
 }
 
+// stored is the hash the fake server keeps for one it was sent: the same, or, with brokenHash, one
+// that matches no password.
+func (c *fakeCluster) stored(h []byte) []byte {
+	if !c.brokenHash || len(h) == 0 {
+		return h
+	}
+	out := append([]byte(nil), h...)
+	out[len(out)-1] ^= 0xFF
+	return out
+}
+
+// sentContaining counts the recorded batches that contain s.
+func (c *fakeCluster) sentContaining(s string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	n := 0
+	for _, b := range c.sent {
+		if strings.Contains(b, s) {
+			n++
+		}
+	}
+	return n
+}
+
 func (c *fakeCluster) execLogins(m *fakeMember, batch string) error {
 	for line := range strings.SplitSeq(batch, "\n") {
 		switch {
@@ -99,10 +123,10 @@ func (c *fakeCluster) execLogins(m *fakeMember, batch string) error {
 			if m.logins[strings.ToLower(mm[1])] != nil {
 				return errors.New("sql error 15025: The server principal already exists")
 			}
-			m.logins[strings.ToLower(mm[1])] = &logins.Observed{Name: mm[1], Hash: hexb(mm[2]), SID: hexb(mm[3])}
+			m.logins[strings.ToLower(mm[1])] = &logins.Observed{Name: mm[1], Hash: c.stored(hexb(mm[2])), SID: hexb(mm[3])}
 		case reAlterPw.MatchString(line):
 			mm := reAlterPw.FindStringSubmatch(line)
-			m.logins[strings.ToLower(mm[1])].Hash = hexb(mm[2])
+			m.logins[strings.ToLower(mm[1])].Hash = c.stored(hexb(mm[2]))
 		case reEnable.MatchString(line):
 			mm := reEnable.FindStringSubmatch(line)
 			m.logins[strings.ToLower(mm[1])].Disabled = mm[2] == "DISABLE"
@@ -166,6 +190,7 @@ func (c *fakeCluster) execUser(m *fakeMember, line string) error {
 func (c *fakeCluster) Query(_ context.Context, t instanceset.Target, batch string, args ...any) ([][]string, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.sent = append(c.sent, fmt.Sprint(append([]any{batch}, args...)...))
 	m := c.byHost[t.Host]
 	if m == nil || m.down {
 		return nil, errors.New("connection refused")
@@ -191,17 +216,6 @@ func (c *fakeCluster) Query(_ context.Context, t instanceset.Target, batch strin
 			out = append(out, []string{f})
 		}
 		return out, nil
-	}
-	if batch == logins.PasswordCheckSQL {
-		c.pwdCompares++
-		l := m.logins[strings.ToLower(args[1].(string))]
-		if l == nil {
-			return nil, nil
-		}
-		if c.brokenHash || !fakePwdCompare(args[0].(string), l.Hash) {
-			return [][]string{{"0"}}, nil
-		}
-		return [][]string{{"1"}}, nil
 	}
 	db := reQueryDB.FindStringSubmatch(batch)[1]
 	names := map[string]bool{}

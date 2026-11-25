@@ -129,8 +129,8 @@ func TestPlanCreatesOnceAndComparesBeforeAltering(t *testing.T) {
 }
 
 // #58: SQL Server 2025 upgrades the 0x0200 hash we set to 0x0300 at the login's next login. A
-// stored hash that the server (PWDCOMPARE) or our own check says is the slot's password is not a
-// difference: no ALTER LOGIN for a format change. Every step says why it is sent, without a secret.
+// stored hash that our own check (VerifyStored, in the operator) says is the slot's password is not
+// a difference: no ALTER LOGIN for a format change. Every step says why it is sent, without a secret.
 func TestPlanStepsKeepsAServerUpgradedHash(t *testing.T) {
 	sid := bytes.Repeat([]byte{0xAB}, 16)
 	hash := Hash("pw", []byte{9, 9, 9, 9})
@@ -191,10 +191,20 @@ func TestVerifyStoredV3(t *testing.T) {
 	if ok, err := VerifyStored("Ab1-test.pw", v2); !ok || err != nil {
 		t.Fatalf("0x0200: %v %v", ok, err)
 	}
-	for _, bad := range [][]byte{append([]byte{0x04, 0x00}, h[2:]...), h[:69], append([]byte{0x01, 0x00}, h[2:]...), nil} {
-		if ok, err := VerifyStored("Ab1-test.pw", bad); ok || !errors.Is(err, ErrUnknownHashFormat) {
-			t.Fatalf("unknown format 0x%04X len %d: %v %v", HashVersion(bad), len(bad), ok, err)
+	// A format the server never upgrades a hash to (empty, 0x0100, a known format of the wrong
+	// length) is simply another password: rewritten. Only a newer format is unknown (not rewritten).
+	for _, other := range [][]byte{nil, {}, append([]byte{0x01, 0x00}, h[2:]...), h[:69], v2[:10]} {
+		if ok, err := VerifyStored("Ab1-test.pw", other); ok || err != nil {
+			t.Fatalf("format 0x%04X len %d is another password: %v %v", HashVersion(other), len(other), ok, err)
 		}
+	}
+	for _, newer := range [][]byte{append([]byte{0x04, 0x00}, h[2:]...), {0x03, 0x01}, {0xFF, 0xFF, 1}} {
+		if ok, err := VerifyStored("Ab1-test.pw", newer); ok || !errors.Is(err, ErrUnknownHashFormat) {
+			t.Fatalf("newer format 0x%04X: %v %v", HashVersion(newer), ok, err)
+		}
+	}
+	if !Equal(h, append([]byte(nil), h...)) || Equal(h, v2) || Equal(h, h[:69]) {
+		t.Fatal("Equal")
 	}
 }
 

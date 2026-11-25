@@ -341,12 +341,14 @@ func TestSQLServerTenantLoginHashUpgrade(t *testing.T) {
 	if got != 0x0300 {
 		t.Fatalf("SQL Server 2025 stores the hash as 0x0300 at a login; got 0x%04X (is the image 2025?)", got)
 	}
+	var upgraded []byte
 	{
 		snap, err := p.Snapshot(ctx, a.target)
 		if err != nil {
 			t.Fatal(err)
 		}
 		stored := snap.Logins[login].Hash
+		upgraded = stored
 		if !samePassword(stored) {
 			t.Fatal("the local 0x0300 check does not accept the hash SQL Server 2025 made from the slot's password")
 		}
@@ -360,6 +362,11 @@ func TestSQLServerTenantLoginHashUpgrade(t *testing.T) {
 			t.Fatal(err)
 		}
 		o := snap.Logins[login]
+		// The operator keeps one answer per stored hash: it only helps if SQL Server 2025 keeps the
+		// same 0x0300 bytes across logins (no new salt per login).
+		if !bytes.Equal(o.Hash, upgraded) {
+			t.Fatalf("pass %d: the stored 0x0300 hash changed after another login (format 0x%04X): SQL Server re-salts per login", pass+1, logins.HashVersion(o.Hash))
+		}
 		d := logins.Desired{Name: login, SID: o.SID, Hash: hash, Enabled: true, SamePassword: samePassword}
 		steps, err := logins.PlanSteps(d, &o)
 		if err != nil || len(steps) != 0 {
@@ -383,5 +390,5 @@ func TestSQLServerTenantLoginHashUpgrade(t *testing.T) {
 	if samePassword(other) {
 		t.Fatal("a hash of another password must not compare equal")
 	}
-	t.Logf("3 passes after the tenant's logins planned no ALTER LOGIN; final format 0x%04X", version(login))
+	t.Logf("3 passes after the tenant's logins planned no ALTER LOGIN, and the stored 0x0300 bytes stayed the same; final format 0x%04X", version(login))
 }

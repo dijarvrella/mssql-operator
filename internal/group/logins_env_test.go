@@ -143,6 +143,23 @@ func (h *harness) assertNoSecretValues() {
 	}
 }
 
+// assertPasswordNeverSent fails when any batch the fake server received (Exec, or Query with its
+// arguments) contains a slot's password (#60: no plain tenant password reaches SQL Server).
+func (h *harness) assertPasswordNeverSent() {
+	h.t.Helper()
+	h.fake.mu.Lock()
+	n := len(h.fake.sent)
+	h.fake.mu.Unlock()
+	if n == 0 {
+		h.t.Fatal("no statement recorded")
+	}
+	for k, v := range h.credSecret().Data {
+		if strings.HasSuffix(k, "_PASSWORD") && len(v) > 0 && h.fake.sentContaining(string(v)) > 0 {
+			h.t.Fatalf("the password of %s was sent to SQL Server", k)
+		}
+	}
+}
+
 func TestEnvLoginsCreatedEverywhereWithSameSIDAndHash(t *testing.T) {
 	h := newHarness(t, "")
 	h.loginGroup(nil)
@@ -203,6 +220,7 @@ func TestEnvLoginsCreatedEverywhereWithSameSIDAndHash(t *testing.T) {
 		t.Fatalf("the tenant Secret must not be rewritten in steady state")
 	}
 	h.assertNoSecretValues()
+	h.assertPasswordNeverSent()
 }
 
 func keys(m map[string][]byte) []string {
@@ -428,6 +446,7 @@ func TestEnvLoginRotation(t *testing.T) {
 		t.Fatalf("back to A with a new password and the same SID expected")
 	}
 	h.assertNoSecretValues()
+	h.assertPasswordNeverSent()
 }
 
 // A Secret of that name in the tenant namespace that is not ours is never written.
@@ -513,18 +532,20 @@ func TestEnvCredentialSecretInconsistent(t *testing.T) {
 	}
 }
 
-// If SQL Server does not accept the password against the hash the operator computed, the tenant
-// never receives the credentials.
+// If the hash a member reports for the login does not match the password (here the fake server
+// stores another hash than the one sent), the tenant never receives the credentials; the check is
+// local, so the password is never sent (#60).
 func TestEnvPasswordCheckGatesTheTenantSecret(t *testing.T) {
 	h := newHarness(t, "")
 	h.fake.brokenHash = true
 	h.loginGroup(nil)
 	h.reconcileN("g", 10)
 	if err := k8sClient.Get(context.Background(), types.NamespacedName{Name: "oms-sql-login", Namespace: h.tenantNS()}, &corev1.Secret{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("no tenant Secret when PWDCOMPARE fails: %v", err)
+		t.Fatalf("no tenant Secret when the stored hash does not match: %v", err)
 	}
-	if c := cond(h.group("g"), CondLogins); c == nil || !strings.Contains(c.Message, "PWDCOMPARE") {
+	if c := cond(h.group("g"), CondLogins); c == nil || !strings.Contains(c.Message, "does not match the generated password") {
 		t.Fatalf("condition expected: %+v", c)
 	}
 	h.assertNoSecretValues()
+	h.assertPasswordNeverSent()
 }

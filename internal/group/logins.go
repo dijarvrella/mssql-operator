@@ -19,6 +19,7 @@ package group
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -349,7 +350,7 @@ func (r *Reconciler) reconcileLogins(ctx context.Context, st *state) error {
 		r.event(g, corev1.EventTypeNormal, "LoginRotated", fmt.Sprintf("tenant Secret %s now uses slot %s (%s)", ls.Secret, c.active, logins.SlotName(base, c.active)))
 	}
 	ls.ActiveSlot, ls.ActiveLogin = c.active, logins.SlotName(base, c.active)
-	if msg, err := r.ensureTenantSecret(ctx, st, base, c); err != nil {
+	if msg, err := r.ensureTenantSecret(ctx, st, base, c, snaps); err != nil {
 		return err
 	} else if msg != "" {
 		return notReady("TenantSecret", msg)
@@ -480,6 +481,8 @@ func (r *Reconciler) applyLogins(ctx context.Context, st *state, c *creds, base 
 	other := logins.Other(c.active)
 	members := make([]sqlv1alpha1.LoginMemberStatus, 0, len(st.set.Spec.Members))
 	readyAll, otherDisabledAll := len(missing) == 0, len(missing) == 0
+	seen := map[string]bool{} // kept hash answers used this pass; the rest are dropped at the end
+	defer r.pruneHashes(g.Namespace+"/"+g.Name, seen)
 	for _, m := range instanceset.EffectiveMembers(st.set) {
 		if instanceset.IsJoining(st.set, m.Name) {
 			continue
@@ -498,7 +501,7 @@ func (r *Reconciler) applyLogins(ctx context.Context, st *state, c *creds, base 
 				Enabled: slot == c.active || !disableOther}
 			var verifyErr error
 			d.SamePassword = func(stored []byte) bool {
-				same, err := r.samePassword(st, g, m.Name, d.Name, sc.password, stored)
+				same, err := r.samePassword(st, g, seen, m.Name, d.Name, sc.password, stored)
 				if err != nil {
 					// Not known whether the stored hash is the slot's password: it is not
 					// rewritten (a rewrite of an upgraded hash is what looped, #58), the member is
@@ -559,17 +562,28 @@ var loginLog = ctrl.Log.WithName("logins")
 // made from password. It is computed here (logins.VerifyStored: 0x0200 SHA2-512, 0x0300
 // PBKDF2-SHA512 that SQL Server 2025 upgrades 0x0200 to at a login), never by the server: the
 // password is not sent. A 0x0300 check costs 100k SHA-512 rounds, so answers are kept per group,
-// member, login and stored hash: a hash is checked once, not every pass. An unknown format is an
-// error (not rewritten: a server that upgrades to it would loop as #58 did).
-func (r *Reconciler) samePassword(st *state, g *sqlv1alpha1.SQLDatabaseGroup, member, login, password string, stored []byte) (bool, error) {
-	if logins.HashVersion(stored) == 0x0200 {
-		return logins.VerifyStored(password, stored)
+// member, login and stored hash: a hash is checked once, not every pass (SQL Server 2025 keeps the
+// same 0x0300 bytes across logins: TestSQLServerTenantLoginHashUpgrade). A format above 0x0300 is
+// an error (not rewritten: a server that upgrades to it would loop as #58 did).
+func (r *Reconciler) samePassword(st *state, g *sqlv1alpha1.SQLDatabaseGroup, seen map[string]bool, member, login, password string, stored []byte) (bool, error) {
+	if logins.HashVersion(stored) != 0x0300 {
+		same, err := logins.VerifyStored(password, stored)
+		if err != nil {
+			return false, fmt.Errorf("format 0x%04X: %w", logins.HashVersion(stored), err)
+		}
+		return same, nil
 	}
-	sum := sha256.Sum256(append(append([]byte(password), 0), stored...))
+	mac := hmac.New(sha256.New, hashCacheKey)
+	mac.Write([]byte(password))
+	mac.Write([]byte{0})
+	mac.Write(stored)
+	var sum [32]byte
+	copy(sum[:], mac.Sum(nil))
 	gk := g.Namespace + "/" + g.Name
 	key := st.memberID(member) + "|" + strings.ToLower(login)
+	seen[key] = true
 	r.hashMu.Lock()
-	if v, ok := r.hashSeen[gk][key]; ok && v.sum == sum {
+	if v, ok := r.hashSeen[gk][key]; ok && hmac.Equal(v.sum[:], sum[:]) {
 		r.hashMu.Unlock()
 		return v.same, nil
 	}
@@ -590,6 +604,31 @@ func (r *Reconciler) samePassword(st *state, g *sqlv1alpha1.SQLDatabaseGroup, me
 	return same, nil
 }
 
+// hashCacheKey keys the kept answers: HMAC-SHA256 with a random per-process key, so the map holds
+// nothing an offline guess of the password could be checked against.
+var hashCacheKey = func() []byte {
+	k := make([]byte, 32)
+	if _, err := rand.Read(k); err != nil {
+		panic(err)
+	}
+	return k
+}()
+
+// pruneHashes drops a group's kept answers that this pass did not use (a hash that changed, a slot
+// or member gone).
+func (r *Reconciler) pruneHashes(group string, seen map[string]bool) {
+	r.hashMu.Lock()
+	defer r.hashMu.Unlock()
+	for k := range r.hashSeen[group] {
+		if !seen[k] {
+			delete(r.hashSeen[group], k)
+		}
+	}
+	if len(r.hashSeen[group]) == 0 {
+		delete(r.hashSeen, group)
+	}
+}
+
 // forgetHashes drops the kept hash answers of a group (deleted, or gone).
 func (r *Reconciler) forgetHashes(key types.NamespacedName) {
 	r.hashMu.Lock()
@@ -597,8 +636,8 @@ func (r *Reconciler) forgetHashes(key types.NamespacedName) {
 	r.hashMu.Unlock()
 }
 
-// hashCheck is a hash answer for one stored hash (sum: SHA-256 of password and hash, so the map
-// holds neither).
+// hashCheck is a hash answer for one stored hash (sum: HMAC of password and hash under
+// hashCacheKey, so the map holds neither).
 type hashCheck struct {
 	sum  [32]byte
 	same bool
@@ -796,7 +835,7 @@ func loginSecretName(l *sqlv1alpha1.GroupLoginSpec) string {
 
 // ensureTenantSecret writes the tenant Secret for the active slot, comparing before updating.
 // It returns a message (not an error) when the Secret cannot be written for a reason a person fixes.
-func (r *Reconciler) ensureTenantSecret(ctx context.Context, st *state, base string, c *creds) (string, error) {
+func (r *Reconciler) ensureTenantSecret(ctx context.Context, st *state, base string, c *creds, snaps map[string]*MemberSnapshot) (string, error) {
 	g := st.g
 	if msg := r.checkPairing(ctx, g); msg != "" {
 		return msg, nil
@@ -821,9 +860,9 @@ func (r *Reconciler) ensureTenantSecret(ctx context.Context, st *state, base str
 	err := r.reader().Get(ctx, types.NamespacedName{Name: name, Namespace: ns}, s)
 	needsWrite := apierrors.IsNotFound(err) || (err == nil && !sameSecret(s, data, ann))
 	if needsWrite {
-		// Before a tenant sees new credentials, SQL Server itself confirms the password against
-		// the hash the operator computed (PWDCOMPARE on one member, password as a parameter).
-		if msg := r.checkPassword(ctx, st, user, sc.password); msg != "" {
+		// Before a tenant sees new credentials, the hash a member reports for the login is checked
+		// against the password, here: the password is never sent to SQL Server (#60).
+		if msg := checkPassword(st, snaps, user, sc.password); msg != "" {
 			return msg, nil
 		}
 	}
@@ -920,12 +959,12 @@ func sameSecret(s *corev1.Secret, data map[string][]byte, ann map[string]string)
 	return true
 }
 
-// checkPassword asks the primary (or any readable member) whether the password matches the stored
-// hash; "" when it does. The message never contains the password.
-func (r *Reconciler) checkPassword(ctx context.Context, st *state, login, password string) string {
-	if r.Query == nil {
-		return "no SQL query access configured"
-	}
+// checkPassword checks the password against the hash the primary (or the first readable member)
+// reported for login in this pass (snaps, as read by loginSnaps), locally (logins.VerifyStored); "" when it matches. The password
+// is never sent to SQL Server. That the server accepts the operator's hash algorithm for a login is
+// proven by the real-SQL tests (a login with the password after CREATE LOGIN ... HASHED). The
+// message never contains the password or the hash.
+func checkPassword(st *state, snaps map[string]*MemberSnapshot, login, password string) string {
 	members := []string{st.g.Status.Primary}
 	for _, m := range instanceset.EffectiveMembers(st.set) {
 		if !instanceset.IsJoining(st.set, m.Name) {
@@ -933,18 +972,22 @@ func (r *Reconciler) checkPassword(ctx context.Context, st *state, login, passwo
 		}
 	}
 	for _, m := range members {
-		t, ok := st.targets[m]
+		snap := snaps[m]
+		if snap == nil {
+			continue
+		}
+		o, ok := snap.Logins[strings.ToLower(login)]
 		if !ok {
 			continue
 		}
-		rows, err := r.Query.Query(ctx, t, logins.PasswordCheckSQL, password, login)
-		if err != nil {
-			continue
+		same, err := logins.VerifyStored(password, o.Hash)
+		switch {
+		case err != nil:
+			return fmt.Sprintf("the password hash %s reports for %s cannot be checked (format 0x%04X: %s); the tenant Secret is not written", m, login, logins.HashVersion(o.Hash), err)
+		case !same:
+			return fmt.Sprintf("the password hash %s reports for %s does not match the generated password; the tenant Secret is not written", m, login)
 		}
-		if len(rows) == 1 && len(rows[0]) == 1 && rows[0][0] == "1" {
-			return ""
-		}
-		return fmt.Sprintf("SQL Server on %s does not accept the generated password for %s (PWDCOMPARE); the tenant Secret is not written", m, login)
+		return ""
 	}
-	return "no member answered the password check; the tenant Secret is not written yet"
+	return "no member reports the login yet; the tenant Secret is not written yet"
 }
