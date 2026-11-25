@@ -851,15 +851,15 @@ jobs:
           retention-days: 90
           if-no-files-found: ignore
 
-  # The label asks for one labelled run; remove it so later pushes do not repeat the full set.
   # Deletes this run's itest-binaries artifact (~160 MB, only an intermediate between build and the
-  # sql jobs; retention 1 day) once every sql job is done, so a busy day of runs does not fill the
+  # sql jobs; retention 1 day) once every sql job succeeded, so a busy day of runs does not fill the
   # repository's artifact storage quota (run 45500550696 stopped in build on "Artifact storage quota
-  # has been hit"). The sql-integration-* reports are kept. A token that may not delete (a pull
-  # request from a fork) leaves a warning, never a red run.
+  # has been hit"). A run with a failed, cancelled or skipped sql job keeps it for its 1-day
+  # retention, so "Re-run failed jobs" can still download it. The sql-integration-* reports are
+  # kept. A token that may not delete (a pull request from a fork) leaves a warning, never a red run.
   cleanup:
     needs: [build, sql]
-    if: ${{ always() && needs.build.result == 'success' }}
+    if: ${{ needs.build.result == 'success' && needs.sql.result == 'success' }}
     runs-on: ${{ vars.CI_LIGHT_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
     permissions:
@@ -892,6 +892,7 @@ jobs:
             fi
           done
 
+  # The label asks for one labelled run; remove it so later pushes do not repeat the full set.
   unlabel:
     needs: [gate, sql]
     if: ${{ always() && github.event_name == 'pull_request' && github.event.action == 'labeled' && github.event.label.name == 'sql-integration' }}
