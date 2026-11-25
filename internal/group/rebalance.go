@@ -158,6 +158,8 @@ const volumeReadBound = 5 * time.Second
 type memberReadings struct {
 	volumes map[string]int32
 	sizes   map[string]map[string]int64
+	// pressure: the members' seed-pressure records (Leases; read every pass, no SQL)
+	pressure map[string]SeedPressureRecord
 }
 
 // readings reads each reachable member's data volume use and database sizes, in parallel, each
@@ -259,8 +261,13 @@ func planInput(set *sqlv1alpha1.SQLInstanceSet, groups []sqlv1alpha1.SQLDatabase
 		// that moves primaries and copies off such a member (the set controller only reports and
 		// decides Drained)
 		draining := !joining && !drained && (m.Drain || phase == sqlv1alpha1.MemberDraining)
-		members = append(members, placement.Member{Name: m.Name, Active: !joining && !drained, Healthy: healthy, Draining: draining,
-			Placeable: instanceset.Placeable(set, m.Name), DataVolumePercent: volumePercent(volumes, m.Name)})
+		pm := placement.Member{Name: m.Name, Active: !joining && !drained, Healthy: healthy, Draining: draining,
+			Placeable: instanceset.Placeable(set, m.Name), DataVolumePercent: volumePercent(volumes, m.Name)}
+		if rec, ok := rd.pressure[m.Name]; ok {
+			pm.SeedPressureAborts, pm.SeedPressureLast = rec.Aborts, rec.Last
+			pm.SeedPressureReset = fmt.Sprintf("kubectl -n %s delete lease %s", set.Namespace, rec.Lease)
+		}
+		members = append(members, pm)
 		switch {
 		case drained:
 		case joining:
@@ -286,7 +293,6 @@ func planInput(set *sqlv1alpha1.SQLInstanceSet, groups []sqlv1alpha1.SQLDatabase
 			}
 			if a := p.LastAbort; a != nil {
 				pg.LastAbortTo, pg.LastAbortAt, pg.LastRefused = a.To, a.At.Time, strings.HasPrefix(a.Reason, refusedPrefix)
-				pg.LastAbortPressure, pg.LastAbortRepeated = IsSeedPressureAbort(a.Reason)
 			}
 			if rf := p.LastRefusal; rf != nil {
 				pg.RefusalTo, pg.RefusalAt = rf.To, rf.At.Time
@@ -347,9 +353,15 @@ func (b *Rebalancer) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	// Plan first without disk numbers: only when the switches are on and the gates pass is any
 	// member read over SQL (review of #53: the planner sends nothing to SQL while it is off or
 	// held), then plan again with them.
-	pass := b.plan(set, groups, holding, memberReadings{}, now)
+	pressure, err := ReadSeedPressure(ctx, b.reader(), set)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	pass := b.plan(set, groups, holding, memberReadings{pressure: pressure}, now)
 	if pass.gate == "" && pass.result.Action != nil {
-		pass = b.plan(set, groups, holding, b.readings(ctx, set), now)
+		rd := b.readings(ctx, set)
+		rd.pressure = pressure
+		pass = b.plan(set, groups, holding, rd, now)
 	}
 	// the request first: a window slot and lastAction are recorded only for a request really sent
 	sent := false

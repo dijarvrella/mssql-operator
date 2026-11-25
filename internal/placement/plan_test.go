@@ -642,14 +642,14 @@ func TestPlannerDrainNotBlockedBySpeculativePending(t *testing.T) {
 	}
 }
 
-// Review of #64, major 2: after a way back for seeding back-pressure onto d, no group receives a
-// copy on d for 6 h; after the second for a group and d, that move is never planned again and
-// LayoutUneven says the member needs sizing.
+// Review of #64, major 2 (re-review: counted per member): after a way back for seeding
+// back-pressure measured on d, no group receives a copy on d for 6 h; after the second onto d
+// (any groups), never, and LayoutUneven says d needs sizing and how to reset.
 func TestPlannerSeedPressureBackOff(t *testing.T) {
 	in := open(Input{Now: t0, Members: members("a", "b", "c", "d")})
+	in.Members[3].SeedPressureAborts, in.Members[3].SeedPressureLast = 1, t0.Add(-time.Hour)
 	in.Groups = []Group{
-		{Name: "g1", Members: []string{"a", "b", "c"}, Primary: "a", Eligible: true,
-			LastAbortTo: "d", LastAbortAt: t0.Add(-time.Hour), LastAbortPressure: true},
+		{Name: "g1", Members: []string{"a", "b", "c"}, Primary: "a", Eligible: true},
 		{Name: "g2", Members: []string{"a", "b"}, Primary: "a", Eligible: true},
 	}
 	if r := Plan(in); r.Action == nil || r.Action.Kind != KindAddCopy || r.Action.Group != "g2" || r.Action.To != "c" {
@@ -660,10 +660,10 @@ func TestPlannerSeedPressureBackOff(t *testing.T) {
 		t.Fatalf("after 6 h d is a target again: %+v", r.Action)
 	}
 	in = open(Input{Now: t0.Add(30 * 24 * time.Hour), Members: members("a", "b", "d")})
-	in.Groups = []Group{{Name: "g1", Members: []string{"a", "b"}, Primary: "a", Eligible: true,
-		LastAbortTo: "d", LastAbortAt: t0, LastAbortPressure: true, LastAbortRepeated: true}}
+	in.Members[2].SeedPressureAborts, in.Members[2].SeedPressureLast, in.Members[2].SeedPressureReset = 2, t0, "kubectl -n ns delete lease x"
+	in.Groups = []Group{{Name: "g1", Members: []string{"a", "b"}, Primary: "a", Eligible: true}}
 	r := Plan(in)
-	if r.Action != nil || r.Reason != ReasonSeedPressure || !strings.Contains(r.Uneven, "seeding onto d was rolled back twice") {
-		t.Fatalf("a repeated pressure abort is terminal: %+v %q %q", r.Action, r.Reason, r.Uneven)
+	if r.Action != nil || r.Reason != ReasonSeedPressure || !strings.Contains(r.Uneven, "no copy is planned onto d (2 seeds rolled back; reset: kubectl -n ns delete lease x)") {
+		t.Fatalf("a member with two pressure aborts is closed: %+v %q %q", r.Action, r.Reason, r.Uneven)
 	}
 }

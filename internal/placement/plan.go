@@ -56,8 +56,8 @@ const (
 	// ReasonCopyPending: the only primary moves possible would go onto a member that is the target
 	// of an open or pending copy change (SQLOP-24).
 	ReasonCopyPending = "CopyPending"
-	// ReasonSeedPressure: a move is not planned because seeding onto its target was rolled back
-	// twice for I/O back-pressure: the member's volume needs sizing (SQLOP-24).
+	// ReasonSeedPressure: a member receives no copy because seeds onto it were rolled back twice
+	// for I/O back-pressure: its volume needs sizing (SQLOP-24).
 	ReasonSeedPressure = "SeedPressure"
 )
 
@@ -83,6 +83,13 @@ type Member struct {
 	Placeable bool
 	// DataVolumePercent: how full its data volume is (<0 unknown).
 	DataVolumePercent int32
+	// SeedPressureAborts / SeedPressureLast: ways back taken for seeding back-pressure measured on
+	// this member, and the last one's time (SQLOP-24). After one, no group receives a copy on it for
+	// RetryAfterAbort; after the second, never, until a person resets the record (SeedPressureReset
+	// says how).
+	SeedPressureAborts int
+	SeedPressureLast   time.Time
+	SeedPressureReset  string
 }
 
 // Group is one group as the planner sees it: recorded state only.
@@ -113,11 +120,6 @@ type Group struct {
 	// ChangeTo: the target of the group's open copy change (not on its way back) or of its
 	// request not taken yet; "" = none.
 	ChangeTo string
-	// LastAbortPressure: the last rolled-back change was taken for seeding back-pressure on its
-	// target (SQLOP-24): no group receives a copy on that member for RetryAfterAbort.
-	// LastAbortRepeated: it was the second for this group and that target: the planner never plans
-	// it again (a person sizes the member's volume and removes lastAbort).
-	LastAbortPressure, LastAbortRepeated bool
 }
 
 // Fixed reports whether the group's placement is fixed by a person.
@@ -232,15 +234,11 @@ func (l *layout) target(g Group, m string) bool {
 	return true
 }
 
-// pressured: some group's last change onto m was rolled back for seeding back-pressure within
-// RetryAfterAbort, or twice: m receives no copy of any group meanwhile (SQLOP-24).
+// pressured: a seed onto m was rolled back for back-pressure measured on m within RetryAfterAbort,
+// or twice: m receives no copy of any group (SQLOP-24).
 func (l *layout) pressured(m string) bool {
-	for _, g := range l.in.Groups {
-		if g.LastAbortPressure && g.LastAbortTo == m && (g.LastAbortRepeated || l.in.Now.Sub(g.LastAbortAt) < RetryAfterAbort) {
-			return true
-		}
-	}
-	return false
+	mm := l.members[m]
+	return mm.SeedPressureAborts >= 2 || (mm.SeedPressureAborts == 1 && l.in.Now.Sub(mm.SeedPressureLast) < RetryAfterAbort)
 }
 
 // bestTarget: fewest copies, then fewest primaries, then name.
@@ -296,9 +294,6 @@ func (l *layout) backedOff(g Group, m string) bool {
 	}
 	if g.LastAbortTo != m || g.LastAbortAt.IsZero() {
 		return false
-	}
-	if g.LastAbortRepeated {
-		return true // twice rolled back for seeding back-pressure: never again by itself
 	}
 	d := RetryAfterAbort
 	if g.LastRefused {
@@ -375,19 +370,19 @@ func Plan(in Input) Result {
 	return res
 }
 
-// pressureNote names the members whose seeds were rolled back twice for I/O back-pressure.
+// pressureNote names the members onto which seeds were rolled back twice for I/O back-pressure.
 func (l *layout) pressureNote() string {
-	var ms []string
-	for _, g := range l.in.Groups {
-		if g.LastAbortPressure && g.LastAbortRepeated && !slices.Contains(ms, g.LastAbortTo) {
-			ms = append(ms, g.LastAbortTo)
+	var parts []string
+	for _, m := range l.in.Members {
+		if m.SeedPressureAborts >= 2 {
+			parts = append(parts, fmt.Sprintf("%s (%d seeds rolled back; reset: %s)", m.Name, m.SeedPressureAborts, m.SeedPressureReset))
 		}
 	}
-	if len(ms) == 0 {
+	if len(parts) == 0 {
 		return ""
 	}
-	sort.Strings(ms)
-	return fmt.Sprintf("seeding onto %s was rolled back twice for I/O back-pressure: those moves are not planned again until a person sizes the member's data volume for the I/O (Cinder IOPS scale with size) and removes the groups' lastAbort", strings.Join(ms, ", "))
+	sort.Strings(parts)
+	return "no copy is planned onto " + strings.Join(parts, ", ") + ": seeding onto it was rolled back twice for I/O back-pressure; size its data volume for the I/O (Cinder IOPS scale with size) before resetting"
 }
 
 // openTarget: m is the target of an open copy change or of a request not taken yet.

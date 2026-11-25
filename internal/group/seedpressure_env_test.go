@@ -99,18 +99,49 @@ func TestEnvSeedPressurePausesThenAborts(t *testing.T) {
 	}
 }
 
-// Commits on another member wait for their synchronous secondaries (HADR_SYNC_COMMIT read on
-// every member of the set): commit pressure, the way back after seedCommitAbort. A second way back
-// for pressure onto the same target is recorded as repeated (the planner stops planning it).
-func TestEnvSeedCommitWaitAbortsAndRepeats(t *testing.T) {
-	c := newCopyHarness(t, nil)
-	c.cache.Now = func() time.Time { return c.now }
-	g := c.group("g")
-	g.Status.Placement.LastAbort = &sqlv1alpha1.CopyChangeAbort{To: "d", At: metav1.NewTime(c.now.Add(-7 * time.Hour)),
-		Reason: SeedPressureAbortPrefix + "an earlier seed onto d"}
-	if err := k8sClient.Status().Update(context.Background(), g); err != nil {
-		t.Fatal(err)
+// pressureAborts reads d's seed-pressure record (0 = none).
+func (c *copyHarness) pressureAborts() int {
+	c.t.Helper()
+	rec, err := ReadSeedPressure(context.Background(), k8sClient, c.set)
+	if err != nil {
+		c.t.Fatal(err)
 	}
+	return rec["d"].Aborts
+}
+
+// addSyncCopyOnD records a group g2 whose primary is on primary and which has a copy on d (status
+// only: the commit-wait reads take their hosts from the groups' statuses).
+func (c *copyHarness) addSyncCopyOnD(primary string) {
+	c.t.Helper()
+	c.newGroup("g2", "b", func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Spec.DatabaseName = "OMS_g2" })
+	g2 := c.group("g2")
+	g2.Status.Primary = primary
+	g2.Status.Placement = &sqlv1alpha1.GroupPlacementStatus{Members: []string{primary, "c", "d"}, PreferredPrimary: primary, Source: sqlv1alpha1.PlacementFromPlanner}
+	if err := k8sClient.Status().Update(context.Background(), g2); err != nil {
+		c.t.Fatal(err)
+	}
+}
+
+// Re-review of #64, major 1: HADR_SYNC_COMMIT is a member's total over all its primaries, so it is
+// read only on members that are primary of a group with a copy on d, counts as load (90 s), and a
+// way back caused by it alone is not counted against d.
+func TestEnvSeedCommitWaitIsAttributedAndNotCounted(t *testing.T) {
+	// commits on a wait, but no group with its primary on a has a copy on d: the seed finishes
+	c := seedingHarness(t, 0)
+	c.setCommitWait(ipA, 400)
+	for range 30 {
+		c.step()
+	}
+	c.releaseSeeding()
+	g := c.run(80)
+	if p := g.Status.Placement; p.Change != nil || p.LastAbort != nil || !slices.Equal(p.Members, []string{"a", "b", "d"}) {
+		t.Fatalf("an unrelated commit wait stopped the seed: %+v (steps %v)", p, c.steps)
+	}
+
+	// a is primary of g2 with a copy on d: its waits count, as load, for 90 s
+	c = newCopyHarness(t, nil)
+	c.cache.Now = func() time.Time { return c.now }
+	c.addSyncCopyOnD("a")
 	c.holdSeeding()
 	c.request(sqlv1alpha1.CopyChangeMove, "c", "d")
 	for range 30 {
@@ -120,21 +151,46 @@ func TestEnvSeedCommitWaitAbortsAndRepeats(t *testing.T) {
 	}
 	c.setCommitWait(ipA, 400)
 	start := c.now
-	for range 40 {
+	for range 60 {
 		if ch := c.step().Status.Placement.Change; ch == nil || ch.AbortReason != "" {
 			break
 		}
 	}
-	if took := c.now.Sub(start); took > 60*time.Second {
-		t.Fatalf("the way back started %s after commits began to wait", took)
+	if took := c.now.Sub(start); took < seedPressureAbort || took > 2*time.Minute {
+		t.Fatalf("the way back for commit waits started after %s (load: %s)", took, seedPressureAbort)
 	}
 	g = c.run(80)
 	a := g.Status.Placement.LastAbort
-	if a == nil || a.To != "d" || !strings.HasPrefix(a.Reason, SeedPressureRepeatPrefix) || !strings.Contains(a.Reason, "commits on a wait 400 ms") {
+	if a == nil || !strings.HasPrefix(a.Reason, SeedCommitWaitAbortPrefix) || !strings.Contains(a.Reason, "commits on a (primary of a group with a copy on d) wait 400 ms") {
 		t.Fatalf("lastAbort %+v (steps %v)", a, c.steps)
 	}
-	if p, rep := IsSeedPressureAbort(a.Reason); !p || !rep {
-		t.Fatalf("not a repeated pressure abort: %q", a.Reason)
+	if n := c.pressureAborts(); n != 0 {
+		t.Fatalf("an unattributed commit wait was counted against d: %d", n)
+	}
+}
+
+// Re-review of #64, minor 2: ways back for pressure measured on d are counted per member, whatever
+// the group, in d's seed-pressure Lease (once per change).
+func TestEnvSeedPressureCountedPerMember(t *testing.T) {
+	c := seedingHarness(t, 0)
+	c.setIO(ipD, 400, 5)
+	g := c.run(80)
+	if a := g.Status.Placement.LastAbort; a == nil || !strings.HasPrefix(a.Reason, SeedPressureAbortPrefix) {
+		t.Fatalf("lastAbort %+v (steps %v)", a, c.steps)
+	}
+	if n := c.pressureAborts(); n != 1 {
+		t.Fatalf("aborts on d: %d", n)
+	}
+	// the next seed onto d, after the cool-down, is rolled back too: 2
+	c.now = c.now.Add(seedCooldown + time.Minute)
+	c.steps = nil
+	c.request(sqlv1alpha1.CopyChangeMove, "c", "d")
+	g = c.run(120)
+	if a := g.Status.Placement.LastAbort; a == nil || !strings.HasPrefix(a.Reason, SeedPressureAbortPrefix) || a.At.Time.Before(c.now.Add(-10*time.Minute)) {
+		t.Fatalf("second lastAbort %+v (steps %v)", a, c.steps)
+	}
+	if n := c.pressureAborts(); n != 2 {
+		t.Fatalf("aborts on d after the second: %d", n)
 	}
 }
 

@@ -435,26 +435,30 @@ pass; each read is bounded by 3 s (`Pool.QueryWithin`; `Pool.Query`'s 30 s bound
 |---|---|---|---|
 | T's member check fails | commit | the check every pass already runs (`SnapshotCache.CheckState`) | the last check failed |
 | T's log write latency | commit | `SeedPressureSQL` on T, at most every 10 s: deltas of `sys.dm_io_virtual_file_stats` over log files (`sys.master_files.type = 1`) | average log write over 200 ms (at least 20 writes) |
-| Commit wait on the set's primaries | commit | `CommitWaitSQL` on every member of the set, at most every 10 s: deltas of `HADR_SYNC_COMMIT` in `sys.dm_os_wait_stats` | average wait over 200 ms (at least 5 waits) on any member |
 | T's check is slow | load | as above | answered in more than 5 s |
 | T's I/O latency | load | `SeedPressureSQL`, all files | average I/O over 1000 ms (at least 20 I/Os) |
+| Commit wait on primaries with a copy on T | load, not attributed | `CommitWaitSQL`, in parallel, on each member that is the primary of a group with a copy on T (from the groups' statuses), at most every 10 s: deltas of `HADR_SYNC_COMMIT` | average wait over 200 ms (at least 5 waits) |
 
 The commit class is what the other groups feel: a group with a synchronous copy on T waits at commit for T to harden
-the log (`HADR_SYNC_COMMIT` on its primary). The wait is read on every member, so the groups whose primaries are
-elsewhere are covered without listing them; a wait caused by another slow secondary in the same seconds also pauses
-the seed, which is the safe side.
+the log, so T's own log write latency is read on T. `HADR_SYNC_COMMIT` on a primary's host is the total over all its
+primaries and their secondaries: a slow secondary elsewhere shows the same, so it cannot be attributed to T. It is
+read only on hosts with a primary that has a copy on T, counts as load (90 s), and a way back caused by it alone is
+recorded as `seeding stopped for commit waits: ` and is not counted against T (re-review of #64). A previous sample
+older than 30 s is not compared (an interval over hours would hide the last seconds).
 
 - **Pause.** Any pressure is reported on the change's `CopyMove` condition ("paused: T is under pressure (...)") and
   keeps every other seed off T (below). SQL Server cannot pause an automatic seed, only cancel it.
-- **Way back early.** Commit pressure for 30 s, load pressure for 90 s, or a T whose member check has failed for 30 s
-  takes the way back (5.4): `REMOVE REPLICA ON T` on the primary cancels the seed. With 10 s samples and 5 s passes the
-  other groups' commits stall at most about 40 s, against 46-71 s on dev with a manual abort. A pass whose only held
-  member (SQLOP-21 grace) is that T is not held once T has not answered for 30 s, so the way back does not wait for
-  the 60 s grace. The group never had fewer copies than before, so nothing is lost.
-- **After a way back for pressure.** The reason starts with `seeding back-pressure: `. The planner then sends no copy
-  of any group onto T for 6 h (not only this group's). A second way back for pressure for the same group and T is
-  recorded as `seeding back-pressure again: `: the planner never plans that move again, and `LayoutUneven` has reason
-  `SeedPressure` naming T, until a person sizes T's data volume for the I/O and removes the group's `lastAbort`.
+- **Way back early.** Slow log writes on T for 30 s, load pressure for 90 s, or a T whose member check has failed for
+  30 s takes the way back (5.4): `REMOVE REPLICA ON T` on the primary cancels the seed. With 10 s samples and 5 s passes
+  the other groups' commits stall at most about 40 s from T's log, against 46-71 s on dev with a manual abort. A pass
+  whose only held member (SQLOP-21 grace) is that T is not held once T has not answered for 30 s, so the way back does
+  not wait for the 60 s grace. The group never had fewer copies than before, so nothing is lost.
+- **Counted per member.** A way back for pressure measured on T (reason `seeding back-pressure: `) is counted in T's
+  seed-pressure Lease `sqlop-seedpressure-<set>-<T>` (annotations `seed-pressure-aborts`, `-last`, `-last-reason`;
+  once per change), whatever the group. The planner reads it every pass: after one, no group receives a copy on T for
+  6 h; after the second, none at all, and `LayoutUneven` has reason `SeedPressure`, names T and the reset. Reset, once
+  T's data volume is sized for the I/O: `kubectl -n <ns> delete lease sqlop-seedpressure-<set>-<T>`. The group's own
+  `lastAbort` (6 h for that target) is kept as before; another abort overwriting it does not reopen T.
 - **One seed onto a member at a time, and a cool-down.** A copy change does not send `ADD REPLICA` (it waits at
   `Planned`, condition `Waiting`) while another seed onto T is open: another group's change at `AddReplica`, `Join` or
   `Seeding` toward T, or another group's valid seeding slot Lease on T (any automatic seed). Nor while T is under
