@@ -488,6 +488,13 @@ func (r *Reconciler) copySettle(ctx context.Context, st *state, gi *GroupInfo, c
 // rebuilt on an empty disk): a seed of the whole database outside the operator's seeding slots and
 // seed Lease, which a Manual group's owner did not ask for. The statement is idempotent; a failure
 // waits and is sent again on the next pass (nothing is recorded for it).
+//
+// When it is sent (review of #62): copySettle calls it only after the MoveCopy preconditions
+// (removeReady, othersSynchronized) hold, so while RemoveSource waits (a third replica down, up to
+// copySourcePrimaryWait) nothing is sent; copyRemoveSource checks the same on the same snapshot in
+// that pass. It is sent again only when the status write right after it fails (the RemoveSource
+// record, or finishChange of an AddCopy, on a conflict): one idempotent statement per failed write.
+// The target keeps the GRANT CREATE ANY DATABASE its JOIN sent; that grant is harmless with MANUAL.
 func (r *Reconciler) copySeedingModeBack(ctx context.Context, st *state, c *sqlv1alpha1.GroupCopyChange) (time.Duration, bool) {
 	if seedingMode(st.g) != sqlv1alpha1.SeedingManual {
 		return 0, false
