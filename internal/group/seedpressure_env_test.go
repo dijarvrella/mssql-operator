@@ -46,22 +46,25 @@ func seedingHarness(t *testing.T, grace time.Duration) *copyHarness {
 	return nil
 }
 
-func (c *copyHarness) setIO(ip string, logMs, allMs int64) {
+// setIO sets d's I/O latencies (log writes, all I/O).
+func (c *copyHarness) setIO(logMs, allMs int64) {
 	c.fake.mu.Lock()
 	defer c.fake.mu.Unlock()
-	c.fake.byHost[ip].ioLogMs, c.fake.byHost[ip].ioAllMs = logMs, allMs
+	c.fake.byHost[ipD].ioLogMs, c.fake.byHost[ipD].ioAllMs = logMs, allMs
 }
 
-func (c *copyHarness) setDown(ip string, down bool) {
+// setDown makes d's SQL Server answer nothing (or answer again).
+func (c *copyHarness) setDown(down bool) {
 	c.fake.mu.Lock()
 	defer c.fake.mu.Unlock()
-	c.fake.byHost[ip].down = down
+	c.fake.byHost[ipD].down = down
 }
 
-func (c *copyHarness) setCommitWait(ip string, ms int64) {
+// setCommitWait sets a's average HADR_SYNC_COMMIT wait.
+func (c *copyHarness) setCommitWait(ms int64) {
 	c.fake.mu.Lock()
 	defer c.fake.mu.Unlock()
-	c.fake.byHost[ip].commitWaitMs = ms
+	c.fake.byHost[ipA].commitWaitMs = ms
 }
 
 // SQLOP-24: slow log writes on the seed's target pause it (the condition says so) and, as commit
@@ -69,7 +72,7 @@ func (c *copyHarness) setCommitWait(ip string, ms int64) {
 // no more than about 30 s), minutes before the 10 min unhealthy rule.
 func TestEnvSeedPressurePausesThenAborts(t *testing.T) {
 	c := seedingHarness(t, 0)
-	c.setIO(ipD, 400, 5) // log writes average 400 ms on d
+	c.setIO(400, 5) // log writes average 400 ms on d
 	start := c.now
 	paused := false
 	for range 60 {
@@ -113,7 +116,7 @@ func (c *copyHarness) pressureAborts() int {
 // only: the commit-wait reads take their hosts from the groups' statuses).
 func (c *copyHarness) addSyncCopyOnD(primary string) {
 	c.t.Helper()
-	c.newGroup("g2", "b", func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Spec.DatabaseName = "OMS_g2" })
+	c.newGroup("g2", "b", func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Spec.DatabaseName = dbG2 })
 	g2 := c.group("g2")
 	g2.Status.Primary = primary
 	g2.Status.Placement = &sqlv1alpha1.GroupPlacementStatus{Members: []string{primary, "c", "d"}, PreferredPrimary: primary, Source: sqlv1alpha1.PlacementFromPlanner}
@@ -128,7 +131,7 @@ func (c *copyHarness) addSyncCopyOnD(primary string) {
 func TestEnvSeedCommitWaitIsAttributedAndNotCounted(t *testing.T) {
 	// commits on a wait, but no group with its primary on a has a copy on d: the seed finishes
 	c := seedingHarness(t, 0)
-	c.setCommitWait(ipA, 400)
+	c.setCommitWait(500)
 	for range 30 {
 		c.step()
 	}
@@ -149,7 +152,7 @@ func TestEnvSeedCommitWaitIsAttributedAndNotCounted(t *testing.T) {
 			break
 		}
 	}
-	c.setCommitWait(ipA, 400)
+	c.setCommitWait(400)
 	start := c.now
 	for range 60 {
 		if ch := c.step().Status.Placement.Change; ch == nil || ch.AbortReason != "" {
@@ -173,7 +176,7 @@ func TestEnvSeedCommitWaitIsAttributedAndNotCounted(t *testing.T) {
 // the group, in d's seed-pressure Lease (once per change).
 func TestEnvSeedPressureCountedPerMember(t *testing.T) {
 	c := seedingHarness(t, 0)
-	c.setIO(ipD, 400, 5)
+	c.setIO(400, 5)
 	g := c.run(80)
 	if a := g.Status.Placement.LastAbort; a == nil || !strings.HasPrefix(a.Reason, SeedPressureAbortPrefix) {
 		t.Fatalf("lastAbort %+v (steps %v)", a, c.steps)
@@ -197,14 +200,14 @@ func TestEnvSeedPressureCountedPerMember(t *testing.T) {
 func TestEnvSeedPressureThatClearsLetsTheSeedFinish(t *testing.T) {
 	c := seedingHarness(t, 0)
 	// load pressure (I/O averages 1500 ms), not commit pressure, for 50 s: below seedPressureAbort
-	c.setIO(ipD, 2, 1500)
+	c.setIO(2, 1500)
 	for range 10 {
 		c.step()
 	}
 	if cc := cond(c.group("g"), sqlv1alpha1.ConditionCopyMove); cc == nil || !strings.Contains(cc.Message, "I/O averages 1500 ms") {
 		t.Fatalf("no pause reported: %+v", cc)
 	}
-	c.setIO(ipD, 2, 5)
+	c.setIO(2, 5)
 	for range 6 {
 		c.step()
 	}
@@ -220,7 +223,7 @@ func TestEnvSeedPressureThatClearsLetsTheSeedFinish(t *testing.T) {
 // seedTargetSilent, although the member-check grace (60 s) would hold the pass longer.
 func TestEnvSeedTargetSilentAborts(t *testing.T) {
 	c := seedingHarness(t, time.Minute)
-	c.setDown(ipD, true)
+	c.setDown(true)
 	start := c.now
 	for range 30 {
 		g := c.step()
@@ -235,7 +238,7 @@ func TestEnvSeedTargetSilentAborts(t *testing.T) {
 	if took := c.now.Sub(start); took > 60*time.Second {
 		t.Fatalf("the way back started %s after d stopped answering (grace 60 s)", took)
 	}
-	c.setDown(ipD, false)
+	c.setDown(false)
 	g := c.run(80)
 	p := g.Status.Placement
 	if p.Change != nil || p.LastAbort == nil || !slices.Equal(p.Members, []string{"a", "b", "c"}) {
@@ -252,7 +255,7 @@ func TestEnvSeedTargetSilentAborts(t *testing.T) {
 func TestEnvOneSeedPerTargetAndCoolDown(t *testing.T) {
 	c := newCopyHarness(t, nil)
 	ctx := context.Background()
-	c.newGroup("g2", "b", func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Spec.DatabaseName = "OMS_g2" })
+	c.newGroup("g2", "b", func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Spec.DatabaseName = dbG2 })
 	g2 := c.group("g2")
 	now := metav1.NewTime(c.now)
 	g2.Status.Primary = "b"
@@ -263,7 +266,7 @@ func TestEnvOneSeedPerTargetAndCoolDown(t *testing.T) {
 		t.Fatal(err)
 	}
 	c.fake.mu.Lock()
-	c.fake.byHost[ipB].dbs["OMS_g2"] = DatabaseInfo{Name: "OMS_g2", State: stateONLINE, RecoveryModel: "FULL", Updateability: updRW, SizeMB: 10}
+	c.fake.byHost[ipB].dbs[dbG2] = DatabaseInfo{Name: dbG2, State: stateONLINE, RecoveryModel: "FULL", Updateability: updRW, SizeMB: 10}
 	c.fake.mu.Unlock()
 	c.request(sqlv1alpha1.CopyChangeMove, "c", "d")
 	for range 4 {

@@ -31,6 +31,9 @@ import (
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 )
 
+// dbG2 is the database of a second group in copy-change tests.
+const dbG2 = "OMS_g2"
+
 // copyHarness is a 4-member set (a, b, c, d; d holds nothing) with one healthy group "g" on a, b,
 // c (primary b), copy moves allowed.
 type copyHarness struct {
@@ -838,7 +841,7 @@ func TestEnvRefusalScopeAndUnexpiredAbort(t *testing.T) {
 func TestEnvCapacityCountsCopiesSeedingOntoTheTarget(t *testing.T) {
 	c := newCopyHarness(t, nil)
 	ctx := context.Background()
-	c.newGroup("g2", "b", func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Spec.DatabaseName = "OMS_g2" })
+	c.newGroup("g2", "b", func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Spec.DatabaseName = dbG2 })
 	g2 := c.group("g2")
 	now := metav1.NewTime(c.now)
 	g2.Status.Primary = "b"
@@ -856,7 +859,7 @@ func TestEnvCapacityCountsCopiesSeedingOntoTheTarget(t *testing.T) {
 	}
 	// g2 is large: with it, d has too little room (default volume 1 TiB, half free)
 	c.fake.mu.Lock()
-	c.fake.byHost[ipB].dbs["OMS_g2"] = DatabaseInfo{Name: "OMS_g2", State: stateONLINE, RecoveryModel: "FULL", Updateability: updRW, SizeMB: 600_000}
+	c.fake.byHost[ipB].dbs[dbG2] = DatabaseInfo{Name: dbG2, State: stateONLINE, RecoveryModel: "FULL", Updateability: updRW, SizeMB: 600_000}
 	c.fake.mu.Unlock()
 	c.request(sqlv1alpha1.CopyChangeMove, "c", "d")
 	c.reconcileN("g", 2)

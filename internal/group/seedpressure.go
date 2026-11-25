@@ -109,7 +109,9 @@ const (
 )
 
 // SeedPressureLeaseName is the seed-pressure record of member of set.
-func SeedPressureLeaseName(set, member string) string { return "sqlop-seedpressure-" + set + "-" + member }
+func SeedPressureLeaseName(set, member string) string {
+	return "sqlop-seedpressure-" + set + "-" + member
+}
 
 // SeedPressureSQL reads, on a member, the cumulative I/O of all its database files: log write
 // stall (ms) and log writes, and all reads and writes' stall (ms) and count. Deltas between two
