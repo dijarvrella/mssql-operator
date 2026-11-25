@@ -147,7 +147,7 @@ func TestAlternatingTimeoutAndContentionRunsOutOfGrace(t *testing.T) {
 	if err := check(); err != nil {
 		t.Fatal(err)
 	}
-	var held []bool
+	held := make([]bool, 0, 6)
 	for i := range 6 { // 0, 15, 30, 45, 60, 75 s
 		obs.err = timeoutErr
 		if i%2 == 1 {
