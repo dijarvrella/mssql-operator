@@ -101,6 +101,10 @@ const (
 	// CondResumeRefused: a resume-rejoin annotation that did not quote a stopped rejoin's id was
 	// refused and removed.
 	CondResumeRefused = "ResumeRefused"
+	// CondMemberCheckContended: a member's checks lost a lock (deadlock victim 1205, lock timeout
+	// 1222) for the member-check grace or longer; the member is treated as not observed (#49, review
+	// of #57). Set False once no member of the group is past its grace while contended.
+	CondMemberCheckContended = "MemberCheckContended"
 )
 
 // reasonNotObserved: the recorded primary does not answer and still has the published IP.
@@ -256,6 +260,9 @@ type state struct {
 	// held are the members whose check failed in this pass but which are within the member check
 	// grace (SnapshotCache.Held): the pass decides nothing and changes no condition (SQLOP-21).
 	held []string
+	// contendedPast are the members whose check in this pass was contended past the grace: not
+	// held, not observed (MemberCheckContended).
+	contendedPast []string
 	// crashed (tests only): a simulated process stop; the reconcile ends without another write.
 	crashed bool
 	// refusalAbout is the member a refused copy request was refused for ("" = the group as a whole);
@@ -357,6 +364,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		// it at once.
 		return ctrl.Result{RequeueAfter: heldRecheck}, nil
 	}
+	r.contendedCondition(st)
 	if err := r.recordObservedPlacement(ctx, st); err != nil {
 		if apierrors.IsConflict(err) {
 			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
@@ -550,10 +558,16 @@ func (r *Reconciler) observe(ctx context.Context, st *state) error {
 			// The failure is logged and counted by the cache. Within the grace a member of the
 			// group's recorded placement that is not Joining is held, not reported unobserved
 			// (SQLOP-21); extras, Joining members and an unrecorded group's set-wide list never hold.
-			// A contended check (the member answered, it lost a lock) holds the same way, at any
-			// time: it is not a failure and never runs out of grace (#49).
-			if !extra && !st.unrecorded && !instanceset.IsJoining(st.set, m) && (IsContended(err) || r.Snapshots.Held(st.memberID(m), t.Host)) {
-				st.held = append(st.held, m)
+			// A contended check (the member answered, it lost a lock; #49) holds the same way and is
+			// bounded by the same grace, counted from the first failed or contended check since the
+			// last success (review of #57): past it the member is not observed, as after failures,
+			// and the group reports MemberCheckContended.
+			if !extra && !st.unrecorded && !instanceset.IsJoining(st.set, m) {
+				if r.Snapshots.Held(st.memberID(m), t.Host) {
+					st.held = append(st.held, m)
+				} else if IsContended(err) {
+					st.contendedPast = append(st.contendedPast, m)
+				}
 			}
 			all = all && (extra || st.unrecorded)
 			continue
@@ -565,6 +579,21 @@ func (r *Reconciler) observe(ctx context.Context, st *state) error {
 		st.g.Status.LastObserved = &now
 	}
 	return nil
+}
+
+// contendedCondition reports the members whose checks were contended for the grace or longer
+// (MemberCheckContended=True); False once none is, and not added to a group that never had one.
+func (r *Reconciler) contendedCondition(st *state) {
+	g := st.g
+	if len(st.contendedPast) > 0 {
+		setCond(g, CondMemberCheckContended, metav1.ConditionTrue, "ContendedPastGrace", fmt.Sprintf(
+			"the member check of %s lost a lock (deadlock victim or lock timeout) on every read for the member-check grace (%s) or longer; the member is treated as not observed until a check answers",
+			strings.Join(st.contendedPast, ", "), r.Snapshots.Grace))
+		return
+	}
+	if apimeta.FindStatusCondition(g.Status.Conditions, CondMemberCheckContended) != nil {
+		setCond(g, CondMemberCheckContended, metav1.ConditionFalse, "None", "")
+	}
 }
 
 // holdSafe says whether a pass with a held member may wait: the members that answered show no

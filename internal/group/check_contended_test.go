@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -67,9 +68,9 @@ func TestQueryErrorContended(t *testing.T) {
 var contendedErr = &CheckError{Reason: CheckContended, Phase: "query", Elapsed: 2 * time.Second, Limit: snapshotTimeout,
 	Err: errors.New("sql error 1205: chosen as the deadlock victim")}
 
-// #49: contended checks are logged and counted apart and never count toward the failure run: a
-// member that only loses locks for minutes is never past its grace, and a real failure after
-// contention starts its own run.
+// #49 and review of #57: contended checks are logged and counted apart and never count as
+// failures, but they are bounded by the grace: a member that only loses locks is held for the
+// grace and then reported; a failure after contention keeps the run (it does not start a new one).
 func TestContendedCheckIsNotAFailure(t *testing.T) {
 	c, obs, clock, logs := newCheckCache(60 * time.Second)
 	member := "sqlop/dev/contended-test"
@@ -86,28 +87,80 @@ func TestContendedCheckIsNotAFailure(t *testing.T) {
 	failedBefore := testutil.ToFloat64(checkFailures.WithLabelValues(member, CheckSQLError))
 	contBefore := testutil.ToFloat64(checkContended.WithLabelValues(member, "check"))
 	obs.err = contendedErr
-	for range 6 { // 2.5 minutes of contention, far past the 60 s grace
+	for i := range 3 { // 0 s, 25 s, 50 s: within the 60 s grace
 		if err := check(); !IsContended(err) {
 			t.Fatalf("contended check: %v", err)
 		}
+		if !c.Held(member, tg.Host) {
+			t.Fatalf("contended check %d within the grace is held", i+1)
+		}
 		clock.add(25 * time.Second)
 	}
-	if logs.count("Member check failed") != 0 || logs.count("Member check contended") != 6 {
+	// A real failure at 75 s: the run started with the first contended check, so it is past the
+	// grace and counts only the real failure.
+	obs.err = timeoutErr
+	if err := check(); err == nil || c.Held(member, tg.Host) {
+		t.Fatal("a failure after 75 s of contention is past the grace")
+	}
+	if l := logs.last(); l.kv["consecutiveFailures"] != 1 || l.kv["consecutiveContended"] != 3 {
+		t.Fatalf("the failure run counts only the real failure, the contended run is kept: %+v", l.kv)
+	}
+	obs.err = contendedErr
+	if err := check(); !IsContended(err) || c.Held(member, tg.Host) {
+		t.Fatal("contended again: still past the grace")
+	}
+	if logs.count("Member check failed") != 1 || logs.count("Member check contended") != 4 {
 		t.Fatalf("contention logged apart: %+v", logs.lines)
 	}
-	if got := testutil.ToFloat64(checkContended.WithLabelValues(member, "check")) - contBefore; got != 6 {
-		t.Fatalf("sqlop_member_check_contended_total{phase=check} +%v, want +6", got)
+	if got := testutil.ToFloat64(checkContended.WithLabelValues(member, "check")) - contBefore; got != 4 {
+		t.Fatalf("sqlop_member_check_contended_total{phase=check} +%v, want +4", got)
 	}
 	if got := testutil.ToFloat64(checkFailures.WithLabelValues(member, CheckSQLError)) - failedBefore; got != 0 {
 		t.Fatalf("contention counted as failure: +%v", got)
 	}
-	// A real failure now: a fresh run, held (the member answered, as contended, a moment ago).
-	obs.err = timeoutErr
-	if err := check(); err == nil || !c.Held(member, tg.Host) {
-		t.Fatal("a failure after contention starts a new run within the grace")
+	// One answer ends both runs; the next contended check is held again.
+	obs.err = nil
+	if err := check(); err != nil {
+		t.Fatal(err)
 	}
-	if l := logs.last(); l.kv["consecutiveFailures"] != 1 {
-		t.Fatalf("the run counts only the real failure: %+v", l.kv)
+	if l := logs.last(); l.msg != "Member check answers again" || l.kv["contendedChecks"] != 4 || l.kv["failedChecks"] != 1 {
+		t.Fatalf("answers again: %+v", l)
+	}
+	obs.err = contendedErr
+	if err := check(); !IsContended(err) || !c.Held(member, tg.Host) {
+		t.Fatal("a new contended run after an answer is held")
+	}
+}
+
+// Review of #57: a member alternating a 10 s timeout and a lost lock never resets its run: it runs
+// out of grace counted from the first of them.
+func TestAlternatingTimeoutAndContentionRunsOutOfGrace(t *testing.T) {
+	c, obs, clock, _ := newCheckCache(60 * time.Second)
+	member := "sqlop/dev/alternating"
+	tg := instanceset.Target{Host: "10.2.1.9"}
+	ctx := context.Background()
+	check := func() error {
+		c.Invalidate(tg.Host)
+		_, err := c.SnapshotMember(ctx, tg, member)
+		return err
+	}
+	if err := check(); err != nil {
+		t.Fatal(err)
+	}
+	var held []bool
+	for i := range 6 { // 0, 15, 30, 45, 60, 75 s
+		obs.err = timeoutErr
+		if i%2 == 1 {
+			obs.err = contendedErr
+		}
+		if err := check(); err == nil {
+			t.Fatal("check answered")
+		}
+		held = append(held, c.Held(member, tg.Host))
+		clock.add(15 * time.Second)
+	}
+	if want := []bool{true, true, true, true, false, false}; !slices.Equal(held, want) {
+		t.Fatalf("held %v, want %v", held, want)
 	}
 }
 
@@ -134,9 +187,10 @@ func TestCheckBatchesAvoidLoginLocks(t *testing.T) {
 	}
 }
 
-// #49: a contended primary is held for as long as it stays contended (it answered: no grace runs
-// out), the pass decides nothing, and an answer clears it.
-func TestContendedPrimaryHoldsTheGroupPastTheGrace(t *testing.T) {
+// #49 and review of #57: a contended primary is held within the grace (no condition change, no
+// statement); past it the group reports it as not observed and MemberCheckContended; an answer
+// clears both.
+func TestContendedPrimaryHeldOnlyWithinTheGrace(t *testing.T) {
 	h, _ := graceHarness(t)
 	g := h.group("g")
 	protected := cond(g, CondProtected).DeepCopy()
@@ -144,7 +198,7 @@ func TestContendedPrimaryHoldsTheGroupPastTheGrace(t *testing.T) {
 	h.fake.mu.Lock()
 	h.fake.byHost[ipB].contended = true
 	h.fake.mu.Unlock()
-	for i := range 5 { // 100 s, past the 60 s grace
+	for i := range 3 { // 0, 20, 40 s: within the 60 s grace
 		if res := h.reconcile("g"); res.RequeueAfter != heldRecheck {
 			t.Fatalf("contended pass %d: requeue %s, want %s", i+1, res.RequeueAfter, heldRecheck)
 		}
@@ -155,26 +209,51 @@ func TestContendedPrimaryHoldsTheGroupPastTheGrace(t *testing.T) {
 		if c := cond(g, CondProtected); c.Status != protected.Status || c.Reason != protected.Reason {
 			t.Fatalf("contended (pass %d): Protected changed to %+v", i+1, c)
 		}
+		if c := cond(g, CondMemberCheckContended); c != nil {
+			t.Fatalf("contended (pass %d) within the grace: %+v", i+1, c)
+		}
 		h.now = h.now.Add(20 * time.Second)
 	}
 	if len(h.fake.all()) != n {
-		t.Fatalf("statements sent while contended: %v", h.fake.all()[n:])
+		t.Fatalf("statements sent while held: %v", h.fake.all()[n:])
+	}
+	// 60 s and more: not held any more.
+	if res := h.reconcile("g"); res.RequeueAfter == heldRecheck {
+		t.Fatal("still held past the grace")
+	}
+	g = h.group("g")
+	if c := cond(g, CondPrimaryUnobserved); c == nil || c.Status != metav1.ConditionTrue {
+		t.Fatalf("past the grace: PrimaryUnobserved %+v", c)
+	}
+	if c := cond(g, CondMemberCheckContended); c == nil || c.Status != metav1.ConditionTrue ||
+		c.Reason != "ContendedPastGrace" || !strings.HasPrefix(c.Message, "the member check of b ") {
+		t.Fatalf("past the grace: MemberCheckContended %+v", c)
 	}
 	h.fake.mu.Lock()
 	h.fake.byHost[ipB].contended = false
 	h.fake.mu.Unlock()
 	h.reconcile("g")
-	if c := cond(h.group("g"), CondPrimaryUnobserved); c.Status != metav1.ConditionFalse {
+	g = h.group("g")
+	if c := cond(g, CondPrimaryUnobserved); c.Status != metav1.ConditionFalse {
 		t.Fatalf("answers again: %+v", c)
+	}
+	if c := cond(g, CondMemberCheckContended); c == nil || c.Status != metav1.ConditionFalse {
+		t.Fatalf("answers again: MemberCheckContended %+v", c)
 	}
 }
 
-// #49: a member whose logins read lost a lock: logins are not judged that pass (no CREATE LOGIN
-// from a missing row, LoginsReady unchanged); the next read decides.
+// #49 and review of #57: a member whose logins read lost a lock: within the grace logins are not
+// judged (no CREATE LOGIN from a missing row, LoginsReady unchanged); past it the member counts as
+// not readable (LoginsReady=False LoginsReadContended), nothing is sent to it; the next read
+// decides.
 func TestLoginsContendedAreNotJudged(t *testing.T) {
 	h := newHarness(t, "")
 	h.loginGroup(nil)
 	h.reconcileN("g", 10)
+	h.cache.Grace = 60 * time.Second
+	h.cache.Now = func() time.Time { return h.now }
+	h.tick = 10 * time.Second
+	h.reconcile("g")
 	before := cond(h.group("g"), CondLogins).DeepCopy()
 	if before == nil || before.Status != metav1.ConditionTrue {
 		t.Fatalf("setup: LoginsReady %+v", before)
@@ -183,13 +262,18 @@ func TestLoginsContendedAreNotJudged(t *testing.T) {
 	h.fake.byHost[ipC].loginsContended = true
 	h.fake.mu.Unlock()
 	n := len(h.fake.all())
-	h.reconcileN("g", 3)
+	h.reconcileN("g", 3) // 0, 10, 20 s
 	if c := cond(h.group("g"), CondLogins); c.Status != before.Status || c.Reason != before.Reason || c.Message != before.Message {
-		t.Fatalf("LoginsReady changed while the logins read was contended: %+v", c)
+		t.Fatalf("LoginsReady changed while the logins read was contended within the grace: %+v", c)
+	}
+	h.now = h.now.Add(40 * time.Second) // 70 s
+	h.reconcile("g")
+	if c := cond(h.group("g"), CondLogins); c.Status != metav1.ConditionFalse || c.Reason != "LoginsReadContended" || !strings.HasPrefix(c.Message, "the logins read on c ") {
+		t.Fatalf("past the grace: LoginsReady %+v", c)
 	}
 	for _, s := range h.fake.all()[n:] {
-		if strings.Contains(s, "LOGIN") {
-			t.Fatalf("login statement sent while contended: %.80s", s)
+		if strings.HasPrefix(s, ipC+":") && strings.Contains(s, "LOGIN") {
+			t.Fatalf("login statement sent to the contended member: %.80s", s)
 		}
 	}
 	h.fake.mu.Lock()

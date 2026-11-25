@@ -218,10 +218,19 @@ func (r *Reconciler) saveCreds(ctx context.Context, c *creds) error {
 }
 
 // loginSnaps returns a snapshot for every member of the set with a pod IP (logins go on every
-// member, also those that hold no replica of this group), reusing the group's own reads.
-func (r *Reconciler) loginSnaps(ctx context.Context, st *state) (map[string]*MemberSnapshot, []string, []string) {
-	out := map[string]*MemberSnapshot{}
-	var missing, contendedOn []string
+// member, also those that hold no replica of this group), reusing the group's own reads. A member
+// whose logins read was contended (#49) is waited for within the member-check grace (contendedOn);
+// past it it is not readable (in missing, and in contendedPast for the reason; review of #57).
+func (r *Reconciler) loginSnaps(ctx context.Context, st *state) (out map[string]*MemberSnapshot, missing, contendedOn, contendedPast []string) {
+	out = map[string]*MemberSnapshot{}
+	unknown := func(name string, s *MemberSnapshot) {
+		if r.Snapshots.LoginsHeld(s) {
+			contendedOn = append(contendedOn, name)
+			return
+		}
+		missing = append(missing, name)
+		contendedPast = append(contendedPast, name)
+	}
 	ips := map[string]string{}
 	for _, ms := range st.set.Status.Members {
 		ips[ms.Name] = ms.PodIP
@@ -232,7 +241,7 @@ func (r *Reconciler) loginSnaps(ctx context.Context, st *state) (map[string]*Mem
 		}
 		if s, ok := st.snaps[m.Name]; ok {
 			if s.LoginsUnknown {
-				contendedOn = append(contendedOn, m.Name)
+				unknown(m.Name, s)
 				continue
 			}
 			out[m.Name] = s
@@ -250,7 +259,7 @@ func (r *Reconciler) loginSnaps(ctx context.Context, st *state) (map[string]*Mem
 			continue
 		}
 		if s.LoginsUnknown {
-			contendedOn = append(contendedOn, m.Name)
+			unknown(m.Name, s)
 			continue
 		}
 		out[m.Name] = s
@@ -260,7 +269,7 @@ func (r *Reconciler) loginSnaps(ctx context.Context, st *state) (map[string]*Mem
 		// no credential is created and no rotation switches (review of PR #52).
 		missing = append(missing, "(no serving member in the instance set's status)")
 	}
-	return out, missing, contendedOn
+	return out, missing, contendedOn, contendedPast
 }
 
 // reconcileLogins brings the tenant login pair, the database user and the tenant Secret to the
@@ -289,10 +298,11 @@ func (r *Reconciler) reconcileLogins(ctx context.Context, st *state) error {
 		// The newer group gets no login, no user and no Secret.
 		return notReady("LoginConflict", msg)
 	}
-	snaps, missing, contendedOn := r.loginSnaps(ctx, st)
+	snaps, missing, contendedOn, contendedPast := r.loginSnaps(ctx, st)
 	if len(contendedOn) > 0 {
-		// The logins read lost a lock on these members (#49): nothing is judged or changed this
-		// pass and the status stays as it was; the next pass reads again.
+		// The logins read lost a lock on these members (#49), for less than the member-check
+		// grace: nothing is judged or changed this pass and the status stays as it was; the next
+		// pass reads again. Past the grace they are not readable (contendedPast, in missing).
 		checkLog.Info("Logins not judged this pass: the logins read was contended", "group", g.Namespace+"/"+g.Name, "members", contendedOn)
 		return nil
 	}
@@ -340,6 +350,16 @@ func (r *Reconciler) reconcileLogins(ctx context.Context, st *state) error {
 	if !readyAll || !userOK {
 		reason, msg := "Pending", ""
 		switch {
+		case len(contendedPast) > 0:
+			// Review of #57: one member whose logins read keeps losing a lock does not stall the
+			// group silently. The other members are reconciled; nothing is sent to that member and
+			// no rotation switches until its logins are read.
+			reason, msg = "LoginsReadContended", fmt.Sprintf(
+				"the logins read on %s lost a lock (deadlock victim or lock timeout) on every check for the member-check grace or longer; logins are not judged there and no rotation switches until it is read",
+				strings.Join(contendedPast, ", "))
+			if others := len(missing) - len(contendedPast); others > 0 {
+				msg += "; members not readable: " + strings.Join(missing, ", ")
+			}
 		case len(missing) > 0:
 			msg = "members not readable: " + strings.Join(missing, ", ")
 		case !readyAll:

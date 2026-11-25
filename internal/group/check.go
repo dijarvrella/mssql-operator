@@ -58,7 +58,11 @@ import (
 // 1222 lock timeout) is "contended": the member answered and its engine schedules, so it is not a
 // failed check and never starts or extends a failure run. The pass decides nothing on that member
 // (it is held) and the next check reads again. Logged as "Member check contended", counted in
-// sqlop_member_check_contended_total{member,phase}.
+// sqlop_member_check_contended_total{member,phase}. Review of #57: the hold is bounded by the same
+// grace, counted from the first failed or contended check since the last success (a contended check
+// does not clear the failure run); past it the member is not observed and its groups report
+// MemberCheckContended. A logins read contended past the grace makes the member not readable for
+// logins (LoginsReady=False, reason LoginsReadContended).
 
 // Reasons of a failed member check (label "reason" of sqlop_member_check_failures_total).
 const (

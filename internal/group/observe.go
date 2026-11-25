@@ -148,6 +148,10 @@ type MemberSnapshot struct {
 	// nil and database owners are empty; logins are not judged on the member (no CREATE or ALTER
 	// planned from a missing row), the rest of the snapshot is the member check's and holds.
 	LoginsUnknown bool
+	// LoginsUnknownSince is the start of the member's run of contended logins reads (set by the
+	// SnapshotCache; zero when the logins were read). Within the member-check grace the logins pass
+	// waits for the member; past it the member counts as not readable (SnapshotCache.LoginsHeld).
+	LoginsUnknownSince time.Time
 	// RG is the member's Resource Governor state as far as joins depend on it.
 	RG    ResourceGovernorInfo
 	Taken time.Time
@@ -226,6 +230,16 @@ type checkHistory struct {
 	failures     int
 	lastGood     time.Time
 	lastCheck    time.Time
+	// contendedSince is the time of the first contended check (1205, 1222) after the last success,
+	// contended the number of contended checks since. A contended check neither starts nor clears
+	// the failure run, and a failed check does not clear the contended run: only a success ends
+	// both, so a member alternating timeouts and lost locks runs out of grace from the first of
+	// them (review of #57).
+	contendedSince time.Time
+	contended      int
+	// loginsUnknownSince is the start of the run of checks that answered with a contended logins
+	// read (zero once the logins are read).
+	loginsUnknownSince time.Time
 }
 
 // histForget: a member/address pair not checked for this long is forgotten (pod gone, IP changed).
@@ -295,7 +309,7 @@ func (c *SnapshotCache) SnapshotMember(ctx context.Context, t instanceset.Target
 	c.mu.Unlock()
 	e.snap, e.err, e.at = snap, err, c.now()
 	c.mu.Lock()
-	c.record(c.history(member, t.Host, e.at), member, err, start, e.at)
+	c.record(c.history(member, t.Host, e.at), member, snap, err, start, e.at)
 	c.mu.Unlock()
 	return snap, err
 }
@@ -321,17 +335,24 @@ func (c *SnapshotCache) history(member, host string, now time.Time) *checkHistor
 	return h
 }
 
-// record logs and counts one real check and keeps the member's failure run (c.mu held).
-func (c *SnapshotCache) record(e *checkHistory, member string, err error, start, end time.Time) {
+// record logs and counts one real check and keeps the member's failure and contended runs, and
+// the run of contended logins reads (c.mu held).
+func (c *SnapshotCache) record(e *checkHistory, member string, snap *MemberSnapshot, err error, start, end time.Time) {
 	elapsed := end.Sub(start)
 	if IsContended(err) {
-		// The member answered; it lost a lock to a tenant. Not a failure: the run ends as on a
-		// success, and the pass holds instead of deciding (IsContended in the reconcile).
+		// The member answered; it lost a lock to a tenant. Not a failure: the failure run is left as
+		// it is (neither started nor cleared). The pass holds within the grace, counted from the
+		// first check since the last success that failed or was contended (held); past it the
+		// member counts as not observed and its groups report MemberCheckContended (review of #57).
+		if e.contended == 0 {
+			e.contendedSince = start
+		}
+		e.contended++
 		checkContended.WithLabelValues(member, "check").Inc()
 		checkDuration.WithLabelValues(member, CheckContended).Observe(elapsed.Seconds())
 		c.log("Member check contended", "member", member, "error", err.Error(), "elapsedMs", elapsed.Milliseconds(),
-			"failedChecksBefore", e.failures)
-		e.failures, e.failingSince, e.lastGood = 0, time.Time{}, end
+			"consecutiveContended", e.contended, "contendedForMs", end.Sub(e.contendedSince).Milliseconds(),
+			"consecutiveFailures", e.failures, "graceMs", c.Grace.Milliseconds(), "heldInGrace", c.held(e, end))
 		return
 	}
 	if err != nil {
@@ -345,14 +366,24 @@ func (c *SnapshotCache) record(e *checkHistory, member string, err error, start,
 		c.log("Member check failed", "member", member, "reason", reason, "error", err.Error(),
 			"elapsedMs", elapsed.Milliseconds(), "limitMs", limit.Milliseconds(),
 			"consecutiveFailures", e.failures, "failingForMs", end.Sub(e.failingSince).Milliseconds(),
-			"graceMs", c.Grace.Milliseconds(), "heldInGrace", c.held(e, end))
+			"consecutiveContended", e.contended, "graceMs", c.Grace.Milliseconds(), "heldInGrace", c.held(e, end))
 		return
 	}
-	if e.failures > 0 {
+	if e.failures > 0 || e.contended > 0 {
+		since := e.runStart()
 		c.log("Member check answers again", "member", member, "failedChecks", e.failures,
-			"failedForMs", start.Sub(e.failingSince).Milliseconds(), "elapsedMs", elapsed.Milliseconds())
+			"contendedChecks", e.contended, "failedForMs", start.Sub(since).Milliseconds(), "elapsedMs", elapsed.Milliseconds())
 	}
 	e.failures, e.failingSince, e.lastGood = 0, time.Time{}, end
+	e.contended, e.contendedSince = 0, time.Time{}
+	if snap != nil && snap.LoginsUnknown {
+		if e.loginsUnknownSince.IsZero() {
+			e.loginsUnknownSince = start
+		}
+		snap.LoginsUnknownSince = e.loginsUnknownSince
+	} else {
+		e.loginsUnknownSince = time.Time{}
+	}
 	slow := c.Slow
 	if slow <= 0 {
 		slow = DefaultCheckSlow
@@ -366,6 +397,19 @@ func (c *SnapshotCache) record(e *checkHistory, member string, err error, start,
 	checkDuration.WithLabelValues(member, "ok").Observe(elapsed.Seconds())
 }
 
+// runStart is the first check since the last success that failed or was contended (zero when the
+// last check succeeded).
+func (e *checkHistory) runStart() time.Time {
+	since := time.Time{}
+	if e.failures > 0 {
+		since = e.failingSince
+	}
+	if e.contended > 0 && (since.IsZero() || e.contendedSince.Before(since)) {
+		since = e.contendedSince
+	}
+	return since
+}
+
 func (c *SnapshotCache) log(msg string, kv ...any) {
 	logf := c.Log
 	if logf == nil {
@@ -374,16 +418,18 @@ func (c *SnapshotCache) log(msg string, kv ...any) {
 	logf(msg, kv...)
 }
 
-// held: the member's checks fail, it answered before at this address, and the first failure since
-// is less than Grace ago.
+// held: the member's checks fail or are contended, it answered before at this address, and the
+// first failed or contended check since its last success is less than Grace ago.
 func (c *SnapshotCache) held(e *checkHistory, now time.Time) bool {
-	return c.Grace > 0 && e.failures > 0 && !e.lastGood.IsZero() && now.Sub(e.failingSince) < c.Grace
+	since := e.runStart()
+	return c.Grace > 0 && !since.IsZero() && !e.lastGood.IsZero() && now.Sub(since) < c.Grace
 }
 
-// Held says whether member at host is within its grace: its last check failed, it answered before
-// at this address, and its checks have failed for less than Grace. A member that never answered at
-// this address, or whose checks have failed for Grace or longer, is not held: it is reported as
-// not observed.
+// Held says whether member at host is within its grace: its last check failed or was contended,
+// it answered before at this address, and its checks have failed or been contended for less than
+// Grace. A member that never answered at this address, or whose checks have failed or been
+// contended for Grace or longer, is not held: it is reported as not observed (a contended one also
+// as MemberCheckContended).
 func (c *SnapshotCache) Held(member, host string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -392,6 +438,17 @@ func (c *SnapshotCache) Held(member, host string) bool {
 		return false
 	}
 	return c.held(h, c.now())
+}
+
+// LoginsHeld says whether a snapshot whose logins read was contended is within the member-check
+// grace: the logins pass waits for the member (judges and changes nothing). Past it, or with no
+// grace, the member counts as not readable for logins (LoginsReady=False, reason
+// LoginsReadContended; nothing is sent to it and no rotation switches).
+func (c *SnapshotCache) LoginsHeld(s *MemberSnapshot) bool {
+	if c == nil || s == nil || !s.LoginsUnknown || s.LoginsUnknownSince.IsZero() || c.Grace <= 0 {
+		return false
+	}
+	return c.now().Sub(s.LoginsUnknownSince) < c.Grace
 }
 
 // Invalidate drops a member's snapshot after a statement changed its state.

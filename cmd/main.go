@@ -109,7 +109,8 @@ func main() {
 			"log restore, ADD REPLICA, JOIN, attach) for groups that also opt in (spec.resync.automaticRejoin). "+
 			"Off by default: it only reports.")
 	flag.DurationVar(&memberCheckGrace, "member-check-grace", 60*time.Second,
-		"How long the member checks of a member that answered before may fail before its groups report it "+
+		"How long the member checks of a member that answered before may fail (or lose a lock: contended) "+
+			"before its groups report it "+
 			"unobserved (PrimaryUnobserved, Protected=False). Within it a group holds: it decides nothing and changes no "+
 			"condition. 0 reports a failed check at once. Every failed check is logged and counted either way.")
 	flag.DurationVar(&memberCheckSlow, "member-check-slow", 2*time.Second,
