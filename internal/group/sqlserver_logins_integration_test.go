@@ -392,3 +392,92 @@ func TestSQLServerTenantLoginHashUpgrade(t *testing.T) {
 	}
 	t.Logf("3 passes after the tenant's logins planned no ALTER LOGIN, and the stored 0x0300 bytes stayed the same; final format 0x%04X", version(login))
 }
+
+// #49: the member check under the locks a busy tenant takes. One connection holds a
+// schema-modification lock on a table of a user database, another holds a login row changed in an
+// open transaction (as a login's password-hash upgrade does). The check answers within its bound
+// with the databases; the logins read either reads or, when it lost its lock after 2 s, leaves
+// the logins unknown for that pass. Once the locks are gone, logins are read again. It also logs
+// the stored hash's version after the tenant logged in (SQL Server 2025 upgrades 0x0200 hashes).
+func TestSQLServerTenantLoginLockedCheck(t *testing.T) {
+	a := loginTarget(t)
+	ctx := context.Background()
+	const dbName, login = "OMS_ItestLocked", "oms_itest_locked"
+	cleanup := func() {
+		_ = execIn(t, a.target, "master", fmt.Sprintf("IF DB_ID(N'%[1]s') IS NOT NULL BEGIN ALTER DATABASE [%[1]s] SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE [%[1]s]; END", dbName))
+		_ = execIn(t, a.target, "master", fmt.Sprintf("IF SUSER_ID(N'%[1]s') IS NOT NULL DROP LOGIN [%[1]s];", login))
+	}
+	cleanup()
+	t.Cleanup(cleanup)
+	if err := execIn(t, a.target, "master", fmt.Sprintf("CREATE DATABASE [%[1]s];", dbName)); err != nil {
+		t.Fatal(err)
+	}
+	if err := execIn(t, a.target, dbName, "CREATE TABLE dbo.t (id int);"); err != nil {
+		t.Fatal(err)
+	}
+	p := &Pool{}
+	pw, _ := logins.NewPassword()
+	sid, _ := logins.NewSID()
+	hash, _ := logins.NewHash(pw)
+	stmts, _ := logins.Plan(logins.Desired{Name: login, SID: sid, Hash: hash, Enabled: true, Database: dbName}, nil)
+	if err := p.Exec(ctx, a.target, strings.Join(stmts, "\n")); err != nil {
+		t.Fatal(err)
+	}
+	if tdb, err := connectAs(t, a.target, login, pw, "master"); err == nil {
+		_ = tdb.PingContext(ctx)
+		_ = tdb.Close()
+	}
+	if snap, err := p.Snapshot(ctx, a.target); err == nil {
+		if o, ok := snap.Logins[login]; ok && len(o.Hash) > 1 {
+			t.Logf("stored hash version after the tenant's login: 0x%02X%02X (sent 0x0200; equal to ours: %v)", o.Hash[0], o.Hash[1], bytes.Equal(o.Hash, hash))
+		}
+	}
+
+	hold := func(database, stmt string) (*sql.DB, *sql.Tx) {
+		t.Helper()
+		db, err := open(a.target, database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tx.ExecContext(ctx, stmt); err != nil {
+			_ = tx.Rollback()
+			_ = db.Close()
+			t.Fatalf("holding the lock (%s): %v", stmt, err)
+		}
+		return db, tx
+	}
+	db1, tx1 := hold(dbName, "ALTER TABLE dbo.t ADD c int;") // Sch-M on dbo.t until rollback
+	hash2, _ := logins.NewHash(pw)
+	db2, tx2 := hold("master", fmt.Sprintf("ALTER LOGIN [%s] WITH PASSWORD = %s HASHED;", login, logins.Hex(hash2)))
+	start := time.Now()
+	snap, err := p.Snapshot(ctx, a.target)
+	took := time.Since(start)
+	_ = tx1.Rollback()
+	_ = tx2.Rollback()
+	_ = db1.Close()
+	_ = db2.Close()
+	if err != nil {
+		t.Fatalf("the check under a user-database Sch-M lock and a locked login row: %v (after %s)", err, took)
+	}
+	if took >= snapshotTimeout {
+		t.Fatalf("the check took %s, bound %s", took, snapshotTimeout)
+	}
+	if _, ok := snap.Databases[dbName]; !ok {
+		t.Fatalf("the check lacks database %s", dbName)
+	}
+	if snap.LoginsUnknown && snap.Logins != nil {
+		t.Fatal("logins unknown but a logins map was returned")
+	}
+	t.Logf("check under locks: answered in %s; logins read contended (unknown this pass): %v", took.Round(time.Millisecond), snap.LoginsUnknown)
+	snap, err = p.Snapshot(ctx, a.target)
+	if err != nil || snap.LoginsUnknown {
+		t.Fatalf("after the locks: %v, logins unknown %v", err, snap != nil && snap.LoginsUnknown)
+	}
+	if o, ok := snap.Logins[login]; !ok || !bytes.Equal(o.SID, sid) {
+		t.Fatalf("login read again after the locks: present %v", ok)
+	}
+}

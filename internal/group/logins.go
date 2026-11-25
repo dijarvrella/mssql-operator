@@ -219,9 +219,9 @@ func (r *Reconciler) saveCreds(ctx context.Context, c *creds) error {
 
 // loginSnaps returns a snapshot for every member of the set with a pod IP (logins go on every
 // member, also those that hold no replica of this group), reusing the group's own reads.
-func (r *Reconciler) loginSnaps(ctx context.Context, st *state) (map[string]*MemberSnapshot, []string) {
+func (r *Reconciler) loginSnaps(ctx context.Context, st *state) (map[string]*MemberSnapshot, []string, []string) {
 	out := map[string]*MemberSnapshot{}
-	var missing []string
+	var missing, contendedOn []string
 	ips := map[string]string{}
 	for _, ms := range st.set.Status.Members {
 		ips[ms.Name] = ms.PodIP
@@ -231,6 +231,10 @@ func (r *Reconciler) loginSnaps(ctx context.Context, st *state) (map[string]*Mem
 			continue // logins arrive once the member is Active (design 18, 4.1)
 		}
 		if s, ok := st.snaps[m.Name]; ok {
+			if s.LoginsUnknown {
+				contendedOn = append(contendedOn, m.Name)
+				continue
+			}
 			out[m.Name] = s
 			continue
 		}
@@ -245,6 +249,10 @@ func (r *Reconciler) loginSnaps(ctx context.Context, st *state) (map[string]*Mem
 			missing = append(missing, m.Name)
 			continue
 		}
+		if s.LoginsUnknown {
+			contendedOn = append(contendedOn, m.Name)
+			continue
+		}
 		out[m.Name] = s
 	}
 	if len(out) == 0 && len(missing) == 0 {
@@ -252,7 +260,7 @@ func (r *Reconciler) loginSnaps(ctx context.Context, st *state) (map[string]*Mem
 		// no credential is created and no rotation switches (review of PR #52).
 		missing = append(missing, "(no serving member in the instance set's status)")
 	}
-	return out, missing
+	return out, missing, contendedOn
 }
 
 // reconcileLogins brings the tenant login pair, the database user and the tenant Secret to the
@@ -281,7 +289,13 @@ func (r *Reconciler) reconcileLogins(ctx context.Context, st *state) error {
 		// The newer group gets no login, no user and no Secret.
 		return notReady("LoginConflict", msg)
 	}
-	snaps, missing := r.loginSnaps(ctx, st)
+	snaps, missing, contendedOn := r.loginSnaps(ctx, st)
+	if len(contendedOn) > 0 {
+		// The logins read lost a lock on these members (#49): nothing is judged or changed this
+		// pass and the status stays as it was; the next pass reads again.
+		checkLog.Info("Logins not judged this pass: the logins read was contended", "group", g.Namespace+"/"+g.Name, "members", contendedOn)
+		return nil
+	}
 	c, err := r.loadCreds(ctx, g, base, snaps, missing)
 	if err != nil {
 		if apierrors.IsConflict(err) || apierrors.IsAlreadyExists(err) {
@@ -931,8 +945,8 @@ func (st *state) loginOnMember(m string) bool {
 		}
 	}
 	snap := st.snaps[m]
-	if !ready || snap == nil {
-		return false
+	if !ready || snap == nil || snap.LoginsUnknown {
+		return false // logins not read this pass (contended): JOIN waits for the next
 	}
 	name := ls.ActiveLogin
 	if name == "" {

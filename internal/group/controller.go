@@ -550,7 +550,9 @@ func (r *Reconciler) observe(ctx context.Context, st *state) error {
 			// The failure is logged and counted by the cache. Within the grace a member of the
 			// group's recorded placement that is not Joining is held, not reported unobserved
 			// (SQLOP-21); extras, Joining members and an unrecorded group's set-wide list never hold.
-			if !extra && !st.unrecorded && !instanceset.IsJoining(st.set, m) && r.Snapshots.Held(st.memberID(m), t.Host) {
+			// A contended check (the member answered, it lost a lock) holds the same way, at any
+			// time: it is not a failure and never runs out of grace (#49).
+			if !extra && !st.unrecorded && !instanceset.IsJoining(st.set, m) && (IsContended(err) || r.Snapshots.Held(st.memberID(m), t.Host)) {
 				st.held = append(st.held, m)
 			}
 			all = all && (extra || st.unrecorded)

@@ -51,6 +51,14 @@ import (
 //     condition in that pass (SnapshotCache.Held, Reconciler.Reconcile);
 //   - the check runs on its own connection per member that stays logged in between checks
 //     (Pool.Snapshot); logins are counted (sqlop_member_check_logins_total).
+//
+// And since #49 (dev 2026-11-25, the check chosen as deadlock victim every 30-60 s on a member with
+// a busy tenant): the check reads no login rows (LoginsSQL is a second batch), runs with
+// DEADLOCK_PRIORITY LOW and LOCK_TIMEOUT 2000, and a check that lost a lock (1205 deadlock victim,
+// 1222 lock timeout) is "contended": the member answered and its engine schedules, so it is not a
+// failed check and never starts or extends a failure run. The pass decides nothing on that member
+// (it is held) and the next check reads again. Logged as "Member check contended", counted in
+// sqlop_member_check_contended_total{member,phase}.
 
 // Reasons of a failed member check (label "reason" of sqlop_member_check_failures_total).
 const (
@@ -60,6 +68,9 @@ const (
 	CheckTimeout        = "timeout"
 	CheckSQLError       = "sql_error"
 	CheckConnectionLost = "connection_lost"
+	// CheckContended: the member answered, but the check lost a lock (deadlock victim or lock
+	// timeout). Not a failure.
+	CheckContended = "contended"
 	// CheckOther is the reason of an error that is not a *CheckError (test fakes).
 	CheckOther = "error"
 )
@@ -84,6 +95,27 @@ func (e *CheckError) Error() string {
 
 func (e *CheckError) Unwrap() error { return e.Err }
 
+// SQL Server errors of a statement that lost a lock: deadlock victim, lock request timeout.
+const (
+	sqlDeadlockVictim = 1205
+	sqlLockTimeout    = 1222
+)
+
+// contended says whether err is a lost lock (1205, 1222) as the driver returned it.
+func contended(err error) bool {
+	var me mssql.Error
+	if errors.As(err, &me) {
+		return me.Number == sqlDeadlockVictim || me.Number == sqlLockTimeout
+	}
+	return false
+}
+
+// IsContended says whether a member check returned "contended": the member answered.
+func IsContended(err error) bool {
+	var ce *CheckError
+	return errors.As(err, &ce) && ce.Reason == CheckContended
+}
+
 // checkReason returns the reason and bound of any error a check returned.
 func checkReason(err error) (string, time.Duration) {
 	var ce *CheckError
@@ -106,14 +138,20 @@ var (
 		Name: "sqlop_member_check_logins_total",
 		Help: "New logins of the member check's connection (one at start, then one after each failure that closed it).",
 	}, []string{"member"})
+	checkContended = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "sqlop_member_check_contended_total",
+		Help: "Member checks that lost a lock (deadlock victim 1205, lock timeout 1222): the member answered. phase: check (the check batch, after one retry) or logins (the logins read; logins not judged that pass).",
+	}, []string{"member", "phase"})
 	checkDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "sqlop_member_check_duration_seconds",
-		Help:    "Duration of member checks by outcome (ok, slow, failed).",
+		Help:    "Duration of member checks by outcome (ok, slow, contended, failed).",
 		Buckets: []float64{0.05, 0.1, 0.25, 0.5, 1, 2, 4, 6, 8, 10, 15},
 	}, []string{"member", "outcome"})
 )
 
-func init() { metrics.Registry.MustRegister(checkFailures, checkSlow, checkLogins, checkDuration) }
+func init() {
+	metrics.Registry.MustRegister(checkFailures, checkSlow, checkLogins, checkContended, checkDuration)
+}
 
 var checkLog = ctrl.Log.WithName("member-check")
 
@@ -245,6 +283,9 @@ func queryError(ctx context.Context, err error, elapsed time.Duration) *CheckErr
 	ce := &CheckError{Phase: "query", Elapsed: elapsed, Limit: snapshotTimeout, Err: sanitize(err)}
 	var me mssql.Error
 	switch {
+	case contended(err):
+		// Before the timeout case: a lock wait that ran into the bound is still a lost lock.
+		ce.Reason = CheckContended
 	case isTimeout(ctx, err):
 		ce.Reason = CheckTimeout
 	case errors.As(err, &me):

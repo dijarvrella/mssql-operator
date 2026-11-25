@@ -85,6 +85,9 @@ type fakeMember struct {
 	dbs    map[string]DatabaseInfo
 	ags    map[string]*fakeAG
 	down   bool
+	// contended: the check loses a lock (#49): it answers, as "contended"; loginsContended: the
+	// check answers and its logins read loses a lock (LoginsUnknown).
+	contended, loginsContended bool
 	// logins (lower-cased name) and user sessions per login name
 	logins   map[string]*logins.Observed
 	sessions map[string]int
@@ -824,6 +827,9 @@ func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*Member
 	if m == nil || m.down {
 		return nil, errors.New("connection refused")
 	}
+	if m.contended {
+		return nil, contendedErr
+	}
 	snap := &MemberSnapshot{Databases: map[string]DatabaseInfo{}, Groups: map[string]*GroupInfo{}, NowUTC: c.clock().UTC()}
 	maps.Copy(snap.Databases, m.dbs)
 	snap.Logins = map[string]logins.Observed{}
@@ -831,6 +837,9 @@ func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*Member
 		snap.Logins[n] = *l
 	}
 	snap.Sessions = maps.Clone(m.sessions)
+	if m.loginsContended {
+		snap.Logins, snap.LoginsUnknown = nil, true
+	}
 	snap.RG = m.rg
 	snap.RG.Groups = maps.Clone(m.rg.Groups)
 	for name, a := range m.ags {

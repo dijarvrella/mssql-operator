@@ -37,15 +37,24 @@ import (
 	"github.com/dijarvrella/mssql-operator/internal/rg"
 )
 
-// SnapshotSQL reads everything about databases, groups and SQL logins in one batch: databases,
-// groups, replicas, open seeding rows, SQL logins (password hashes: held in memory only, never
-// logged), sessions, the Resource Governor (two sets) and last the instance's SYSUTCDATETIME().
-const SnapshotSQL = `SET NOCOUNT ON;
-SELECT d.name, d.state_desc, d.recovery_model_desc,
+// checkSessionSQL starts both batches of the member check: the check never wins a deadlock
+// against a tenant (DEADLOCK_PRIORITY LOW) and waits at most 2 s for a lock (error 1222), well
+// inside its 10 s bound (SQLOP-21 #49).
+const checkSessionSQL = `SET NOCOUNT ON; SET DEADLOCK_PRIORITY LOW; SET LOCK_TIMEOUT 2000;
+`
+
+// SnapshotSQL is the member check: databases, groups, replicas, open seeding rows, sessions per
+// login, the Resource Governor (two sets) and last the instance's SYSUTCDATETIME(). It reads no
+// login rows and resolves no principal (no sys.sql_logins, no SUSER_SNAME): on dev 2026-11-25 the
+// check was chosen as deadlock victim every 30-60 s because sys.sql_logins.password_hash
+// (LOGINPROPERTY) held a key lock on master.sys.sysxlgns while it waited for the login's metadata
+// lock, which a tenant login upgrading its password hash held (Sch-M, "upgrade Sphinx hash") while
+// it waited for that key. Those reads are LoginsSQL, a second batch.
+const SnapshotSQL = checkSessionSQL + `SELECT d.name, d.state_desc, d.recovery_model_desc,
        CAST(CASE WHEN d.group_database_id IS NULL THEN 0 ELSE 1 END AS bit),
        ISNULL(CAST(DATABASEPROPERTYEX(d.name, 'Updateability') AS nvarchar(20)), N''),
        CAST(CASE WHEN rs.last_log_backup_lsn IS NULL THEN 0 ELSE 1 END AS bit),
-       d.is_trustworthy_on, d.is_db_chaining_on, ISNULL(SUSER_SNAME(d.owner_sid), N''),
+       d.is_trustworthy_on, d.is_db_chaining_on,
        ISNULL((SELECT SUM(CAST(mf.size AS bigint)) * 8 / 1024 FROM sys.master_files mf WHERE mf.database_id = d.database_id), 0)
 FROM sys.databases d
 LEFT JOIN sys.database_recovery_status rs ON rs.database_id = d.database_id
@@ -72,10 +81,6 @@ FROM sys.dm_hadr_automatic_seeding s
 JOIN sys.availability_groups ag ON ag.group_id = s.ag_id
 JOIN sys.availability_replicas ar ON ar.replica_id = s.ag_remote_replica_id
 WHERE s.is_source = 1 AND s.completion_time IS NULL AND s.start_time > DATEADD(minute, -120, SYSDATETIME());
-SELECT l.name, CONVERT(nvarchar(200), l.sid, 1), ISNULL(CONVERT(nvarchar(400), l.password_hash, 1), N''), CAST(l.is_disabled AS bit),
-       CAST(CASE WHEN EXISTS (SELECT 1 FROM sys.server_permissions p WHERE p.grantee_principal_id = l.principal_id
-            AND p.permission_name = N'VIEW ANY DATABASE' AND p.state = 'D') THEN 1 ELSE 0 END AS bit)
-FROM sys.sql_logins l WHERE l.name NOT LIKE N'##%' AND l.name <> N'sa';
 SELECT login_name, COUNT(*) FROM sys.dm_exec_sessions WHERE is_user_process = 1 GROUP BY login_name;
 SELECT CONVERT(int, c.is_enabled),
        ISNULL(OBJECT_SCHEMA_NAME(d.classifier_function_id) + N'.' + OBJECT_NAME(d.classifier_function_id), N''),
@@ -85,6 +90,15 @@ FROM sys.resource_governor_configuration AS c CROSS JOIN sys.dm_resource_governo
 SELECT g.name, p.name FROM sys.dm_resource_governor_workload_groups AS g
 JOIN sys.dm_resource_governor_resource_pools AS p ON p.pool_id = g.pool_id WHERE g.group_id > 2;
 SELECT CONVERT(nvarchar(30), SYSUTCDATETIME(), 126);`
+
+// LoginsSQL reads the SQL logins (password hashes: held in memory only, never logged) and the
+// database owners' names, after SnapshotSQL answered. Contended (1205, 1222), it leaves the
+// snapshot's logins unknown for that pass (MemberSnapshot.LoginsUnknown); the check still answered.
+const LoginsSQL = checkSessionSQL + `SELECT l.name, CONVERT(nvarchar(200), l.sid, 1), ISNULL(CONVERT(nvarchar(400), l.password_hash, 1), N''), CAST(l.is_disabled AS bit),
+       CAST(CASE WHEN EXISTS (SELECT 1 FROM sys.server_permissions p WHERE p.grantee_principal_id = l.principal_id
+            AND p.permission_name = N'VIEW ANY DATABASE' AND p.state = 'D') THEN 1 ELSE 0 END AS bit)
+FROM sys.sql_logins l WHERE l.name NOT LIKE N'##%' AND l.name <> N'sa';
+SELECT d.name, ISNULL(SUSER_SNAME(d.owner_sid), N'') FROM sys.databases d WHERE d.database_id > 4;`
 
 // MaxSeedHold is the upper bound for treating an automatic seeding operation without a completion
 // time as running (the 120 minutes in the fourth result set of SnapshotSQL). The DMV has no
@@ -288,16 +302,78 @@ func (p *Pool) Snapshot(ctx context.Context, t instanceset.Target) (*MemberSnaps
 	// Close returns the connection to the check pool; database/sql keeps it unless the driver
 	// marked it bad (a failed read), so the next check needs no login.
 	defer func() { _ = conn.Close() }()
-	rows, err := conn.QueryContext(ctx, SnapshotSQL)
+	snap, err := checkBatch(ctx, conn)
+	if err != nil && contended(err) && time.Since(start) < snapshotTimeout/2 {
+		// A lock the check lost is held for moments (a login's hash upgrade, a tenant's DDL):
+		// read once more inside the bound before reporting it.
+		snap, err = checkBatch(ctx, conn)
+	}
 	if err != nil {
 		return nil, queryError(ctx, err, time.Since(start))
 	}
-	defer func() { _ = rows.Close() }()
-	snap, err := readSnapshot(rows)
-	if err != nil {
-		return nil, queryError(ctx, err, time.Since(start))
+	if err := loginsBatch(ctx, conn, snap); err != nil {
+		if !contended(err) {
+			return nil, queryError(ctx, err, time.Since(start))
+		}
+		snap.Logins, snap.LoginsUnknown = nil, true
+		checkContended.WithLabelValues(memberOf(ctx, t), "logins").Inc()
+		checkLog.Info("Member logins read contended; logins are not judged on this member this pass",
+			"member", memberOf(ctx, t), "error", sanitize(err).Error(), "elapsedMs", time.Since(start).Milliseconds())
 	}
 	return snap, nil
+}
+
+func checkBatch(ctx context.Context, conn *sql.Conn) (*MemberSnapshot, error) {
+	rows, err := conn.QueryContext(ctx, SnapshotSQL)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	return readSnapshot(rows)
+}
+
+// loginsBatch runs LoginsSQL and fills snap's logins and database owners. Errors are returned as
+// the driver gave them.
+func loginsBatch(ctx context.Context, conn *sql.Conn, snap *MemberSnapshot) error {
+	rows, err := conn.QueryContext(ctx, LoginsSQL)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	got := map[string]logins.Observed{}
+	for rows.Next() {
+		var name, sid, hash string
+		var o logins.Observed
+		if err := rows.Scan(&name, &sid, &hash, &o.Disabled, &o.DenyViewDB); err != nil {
+			return err
+		}
+		o.Name = name
+		o.SID, _ = logins.ParseHex(sid)
+		o.Hash, _ = logins.ParseHex(hash)
+		got[strings.ToLower(name)] = o
+	}
+	if !rows.NextResultSet() {
+		return shapeError(rows, "owner")
+	}
+	owners := map[string]string{}
+	for rows.Next() {
+		var name, owner string
+		if err := rows.Scan(&name, &owner); err != nil {
+			return err
+		}
+		owners[name] = owner
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	snap.Logins = got
+	for name, owner := range owners {
+		if d, ok := snap.Databases[name]; ok {
+			d.Owner = owner
+			snap.Databases[name] = d
+		}
+	}
+	return nil
 }
 
 // readSnapshot reads SnapshotSQL's result sets. Errors are returned as the driver gave them (the
@@ -307,7 +383,7 @@ func readSnapshot(rows *sql.Rows) (*MemberSnapshot, error) {
 	snap := &MemberSnapshot{Databases: map[string]DatabaseInfo{}, Groups: map[string]*GroupInfo{}, Taken: time.Now()}
 	for rows.Next() {
 		var d DatabaseInfo
-		if err := rows.Scan(&d.Name, &d.State, &d.RecoveryModel, &d.InGroup, &d.Updateability, &d.LogChain, &d.Trustworthy, &d.DBChaining, &d.Owner, &d.SizeMB); err != nil {
+		if err := rows.Scan(&d.Name, &d.State, &d.RecoveryModel, &d.InGroup, &d.Updateability, &d.LogChain, &d.Trustworthy, &d.DBChaining, &d.SizeMB); err != nil {
 			return nil, err
 		}
 		snap.Databases[d.Name] = d
@@ -338,7 +414,7 @@ func readSnapshot(rows *sql.Rows) (*MemberSnapshot, error) {
 	if err := readSeeding(rows, snap); err != nil {
 		return nil, err
 	}
-	if err := readLogins(rows, snap); err != nil {
+	if err := readSessions(rows, snap); err != nil {
 		return nil, err
 	}
 	if err := readResourceGovernor(rows, snap); err != nil {
@@ -387,23 +463,10 @@ func readSeeding(rows *sql.Rows, snap *MemberSnapshot) error {
 	return nil
 }
 
-func readLogins(rows *sql.Rows, snap *MemberSnapshot) error {
+// readSessions reads the user sessions per login (sys.dm_exec_sessions: a DMV, no catalog lock).
+func readSessions(rows *sql.Rows, snap *MemberSnapshot) error {
 	snap.Logins = map[string]logins.Observed{}
 	snap.Sessions = map[string]int{}
-	if !rows.NextResultSet() {
-		return nil
-	}
-	for rows.Next() {
-		var name, sid, hash string
-		var o logins.Observed
-		if err := rows.Scan(&name, &sid, &hash, &o.Disabled, &o.DenyViewDB); err != nil {
-			return sanitize(err)
-		}
-		o.Name = name
-		o.SID, _ = logins.ParseHex(sid)
-		o.Hash, _ = logins.ParseHex(hash)
-		snap.Logins[strings.ToLower(name)] = o
-	}
 	if !rows.NextResultSet() {
 		return nil
 	}
@@ -411,7 +474,7 @@ func readLogins(rows *sql.Rows, snap *MemberSnapshot) error {
 		var name string
 		var n int
 		if err := rows.Scan(&name, &n); err != nil {
-			return sanitize(err)
+			return err
 		}
 		snap.Sessions[strings.ToLower(name)] = n
 	}

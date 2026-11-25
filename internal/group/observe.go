@@ -37,7 +37,7 @@ type DatabaseInfo struct {
 	LogChain      bool   // last_log_backup_lsn IS NOT NULL (a full backup started the log chain)
 	Trustworthy   bool   // is_trustworthy_on
 	DBChaining    bool   // is_db_chaining_on (cross-database ownership chaining)
-	Owner         string // SUSER_SNAME(owner_sid)
+	Owner         string // SUSER_SNAME(owner_sid), read by LoginsSQL ("" when contended)
 	SizeMB        int64  // data + log files (sys.master_files), MB
 }
 
@@ -144,6 +144,10 @@ type MemberSnapshot struct {
 	// Logins are the SQL logins (lower-cased name), Sessions the user sessions per login name.
 	Logins   map[string]logins.Observed
 	Sessions map[string]int
+	// LoginsUnknown: the logins read (LoginsSQL) was contended on this member this pass. Logins is
+	// nil and database owners are empty; logins are not judged on the member (no CREATE or ALTER
+	// planned from a missing row), the rest of the snapshot is the member check's and holds.
+	LoginsUnknown bool
 	// RG is the member's Resource Governor state as far as joins depend on it.
 	RG    ResourceGovernorInfo
 	Taken time.Time
@@ -320,6 +324,16 @@ func (c *SnapshotCache) history(member, host string, now time.Time) *checkHistor
 // record logs and counts one real check and keeps the member's failure run (c.mu held).
 func (c *SnapshotCache) record(e *checkHistory, member string, err error, start, end time.Time) {
 	elapsed := end.Sub(start)
+	if IsContended(err) {
+		// The member answered; it lost a lock to a tenant. Not a failure: the run ends as on a
+		// success, and the pass holds instead of deciding (IsContended in the reconcile).
+		checkContended.WithLabelValues(member, "check").Inc()
+		checkDuration.WithLabelValues(member, CheckContended).Observe(elapsed.Seconds())
+		c.log("Member check contended", "member", member, "error", err.Error(), "elapsedMs", elapsed.Milliseconds(),
+			"failedChecksBefore", e.failures)
+		e.failures, e.failingSince, e.lastGood = 0, time.Time{}, end
+		return
+	}
 	if err != nil {
 		reason, limit := checkReason(err)
 		if e.failures == 0 {
