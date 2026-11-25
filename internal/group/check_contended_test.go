@@ -252,6 +252,9 @@ func TestLoginsContendedAreNotJudged(t *testing.T) {
 	h.reconcileN("g", 10)
 	h.cache.Grace = 60 * time.Second
 	h.cache.Now = func() time.Time { return h.now }
+	for _, ip := range []string{ipA, ipB, ipC} {
+		h.cache.Invalidate(ip) // the cached reads are on the wall clock (as in graceHarness)
+	}
 	h.tick = 10 * time.Second
 	h.reconcile("g")
 	before := cond(h.group("g"), CondLogins).DeepCopy()
@@ -261,8 +264,11 @@ func TestLoginsContendedAreNotJudged(t *testing.T) {
 	h.fake.mu.Lock()
 	h.fake.byHost[ipC].loginsContended = true
 	h.fake.mu.Unlock()
-	n := len(h.fake.all())
+	n, reads := len(h.fake.all()), h.cache.Reads()
 	h.reconcileN("g", 3) // 0, 10, 20 s
+	if h.cache.Reads() == reads {
+		t.Fatal("setup: the members were not read again")
+	}
 	if c := cond(h.group("g"), CondLogins); c.Status != before.Status || c.Reason != before.Reason || c.Message != before.Message {
 		t.Fatalf("LoginsReady changed while the logins read was contended within the grace: %+v", c)
 	}
