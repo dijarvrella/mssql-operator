@@ -83,7 +83,7 @@ func TestEnvAutomaticFailoverNonPromotableCopyAhead(t *testing.T) {
 func TestEnvAutomaticFailoverStalePromotableFlags(t *testing.T) {
 	h, _ := failoverHarness(t, true)
 	h.setFake(func(c *fakeCluster) { c.opCut = map[string]bool{ipB: true} })
-	h.runFor(100, nil)
+	h.runFor(130, nil)
 	if f := h.forces(); len(f) != 0 {
 		t.Fatalf("promoted while the secondaries still see the primary: %v", f)
 	}

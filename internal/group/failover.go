@@ -83,8 +83,17 @@ const (
 	// failoverSuspectGap: a trigger seen again after a longer gap starts a new confirmation window.
 	failoverSuspectGap = 30 * time.Second
 	// promotableMaxAge bounds how old the old primary's last confirmation of replicas[].promotable
-	// may be when a failover is decided (review B1): older flags are not evidence.
-	promotableMaxAge = 90 * time.Second
+	// may be when a failover is decided (review B1): older flags are not evidence. It must cover
+	// detection (the peers' session timeout, a hung primary's reads) and confirmation: run
+	// 47415174159 (case F, a paused primary) needed about 75 s with 90 s.
+	promotableMaxAge = 2 * time.Minute
+	// failoverReadBound bounds each member's read of the failover's fresh reads (review M1): a
+	// member that does not answer in it counts as not read (a hung primary must not stall the
+	// decision for the 10 s read bound twice; run 47415174159).
+	failoverReadBound = 4 * time.Second
+	// failoverHeldRecheck: a held recorded primary is checked again this soon while automatic
+	// failover is active (heldRecheck is 10 s), so the peers' evidence is seen promptly.
+	failoverHeldRecheck = 2 * time.Second
 	// FailoverWaitBound: a group without a primary that automatic failover cannot fix escalates to
 	// Blocked after this long (review M5).
 	FailoverWaitBound = 3 * time.Minute
@@ -483,6 +492,59 @@ func (r *Reconciler) escalate(st *state, since time.Time, why string) (time.Dura
 	return d, true
 }
 
+// refreshFailover re-reads every member at once, bypassing the cache, each read bounded by
+// failoverReadBound: a member that does not answer in it is not read in this pass (review M1 with
+// run 47415174159: sequential 10 s reads of a hung primary used up the promotable bound).
+func (r *Reconciler) refreshFailover(ctx context.Context, st *state) {
+	type res struct {
+		m    string
+		snap *MemberSnapshot
+		err  error
+	}
+	out := make(chan res, len(st.members))
+	n := 0
+	for _, m := range st.members {
+		t, ok := st.targets[m]
+		if !ok {
+			continue
+		}
+		n++
+		go func(m string, t instanceset.Target) {
+			rctx, cancel := context.WithTimeout(ctx, failoverReadBound)
+			defer cancel()
+			r.Snapshots.Invalidate(t.Host)
+			snap, err := r.Snapshots.SnapshotMember(rctx, t, st.memberID(m))
+			out <- res{m: m, snap: snap, err: err}
+		}(m, t)
+	}
+	// A read that waits behind another group's read of the same host (the cache entry's lock) is
+	// not waited for past the bound either: that member is not read in this pass.
+	pending := map[string]bool{}
+	for m := range st.targets {
+		if slices.Contains(st.members, m) {
+			pending[m] = true
+		}
+	}
+	deadline := time.NewTimer(failoverReadBound + time.Second)
+	defer deadline.Stop()
+	for range n {
+		select {
+		case x := <-out:
+			delete(pending, x.m)
+			if x.err != nil || x.snap == nil {
+				delete(st.snaps, x.m)
+				continue
+			}
+			st.snaps[x.m] = x.snap
+		case <-deadline.C:
+			for m := range pending {
+				delete(st.snaps, m)
+			}
+			return
+		}
+	}
+}
+
 // failoverStillLost re-checks a fresh read right before FORCE (review M1): "" when no member is
 // PRIMARY and no member other than the recorded primary reports itself CONNECTED.
 func (st *state) failoverStillLost() string {
@@ -561,7 +623,7 @@ func (r *Reconciler) automaticFailover(ctx context.Context, st *state) (time.Dur
 		return min(2*time.Second, FailoverConfirm-age+100*time.Millisecond), true, nil
 	}
 	// Review M1: decide on what the members say now, not on the snapshot cache.
-	r.refresh(ctx, st)
+	r.refreshFailover(ctx, st)
 	if t2, d2 := st.failoverTrigger(); t2 != trig {
 		r.forgetSuspect(st)
 		r.setFailoverCond(g, CondAutomaticFailover, metav1.ConditionTrue, failoverArmed, "a fresh read before promoting no longer shows "+trig+": "+nz(d2, "a primary is back"), time.Time{})
@@ -595,7 +657,7 @@ func (r *Reconciler) automaticFailover(ctx context.Context, st *state) (time.Dur
 		return time.Second, true, nil
 	}
 	// Review M1: once more right before FORCE_FAILOVER.
-	r.refresh(ctx, st)
+	r.refreshFailover(ctx, st)
 	if msg := st.failoverStillLost(); msg != "" {
 		d, err := r.endFailoverUnsent(ctx, st, fmt.Sprintf("automatic failover %s -> %s ended before FORCE_FAILOVER: a fresh read after the decision shows %s", old, ch.target, msg))
 		return d, true, err

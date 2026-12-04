@@ -625,7 +625,7 @@ wait). Condition `FailoverSuspect` mirrors it and is set False on every pass wit
 `last_hardened_lsn` (else `Waiting`) on an epoch not above the recorded `status.sequenceNumber` (else
 `NeedsPerson`). The candidates are the copies the old primary itself last showed CONNECTED, SYNCHRONIZED, not
 suspended, with REQUIRED >= 1 as the primary's own snapshot reports it (`status.replicas[].promotable`). That
-confirmation must be at most 90 s old (`status.promotableObservedAt`, written on every pass that reads the
+confirmation must be at most 2 min old (`status.promotableObservedAt`, written on every pass that reads the
 primary as PRIMARY), so flags carried while the primary may still commit unseen expire. A copy that reads
 itself CONNECTED but not SYNCHRONIZED (or suspended) loses its flag at once. CONNECTED alone does not clear
 the flags: peers report CONNECTED for some seconds after their primary died (session timeout; real-SQL run
@@ -658,8 +658,12 @@ as a RESOLVING replica is undocumented, 3.5.1); it rejoins the promoted copy.
 
 **Throughput (review M2).** The group controller reconciles `--group-max-concurrent-reconciles` groups at once
 (default 4; controller-runtime's default was 1). With automatic failover active a member whose node is not
-Ready is not dialled (a dead node's pod IP costs a dial timeout per check). Measured with 3 groups at once on
-real SQL; 30 groups is dev test T1.
+Ready is not dialled (a dead node's pod IP costs a dial timeout per check). The two fresh reads of the
+decision read every member at once, each bounded by 4 s (a member that does not answer counts as not read), and
+a held recorded primary is re-checked every 2 s instead of 10 s: in real-SQL run 47415174159 sequential 10 s
+reads of a paused primary and the 10 s re-check used up the promotable bound (case F) and pushed a kill with
+the pod IP kept past the 60 s outage target (case C). Measured with 3 groups at once on real SQL; 30 groups is
+dev test T1.
 
 **Escalation (review M5).** A group without a primary that automatic failover cannot fix is Blocked
 (`FailoverWaitExpired`, with every readable copy and its LSN) after 3 min; a target choice that needs a person
