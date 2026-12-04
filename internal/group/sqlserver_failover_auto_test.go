@@ -21,7 +21,9 @@ package group
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -33,6 +35,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
+	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 	"github.com/dijarvrella/mssql-operator/internal/sqltest"
 )
 
@@ -40,41 +43,101 @@ import (
 // the primary is lost, through the address the operator publishes, within 60 s.
 const failoverOutageLimit = 60 * time.Second
 
+// autoFailoverGroups is how many groups share the primary member (each with its own writer).
+const autoFailoverGroups = 3
+
+// autoExec records the operator's statements; safe for the concurrent group loops.
+type autoExec struct {
+	inner  Executor
+	k      *sqltest.Case
+	mu     sync.Mutex
+	byHost map[string]string
+	log    []stmtRecord
+}
+
+func (x *autoExec) setHost(host, member string) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	x.byHost[host] = member
+}
+
+func (x *autoExec) Exec(ctx context.Context, t instanceset.Target, batch string) error {
+	start := time.Now()
+	err := x.inner.Exec(ctx, t, batch)
+	d := time.Since(start)
+	k := kind(batch)
+	nonForced := strings.Contains(batch, " FAILOVER;") && !strings.Contains(batch, "FORCE_FAILOVER")
+	x.mu.Lock()
+	member := x.byHost[t.Host]
+	x.log = append(x.log, stmtRecord{Member: member, Kind: k, At: start, Took: d, Err: errText(err), NonForced: nonForced})
+	x.mu.Unlock()
+	x.k.Env.Report.Statement(x.k.T, x.k.ID, member, "operator: "+k, d, err)
+	return err
+}
+
+func (x *autoExec) records() []stmtRecord {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return append([]stmtRecord(nil), x.log...)
+}
+
 // TestSQLServerOperatorAutomaticFailover runs the operator's own group controller with
-// --allow-automatic-failover only against three real SQL Servers, a ledger writer connecting to
-// the address the operator publishes, and two failures of the primary:
+// --allow-automatic-failover only, the production snapshot cache (TTL 5 s, 3 concurrent reads,
+// member-check grace 60 s) and the controller's scheduling (each group reconciled again after its
+// RequeueAfter, 4 groups at once, instance set changes requeue every group) against three real SQL
+// Servers. Three groups share the same primary member, each with a ledger writer connecting to the
+// address the operator publishes. Failures of the primary member, in order:
 //
-//	A. the primary container is killed (SIGKILL, a pod deleted with grace 0: its pod IP is gone
-//	   from the instance set's status), then started again after the promotion (a new pod);
-//	B. the new primary's SQL process is killed and restarted in place (same member, it returns
-//	   RESOLVING; the dev crusters-test incident).
+//	A. container killed, pod IP removed (a pod deleted with grace 0), started again later;
+//	B. SQL process killed and restarted in place (it returns RESOLVING);
+//	C. container killed with the pod IP kept (a node lost: no RST, dials time out), started later;
+//	D. a short hang (paused 3 s): no failover;
+//	E. the primary cut from its peers only (the operator still reaches it): no failover; recorded;
+//	F. a long hang (paused until every group failed over): failover; the old primary returns still
+//	   believing it is PRIMARY and is demoted (OFFLINE, then SET ROLE only if it holds nothing
+//	   beyond the fork).
 //
-// Pass: each time a SYNCHRONIZED secondary is promoted and the writer's first acknowledged write
-// after the failure comes within failoverOutageLimit; the old primary rejoins as a SYNCHRONIZED
-// secondary (Healthy, transition closed); 0 acknowledged writes missing on the final primary; the
-// operator never sends a non-forced FAILOVER.
+// Pass: every failover within failoverOutageLimit per group (first acknowledged write on the new
+// primary), no failover on D and E, every group Healthy again (or, after F, waiting for a person
+// with StaleHoldsBeyondFork, recorded), 0 acknowledged writes missing on any group, never two
+// PRIMARY replicas accepting writes, never a non-forced FAILOVER.
 func TestSQLServerOperatorAutomaticFailover(t *testing.T) {
 	e := sqltest.Load(t)
 	ins := e.Need(t, 3)[:3]
 	if !e.Enterprise() {
 		t.Skip("automatic failover is built for Enterprise three-replica groups")
 	}
-	const database = "OMS_ItestAutoFO"
-	ag := DefaultAGName(database)
-	k := e.NewCase(t, "SQLOP-6 automatic failover: primary killed, then restarted in place (three replicas, writer through the EndpointSlice)", ag, database, false)
+	type grp struct {
+		name, database, ag string
+		key                types.NamespacedName
+		w                  *sqltest.Writer
+	}
+	groups := make([]*grp, 0, autoFailoverGroups)
+	for i := range autoFailoverGroups {
+		db := fmt.Sprintf("OMS_ItestAutoFO%d", i+1)
+		groups = append(groups, &grp{name: fmt.Sprintf("autofo%d", i+1), database: db, ag: DefaultAGName(db)})
+	}
+	k := e.NewCase(t, "SQLOP-6 automatic failover: kill, restart in place, kill with IP kept, hangs, partition (three groups, three writers, production cache and scheduling)", groups[0].ag, groups[0].database, false)
 	if k8sClient == nil {
 		k.Stop("KUBEBUILDER_ASSETS not set: the operator-driven test needs the envtest API server")
 	}
-	ctx := context.Background()
-	cleanupGroup(e.Instances, ag, database)
+	ctx, stopLoops := context.WithCancel(context.Background())
+	defer stopLoops()
+	for _, gr := range groups {
+		cleanupGroup(e.Instances, gr.ag, gr.database)
+	}
 	t.Cleanup(func() {
 		for _, in := range ins {
 			in.Heal(t)
 		}
-		cleanupGroup(e.Instances, ag, database)
+		for _, gr := range groups {
+			cleanupGroup(e.Instances, gr.ag, gr.database)
+		}
 	})
 	configureEndpoints(t, e.Instances)
-	createDatabase(t, ins[0], database, 20)
+	for _, gr := range groups {
+		createDatabase(t, ins[0], gr.database, 20)
+	}
 
 	ns := e.Namespace
 	pw := ins[0].Conn().Password
@@ -86,13 +149,69 @@ func TestSQLServerOperatorAutomaticFailover(t *testing.T) {
 		k.Stop("secret: " + err.Error())
 	}
 	set := itestSet(e, ins)
+	set.Spec.Failover.AutomaticOptIn = true
 	if err := k8sClient.Create(ctx, set); err != nil && !apierrors.IsAlreadyExists(err) {
 		k.Stop("instance set: " + err.Error())
 	}
 	t.Cleanup(func() { _ = k8sClient.Delete(context.Background(), set) })
 	setKey := types.NamespacedName{Name: set.Name, Namespace: ns}
+
+	pool := &Pool{}
+	rec := &autoExec{inner: pool, k: k, byHost: map[string]string{}}
+	hostOf := map[string]string{} // member -> pod IP, main goroutine only
+	for _, in := range ins {
+		h := in.Conn().Host
+		hostOf[in.Member] = h
+		rec.setHost(h, in.Member)
+	}
+	// Only --allow-automatic-failover: no planned moves, no steady-state resync or rejoin flags.
+	r := &Reconciler{Client: k8sClient, Snapshots: &SnapshotCache{Observer: pool, TTL: 5 * time.Second, MaxConcurrent: 3, Grace: 60 * time.Second},
+		Exec: rec, Query: pool, Recorder: caseRecorder{k}, AllowAutomaticFailover: true}
+
+	// The controller's scheduling: one loop per group honouring RequeueAfter, at most 4 reconciles
+	// at once, and a kick (an instance set pod IP change requeues every group, setChangeConcernsGroups).
+	sem := make(chan struct{}, 4)
+	kicks := make([]chan struct{}, len(groups))
+	var loops sync.WaitGroup
+	startLoop := func(i int, key types.NamespacedName) {
+		kicks[i] = make(chan struct{}, 1)
+		loops.Add(1)
+		go func() {
+			defer loops.Done()
+			for ctx.Err() == nil {
+				sem <- struct{}{}
+				res, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key})
+				<-sem
+				d := res.RequeueAfter
+				if err != nil {
+					if ctx.Err() == nil {
+						k.Note("%s: reconcile error (retried): %v", key.Name, err)
+					}
+					d = time.Second
+				}
+				if d <= 0 {
+					d = 10 * time.Second
+				}
+				select {
+				case <-ctx.Done():
+				case <-time.After(d):
+				case <-kicks[i]:
+				}
+			}
+		}()
+	}
+	defer loops.Wait()
+	defer stopLoops()
+	kickAll := func() {
+		for _, c := range kicks {
+			select {
+			case c <- struct{}{}:
+			default:
+			}
+		}
+	}
 	// setIP writes a member's pod IP into the instance set's status ("" = no pod), as the instance
-	// set controller would.
+	// set controller would, and requeues every group.
 	setIP := func(member, ip string) {
 		for range 5 {
 			cur := &sqlv1alpha1.SQLInstanceSet{}
@@ -101,15 +220,7 @@ func TestSQLServerOperatorAutomaticFailover(t *testing.T) {
 			}
 			var ms []sqlv1alpha1.MemberStatus
 			for _, in := range ins {
-				m := sqlv1alpha1.MemberStatus{Name: in.Member, Ready: true, Reachable: true, Configured: true}
-				for _, old := range cur.Status.Members {
-					if old.Name == in.Member {
-						m.PodIP = old.PodIP
-					}
-				}
-				if len(cur.Status.Members) == 0 {
-					m.PodIP = in.Conn().Host
-				}
+				m := sqlv1alpha1.MemberStatus{Name: in.Member, Ready: true, Reachable: true, Configured: true, PodIP: hostOf[in.Member]}
 				if in.Member == member {
 					m.PodIP = ip
 					m.Ready, m.Reachable = ip != "", ip != ""
@@ -118,51 +229,49 @@ func TestSQLServerOperatorAutomaticFailover(t *testing.T) {
 			}
 			cur.Status.Members = ms
 			if err := k8sClient.Status().Update(ctx, cur); err == nil {
+				if ip != "" {
+					hostOf[member] = ip
+					rec.setHost(ip, member)
+				}
+				kickAll()
 				return
 			}
 		}
 		k.Stop("instance set status update kept conflicting")
 	}
 	setIP("", "")
-	g := &sqlv1alpha1.SQLDatabaseGroup{
-		ObjectMeta: metav1.ObjectMeta{Name: "autofo", Namespace: ns},
-		Spec: sqlv1alpha1.SQLDatabaseGroupSpec{InstanceSet: set.Name, DatabaseName: database,
-			Placement: sqlv1alpha1.GroupPlacement{PreferredPrimary: ins[0].Member}},
-	}
-	if err := k8sClient.Create(ctx, g); err != nil {
-		k.Stop("group: " + err.Error())
-	}
-	key := types.NamespacedName{Name: g.Name, Namespace: ns}
-	t.Cleanup(func() {
-		cur := &sqlv1alpha1.SQLDatabaseGroup{}
-		if k8sClient.Get(context.Background(), key, cur) == nil {
-			cur.Finalizers = nil
-			_ = k8sClient.Update(context.Background(), cur)
-			_ = k8sClient.Delete(context.Background(), cur)
-		}
-	})
 
-	pool := &Pool{}
-	byHost := map[string]string{}
-	refreshHosts := func() {
-		for _, in := range ins {
-			byHost[in.Conn().Host] = in.Member
+	for i, gr := range groups {
+		g := &sqlv1alpha1.SQLDatabaseGroup{
+			ObjectMeta: metav1.ObjectMeta{Name: gr.name, Namespace: ns},
+			Spec: sqlv1alpha1.SQLDatabaseGroupSpec{InstanceSet: set.Name, DatabaseName: gr.database,
+				Placement: sqlv1alpha1.GroupPlacement{PreferredPrimary: ins[0].Member}},
 		}
+		if err := k8sClient.Create(ctx, g); err != nil {
+			k.Stop("group: " + err.Error())
+		}
+		gr.key = types.NamespacedName{Name: g.Name, Namespace: ns}
+		key := gr.key
+		t.Cleanup(func() {
+			cur := &sqlv1alpha1.SQLDatabaseGroup{}
+			if k8sClient.Get(context.Background(), key, cur) == nil {
+				cur.Finalizers = nil
+				_ = k8sClient.Update(context.Background(), cur)
+				_ = k8sClient.Delete(context.Background(), cur)
+			}
+		})
+		startLoop(i, gr.key)
 	}
-	refreshHosts()
-	rec := &recordingExec{inner: pool, k: k, byHost: byHost, ins: ins}
-	// Only --allow-automatic-failover: no planned moves, no steady-state resync or rejoin flags.
-	r := &Reconciler{Client: k8sClient, Snapshots: &SnapshotCache{Observer: pool, TTL: 100 * time.Millisecond},
-		Exec: rec, Query: pool, Recorder: caseRecorder{k}, AllowAutomaticFailover: true}
-	get := func() *sqlv1alpha1.SQLDatabaseGroup {
+
+	get := func(gr *grp) *sqlv1alpha1.SQLDatabaseGroup {
 		cur := &sqlv1alpha1.SQLDatabaseGroup{}
-		if err := k8sClient.Get(ctx, key, cur); err != nil {
+		if err := k8sClient.Get(context.Background(), gr.key, cur); err != nil {
 			k.Stop("get group: " + err.Error())
 		}
 		return cur
 	}
 	label := func(cur *sqlv1alpha1.SQLDatabaseGroup) string {
-		s := fmt.Sprintf("phase %s primary %s generation %d", cur.Status.Phase, cur.Status.Primary, cur.Status.Generation)
+		s := fmt.Sprintf("%s: phase %s primary %s generation %d", cur.Name, cur.Status.Phase, cur.Status.Primary, cur.Status.Generation)
 		if tr := cur.Status.Transition; tr != nil {
 			s += fmt.Sprintf("; %s %s->%s step %s", tr.Kind, tr.From, tr.To, tr.Step)
 		}
@@ -174,64 +283,92 @@ func TestSQLServerOperatorAutomaticFailover(t *testing.T) {
 		}
 		return s
 	}
-	drive := func(what string, timeout time.Duration, done func(*sqlv1alpha1.SQLDatabaseGroup) bool) time.Duration {
+	// waitAll polls every group until done holds for each (the loops reconcile meanwhile) and
+	// returns, per group, how long it took.
+	waitAll := func(what string, timeout time.Duration, done func(*sqlv1alpha1.SQLDatabaseGroup) bool) map[string]time.Duration {
 		start := time.Now()
-		last := ""
+		took := map[string]time.Duration{}
+		last := map[string]string{}
 		for {
-			refreshHosts()
-			if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
-				k.Note("reconcile error (retried): %v", err)
+			for _, gr := range groups {
+				if _, ok := took[gr.name]; ok {
+					continue
+				}
+				cur := get(gr)
+				if l := label(cur); l != last[gr.name] {
+					k.Note("%s: %s", what, l)
+					last[gr.name] = l
+				}
+				if done(cur) {
+					took[gr.name] = time.Since(start)
+				}
 			}
-			cur := get()
-			if l := label(cur); l != last {
-				k.Step(what+": "+l, ins...)
-				last = l
-			}
-			if done(cur) {
-				return time.Since(start)
+			if len(took) == len(groups) {
+				k.Step(what+": done", ins...)
+				return took
 			}
 			if time.Since(start) > timeout {
-				blocked := ""
-				if c := cond(cur, CondBlocked); c != nil && c.Status == metav1.ConditionTrue {
-					blocked = " Blocked: " + c.Message
+				var open []string
+				for _, gr := range groups {
+					if _, ok := took[gr.name]; !ok {
+						cur := get(gr)
+						msg := label(cur)
+						if c := cond(cur, CondBlocked); c != nil && c.Status == metav1.ConditionTrue {
+							msg += " Blocked: " + c.Message
+						}
+						if c := cond(cur, CondAutomaticFailover); c != nil {
+							msg += " AutomaticFailover: " + c.Message
+						}
+						open = append(open, msg)
+					}
 				}
-				if c := cond(cur, CondAutomaticFailover); c != nil {
-					blocked += " AutomaticFailover: " + c.Message
-				}
-				k.Stop(fmt.Sprintf("%s: not done after %s; %s.%s", what, timeout, label(cur), blocked))
+				k.Stop(fmt.Sprintf("%s: not done after %s: %s", what, timeout, strings.Join(open, " | ")))
 			}
 			time.Sleep(500 * time.Millisecond)
 		}
 	}
 	healthy := func(cur *sqlv1alpha1.SQLDatabaseGroup) bool {
-		return cur.Status.Phase == PhaseHealthy && cur.Status.Transition == nil && cur.Status.RequiredSynchronizedSecondaries == 1
+		if cur.Status.Phase != PhaseHealthy || cur.Status.Transition != nil || cur.Status.RequiredSynchronizedSecondaries != 1 || e.Member(cur.Status.Primary) == nil {
+			return false
+		}
+		ok, _ := synced(e, e.Member(cur.Status.Primary), AGName(cur), otherThan(ins, cur.Status.Primary)...)()
+		return ok
 	}
-	resolve := func() (sqltest.Conn, bool) {
-		es := &discoveryv1.EndpointSlice{}
-		if err := k8sClient.Get(ctx, types.NamespacedName{Name: EndpointSliceName(g), Namespace: ns}, es); err != nil {
+	resolve := func(gr *grp) func() (sqltest.Conn, bool) {
+		return func() (sqltest.Conn, bool) {
+			es := &discoveryv1.EndpointSlice{}
+			slice := EndpointSliceName(&sqlv1alpha1.SQLDatabaseGroup{ObjectMeta: metav1.ObjectMeta{Name: gr.name, Namespace: ns}})
+			if err := k8sClient.Get(context.Background(), types.NamespacedName{Name: slice, Namespace: ns}, es); err != nil {
+				return sqltest.Conn{}, false
+			}
+			for _, ep := range es.Endpoints {
+				for _, a := range ep.Addresses {
+					return sqltest.Conn{Host: a, Port: SQLPort, User: "sa", Password: pw}, true
+				}
+			}
 			return sqltest.Conn{}, false
 		}
-		for _, ep := range es.Endpoints {
-			for _, a := range ep.Addresses {
-				return sqltest.Conn{Host: a, Port: SQLPort, User: "sa", Password: pw}, true
-			}
-		}
-		return sqltest.Conn{}, false
 	}
 
-	took := drive("bootstrap and joins", 8*time.Minute, healthy)
-	k.Number("bootstrap+joins to Healthy", "%s", took.Round(time.Second))
-	w := sqltest.NewWriter(database, 0, resolve)
-	w.Start()
-	defer w.Stop()
+	took := waitAll("bootstrap and joins", 12*time.Minute, healthy)
+	for n, d := range took {
+		k.Number("bootstrap+joins to Healthy: "+n, "%s", d.Round(time.Second))
+	}
+	for _, gr := range groups {
+		gr.w = sqltest.NewWriter(gr.database, 0, resolve(gr))
+		gr.w.Start()
+		defer gr.w.Stop()
+	}
 	time.Sleep(5 * time.Second)
-	if len(w.Acks()) == 0 {
-		k.Stop("the writer has no acknowledged write through the published address before the failures")
+	for _, gr := range groups {
+		if len(gr.w.Acks()) == 0 {
+			k.Stop(gr.name + ": the writer has no acknowledged write through the published address before the failures")
+		}
 	}
 
 	// firstAckOn is the first acknowledged write after t0 on host (zero when none yet): a write
 	// that was in flight on the old primary when the failure was injected does not count.
-	firstAckOn := func(t0 time.Time, host string) time.Time {
+	firstAckOn := func(w *sqltest.Writer, t0 time.Time, host string) time.Time {
 		for _, a := range w.Acks() {
 			if a.At.After(t0) && a.Host == host {
 				return a.At
@@ -239,49 +376,122 @@ func TestSQLServerOperatorAutomaticFailover(t *testing.T) {
 		}
 		return time.Time{}
 	}
-	failCase := func(name string, inject func(old *sqltest.Instance), recover func(old *sqltest.Instance)) {
-		cur := get()
-		oldName := cur.Status.Primary
+	forcesSince := func(t0 time.Time) int {
+		n := 0
+		for _, s := range rec.records() {
+			if s.Kind == kForce && s.At.After(t0) {
+				n++
+			}
+		}
+		return n
+	}
+	primaryMember := func() string {
+		p := get(groups[0]).Status.Primary
+		for _, gr := range groups[1:] {
+			if q := get(gr).Status.Primary; q != p {
+				k.Note("the groups' primaries differ (%s: %s, %s: %s); the case fails over the first group's", groups[0].name, p, gr.name, q)
+			}
+		}
+		return p
+	}
+	stopped := false // a case ended waiting for a person: the later cases cannot run
+
+	// failoverCase injects a failure of the shared primary member and requires every group to fail
+	// over within the target; recover brings the member back; staleHoldOK accepts a group waiting
+	// for a person with StaleHoldsBeyondFork afterwards (recorded, ends the run of cases).
+	failoverCase := func(name string, inject, recover func(old *sqltest.Instance), staleHoldOK bool) {
+		oldName := primaryMember()
 		old := e.Member(oldName)
-		gen := cur.Status.Generation
+		gens := map[string]int64{}
+		for _, gr := range groups {
+			gens[gr.name] = get(gr).Status.Generation
+		}
 		k.Step(name+": before the failure (primary "+oldName+")", ins...)
 		t0 := time.Now()
 		inject(old)
 		k.Note("%s: failure injected on %s at %s", name, oldName, t0.UTC().Format(time.RFC3339Nano))
-		promoted := drive(name+": automatic promotion", 3*time.Minute, func(c *sqlv1alpha1.SQLDatabaseGroup) bool {
-			return c.Status.Generation > gen && c.Status.Primary != "" && c.Status.Primary != oldName
+		promoted := waitAll(name+": automatic promotion", 3*time.Minute, func(c *sqlv1alpha1.SQLDatabaseGroup) bool {
+			// status.primary moves to the target once it is observed PRIMARY (Resynchronize)
+			return c.Status.Generation > gens[c.Name] && c.Status.Primary != "" && c.Status.Primary != oldName
 		})
-		cur = get()
-		k.Number(name+": failure to new primary recorded ("+oldName+" -> "+cur.Status.Primary+")", "%s", promoted.Round(100*time.Millisecond))
-		newHost := e.Member(cur.Status.Primary).Conn().Host
-		var ack time.Time
-		drive(name+": first acknowledged write on the new primary", failoverOutageLimit+30*time.Second, func(*sqlv1alpha1.SQLDatabaseGroup) bool {
-			ack = firstAckOn(t0, newHost)
-			return !ack.IsZero()
+		var worst time.Duration
+		for _, gr := range groups {
+			cur := get(gr)
+			k.Number(fmt.Sprintf("%s: %s failure to new primary recorded (%s -> %s)", name, gr.name, oldName, cur.Status.Primary), "%s", promoted[gr.name].Round(100*time.Millisecond))
+			newHost := hostOf[cur.Status.Primary]
+			var ack time.Time
+			deadline := time.Now().Add(failoverOutageLimit + 30*time.Second)
+			for time.Now().Before(deadline) {
+				if ack = firstAckOn(gr.w, t0, newHost); !ack.IsZero() {
+					break
+				}
+				time.Sleep(200 * time.Millisecond)
+			}
+			if ack.IsZero() {
+				k.Failf("%s: %s: no acknowledged write on the new primary %s within %s", name, gr.name, cur.Status.Primary, failoverOutageLimit+30*time.Second)
+				continue
+			}
+			outage := ack.Sub(t0)
+			worst = max(worst, outage)
+			gap := gr.w.OutageIn(t0.Add(-2*time.Second), ack)
+			k.Number(fmt.Sprintf("%s: %s failure to first acknowledged write on the new primary (write outage)", name, gr.name), "%s", outage.Round(100*time.Millisecond))
+			k.Number(fmt.Sprintf("%s: %s longest gap between acknowledged writes around the failure", name, gr.name), "%s (%d failed attempts)", gap.MaxGap.Round(100*time.Millisecond), gap.Failed)
+			if outage > failoverOutageLimit {
+				k.Failf("%s: %s: write outage %s exceeds the target %s", name, gr.name, outage.Round(100*time.Millisecond), failoverOutageLimit)
+			}
+		}
+		k.Number(name+": slowest group's write outage", "%s", worst.Round(100*time.Millisecond))
+		recover(old)
+		waitAll(name+": old primary back, every group Healthy (or waiting for a person)", 6*time.Minute, func(c *sqlv1alpha1.SQLDatabaseGroup) bool {
+			if b := cond(c, CondBlocked); staleHoldOK && b != nil && b.Status == metav1.ConditionTrue && b.Reason == reasonStaleHoldsBeyondFork {
+				return true
+			}
+			return healthy(c)
 		})
-		outage := ack.Sub(t0)
-		gap := w.OutageIn(t0.Add(-2*time.Second), ack)
-		k.Number(name+": failure to first acknowledged write on the new primary (write outage)", "%s", outage.Round(100*time.Millisecond))
-		k.Number(name+": longest gap between acknowledged writes around the failure", "%s (%d failed attempts)", gap.MaxGap.Round(100*time.Millisecond), gap.Failed)
-		if outage > failoverOutageLimit {
-			k.Failf("%s: write outage %s exceeds the target %s", name, outage.Round(100*time.Millisecond), failoverOutageLimit)
+		for _, gr := range groups {
+			cur := get(gr)
+			if b := cond(cur, CondBlocked); b != nil && b.Status == metav1.ConditionTrue && b.Reason == reasonStaleHoldsBeyondFork {
+				k.Number(name+": "+gr.name+" outcome", "waiting for a person: %s", b.Message)
+				stopped = true
+				continue
+			}
+			if role := e.Role(old, AGName(cur)); role != roleSECONDARY {
+				k.Failf("%s: %s: old primary %s role %q after rejoin, want SECONDARY", name, gr.name, oldName, role)
+			}
+		}
+	}
+	// noFailoverCase injects a failure that must not fail over; window is how long it is watched.
+	noFailoverCase := func(name string, window time.Duration, inject, recover func(old *sqltest.Instance)) {
+		oldName := primaryMember()
+		old := e.Member(oldName)
+		gens := map[string]int64{}
+		for _, gr := range groups {
+			gens[gr.name] = get(gr).Status.Generation
+		}
+		t0 := time.Now()
+		inject(old)
+		k.Note("%s: injected on %s at %s", name, oldName, t0.UTC().Format(time.RFC3339Nano))
+		for time.Since(t0) < window {
+			time.Sleep(time.Second)
 		}
 		recover(old)
-		refreshHosts()
-		back := drive(name+": old primary rejoins, Healthy", 6*time.Minute, func(c *sqlv1alpha1.SQLDatabaseGroup) bool {
-			if !healthy(c) {
-				return false
+		t1 := time.Now()
+		waitAll(name+": every group Healthy", 6*time.Minute, healthy)
+		for _, gr := range groups {
+			cur := get(gr)
+			if cur.Status.Primary != oldName || cur.Status.Generation != gens[gr.name] {
+				k.Failf("%s: %s failed over (primary %s generation %d, was %s %d)", name, gr.name, cur.Status.Primary, cur.Status.Generation, oldName, gens[gr.name])
 			}
-			ok, _ := synced(e, e.Member(c.Status.Primary), ag, otherThan(ins, c.Status.Primary)...)()
-			return ok
-		})
-		k.Number(name+": recovery of "+oldName+" to Healthy (every replica SYNCHRONIZED)", "%s", back.Round(time.Second))
-		if role := e.Role(old, ag); role != roleSECONDARY {
-			k.Failf("%s: old primary %s role %q after rejoin, want SECONDARY", name, oldName, role)
+			gap := gr.w.OutageIn(t0.Add(-2*time.Second), time.Now())
+			k.Number(fmt.Sprintf("%s: %s longest gap between acknowledged writes", name, gr.name), "%s (%d failed attempts)", gap.MaxGap.Round(100*time.Millisecond), gap.Failed)
+		}
+		k.Number(name+": recovery after the fault ended", "%s", time.Since(t1).Round(time.Second))
+		if n := forcesSince(t0); n > 0 {
+			k.Failf("%s: %d FORCE_FAILOVER sent", name, n)
 		}
 	}
 
-	failCase("A primary killed (pod deleted)", func(old *sqltest.Instance) {
+	failoverCase("A primary killed, pod deleted", func(old *sqltest.Instance) {
 		if err := old.Kill(); err != nil {
 			k.Stop("kill: " + err.Error())
 		}
@@ -294,9 +504,9 @@ func TestSQLServerOperatorAutomaticFailover(t *testing.T) {
 			k.Stop("old primary not ready: " + err.Error())
 		}
 		setIP(old.Member, old.Conn().Host) // the new pod
-	})
+	}, false)
 
-	failCase("B SQL process restarted in place", func(old *sqltest.Instance) {
+	failoverCase("B SQL process restarted in place", func(old *sqltest.Instance) {
 		// SIGKILL and start at once: the same member comes back RESOLVING (EXTERNAL never promotes
 		// itself), as on dev on 2026-11-28 (crusters-test, no primary for 36 h).
 		if err := old.Kill(); err != nil {
@@ -305,27 +515,83 @@ func TestSQLServerOperatorAutomaticFailover(t *testing.T) {
 		if err := old.Start(); err != nil {
 			k.Stop("start: " + err.Error())
 		}
-		setIP(old.Member, old.Conn().Host)
 	}, func(old *sqltest.Instance) {
 		if err := old.WaitReady(3 * time.Minute); err != nil {
 			k.Stop("restarted primary not ready: " + err.Error())
 		}
 		setIP(old.Member, old.Conn().Host)
+	}, false)
+
+	failoverCase("C primary killed, pod IP kept (node lost)", func(old *sqltest.Instance) {
+		if err := old.Kill(); err != nil {
+			k.Stop("kill: " + err.Error())
+		}
+		// the instance set status keeps the old pod IP: every check of it dials into nothing
+	}, func(old *sqltest.Instance) {
+		if err := old.Start(); err != nil {
+			k.Stop("start: " + err.Error())
+		}
+		if err := old.WaitReady(3 * time.Minute); err != nil {
+			k.Stop("old primary not ready: " + err.Error())
+		}
+		setIP(old.Member, old.Conn().Host)
+	}, false)
+
+	noFailoverCase("D primary hangs 3 s", 3*time.Second, func(old *sqltest.Instance) {
+		if err := old.Pause(); err != nil {
+			k.Stop("pause: " + err.Error())
+		}
+	}, func(old *sqltest.Instance) {
+		if err := old.Unpause(); err != nil {
+			k.Stop("unpause: " + err.Error())
+		}
 	})
 
+	// E: cut from its peers, reachable by the operator (it still reads PRIMARY). Not a lost
+	// primary by design 3.6a: it cannot commit (REQUIRED = 1) and nothing is promoted; the
+	// writers' outage lasts as long as the partition (recorded).
+	noFailoverCase("E primary cut from its peers for 30 s (operator still reaches it)", 30*time.Second, func(old *sqltest.Instance) {
+		if err := old.Disconnect(); err != nil {
+			k.Stop("disconnect: " + err.Error())
+		}
+	}, func(old *sqltest.Instance) {
+		if err := old.Connect(); err != nil {
+			k.Stop("connect: " + err.Error())
+		}
+	})
+
+	failoverCase("F primary hangs until every group failed over, then returns", func(old *sqltest.Instance) {
+		if err := old.Pause(); err != nil {
+			k.Stop("pause: " + err.Error())
+		}
+	}, func(old *sqltest.Instance) {
+		// the failover is done by now; the old primary thaws still believing it is PRIMARY
+		if err := old.Unpause(); err != nil {
+			k.Stop("unpause: " + err.Error())
+		}
+	}, true)
+
 	time.Sleep(3 * time.Second)
-	w.Stop()
-	final := e.Member(get().Status.Primary)
-	acks := w.Acks()
-	missing, unacked, err := sqltest.Missing(final.Conn(), database, acks)
-	if err != nil {
-		k.Failf("ledger check on %s: %s", final.Member, sqltest.Describe(err))
+	for _, gr := range groups {
+		gr.w.Stop()
 	}
-	k.Number("writer: acknowledged writes", "%d", len(acks))
-	k.Number("writer: acknowledged writes missing on the final primary", "%d", len(missing))
-	k.Number("writer: rows present that were never acknowledged", "%d", unacked)
-	if len(missing) > 0 {
-		k.Failf("LOST WRITES: %d acknowledged writes missing on %s (first ids %v)", len(missing), final.Member, missing[:min(len(missing), 10)])
+	stopLoops()
+	total := 0
+	for _, gr := range groups {
+		cur := get(gr)
+		final := e.Member(cur.Status.Primary)
+		acks := gr.w.Acks()
+		total += len(acks)
+		missing, unacked, err := sqltest.Missing(final.Conn(), gr.database, acks)
+		if err != nil {
+			k.Failf("%s: ledger check on %s: %s", gr.name, final.Member, sqltest.Describe(err))
+		}
+		k.Number(gr.name+" writer: acknowledged writes", "%d", len(acks))
+		k.Number(gr.name+" writer: acknowledged writes missing on the final primary", "%d", len(missing))
+		k.Number(gr.name+" writer: rows present that were never acknowledged", "%d", unacked)
+		if len(missing) > 0 {
+			k.Failf("LOST WRITES: %s: %d acknowledged writes missing on %s (first ids %v)", gr.name, len(missing), final.Member, missing[:min(len(missing), 10)])
+		}
 	}
 	var nonForced, forces []string
 	for _, s := range rec.records() {
@@ -336,12 +602,18 @@ func TestSQLServerOperatorAutomaticFailover(t *testing.T) {
 			forces = append(forces, fmt.Sprintf("%s@%s(%s)", s.Member, s.At.UTC().Format("15:04:05.000"), nz(s.Err, "ok")))
 		}
 	}
-	k.Number("operator FORCE_FAILOVER statements", "%s", strings.Join(forces, " "))
+	sort.Strings(forces)
+	k.Number("operator FORCE_FAILOVER statements", "%d: %s", len(forces), strings.Join(forces, " "))
 	if len(nonForced) > 0 {
 		k.Failf("the operator sent a non-forced FAILOVER on %v", nonForced)
 	}
 	if !t.Failed() {
-		k.Pass(fmt.Sprintf("two automatic failovers (kill, restart in place), each writable within %s, old primary rejoined SYNCHRONIZED, 0 of %d acknowledged writes lost", failoverOutageLimit, len(acks)))
+		outcome := "every group Healthy again"
+		if stopped {
+			outcome = "after F at least one group waits for a person (StaleHoldsBeyondFork, recorded)"
+		}
+		k.Pass(fmt.Sprintf("%d groups: four failovers each (kill, restart in place, kill with IP kept, long hang) within %s, no failover on a 3 s hang or a peer partition, %s, 0 of %d acknowledged writes lost",
+			len(groups), failoverOutageLimit, outcome, total))
 	}
 }
 

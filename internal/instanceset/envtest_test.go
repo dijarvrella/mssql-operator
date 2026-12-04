@@ -1680,28 +1680,47 @@ func TestEnvPlannedMovesNeedOperatorFlag(t *testing.T) {
 	}
 }
 
-// SQLOP-6: spec.failover.automatic (default true) is reported as NOT active without
-// --allow-automatic-failover, Active with it, and DisabledBySpec when false.
+// SQLOP-6 (review M6): the operator flag alone arms no set. Without spec.failover.automaticOptIn
+// the set reports NotOptedIn (informational) with or without --allow-automatic-failover; opted in,
+// it reports NOT active without the flag, Active with it, and DisabledBySpec when
+// spec.failover.automatic is false.
 func TestEnvAutomaticFailoverNeedsOperatorFlag(t *testing.T) {
 	h := newHarness(t)
+	reason := func() *metav1.Condition {
+		return apimeta.FindStatusCondition(h.fresh().Status.Conditions, CondAutomaticFailover)
+	}
 	h.reconcile()
-	c := apimeta.FindStatusCondition(h.fresh().Status.Conditions, CondAutomaticFailover)
-	if c == nil || c.Status != metav1.ConditionFalse || c.Reason != "RefusedWithoutFlag" || !strings.Contains(c.Message, "NOT active") {
+	if c := reason(); c == nil || c.Status != metav1.ConditionFalse || c.Reason != "NotOptedIn" {
+		t.Fatalf("not opted in expected: %+v", c)
+	}
+	h.r.AllowAutomaticFailover = true
+	h.reconcile()
+	if c := reason(); c == nil || c.Status != metav1.ConditionFalse || c.Reason != "NotOptedIn" {
+		t.Fatalf("the flag alone must not arm the set: %+v", c)
+	}
+	h.r.AllowAutomaticFailover = false
+	set := h.fresh()
+	set.Spec.Failover.AutomaticOptIn = true
+	if err := k8sClient.Update(context.Background(), set); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	if c := reason(); c == nil || c.Status != metav1.ConditionFalse || c.Reason != "RefusedWithoutFlag" || !strings.Contains(c.Message, "NOT active") {
 		t.Fatalf("not-active report expected: %+v", c)
 	}
 	h.r.AllowAutomaticFailover = true
 	h.reconcile()
-	if c := apimeta.FindStatusCondition(h.fresh().Status.Conditions, CondAutomaticFailover); c == nil || c.Status != metav1.ConditionTrue || c.Reason != "Active" {
-		t.Fatalf("active with the flag: %+v", c)
+	if c := reason(); c == nil || c.Status != metav1.ConditionTrue || c.Reason != "Active" {
+		t.Fatalf("active with the opt-in and the flag: %+v", c)
 	}
-	set := h.fresh()
+	set = h.fresh()
 	off := false
 	set.Spec.Failover.Automatic = &off
 	if err := k8sClient.Update(context.Background(), set); err != nil {
 		t.Fatal(err)
 	}
 	h.reconcile()
-	if c := apimeta.FindStatusCondition(h.fresh().Status.Conditions, CondAutomaticFailover); c == nil || c.Status != metav1.ConditionFalse || c.Reason != "DisabledBySpec" {
+	if c := reason(); c == nil || c.Status != metav1.ConditionFalse || c.Reason != "DisabledBySpec" {
 		t.Fatalf("disabled by spec: %+v", c)
 	}
 }

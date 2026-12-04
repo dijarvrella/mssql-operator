@@ -58,9 +58,14 @@ fails.
 
 ## 13.4 Without automatic failover: what a person sees and does
 
-Automatic failover (SQLOP-6, design 3.6a) acts only with `--allow-automatic-failover` and
-`spec.failover.automatic`; without both, or in a state it refuses (`AutomaticFailover` reason `Waiting` or
-`NeedsPerson`), the group controller does no unplanned failover and this section applies. Before adding the
+Automatic failover (SQLOP-6, design 3.6a) acts only with `--allow-automatic-failover` and the per-set
+opt-in `spec.failover.automaticOptIn: true` (`spec.failover.automatic: false` switches it off again);
+without both, or in a state it refuses (`AutomaticFailover` reason `Waiting`, `NeedsPerson` or
+`MemberBeyondFork`), the group controller does no unplanned failover and this section applies. Condition
+`AutomaticFailover=False` (`NotOptedIn`, `RefusedWithoutFlag`, `DisabledBySpec`, `NotSupported`) is written
+on every set and every group in question and is informational: dashboards and alert rules must not page on
+it; they page on `Blocked` (`FailoverNeedsPerson` at once, `FailoverWaitExpired` after 3 min without a
+primary). Before adding the
 flag: the real-SQL part `automatic-failover` green on the exact image, then the dev failure tests (pod delete,
 SQL process kill, network cut of the primary's member), recorded in the work item. The client address is withdrawn only on positive
 evidence (section 2.3); a recorded primary that cannot be read keeps its address and shows

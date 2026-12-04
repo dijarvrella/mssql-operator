@@ -157,6 +157,8 @@ const (
 	stateONLINE   = "ONLINE"
 	stateSYNCED   = "SYNCHRONIZED"
 	connCONNECTED = "CONNECTED"
+	// connDISCONNECTED: a replica's own row when it has no connection to a primary.
+	connDISCONNECTED = "DISCONNECTED"
 )
 
 // observedFresh is how old a member's recorded state may be for the coordinator to rely on it.
@@ -204,6 +206,16 @@ type Reconciler struct {
 	// setRoleAt: when failoverSetRoles last sent SET ROLE to a member (namespace/group/member).
 	setRoleMu sync.Mutex
 	setRoleAt map[string]time.Time
+	// FailoverBudgetPerMember (--failover-budget-per-member) bounds the automatic failovers between
+	// their decision and the target observed PRIMARY per target member (0 = the default).
+	FailoverBudgetPerMember int
+	// failMu guards the in-memory failover state (failover.go): trigger runs, the time each group
+	// has been without a primary, the budget slots and the step pass counts.
+	failMu      sync.Mutex
+	suspects    map[string]*suspectMark
+	noPrimaryAt map[string]time.Time
+	budget      map[string]map[string]time.Time
+	passes      map[string]stepPass
 	// CheckGrace (--member-check-grace) and CheckSlow (--member-check-slow) configure the member
 	// check of the snapshot cache SetupWithManager builds (SQLOP-21).
 	CheckGrace time.Duration
@@ -261,6 +273,7 @@ type Reconciler struct {
 // +kubebuilder:rbac:groups=coordination.k8s.io,resources=leases,verbs=get;list;create;update;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;create
 // +kubebuilder:rbac:groups=events.k8s.io,resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups="",resources=nodes,verbs=get;list;watch
 
 type state struct {
 	orig, g *sqlv1alpha1.SQLDatabaseGroup
@@ -643,9 +656,13 @@ func (r *Reconciler) observe(ctx context.Context, st *state) error {
 		// gates only JOIN and bootstrap.
 		st.configured[m] = ms.Reachable && ms.Configured
 		st.podIP[m] = ms.PodIP
-		if ms.PodIP == "" {
+		if ms.PodIP == "" || r.nodeNotReady(ctx, st, ms.Node) {
 			if !extra {
-				st.notObserved = append(st.notObserved, m+": no pod IP")
+				why := "no pod IP"
+				if ms.PodIP != "" {
+					why = "its node is not Ready"
+				}
+				st.notObserved = append(st.notObserved, m+": "+why)
 			}
 			all = all && (extra || st.unrecorded)
 			continue
@@ -1076,6 +1093,10 @@ func (r *Reconciler) drive(ctx context.Context, st *state) (time.Duration, error
 	g := st.g
 	prims := st.primaries()
 	clearBlocked(g, len(prims))
+	if len(prims) > 0 || g.Status.Transition != nil {
+		// a primary or a transition: every automatic failover run restarts (review B2)
+		r.clearFailoverSuspect(st)
+	}
 	if err := r.checkAnnotations(ctx, st); err != nil {
 		return 0, err
 	}
@@ -1153,9 +1174,10 @@ func (r *Reconciler) twoPrimaries(ctx context.Context, st *state, prims []string
 	// proves which one is legitimate (the operator promoted it, under a higher epoch), the
 	// other is demoted with the sequence proven on real SQL Server; otherwise a person decides.
 	if stale, legit := st.stalePrimary(prims); stale != "" {
-		// With automatic failover active the demotion is part of it: the returned old primary of
-		// a failover is fenced (OFFLINE at once) the same way (SQLOP-6, design 3.6a).
-		if r.AllowAutomaticResync || r.failoverActive(st.set) {
+		// With automatic failover active for this group (its gate, member count included) the
+		// demotion is part of it: the returned old primary of a failover is fenced (OFFLINE at
+		// once) the same way (SQLOP-6, design 3.6a).
+		if reason, _ := r.failoverGate(st); r.AllowAutomaticResync || reason == "" {
 			return r.startDemoteStale(ctx, st, stale, legit)
 		}
 		// D1: the demotion of a stale primary is automatic only with --allow-automatic-resync
@@ -1173,13 +1195,20 @@ func (r *Reconciler) twoPrimaries(ctx context.Context, st *state, prims []string
 // (failover.go); otherwise the recorded primary is unobserved (address kept) or the group is
 // Blocked with the manual steps.
 func (r *Reconciler) noPrimary(ctx context.Context, st *state) (time.Duration, error) {
-	if d, done, err := r.automaticFailover(ctx, st); done || err != nil {
+	d, done, err := r.automaticFailover(ctx, st)
+	if done || err != nil {
 		return d, err
 	}
+	var md time.Duration
 	if _, recObserved := st.snaps[st.g.Status.Primary]; !recObserved && st.g.Status.Primary != "" {
-		return r.primaryUnobserved(st)
+		md, err = r.primaryUnobserved(st)
+	} else {
+		md, err = r.block(st, "NoPrimary", "no member that answered reports PRIMARY for "+st.ag+". "+manualRecovery(st, ""))
 	}
-	return r.block(st, "NoPrimary", "no member that answered reports PRIMARY for "+st.ag+". "+manualRecovery(st, ""))
+	if d > 0 && d < md {
+		md = d // automatic failover waits for something and checks again sooner
+	}
+	return md, err
 }
 
 // membersObserved: every placement member's snapshot was read in this pass.
@@ -2052,6 +2081,10 @@ func (r *Reconciler) summarize(st *state) {
 	g.Status.Replicas = reps
 	cp := st.commitPath()
 	st.commitPathCondition(cp)
+	if st.localRoles()[g.Status.Primary] == rolePRIMARY && !isMove(g.Status.Transition) {
+		now := metav1.NewTime(r.now())
+		g.Status.PromotableObservedAt = &now // the primary confirmed replicas[].promotable now
+	}
 	st.watchEpoch(r.now())
 	st.writesBlocked()
 	if g.Status.Phase == PhaseBlocked || g.Status.Phase == PhaseInvalid {
@@ -2139,7 +2172,8 @@ func (st *state) replicaStatuses() ([]sqlv1alpha1.GroupReplicaStatus, bool, []st
 			}
 			rs.LastHardenedLSN = ri.LastHardened
 			rs.AvailabilityMode = ri.Mode
-			rs.Promotable = promotable(ri) && g.Status.RequiredSynchronizedSecondaries >= 1
+			// REQUIRED as the primary itself reports it in this pass (review B1); never an asynchronous copy
+			rs.Promotable = promotable(ri) && st.primaryRequired() >= 1
 			if !synchronized(ri) {
 				allSynced = false
 				notSynced = append(notSynced, fmt.Sprintf("%s (%s/%s suspended=%v%s)", m, nz(ri.Connected, "?"), nz(ri.SyncState, "?"), ri.Suspended, ri.asyncNote()))
@@ -2151,21 +2185,47 @@ func (st *state) replicaStatuses() ([]sqlv1alpha1.GroupReplicaStatus, bool, []st
 		reps = append(reps, rs)
 	}
 	// Promotable is the old primary's last word (design 3.1 mechanism 2): while the recorded
-	// primary is not observed as PRIMARY (lost, restarted RESOLVING) nobody can commit, so what it
-	// last showed stays recorded for automatic failover's choice (failover.go) instead of being
-	// cleared by a pass that cannot see it. Not during a move: the new primary decides there.
+	// primary is not observed as PRIMARY (lost, restarted RESOLVING) and no other member reports
+	// itself CONNECTED to a primary, nobody can commit, so what it last showed stays recorded for
+	// automatic failover's choice (failover.go) instead of being cleared by a pass that cannot see
+	// it. A member that reports itself CONNECTED while the primary is not read means the primary
+	// may still commit: the flags are no evidence any more and are cleared (review B1). Not during
+	// a move: the new primary decides there.
 	if roles[g.Status.Primary] != rolePRIMARY && !isMove(g.Status.Transition) {
 		prev := map[string]bool{}
 		for _, o := range st.orig.Status.Replicas {
 			prev[o.Member] = o.Promotable
 		}
+		keep := !st.othersConnected()
 		for i := range reps {
 			if reps[i].Member != g.Status.Primary {
-				reps[i].Promotable = prev[reps[i].Member]
+				reps[i].Promotable = keep && prev[reps[i].Member]
 			}
 		}
 	}
 	return reps, allSynced, notSynced
+}
+
+// primaryRequired is REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT as the recorded primary reports
+// it in this pass (-1 when it cannot be read).
+func (st *state) primaryRequired() int32 {
+	if s := st.snaps[st.g.Status.Primary]; s != nil && s.Groups[st.ag] != nil {
+		return s.Groups[st.ag].Required
+	}
+	return -1
+}
+
+// othersConnected: a member other than the recorded primary reports itself CONNECTED to a primary.
+func (st *state) othersConnected() bool {
+	for _, m := range st.members {
+		if m == st.g.Status.Primary {
+			continue
+		}
+		if s := st.snaps[m]; s != nil && s.Groups[st.ag] != nil && s.Groups[st.ag].Local().Connected == connCONNECTED {
+			return true
+		}
+	}
+	return false
 }
 
 // watchEpoch checks the recorded primary's sequence number against the last one seen (persisted,

@@ -752,6 +752,12 @@ func (r *Reconciler) rounds(ctx context.Context, st *state, primary, m string, l
 	}
 	switch rem.Rung {
 	case RungSetRole:
+		if why := st.failoverForkHold(m); why != "" {
+			// automatic failover: never SET ROLE a member holding log beyond the fork (failover.go)
+			lr.notes = append(lr.notes, "SET ROLE not sent to "+why+": a person decides")
+			lr.after(5 * time.Second)
+			return nil
+		}
 		rem.RungStartedAt = &now
 		rem.Rung = RungAwait
 		if err := r.saveRung(ctx, st, false); err != nil {

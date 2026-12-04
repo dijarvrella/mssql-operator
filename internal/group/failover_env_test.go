@@ -17,14 +17,12 @@ limitations under the License.
 package group
 
 import (
-	"context"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 )
@@ -32,10 +30,11 @@ import (
 // SQLOP-6: automatic failover against the fake cluster and an envtest API server.
 
 // failoverHarness builds a healthy three-replica group with primary b and switches automatic
-// failover on (spec.failover.automatic defaults to true; the flag is the Reconciler's field).
+// failover on (spec.failover.automaticOptIn on the set; the flag is the Reconciler's field).
 func failoverHarness(t *testing.T, flag bool) (*harness, string) {
 	t.Helper()
 	h := newHarness(t, "")
+	h.updateSet(func(set *sqlv1alpha1.SQLInstanceSet) { set.Spec.Failover.AutomaticOptIn = true })
 	h.fake.addDB(ipB, stateONLINE)
 	h.newGroup("g", "b", nil)
 	h.reconcileN("g", 8)
@@ -177,15 +176,8 @@ func TestEnvAutomaticFailoverOffWithoutFlag(t *testing.T) {
 	}
 	// spec.failover.automatic: false with the flag: still nothing, reason DisabledBySpec.
 	h.r.AllowAutomaticFailover = true
-	set := &sqlv1alpha1.SQLInstanceSet{}
-	if err := k8sClient.Get(context.Background(), types.NamespacedName{Name: "tier1", Namespace: h.ns}, set); err != nil {
-		t.Fatal(err)
-	}
 	off := false
-	set.Spec.Failover.Automatic = &off
-	if err := k8sClient.Update(context.Background(), set); err != nil {
-		t.Fatal(err)
-	}
+	h.updateSet(func(set *sqlv1alpha1.SQLInstanceSet) { set.Spec.Failover.Automatic = &off })
 	g = h.runFor(20, nil)
 	if f := h.forces(); len(f) != 0 {
 		t.Fatalf("promotion with spec.failover.automatic=false: %v", f)
@@ -211,8 +203,8 @@ func TestEnvAutomaticFailoverOperatorPathCut(t *testing.T) {
 	}
 }
 
-// A promotable copy that cannot be read may be the most advanced: nothing is promoted until it
-// answers; then the higher LSN wins.
+// A copy that cannot be read may be the most advanced, and it may still be connected to the
+// primary: nothing triggers until it answers (review B3); then the higher LSN wins.
 func TestEnvAutomaticFailoverWaitsForEveryPromotableCopy(t *testing.T) {
 	h, ag := failoverHarness(t, true)
 	h.fake.mu.Lock()
@@ -223,7 +215,7 @@ func TestEnvAutomaticFailoverWaitsForEveryPromotableCopy(t *testing.T) {
 	if f := h.forces(); len(f) != 0 {
 		t.Fatalf("promoted while promotable copy c could not be read: %v", f)
 	}
-	if c := cond(g, CondAutomaticFailover); c == nil || c.Reason != "Waiting" || !strings.Contains(c.Message, "c cannot be read") {
+	if c := cond(g, CondAutomaticFailover); c == nil || c.Reason != failoverArmed || !strings.Contains(c.Message, "c cannot be read") {
 		t.Fatalf("AutomaticFailover %+v", c)
 	}
 	// c returns ahead of a: c is promoted.
@@ -248,7 +240,7 @@ func TestEnvAutomaticFailoverRefusesHigherEpoch(t *testing.T) {
 	if f := h.forces(); len(f) != 0 {
 		t.Fatalf("promoted with a copy on a higher epoch: %v", f)
 	}
-	if c := cond(g, CondAutomaticFailover); c == nil || c.Reason != "NeedsPerson" {
+	if c := cond(g, CondAutomaticFailover); c == nil || c.Reason != failoverNeedsPerson {
 		t.Fatalf("AutomaticFailover %+v", c)
 	}
 }

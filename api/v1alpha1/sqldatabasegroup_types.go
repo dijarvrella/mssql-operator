@@ -683,6 +683,10 @@ type SQLDatabaseGroupStatus struct {
 	// LastObserved is when every placement member's state was last read successfully.
 	// +optional
 	LastObserved *metav1.Time `json:"lastObserved,omitempty"`
+	// PromotableObservedAt is when the recorded primary last confirmed replicas[].promotable: the
+	// last pass that read it as PRIMARY. Automatic failover refuses flags older than its bound.
+	// +optional
+	PromotableObservedAt *metav1.Time `json:"promotableObservedAt,omitempty"`
 	// +listType=map
 	// +listMapKey=type
 	// +optional

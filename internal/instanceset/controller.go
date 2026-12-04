@@ -74,8 +74,14 @@ const PlannedMovesRefusedMessage = "spec.failover.plannedMoves=true is refused: 
 	"The planned move has not run on two real SQL Servers yet; the flag is set only after design tests T01 and T03 pass " +
 	"in the test environment (docs/design/13-deployment-notes.md)"
 
-// AutomaticFailoverRefusedMessage explains why spec.failover.automatic=true is not acted on.
-const AutomaticFailoverRefusedMessage = "spec.failover.automatic=true is NOT active: the operator runs without --allow-automatic-failover. " +
+// AutomaticFailoverNotOptedInMessage explains why a set without spec.failover.automaticOptIn has no
+// automatic failover. Informational: monitors must not alert on AutomaticFailover=False.
+const AutomaticFailoverNotOptedInMessage = "automatic failover is not armed for this set: spec.failover.automaticOptIn is not true " +
+	"(the explicit per-set opt-in; the operator flag alone arms no set). A lost primary waits for a person " +
+	"(docs/design/13-deployment-notes.md 13.4). Informational: not an alert"
+
+// AutomaticFailoverRefusedMessage explains why spec.failover.automaticOptIn=true is not acted on.
+const AutomaticFailoverRefusedMessage = "spec.failover.automaticOptIn=true is NOT active: the operator runs without --allow-automatic-failover. " +
 	"A lost or restarted primary leaves its groups without a primary until a person runs the steps the group's Blocked / " +
 	"PrimaryUnobserved condition names (docs/design/13-deployment-notes.md 13.4)"
 
@@ -228,13 +234,15 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	switch {
 	case set.Spec.Failover.Automatic != nil && !*set.Spec.Failover.Automatic:
 		r.setCondition(set, CondAutomaticFailover, metav1.ConditionFalse, "DisabledBySpec", "spec.failover.automatic is false: a lost primary waits for a person")
+	case !set.Spec.Failover.AutomaticOptIn:
+		r.setCondition(set, CondAutomaticFailover, metav1.ConditionFalse, "NotOptedIn", AutomaticFailoverNotOptedInMessage)
 	case !r.AllowAutomaticFailover:
 		r.setCondition(set, CondAutomaticFailover, metav1.ConditionFalse, "RefusedWithoutFlag", AutomaticFailoverRefusedMessage)
 	case Edition(set).IsStandard():
 		r.setCondition(set, CondAutomaticFailover, metav1.ConditionFalse, "NotSupported", "Standard edition: automatic failover cannot be proven lossless (no REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT)")
 	default:
 		r.setCondition(set, CondAutomaticFailover, metav1.ConditionTrue, "Active",
-			"automatic failover enabled by spec and by --allow-automatic-failover (three-replica Enterprise groups; see each group's AutomaticFailover condition)")
+			"automatic failover enabled by spec.failover.automaticOptIn and by --allow-automatic-failover (three-replica Enterprise groups; see each group's AutomaticFailover condition)")
 	}
 
 	if err := r.reconcileChildren(ctx, st); err != nil {

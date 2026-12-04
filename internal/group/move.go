@@ -349,6 +349,17 @@ func (r *Reconciler) moveStep(ctx context.Context, st *state) (time.Duration, er
 	r.refresh(ctx, st)
 	mv := &moveRun{ctx: ctx, r: r, st: st, t: &t, age: r.stepAge(&t), roles: st.localRoles()}
 	mv.allowed, mv.gateMsg = r.plannedMovesAllowed(st.set)
+	if t.Kind == KindFailover {
+		if t.Step == StepFailoverDecided {
+			// the decision was recorded and the pass ended before FORCE_FAILOVER: nothing was sent
+			return r.endFailoverUnsent(ctx, st, fmt.Sprintf("automatic failover %s -> %s was decided but no FORCE_FAILOVER was sent (the pass ended before it, or the last check before it refused); it is re-planned from what the members report", from, to))
+		}
+		// review M2: a failover step's timeouts count only once the group itself has had
+		// failoverMinStepPasses passes on the step (a starved queue is not the group's failure)
+		if n := r.stepPasses(st, &t); n < failoverMinStepPasses && mv.age > offlineTimeout {
+			mv.age = offlineTimeout
+		}
+	}
 
 	// Two members report PRIMARY: nothing is sent here; the next pass of drive withdraws the
 	// address and either demotes the one the generation proves stale or blocks.
@@ -471,6 +482,9 @@ func (r *Reconciler) enterResync(ctx context.Context, st *state, to string) (tim
 	st.observe(&t, to+" observed PRIMARY", r.now())
 	st.g.Status.Resync = nil // the ladder starts afresh for the new primary
 	st.g.Status.Primary, st.g.Status.PrimaryPod = to, instanceset.PodName(st.set, to)
+	if t.Kind == KindFailover {
+		r.releaseBudget(st, to) // the target is PRIMARY: its failover slot is free again
+	}
 	st.historyStart(to)
 	if err := r.persistTransition(ctx, st, &t); err != nil {
 		return 0, err

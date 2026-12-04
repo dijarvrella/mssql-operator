@@ -66,6 +66,8 @@ type Options struct {
 	// MemberCheckBackground is --member-check-background (default true): passes do not wait for a
 	// member check older than the cache TTL (group.SnapshotCache.Background, SQLOP-33).
 	MemberCheckBackground bool
+	// FailoverBudget is --failover-budget-per-member (0 = group.DefaultFailoverBudgetPerMember).
+	FailoverBudget int
 	// AllowCopyMoves is --allow-copy-moves (default false): copy changes and the rebalance planner.
 	AllowCopyMoves bool
 	// CopyMoveFaultAt is SQLOP_FAULT_AT (dev failure test T32 only): stop after recording that step.
@@ -123,6 +125,7 @@ func Controllers(mgr ctrl.Manager, opts Options) error {
 	gr.AllowAutomaticRejoin = opts.AllowAutomaticRejoin
 	gr.AllowAutomaticFailover = opts.AllowAutomaticFailover
 	gr.CheckGrace, gr.CheckSlow, gr.CheckBackground = opts.MemberCheckGrace, opts.MemberCheckSlow, opts.MemberCheckBackground
+	gr.FailoverBudgetPerMember = opts.FailoverBudget
 	gr.AllowCopyMoves = opts.AllowCopyMoves
 	gr.FaultAt = opts.CopyMoveFaultAt
 	if opts.GroupConcurrency > 0 {

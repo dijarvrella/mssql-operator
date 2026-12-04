@@ -211,6 +211,8 @@ type fakeCluster struct {
 	// opCut: the operator cannot reach these hosts (its checks fail) while the instances run and
 	// replicate normally (SQLOP-6: a path problem is not a lost primary).
 	opCut map[string]bool
+	// snapsByHost counts Snapshot calls per host (SQLOP-6: a member on a NotReady node is not dialled).
+	snapsByHost map[string]int
 }
 
 func newFakeCluster() *fakeCluster {
@@ -868,6 +870,10 @@ func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*Member
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.snapshots++
+	if c.snapsByHost == nil {
+		c.snapsByHost = map[string]int{}
+	}
+	c.snapsByHost[t.Host]++
 	c.settle()
 	m := c.byHost[t.Host]
 	if m == nil || m.down {

@@ -1969,6 +1969,10 @@ func (in *SQLDatabaseGroupStatus) DeepCopyInto(out *SQLDatabaseGroupStatus) {
 		in, out := &in.LastObserved, &out.LastObserved
 		*out = (*in).DeepCopy()
 	}
+	if in.PromotableObservedAt != nil {
+		in, out := &in.PromotableObservedAt, &out.PromotableObservedAt
+		*out = (*in).DeepCopy()
+	}
 	if in.Conditions != nil {
 		in, out := &in.Conditions, &out.Conditions
 		*out = make([]v1.Condition, len(*in))

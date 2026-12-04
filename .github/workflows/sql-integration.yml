@@ -154,7 +154,7 @@ jobs:
           catalogue='[
             {"part":"smoke","set":"smoke","edition":"EnterpriseDeveloper","instances":1,"tests":"TestSQLServer(SingleReplicaGroup|TenantLogin)","instanceset":"TestSQLServerConfigureMember","rg":false,"envtest":false,"host":false,"longname":false,"disk":3,"timeout":10},
             {"part":"planned-move-under-load-issue-20","set":"pr","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerOperatorBootstrapJoinMove$","instanceset":"","rg":false,"envtest":true,"host":false,"longname":false,"disk":4,"timeout":12},
-            {"part":"automatic-failover","set":"pr","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerOperatorAutomaticFailover$","instanceset":"","rg":false,"envtest":true,"host":false,"longname":false,"disk":4,"timeout":25},
+            {"part":"automatic-failover","set":"pr","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerOperatorAutomaticFailover$","instanceset":"","rg":false,"envtest":true,"host":false,"longname":false,"disk":6,"timeout":45},
             {"part":"core","set":"pr","edition":"EnterpriseDeveloper","instances":3,"tests":"TestSQLServer(SingleReplicaGroup|TenantLogin|Traps)","instanceset":"TestSQLServer","rg":true,"envtest":false,"host":false,"longname":false,"disk":4,"timeout":18},
             {"part":"t03-three","set":"pr","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerT03ThreeReplicas$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"disk":4,"timeout":14},
             {"part":"t03-two","set":"pr","edition":"EnterpriseDeveloper","instances":3,"tests":"^TestSQLServerT03TwoReplicas$","instanceset":"","rg":false,"envtest":false,"host":false,"longname":false,"disk":4,"timeout":20},

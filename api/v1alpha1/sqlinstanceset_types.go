@@ -153,9 +153,16 @@ type ServerLoginSpec struct {
 
 // FailoverSpec holds detection and fencing settings (used by SQLOP-6).
 type FailoverSpec struct {
+	// Automatic set to false switches automatic failover off for the set. Its default (true) arms
+	// nothing by itself: automaticOptIn must also be true (SQLOP-6).
 	// +kubebuilder:default=true
 	// +optional
 	Automatic *bool `json:"automatic,omitempty"`
+	// AutomaticOptIn is the explicit per-set opt-in to automatic failover (SQLOP-6): the operator
+	// promotes a copy on its own only for sets with automaticOptIn true, automatic not false, and
+	// the operator flag --allow-automatic-failover. Off by default, so the flag alone arms no set.
+	// +optional
+	AutomaticOptIn bool `json:"automaticOptIn,omitempty"`
 	// +kubebuilder:default=2
 	// +optional
 	ProbeIntervalSeconds int32 `json:"probeIntervalSeconds,omitempty"`
