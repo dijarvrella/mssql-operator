@@ -898,12 +898,7 @@ func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*Member
 		if a.recovering(c.clock()) {
 			local.DBState = stateRECOVERING
 		}
-		if a.role != rolePRIMARY {
-			// a secondary's own row: connected to a primary only while one is up and reachable
-			if p := c.primaryOf(name); p == nil || c.disconnect[m.server] || c.disconnect[p.server] {
-				local.Connected = "DISCONNECTED"
-			}
-		}
+		local.Connected = c.ownConnected(m, name, a)
 		if c.nullLocalLSN[m.server] {
 			local.LastHardened, local.EndOfLog = "", ""
 		}
@@ -967,6 +962,18 @@ func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*Member
 		snap.Groups[name] = gi
 	}
 	return snap, nil
+}
+
+// ownConnected is a member's own connected_state_desc: a secondary is connected to a primary only
+// while one is up and reachable (SQLOP-6).
+func (c *fakeCluster) ownConnected(m *fakeMember, ag string, a *fakeAG) string {
+	if a.role == rolePRIMARY {
+		return connCONNECTED
+	}
+	if p := c.primaryOf(ag); p == nil || c.disconnect[m.server] || c.disconnect[p.server] {
+		return "DISCONNECTED"
+	}
+	return connCONNECTED
 }
 
 func (c *fakeCluster) kinds(host string) []string {

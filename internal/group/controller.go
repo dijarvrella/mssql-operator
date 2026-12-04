@@ -1083,24 +1083,7 @@ func (r *Reconciler) drive(ctx context.Context, st *state) (time.Duration, error
 		return r.continueDemoteStale(ctx, st)
 	}
 	if len(prims) > 1 {
-		// Two members claim PRIMARY: the client address is withdrawn. When the recorded generation
-		// proves which one is legitimate (the operator promoted it, under a higher epoch), the
-		// other is demoted with the sequence proven on real SQL Server; otherwise a person decides.
-		if stale, legit := st.stalePrimary(prims); stale != "" {
-			// With automatic failover active the demotion is part of it: the returned old primary of
-			// a failover is fenced (OFFLINE at once) the same way (SQLOP-6, design 3.6a).
-			if r.AllowAutomaticResync || r.failoverActive(st.set) {
-				return r.startDemoteStale(ctx, st, stale, legit)
-			}
-			// D1: the demotion of a stale primary is automatic only with --allow-automatic-resync
-			msg := fmt.Sprintf("members %s report PRIMARY for %s; %s is the legitimate primary (the operator promoted it, higher epoch) and %s is stale. "+
-				"Automatic demotion is off (--allow-automatic-resync, or automatic failover active): nothing is sent; the address is withdrawn. It would send on %s: OFFLINE, then (only if %s holds nothing beyond the fork LSN %s) SET (ROLE = SECONDARY) and a gated RESUME. %s",
-				strings.Join(prims, ", "), st.ag, legit, stale, stale, stale, nz(g.Status.ForkLSN, "unknown"), stalePrimaryText(st, prims))
-			setCond(g, CondAutomaticRemedyOff, metav1.ConditionTrue, "ReportOnly", msg)
-			return r.block(st, reasonTwoPrimaries, msg)
-		}
-		return r.block(st, reasonTwoPrimaries, fmt.Sprintf("members %s all report PRIMARY for %s; the client address is emptied and nothing is changed. %s",
-			strings.Join(prims, ", "), st.ag, stalePrimaryText(st, prims)))
+		return r.twoPrimaries(ctx, st, prims)
 	}
 	if msg := st.acceptPrimary(prims); msg != "" {
 		return r.block(st, "PrimaryClaimedElsewhere", msg)
@@ -1140,13 +1123,7 @@ func (r *Reconciler) drive(ctx context.Context, st *state) (time.Duration, error
 	case !exists:
 		return r.block(st, "GroupMissing", fmt.Sprintf("availability group %s was bootstrapped but no member reports it; the operator never re-creates it. A person checks what happened", st.ag))
 	case len(prims) == 0:
-		if d, done, err := r.automaticFailover(ctx, st); done || err != nil {
-			return d, err
-		}
-		if _, recObserved := st.snaps[g.Status.Primary]; !recObserved && g.Status.Primary != "" {
-			return r.primaryUnobserved(st)
-		}
-		return r.block(st, "NoPrimary", "no member that answered reports PRIMARY for "+st.ag+". "+manualRecovery(st, ""))
+		return r.noPrimary(ctx, st)
 	}
 	if d, done, err := r.membership(ctx, st); done || err != nil {
 		return d, err
@@ -1167,6 +1144,42 @@ func (r *Reconciler) drive(ctx context.Context, st *state) (time.Duration, error
 		return 0, err
 	}
 	return r.maybeStartMove(ctx, st)
+}
+
+// twoPrimaries handles two or more members claiming PRIMARY.
+func (r *Reconciler) twoPrimaries(ctx context.Context, st *state, prims []string) (time.Duration, error) {
+	g := st.g
+	// Two members claim PRIMARY: the client address is withdrawn. When the recorded generation
+	// proves which one is legitimate (the operator promoted it, under a higher epoch), the
+	// other is demoted with the sequence proven on real SQL Server; otherwise a person decides.
+	if stale, legit := st.stalePrimary(prims); stale != "" {
+		// With automatic failover active the demotion is part of it: the returned old primary of
+		// a failover is fenced (OFFLINE at once) the same way (SQLOP-6, design 3.6a).
+		if r.AllowAutomaticResync || r.failoverActive(st.set) {
+			return r.startDemoteStale(ctx, st, stale, legit)
+		}
+		// D1: the demotion of a stale primary is automatic only with --allow-automatic-resync
+		msg := fmt.Sprintf("members %s report PRIMARY for %s; %s is the legitimate primary (the operator promoted it, higher epoch) and %s is stale. "+
+			"Automatic demotion is off (--allow-automatic-resync, or automatic failover active): nothing is sent; the address is withdrawn. It would send on %s: OFFLINE, then (only if %s holds nothing beyond the fork LSN %s) SET (ROLE = SECONDARY) and a gated RESUME. %s",
+			strings.Join(prims, ", "), st.ag, legit, stale, stale, stale, nz(g.Status.ForkLSN, "unknown"), stalePrimaryText(st, prims))
+		setCond(g, CondAutomaticRemedyOff, metav1.ConditionTrue, "ReportOnly", msg)
+		return r.block(st, reasonTwoPrimaries, msg)
+	}
+	return r.block(st, reasonTwoPrimaries, fmt.Sprintf("members %s all report PRIMARY for %s; the client address is emptied and nothing is changed. %s",
+		strings.Join(prims, ", "), st.ag, stalePrimaryText(st, prims)))
+}
+
+// noPrimary: no member reports PRIMARY. Automatic failover when it is active and safe
+// (failover.go); otherwise the recorded primary is unobserved (address kept) or the group is
+// Blocked with the manual steps.
+func (r *Reconciler) noPrimary(ctx context.Context, st *state) (time.Duration, error) {
+	if d, done, err := r.automaticFailover(ctx, st); done || err != nil {
+		return d, err
+	}
+	if _, recObserved := st.snaps[st.g.Status.Primary]; !recObserved && st.g.Status.Primary != "" {
+		return r.primaryUnobserved(st)
+	}
+	return r.block(st, "NoPrimary", "no member that answered reports PRIMARY for "+st.ag+". "+manualRecovery(st, ""))
 }
 
 // membersObserved: every placement member's snapshot was read in this pass.
