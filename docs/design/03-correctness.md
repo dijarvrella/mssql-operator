@@ -626,8 +626,10 @@ wait). Condition `FailoverSuspect` mirrors it and is set False on every pass wit
 `NeedsPerson`). The candidates are the copies the old primary itself last showed CONNECTED, SYNCHRONIZED, not
 suspended, with REQUIRED >= 1 as the primary's own snapshot reports it (`status.replicas[].promotable`). That
 confirmation must be at most 90 s old (`status.promotableObservedAt`, written on every pass that reads the
-primary as PRIMARY) and is cleared, not carried, on a pass in which the primary is not read while another
-member reports itself CONNECTED (it may still commit then). The target is the promotable copy with the
+primary as PRIMARY), so flags carried while the primary may still commit unseen expire. A copy that reads
+itself CONNECTED but not SYNCHRONIZED (or suspended) loses its flag at once. CONNECTED alone does not clear
+the flags: peers report CONNECTED for some seconds after their primary died (session timeout; real-SQL run
+47411694703 cleared them that way and blocked a valid failover). The target is the promotable copy with the
 highest own LSN (tie: the preferred primary, then the name; among equal copies the first that is Placeable and
 has its Resource Governor configuration). If a copy that was NOT confirmed is ahead of it, the flags are stale:
 `NeedsPerson`, nothing is promoted. The restarted member of `RestartedInPlace` is not re-promoted (its own LSN

@@ -2185,21 +2185,23 @@ func (st *state) replicaStatuses() ([]sqlv1alpha1.GroupReplicaStatus, bool, []st
 		reps = append(reps, rs)
 	}
 	// Promotable is the old primary's last word (design 3.1 mechanism 2): while the recorded
-	// primary is not observed as PRIMARY (lost, restarted RESOLVING) and no other member reports
-	// itself CONNECTED to a primary, nobody can commit, so what it last showed stays recorded for
-	// automatic failover's choice (failover.go) instead of being cleared by a pass that cannot see
-	// it. A member that reports itself CONNECTED while the primary is not read means the primary
-	// may still commit: the flags are no evidence any more and are cleared (review B1). Not during
-	// a move: the new primary decides there.
+	// primary is not observed as PRIMARY (lost, restarted RESOLVING), what it last showed stays
+	// recorded for automatic failover's choice (failover.go) instead of being cleared by a pass that
+	// cannot see it. It is evidence only for promotableMaxAge after status.promotableObservedAt
+	// (refreshed only by a pass that reads the primary as PRIMARY), so flags kept while the primary
+	// may still commit unseen expire (review B1). A peer that reads itself CONNECTED but not
+	// SYNCHRONIZED (or suspended) now loses its flag: that is fresher evidence than the primary's.
+	// Peers report CONNECTED for some seconds after their primary died (session timeout), so
+	// CONNECTED alone does not clear the flags (run 47411694703). Not during a move: the new
+	// primary decides there.
 	if roles[g.Status.Primary] != rolePRIMARY && !isMove(g.Status.Transition) {
 		prev := map[string]bool{}
 		for _, o := range st.orig.Status.Replicas {
 			prev[o.Member] = o.Promotable
 		}
-		keep := !st.othersConnected()
 		for i := range reps {
-			if reps[i].Member != g.Status.Primary {
-				reps[i].Promotable = keep && prev[reps[i].Member]
+			if m := reps[i].Member; m != g.Status.Primary {
+				reps[i].Promotable = prev[m] && !st.ownLagging(m)
 			}
 		}
 	}
@@ -2215,17 +2217,15 @@ func (st *state) primaryRequired() int32 {
 	return -1
 }
 
-// othersConnected: a member other than the recorded primary reports itself CONNECTED to a primary.
-func (st *state) othersConnected() bool {
-	for _, m := range st.members {
-		if m == st.g.Status.Primary {
-			continue
-		}
-		if s := st.snaps[m]; s != nil && s.Groups[st.ag] != nil && s.Groups[st.ag].Local().Connected == connCONNECTED {
-			return true
-		}
+// ownLagging: member m's own row, read now, shows it CONNECTED to a primary but not SYNCHRONIZED
+// or suspended (an empty synchronization state is no evidence either way).
+func (st *state) ownLagging(m string) bool {
+	s := st.snaps[m]
+	if s == nil || s.Groups[st.ag] == nil {
+		return false
 	}
-	return false
+	l := s.Groups[st.ag].Local()
+	return l.Connected == connCONNECTED && (l.Suspended || (l.SyncState != "" && l.SyncState != stateSYNCED))
 }
 
 // watchEpoch checks the recorded primary's sequence number against the last one seen (persisted,

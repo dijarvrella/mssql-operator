@@ -77,13 +77,13 @@ func TestEnvAutomaticFailoverNonPromotableCopyAhead(t *testing.T) {
 	}
 }
 
-// B1 (b): the operator cannot read the primary for over a minute while both secondaries still
-// report CONNECTED (it may still commit); the promotable flags of before are no evidence when it
-// then dies.
+// B1 (b): the operator cannot read the primary for longer than promotableMaxAge while both
+// secondaries still report CONNECTED (it may still commit); the promotable flags of before are no
+// evidence when it then dies.
 func TestEnvAutomaticFailoverStalePromotableFlags(t *testing.T) {
 	h, _ := failoverHarness(t, true)
 	h.setFake(func(c *fakeCluster) { c.opCut = map[string]bool{ipB: true} })
-	h.runFor(75, nil)
+	h.runFor(100, nil)
 	if f := h.forces(); len(f) != 0 {
 		t.Fatalf("promoted while the secondaries still see the primary: %v", f)
 	}
@@ -93,7 +93,7 @@ func TestEnvAutomaticFailoverStalePromotableFlags(t *testing.T) {
 	})
 	g := h.runFor(30, nil)
 	if f := h.forces(); len(f) != 0 {
-		t.Fatalf("promoted on promotable flags not confirmed by the primary for over a minute: %v", f)
+		t.Fatalf("promoted on promotable flags not confirmed by the primary for over %s: %v", promotableMaxAge, f)
 	}
 	if c := cond(g, CondAutomaticFailover); c == nil || c.Reason != failoverNeedsPerson {
 		t.Fatalf("AutomaticFailover %+v", c)
