@@ -1680,6 +1680,32 @@ func TestEnvPlannedMovesNeedOperatorFlag(t *testing.T) {
 	}
 }
 
+// SQLOP-6: spec.failover.automatic (default true) is reported as NOT active without
+// --allow-automatic-failover, Active with it, and DisabledBySpec when false.
+func TestEnvAutomaticFailoverNeedsOperatorFlag(t *testing.T) {
+	h := newHarness(t)
+	h.reconcile()
+	c := apimeta.FindStatusCondition(h.fresh().Status.Conditions, CondAutomaticFailover)
+	if c == nil || c.Status != metav1.ConditionFalse || c.Reason != "RefusedWithoutFlag" || !strings.Contains(c.Message, "NOT active") {
+		t.Fatalf("not-active report expected: %+v", c)
+	}
+	h.r.AllowAutomaticFailover = true
+	h.reconcile()
+	if c := apimeta.FindStatusCondition(h.fresh().Status.Conditions, CondAutomaticFailover); c == nil || c.Status != metav1.ConditionTrue || c.Reason != "Active" {
+		t.Fatalf("active with the flag: %+v", c)
+	}
+	set := h.fresh()
+	off := false
+	set.Spec.Failover.Automatic = &off
+	if err := k8sClient.Update(context.Background(), set); err != nil {
+		t.Fatal(err)
+	}
+	h.reconcile()
+	if c := apimeta.FindStatusCondition(h.fresh().Status.Conditions, CondAutomaticFailover); c == nil || c.Status != metav1.ConditionFalse || c.Reason != "DisabledBySpec" {
+		t.Fatalf("disabled by spec: %+v", c)
+	}
+}
+
 // SQLOP-18: a member's own size is applied to that member only (only its StatefulSet template
 // changes, so only it is restarted by the staged rollout), and a size below the recommendations is
 // accepted and reported with SizingBelowRecommended and one Warning event.

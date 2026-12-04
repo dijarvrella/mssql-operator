@@ -208,6 +208,9 @@ type fakeCluster struct {
 	async map[string]bool
 	// volume answers VolumeSQL per server: total and available bytes (unset: 1 TiB, half free).
 	volume map[string][2]int64
+	// opCut: the operator cannot reach these hosts (its checks fail) while the instances run and
+	// replicate normally (SQLOP-6: a path problem is not a lost primary).
+	opCut map[string]bool
 }
 
 func newFakeCluster() *fakeCluster {
@@ -318,6 +321,9 @@ func (c *fakeCluster) Exec(_ context.Context, t instanceset.Target, batch string
 	m := c.byHost[t.Host]
 	if m == nil || m.down {
 		return errors.New("connection refused")
+	}
+	if c.opCut[t.Host] {
+		return errors.New("dial tcp: i/o timeout")
 	}
 	c.settle()
 	k := kind(batch)
@@ -867,6 +873,9 @@ func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*Member
 	if m == nil || m.down {
 		return nil, errors.New("connection refused")
 	}
+	if c.opCut[t.Host] {
+		return nil, errors.New("dial tcp: i/o timeout")
+	}
 	if m.contended {
 		return nil, contendedErr
 	}
@@ -888,6 +897,12 @@ func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*Member
 			SessionTimeout: c.timeout(name, m.server), Mode: c.mode(m.server)}
 		if a.recovering(c.clock()) {
 			local.DBState = stateRECOVERING
+		}
+		if a.role != rolePRIMARY {
+			// a secondary's own row: connected to a primary only while one is up and reachable
+			if p := c.primaryOf(name); p == nil || c.disconnect[m.server] || c.disconnect[p.server] {
+				local.Connected = "DISCONNECTED"
+			}
 		}
 		if c.nullLocalLSN[m.server] {
 			local.LastHardened, local.EndOfLog = "", ""

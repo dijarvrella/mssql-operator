@@ -79,7 +79,7 @@ func epoch(seq string) (uint64, bool) {
 // primary, or, while a planned move is past its promoting statement (persisted before it was sent),
 // the move's target.
 func (st *state) legitimatePrimary() string {
-	if t := st.g.Status.Transition; t != nil && t.Kind == KindPlannedMove &&
+	if t := st.g.Status.Transition; isMove(t) &&
 		(t.Step == StepPromote || t.Step == StepOldSecondary) {
 		return t.To
 	}
@@ -105,6 +105,19 @@ func (st *state) stalePrimary(prims []string) (string, string) {
 	if !ok {
 		return "", ""
 	}
+	// Both must hold THIS group (the same group_id): a member holding another group of the same
+	// name (an earlier CREATE) is never taken for its stale primary (review of PR #38).
+	gid := func(m string) string {
+		if s := st.snaps[m]; s != nil && s.Groups[st.ag] != nil {
+			return s.Groups[st.ag].GroupID
+		}
+		return ""
+	}
+	for _, p := range prims {
+		if gid(p) == "" || !strings.EqualFold(gid(p), gid(rec)) {
+			return "", ""
+		}
+	}
 	for _, p := range prims {
 		if p == rec {
 			continue
@@ -124,7 +137,7 @@ func (st *state) stalePrimary(prims []string) (string, string) {
 // incident; a person can still run FAILOVER by hand) ends here: its target is the legitimate primary.
 func (r *Reconciler) startDemoteStale(ctx context.Context, st *state, stale, legit string) (time.Duration, error) {
 	g := st.g
-	if t := g.Status.Transition; t != nil && t.Kind == KindPlannedMove {
+	if t := g.Status.Transition; isMove(t) {
 		msg := fmt.Sprintf("%s -> %s: %s was promoted (higher epoch) but %s still reports PRIMARY; the client address is withdrawn, the move ends and %s is demoted by the returned-primary recovery", t.From, t.To, t.To, stale, stale)
 		setCond(g, CondMove, metav1.ConditionFalse, "OldPrimaryNotDemoted", msg)
 		r.event(g, corev1.EventTypeWarning, "PlannedMoveOldPrimaryNotDemoted", msg)

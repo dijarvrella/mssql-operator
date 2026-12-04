@@ -56,9 +56,13 @@ young, because aborting there would leave nobody primary and the database withou
 the direction that restores service. The move still blocks (and sends nothing) when any of its checks
 fails.
 
-## 13.4 Until SQLOP-6: what a person sees and does
+## 13.4 Without automatic failover: what a person sees and does
 
-The group controller does no unplanned failover. The client address is withdrawn only on positive
+Automatic failover (SQLOP-6, design 3.6a) acts only with `--allow-automatic-failover` and
+`spec.failover.automatic`; without both, or in a state it refuses (`AutomaticFailover` reason `Waiting` or
+`NeedsPerson`), the group controller does no unplanned failover and this section applies. Before adding the
+flag: the real-SQL part `automatic-failover` green on the exact image, then the dev failure tests (pod delete,
+SQL process kill, network cut of the primary's member), recorded in the work item. The client address is withdrawn only on positive
 evidence (section 2.3); a recorded primary that cannot be read keeps its address and shows
 `PrimaryUnobserved` (since when). States in which nobody is primary, what the group shows, and what a
 person does (every Blocked message names the statements, including the `external_cluster` session

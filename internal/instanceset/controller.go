@@ -61,6 +61,9 @@ const (
 	CondRolloutBlocked       = "RolloutBlocked"
 	CondPlannedMoves         = "PlannedMovesAllowed"
 
+	// CondAutomaticFailover says whether spec.failover.automatic is acted on (SQLOP-6).
+	CondAutomaticFailover = "AutomaticFailover"
+
 	// CondSizingBelowRecommended is True when a member's effective size is accepted but below a
 	// recommended rule (Burstable QoS, small memory margins); its reason names each member and rule.
 	CondSizingBelowRecommended = "SizingBelowRecommended"
@@ -70,6 +73,11 @@ const (
 const PlannedMovesRefusedMessage = "spec.failover.plannedMoves=true is refused: the operator runs without --allow-planned-moves. " +
 	"The planned move has not run on two real SQL Servers yet; the flag is set only after design tests T01 and T03 pass " +
 	"in the test environment (docs/design/13-deployment-notes.md)"
+
+// AutomaticFailoverRefusedMessage explains why spec.failover.automatic=true is not acted on.
+const AutomaticFailoverRefusedMessage = "spec.failover.automatic=true is NOT active: the operator runs without --allow-automatic-failover. " +
+	"A lost or restarted primary leaves its groups without a primary until a person runs the steps the group's Blocked / " +
+	"PrimaryUnobserved condition names (docs/design/13-deployment-notes.md 13.4)"
 
 // AnnotationEndpointFenced lists members (comma separated) whose database mirroring endpoint is
 // stopped on purpose (fencing, SQLOP-6). The operator never starts or alters their endpoint.
@@ -130,6 +138,9 @@ type Reconciler struct {
 	// spec.failover.plannedMoves=true is refused (condition PlannedMovesAllowed=False) and never
 	// acted on: the planned move has not run on real SQL Server yet (design tests T01, T03).
 	AllowPlannedMoves bool
+	// AllowAutomaticFailover is the operator flag --allow-automatic-failover. Without it
+	// spec.failover.automatic=true is reported as not active (condition AutomaticFailover=False).
+	AllowAutomaticFailover bool
 
 	// conflicts counts consecutive optimistic-lock conflicts per set for a capped backoff.
 	conflicts sync.Map
@@ -213,6 +224,17 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		r.setCondition(set, CondPlannedMoves, metav1.ConditionTrue, "Allowed", "planned moves enabled by spec and by --allow-planned-moves")
 	default:
 		r.setCondition(set, CondPlannedMoves, metav1.ConditionFalse, "Disabled", "spec.failover.plannedMoves is false")
+	}
+	switch {
+	case set.Spec.Failover.Automatic != nil && !*set.Spec.Failover.Automatic:
+		r.setCondition(set, CondAutomaticFailover, metav1.ConditionFalse, "DisabledBySpec", "spec.failover.automatic is false: a lost primary waits for a person")
+	case !r.AllowAutomaticFailover:
+		r.setCondition(set, CondAutomaticFailover, metav1.ConditionFalse, "RefusedWithoutFlag", AutomaticFailoverRefusedMessage)
+	case Edition(set).IsStandard():
+		r.setCondition(set, CondAutomaticFailover, metav1.ConditionFalse, "NotSupported", "Standard edition: automatic failover cannot be proven lossless (no REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT)")
+	default:
+		r.setCondition(set, CondAutomaticFailover, metav1.ConditionTrue, "Active",
+			"automatic failover enabled by spec and by --allow-automatic-failover (three-replica Enterprise groups; see each group's AutomaticFailover condition)")
 	}
 
 	if err := r.reconcileChildren(ctx, st); err != nil {

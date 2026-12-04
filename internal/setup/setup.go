@@ -54,6 +54,10 @@ type Options struct {
 	// (both default false): without them the group controller only reports those remedies.
 	AllowAutomaticResync bool
 	AllowAutomaticRejoin bool
+	// AllowAutomaticFailover is --allow-automatic-failover (default false; no manifest sets it):
+	// with SQLInstanceSet spec.failover.automatic, promote a synchronized copy when a primary is
+	// lost or restarted in place (SQLOP-6).
+	AllowAutomaticFailover bool
 	// MemberCheckGrace is --member-check-grace (default 60 s): how long the checks of a member
 	// that answered before may fail before a group reports it unobserved. MemberCheckSlow is
 	// --member-check-slow (default 2 s): a check answered after more than this is reported slow.
@@ -102,6 +106,7 @@ func Controllers(mgr ctrl.Manager, opts Options) error {
 		r.Coordinator = group.Coordinator{Reader: mgr.GetAPIReader(), Writer: mgr.GetClient(), AllowPlannedMoves: opts.AllowPlannedMoves}
 	}
 	r.AllowPlannedMoves = opts.AllowPlannedMoves
+	r.AllowAutomaticFailover = opts.AllowAutomaticFailover
 	r.OperatorNamespace = opts.OperatorNamespace
 	if r.Recorder == nil {
 		r.Recorder = mgr.GetEventRecorder("sqlinstanceset-controller")
@@ -116,6 +121,7 @@ func Controllers(mgr ctrl.Manager, opts Options) error {
 	gr.AllowPlannedMoves = opts.AllowPlannedMoves
 	gr.AllowAutomaticResync = opts.AllowAutomaticResync
 	gr.AllowAutomaticRejoin = opts.AllowAutomaticRejoin
+	gr.AllowAutomaticFailover = opts.AllowAutomaticFailover
 	gr.CheckGrace, gr.CheckSlow, gr.CheckBackground = opts.MemberCheckGrace, opts.MemberCheckSlow, opts.MemberCheckBackground
 	gr.AllowCopyMoves = opts.AllowCopyMoves
 	gr.FaultAt = opts.CopyMoveFaultAt

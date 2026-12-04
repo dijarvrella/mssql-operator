@@ -1505,7 +1505,7 @@ func (r *Reconciler) resync(ctx context.Context, st *state, t *sqlv1alpha1.Group
 			return 0, err
 		}
 	}
-	if age > resyncTimeout {
+	if age > resyncBound(t) {
 		st.observe(t, "resync bound reached: "+missing, r.now())
 		if !st.acceptsWrites(to) {
 			// Not Done-degraded: no secondary is synchronized and the primary refuses writes (msg
@@ -1521,7 +1521,7 @@ func (r *Reconciler) resync(ctx context.Context, st *state, t *sqlv1alpha1.Group
 		msg := fmt.Sprintf("%s -> %s: %s is the primary and accepts writes; after %s not every replica is SYNCHRONIZED on %s: %s. The move ended degraded: "+
 			"Protected=False, planned moves of this group are refused until every replica is SYNCHRONIZED; restarts of members that hold "+
 			"no primary of it stay allowed; the operator keeps working on the replica(s) (bounded rounds, then the rejoin) and reports "+
-			"the rest (ReplicaDisconnected, ResyncNeedsRejoin). %s", from, to, to, resyncTimeout, to, missing, strings.Join(lr.notes, "; "))
+			"the rest (ReplicaDisconnected, ResyncNeedsRejoin). %s", from, to, to, resyncBound(t), to, missing, strings.Join(lr.notes, "; "))
 		setCond(g, CondResyncIncomplete, metav1.ConditionTrue, "MoveEndedDegraded", msg)
 		return r.endMove(ctx, st, to, "DoneDegraded", msg, false)
 	}

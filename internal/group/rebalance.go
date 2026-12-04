@@ -135,7 +135,7 @@ func groupOpen(g *sqlv1alpha1.SQLDatabaseGroup) (sqlv1alpha1.LayoutAction, bool)
 			kind = sqlv1alpha1.CopyChangeMove
 		}
 		la.Kind, la.From, la.To = kind, from, to
-	case g.Status.Transition != nil && g.Status.Transition.Kind == KindPlannedMove:
+	case isMove(g.Status.Transition):
 		la.Kind, la.From, la.To = placement.KindMovePrimary, g.Status.Transition.From, g.Status.Transition.To
 		if g.Status.Transition.StartedAt != nil {
 			la.Since = *g.Status.Transition.StartedAt

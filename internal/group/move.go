@@ -326,7 +326,7 @@ func (r *Reconciler) continueMove(ctx context.Context, st *state) (time.Duration
 	}
 	for range limit {
 		before := st.g.Status.Transition
-		if before == nil || before.Kind != KindPlannedMove {
+		if !isMove(before) {
 			return d, err
 		}
 		step := before.Step
@@ -375,6 +375,10 @@ func (r *Reconciler) moveStep(ctx context.Context, st *state) (time.Duration, er
 		}
 		return offlineBegin(ctx, mv)
 	case StepResync, StepResume:
+		if t.Kind == KindFailover {
+			// the remaining replicas join the new primary at once (failover.go)
+			r.failoverSetRoles(ctx, st, &t, to)
+		}
 		return r.resync(ctx, st, &t, mv.age)
 	}
 	if d, ok, err := offlineForceStep(ctx, mv); ok {

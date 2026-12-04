@@ -66,7 +66,7 @@ func main() {
 	var allowPlannedMoves bool
 	var allowCopyMoves bool
 	var testFaultInjection bool
-	var allowAutomaticResync, allowAutomaticRejoin bool
+	var allowAutomaticResync, allowAutomaticRejoin, allowAutomaticFailover bool
 	var moveSourcesFile string
 	var capacitySampler bool
 	var groupConcurrency, moveConcurrency int
@@ -110,6 +110,11 @@ func main() {
 		"Let the operator rejoin a replica by itself (REMOVE REPLICA, DROP AVAILABILITY GROUP on that member, "+
 			"log restore, ADD REPLICA, JOIN, attach) for groups that also opt in (spec.resync.automaticRejoin). "+
 			"Off by default: it only reports.")
+	flag.BoolVar(&allowAutomaticFailover, "allow-automatic-failover", false,
+		"Let the operator promote a synchronized copy by itself when a group's primary is lost (it does not answer and "+
+			"every other member reports itself disconnected from it) or restarted in place (RESOLVING, nobody PRIMARY), for "+
+			"SQLInstanceSets with spec.failover.automatic (three-replica Enterprise groups; design 03-correctness.md 3.6a). "+
+			"Off by default: the set reports AutomaticFailover=False and a person runs the printed steps.")
 	flag.DurationVar(&memberCheckGrace, "member-check-grace", 60*time.Second,
 		"How long the member checks of a member that answered before may fail (or lose a lock: contended) "+
 			"before its groups report it "+
@@ -251,6 +256,7 @@ func main() {
 		CopyMoveFaultAt:         faultAt(testFaultInjection),
 		AllowAutomaticResync:    allowAutomaticResync,
 		AllowAutomaticRejoin:    allowAutomaticRejoin,
+		AllowAutomaticFailover:  allowAutomaticFailover,
 		MemberCheckGrace:        memberCheckGrace,
 		MemberCheckSlow:         memberCheckSlow,
 		MemberCheckBackground:   memberCheckBackground,

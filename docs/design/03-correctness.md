@@ -593,6 +593,99 @@ three-replica default is expected to be writable at once once the remaining seco
 If the three-replica case also waits for the old primary, U2 applies there too (remove the dead replica, keep
 REQUIRED 1 with the remaining secondary).
 
+### 3.6a As built (SQLOP-6): automatic failover, the minimum that is safe for the pilot
+
+Scope: Enterprise, three replicas, REQUIRED 1, `CLUSTER_TYPE = EXTERNAL`. Code: `internal/group/failover.go`;
+tests: `failover_env_test.go` (fake cluster + envtest), `sqlserver_failover_auto_test.go` (real SQL, workflow
+part `automatic-failover`). The design note is on issue #20.
+
+**Switches.** Acts only with the operator flag `--allow-automatic-failover` (default off; no manifest sets it)
+AND `SQLInstanceSet.spec.failover.automatic` (CRD default true). Without the flag the set shows
+`AutomaticFailover=False / RefusedWithoutFlag` ("NOT active") and every group in question shows the same
+condition next to its manual text (13.4): the spec never claims what the operator does not do.
+`automatic: false` gives `DisabledBySpec`. Standard edition and two-replica groups: `NotSupported` (no REQUIRED
+on Standard, C13; two replicas need REMOVE REPLICA, C12).
+
+**Triggers** (no open transition, no member reports PRIMARY):
+1. `PrimaryLost`: the recorded primary does not answer the operator (no snapshot or no pod IP) AND every other
+   member that answers reports, in its own row, that it is not CONNECTED to a primary. If any still reports
+   CONNECTED, the primary can still commit (an operator path problem, design 3.8 row 4): nothing is done. If no
+   member answers, the operator may be the isolated one: nothing is done. This evidence also lifts the
+   member-check hold (SQLOP-21) for the recorded primary: a slow primary is still connected to its secondaries.
+2. `RestartedInPlace`: the recorded primary answers with role RESOLVING or SECONDARY (the dev crusters-test
+   case, `_work/sqlop-prod/research/dev-drift.md`).
+
+A trigger must hold for `FailoverConfirm` (5 s, condition `FailoverSuspect`, measured on the operator's clock)
+before anything is sent. Left out on purpose: a PRIMARY whose database is not ONLINE/READ_WRITE (gray failure)
+is reported, never failed over automatically.
+
+**Target (never a copy that could lack an acknowledged write).** `status.replicas[].promotable` is the old
+primary's last word: true for a copy the primary showed CONNECTED, SYNCHRONIZED, not suspended with REQUIRED
+>= 1. While the recorded primary is not observed as PRIMARY it is kept, not cleared (nobody can commit then).
+Candidates are those copies; EVERY one must answer now (a silent promotable copy may be the most advanced:
+`Waiting`); none may report an epoch above the recorded `status.sequenceNumber` (someone else changed roles:
+`NeedsPerson`); the target is the one with the highest own `last_hardened_lsn` (C9), tie: the spec's
+preferred primary, then the name; it must be Placeable and have its Resource Governor configuration. No
+promotable copy (both secondaries were suspended or seeding): `NeedsPerson`; the manual text (13.4) applies.
+This also covers the in-place restart: the restarted member is not re-promoted (its own LSN as a RESOLVING
+replica is undocumented, 3.5.1); a synchronized secondary is, and the restarted member rejoins it (C10).
+
+**Sequence** (transition kind `Failover`, the planned move's steps from Promote on):
+1. Generation + 1 with the optimistic lock and the transition `{Failover, from, to, step Promote,
+   candidates}`; the address is withdrawn. A conflict sends nothing.
+2. Fork LSN = the target's own `last_hardened_lsn`; `FORCE_FAILOVER_ALLOW_DATA_LOSS` on the target, resent
+   while it is not PRIMARY (the candidates' LSNs checked again each time), 60 s, then `PlannedMoveStalled`.
+3. Target observed PRIMARY: it is recorded, its epoch change is the operator's own (no `EpochChanged`), and
+   in the same reconcile every other member that answers and has not joined it (RESOLVING, or SECONDARY not
+   shown CONNECTED by the new primary) gets `SET (ROLE = SECONDARY)` (again every 5 s while that holds).
+   This attaches the remaining secondary to the new primary at once (PR #28 FN1-FN9).
+4. The move's resynchronization ladder (3.5.2: gated RESUME judged from the new primary's rows, rounds,
+   rejoin if allowed). The address is published once one secondary is SYNCHRONIZED (REQUIRED 1, msg 988
+   until then). Done after the settle interval; the bound is 5 min (the old primary has to restart and
+   recover), then Done-degraded with the ladder of normal operation continuing (which needs
+   `--allow-automatic-resync` to act: recommended together with this flag for the pilot).
+
+**Split brain.** The operator is the only arbiter (leader election + the generation write, 3.1); EXTERNAL
+never promotes itself. "Every member that answers reports itself disconnected" plus REQUIRED 1 means the old
+primary has no synchronized partner and cannot acknowledge a commit; step 3 attaches the remaining secondary
+to the new primary at once. An old primary that returns still PRIMARY is the stale-primary recovery of 3.7:
+with automatic failover active it runs without `--allow-automatic-resync` (OFFLINE at once, SET ROLE only
+when it holds nothing beyond the fork LSN, else `StaleHoldsBeyondFork` for a person), and the two-primaries
+proof now also requires both to hold the same `group_id` (the open item of 3.5.2).
+
+**Not built (residual risk, stated plainly).** The fence agent (3.4): an old primary cut off from its peers
+but reachable by clients can serve stale reads on connections it already has until it returns and is taken
+OFFLINE; its writes are fenced by REQUIRED 1. Two-replica and Standard automatic failover. Gray failures.
+`maxParallelRoleChanges` across groups (each group fails over in its own reconcile). T45 (lowering REQUIRED or
+asynchronous commit on a lost secondary).
+
+**Timing target.** Session timeout (10 s, peers report DISCONNECTED; a killed instance is seen at once) +
+confirmation 5 s + reconcile 2 s + FORCE (~0.1 s) and target recovery (2-3 s) + one secondary resynchronized
+(SET ROLE, recovery, gated RESUME: 2-10 s measured): first acknowledged write under 60 s. The real-SQL part
+fails above 60 s.
+
+**Operator down.** Nothing fails over while it is down (SQL keeps running, REQUIRED 1 keeps data safe, the
+slice keeps its address). The new leader (2 replicas, ~15 s lease) resumes an open `Failover` transition from
+its recorded step. A failover a person runs meanwhile is an unexplained epoch change (history lost).
+
+**What a person still does.** Every `NeedsPerson` / Blocked state (unreadable or no promotable copy, a higher
+epoch, `StaleHoldsBeyondFork`, `PlannedMoveStalled`, two primaries without proof); node replacement; the
+decision on writes held beyond the fork by a returned isolated primary.
+
+**Return to balance after recovery (owner's "self-healing"): the immediate follow-up, not in this change.**
+After a failover every moved primary stays on the survivor (dev drift, `dev-drift.md` points 2-3). Design: a
+group whose primary is not its preferred primary (`spec.placement.preferredPrimary`, else the planner's even
+spread), after an automatic failover (recorded in `status.primaryHistory`), is moved back with the existing
+planned move (OFFLINE, FORCE, ladder; T01) when ALL of: every member of the set Ready and its member check
+passing for 10 min; every replica of the group CONNECTED and SYNCHRONIZED on the primary for 10 min; no
+transition, copy change or Blocked condition on the group; `--allow-planned-moves` and
+`spec.failover.plannedMoves`; inside a maintenance window, or immediately when the set opts in with a new
+field `spec.failover.returnAfterFailover: Immediately | InWindow | Never` (default `InWindow`); one group at a
+time per set (the coordinator's `maxParallelRoleChanges` budget set to 1 for returns), each move Done before
+the next. Not built here because it needs an API field (generated CRD) and depends on `--allow-planned-moves`,
+which has not passed T01 on main yet (3.5.4); the planner's Primaries rule already does the in-window part when
+both planned-move switches are on.
+
 ## 3.7 The epoch trap and the non-demoting FAILOVER, avoided by construction
 
 - The trap needs two replicas that both believe they are PRIMARY, with the promoted one ahead in

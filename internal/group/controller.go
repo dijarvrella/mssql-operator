@@ -197,6 +197,13 @@ type Reconciler struct {
 	// REMOVE REPLICA / DROP AVAILABILITY GROUP on a member / restore / ADD / JOIN / attach. Off:
 	// reported only.
 	AllowAutomaticRejoin bool
+	// AllowAutomaticFailover is --allow-automatic-failover (plus SQLInstanceSet
+	// spec.failover.automatic): promote a synchronized copy when the primary is lost or restarted in
+	// place (failover.go). Off: condition AutomaticFailover=False and the manual text.
+	AllowAutomaticFailover bool
+	// setRoleAt: when failoverSetRoles last sent SET ROLE to a member (namespace/group/member).
+	setRoleMu sync.Mutex
+	setRoleAt map[string]time.Time
 	// CheckGrace (--member-check-grace) and CheckSlow (--member-check-slow) configure the member
 	// check of the snapshot cache SetupWithManager builds (SQLOP-21).
 	CheckGrace time.Duration
@@ -691,7 +698,7 @@ func (r *Reconciler) observe(ctx context.Context, st *state) error {
 // holdPass: held=true when the pass is held (SQLOP-21) and must end with res, err; otherwise it
 // clears MemberCheckFailing and the pass goes on.
 func (r *Reconciler) holdPass(ctx context.Context, st *state) (res ctrl.Result, err error, held bool) {
-	if len(st.held) > 0 && st.g.Status.Transition == nil && st.holdSafe() && !r.heldSeedTargetSilent(st) {
+	if len(st.held) > 0 && st.g.Status.Transition == nil && st.holdSafe() && !r.heldSeedTargetSilent(st) && !r.failoverBypassesHold(st) {
 		// SQLOP-21: a member that answered before failed its check, for less than the grace
 		// (--member-check-grace). One failed check is not evidence (a CPU-throttled member answers
 		// late now and then while every copy stays SYNCHRONIZED): this pass decides nothing and
@@ -701,6 +708,8 @@ func (r *Reconciler) holdPass(ctx context.Context, st *state) (res ctrl.Result, 
 		// that answered already show a primary question (holdSafe): drive and the endpoint act on
 		// it at once. Nor is a pass whose only held member is the target of the group's seed and
 		// has not answered for seedTargetSilent (SQLOP-24): the way back cancels the seed now.
+		// Nor a pass in which automatic failover is active and the held member is the recorded
+		// primary that every other member reports lost (SQLOP-6, failover.go).
 		// The pass reports that it was held (MemberCheckFailing) and writes nothing else (SQLOP-33).
 		r.markFailing(st)
 		r.statusNotWritten(st, "held")
@@ -1026,7 +1035,7 @@ func (st *state) acceptPrimary(prims []string) string {
 	}
 	recSnap, recObserved := st.snaps[rec]
 	recNotPrimary := rec == "" || (recObserved && (recSnap.Groups[st.ag] == nil || recSnap.Groups[st.ag].LocalRole != rolePRIMARY))
-	moving := g.Status.Transition != nil && g.Status.Transition.Kind == KindPlannedMove
+	moving := isMove(g.Status.Transition)
 	ourTarget := moving && g.Status.Transition.To == prims[0]
 	if !recNotPrimary && !ourTarget {
 		return fmt.Sprintf("member %s reports PRIMARY for %s but the recorded primary %s cannot be read; the client address is withdrawn and nothing is changed. "+
@@ -1078,12 +1087,14 @@ func (r *Reconciler) drive(ctx context.Context, st *state) (time.Duration, error
 		// proves which one is legitimate (the operator promoted it, under a higher epoch), the
 		// other is demoted with the sequence proven on real SQL Server; otherwise a person decides.
 		if stale, legit := st.stalePrimary(prims); stale != "" {
-			if r.AllowAutomaticResync {
+			// With automatic failover active the demotion is part of it: the returned old primary of
+			// a failover is fenced (OFFLINE at once) the same way (SQLOP-6, design 3.6a).
+			if r.AllowAutomaticResync || r.failoverActive(st.set) {
 				return r.startDemoteStale(ctx, st, stale, legit)
 			}
 			// D1: the demotion of a stale primary is automatic only with --allow-automatic-resync
 			msg := fmt.Sprintf("members %s report PRIMARY for %s; %s is the legitimate primary (the operator promoted it, higher epoch) and %s is stale. "+
-				"Automatic demotion is off (--allow-automatic-resync): nothing is sent; the address is withdrawn. It would send on %s: OFFLINE, then (only if %s holds nothing beyond the fork LSN %s) SET (ROLE = SECONDARY) and a gated RESUME. %s",
+				"Automatic demotion is off (--allow-automatic-resync, or automatic failover active): nothing is sent; the address is withdrawn. It would send on %s: OFFLINE, then (only if %s holds nothing beyond the fork LSN %s) SET (ROLE = SECONDARY) and a gated RESUME. %s",
 				strings.Join(prims, ", "), st.ag, legit, stale, stale, stale, nz(g.Status.ForkLSN, "unknown"), stalePrimaryText(st, prims))
 			setCond(g, CondAutomaticRemedyOff, metav1.ConditionTrue, "ReportOnly", msg)
 			return r.block(st, reasonTwoPrimaries, msg)
@@ -1096,7 +1107,7 @@ func (r *Reconciler) drive(ctx context.Context, st *state) (time.Duration, error
 	}
 
 	if t := g.Status.Transition; t != nil {
-		if t.Kind == KindPlannedMove {
+		if isMove(t) {
 			return r.continueMove(ctx, st)
 		}
 		// One-step transitions are idempotent: re-plan from what the members report.
@@ -1129,6 +1140,9 @@ func (r *Reconciler) drive(ctx context.Context, st *state) (time.Duration, error
 	case !exists:
 		return r.block(st, "GroupMissing", fmt.Sprintf("availability group %s was bootstrapped but no member reports it; the operator never re-creates it. A person checks what happened", st.ag))
 	case len(prims) == 0:
+		if d, done, err := r.automaticFailover(ctx, st); done || err != nil {
+			return d, err
+		}
 		if _, recObserved := st.snaps[g.Status.Primary]; !recObserved && g.Status.Primary != "" {
 			return r.primaryUnobserved(st)
 		}
@@ -1185,7 +1199,7 @@ func (r *Reconciler) primaryUnobserved(st *state) (time.Duration, error) {
 	}
 	st.g.Status.Phase = PhasePending
 	setCond(st.g, CondReady, metav1.ConditionUnknown, "PrimaryUnobserved",
-		"the recorded primary "+st.g.Status.Primary+" cannot be read; nothing is changed and the address is kept; automatic failover is SQLOP-6")
+		"the recorded primary "+st.g.Status.Primary+" cannot be read; nothing is changed and the address is kept; automatic failover: see condition AutomaticFailover")
 	return 15 * time.Second, nil
 }
 
@@ -1857,11 +1871,11 @@ func (r *Reconciler) conflict(ctx context.Context, g *sqlv1alpha1.SQLDatabaseGro
 // primary's pod no longer has the published IP (rescheduled, no pod, no IP), or the recorded
 // primary itself answers and is not PRIMARY or its database is not ONLINE and READ_WRITE. Failing
 // to observe the recorded primary while it still has the published IP is not evidence: keep=true
-// leaves the address as it is (until SQLOP-6 a dead primary keeps its address; clients fail fast
-// against it and a person acts). unobserved explains a recorded primary that did not answer.
+// leaves the address as it is (a dead primary keeps its address until automatic failover acts or
+// a person does; clients fail fast against it). unobserved explains a recorded primary that did not answer.
 func (st *state) desiredEndpoint() (ip string, keep bool, reason, unobserved string) {
 	g := st.g
-	if t := g.Status.Transition; t != nil && t.Kind == KindPlannedMove {
+	if t := g.Status.Transition; isMove(t) {
 		// After promotion the new primary's address is published as soon as it accepts writes
 		// (with REQUIRED >= 1 it refuses them, msg 988, until a secondary is SYNCHRONIZED again),
 		// while the move still resynchronizes the remaining replicas.
@@ -1943,7 +1957,7 @@ func (r *Reconciler) syncEndpoint(ctx context.Context, st *state) error {
 			since = c.LastTransitionTime.Time
 		}
 		setCond(g, CondPrimaryUnobserved, metav1.ConditionTrue, reason, fmt.Sprintf(
-			"since %s: %s. Automatic failover is SQLOP-6: if %s is down, a person decides",
+			"since %s: %s. Automatic failover: see condition AutomaticFailover; when it is not active and %s is down, a person decides",
 			since.UTC().Format(time.RFC3339), why, g.Status.Primary))
 	} else {
 		setCond(g, CondPrimaryUnobserved, metav1.ConditionFalse, "Observed", "")
@@ -2035,7 +2049,7 @@ func (r *Reconciler) summarize(st *state) {
 		setCond(g, CondReady, metav1.ConditionFalse, "AdoptionRequired", "see condition AdoptionRequired")
 		return
 	}
-	if g.Status.Transition != nil && g.Status.Transition.Kind == KindPlannedMove {
+	if isMove(g.Status.Transition) {
 		g.Status.Phase = PhaseMoving
 	} else if g.Status.EndpointTarget == "" {
 		if g.Status.Phase != PhaseBootstrapping {
@@ -2123,6 +2137,21 @@ func (st *state) replicaStatuses() ([]sqlv1alpha1.GroupReplicaStatus, bool, []st
 		}
 		reps = append(reps, rs)
 	}
+	// Promotable is the old primary's last word (design 3.1 mechanism 2): while the recorded
+	// primary is not observed as PRIMARY (lost, restarted RESOLVING) nobody can commit, so what it
+	// last showed stays recorded for automatic failover's choice (failover.go) instead of being
+	// cleared by a pass that cannot see it. Not during a move: the new primary decides there.
+	if roles[g.Status.Primary] != rolePRIMARY && !isMove(g.Status.Transition) {
+		prev := map[string]bool{}
+		for _, o := range st.orig.Status.Replicas {
+			prev[o.Member] = o.Promotable
+		}
+		for i := range reps {
+			if reps[i].Member != g.Status.Primary {
+				reps[i].Promotable = prev[reps[i].Member]
+			}
+		}
+	}
 	return reps, allSynced, notSynced
 }
 
@@ -2144,7 +2173,7 @@ func (st *state) watchEpoch(now time.Time) {
 // then counts as unexplained (the safe side).
 func (st *state) promoteSent(to string) {
 	t := st.g.Status.Transition
-	if t == nil || t.Kind != KindPlannedMove || t.To != to || t.PromoteSentEpoch != nil {
+	if !isMove(t) || t.To != to || t.PromoteSentEpoch != nil {
 		return
 	}
 	if e, ok := epoch(st.g.Status.SequenceNumber); ok {
@@ -2160,7 +2189,7 @@ func (st *state) promoteSent(to string) {
 // or a new generation does not.
 func (st *state) promotionExplains(pe, ne uint64) bool {
 	for _, t := range []*sqlv1alpha1.GroupTransition{st.g.Status.Transition, st.orig.Status.Transition, st.startTransition} {
-		if t == nil || t.Kind != KindPlannedMove || t.PromoteSentEpoch == nil || *t.PromoteSentEpoch < 0 {
+		if !isMove(t) || t.PromoteSentEpoch == nil || *t.PromoteSentEpoch < 0 {
 			continue
 		}
 		if uint64(*t.PromoteSentEpoch) != pe || ne != pe+1 {

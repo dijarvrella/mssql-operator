@@ -169,7 +169,7 @@ func (c Coordinator) PrepareRestart(ctx context.Context, set *sqlv1alpha1.SQLIns
 	inFlight := 0
 	for i := range groups {
 		g := &groups[i]
-		if (g.Status.Transition != nil && g.Status.Transition.Kind == KindPlannedMove) ||
+		if isMove(g.Status.Transition) ||
 			(g.Annotations[AnnotationMovePrimaryOff] != "" && g.Annotations[AnnotationMovePrimaryOff] == g.Status.Primary) ||
 			g.Annotations[AnnotationMovePrimaryTo] != "" {
 			inFlight++
