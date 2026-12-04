@@ -211,7 +211,7 @@ func (r *Reconciler) refresh(ctx context.Context, st *state) {
 			continue
 		}
 		r.Snapshots.Invalidate(t.Host)
-		snap, err := r.Snapshots.SnapshotMember(ctx, t, st.memberID(m))
+		snap, err := r.readMember(ctx, st, m, t)
 		if err != nil {
 			delete(st.snaps, m)
 			continue

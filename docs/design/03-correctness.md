@@ -664,7 +664,10 @@ Ready is not dialled (a dead node's pod IP costs a dial timeout per check). The 
 decision read every member at once, each bounded by 4 s (a member that does not answer counts as not read), and
 a held recorded primary is re-checked every 2 s instead of 10 s: in real-SQL run 47415174159 sequential 10 s
 reads of a paused primary and the 10 s re-check used up the promotable bound (case F) and pushed a kill with
-the pod IP kept past the 60 s outage target (case C). Measured with 3 groups at once on real SQL; 30 groups is
+the pod IP kept past the 60 s outage target (case C). For the same reason the member in question (the
+recorded primary whose last check failed, while automatic failover is active, and the old primary of a
+failover in progress) is read with the 4 s bound in every pass and step, not 10 s (run 47425454499). A
+move's resynchronization is not counted by the flap limit (Resynchronization above). Measured with 3 groups at once on real SQL; 30 groups is
 dev test T1.
 
 **Escalation (review M5).** A group without a primary that automatic failover cannot fix is Blocked

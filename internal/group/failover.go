@@ -342,6 +342,34 @@ func (r *Reconciler) heldRecheckAfter(st *state) time.Duration {
 	return heldRecheck
 }
 
+// readMember reads member m's snapshot through the cache. The member in question of an automatic
+// failover (the recorded primary whose last check failed, while automatic failover is active; the
+// old primary of a failover in progress) is read with failoverReadBound instead of the 10 s read
+// bound: a hung primary must not cost 10 s per read and pass while every other step waits
+// (real-SQL run 47425454499, cases C and F).
+func (r *Reconciler) readMember(ctx context.Context, st *state, m string, t instanceset.Target) (*MemberSnapshot, error) {
+	if r.failoverShortRead(st, m, t.Host) {
+		rctx, cancel := context.WithTimeout(ctx, failoverReadBound)
+		defer cancel()
+		return r.Snapshots.SnapshotMember(rctx, t, st.memberID(m))
+	}
+	return r.Snapshots.SnapshotMember(ctx, t, st.memberID(m))
+}
+
+func (r *Reconciler) failoverShortRead(st *state, m, host string) bool {
+	if tr := st.g.Status.Transition; tr != nil {
+		return tr.Kind == KindFailover && m == tr.From
+	}
+	if m != st.g.Status.Primary {
+		return false
+	}
+	if reason, _ := r.failoverGate(st); reason != "" {
+		return false
+	}
+	failing, _, _, _ := r.Snapshots.CheckState(st.memberID(m), host)
+	return failing
+}
+
 // groupKey names the group in the operator's in-memory failover state.
 func (st *state) groupKey() string { return st.g.Namespace + "/" + st.g.Name }
 

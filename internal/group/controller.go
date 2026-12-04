@@ -672,7 +672,7 @@ func (r *Reconciler) observe(ctx context.Context, st *state) error {
 		if st.cutover {
 			r.Snapshots.Invalidate(t.Host) // a cutover waits on this read: never a cached one
 		}
-		snap, err := r.Snapshots.SnapshotMember(ctx, t, st.memberID(m))
+		snap, err := r.readMember(ctx, st, m, t)
 		if err != nil {
 			// The failure is logged and counted by the cache. Within the grace a member of the
 			// group's recorded placement that is not Joining is held, not reported unobserved
