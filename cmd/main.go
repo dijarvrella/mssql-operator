@@ -126,7 +126,8 @@ func main() {
 	flag.IntVar(&groupConcurrency, "group-concurrency", 4,
 		"Reconcile workers of the SQLDatabaseGroup controller (different groups in parallel; one pass per group at a time).")
 	flag.IntVar(&moveConcurrency, "move-concurrency", 4,
-		"Reconcile workers of the SQLDatabaseMove controller (different moves in parallel; cutovers and rollbacks are queued first).")
+		"Reconcile workers of the SQLDatabaseMove controller (different moves in parallel; "+
+			"cutovers and rollbacks are queued first).")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
 	// Zap logger defaults to production (structured JSON). Pass --zap-devel=true on

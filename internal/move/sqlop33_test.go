@@ -38,6 +38,8 @@ import (
 // SQLOP-33: a move whose tenant waits (cutover, rollback) is queued ahead of the Following moves
 // by every path that queues a move.
 
+const demo3 = "demo-3"
+
 func sqlop33Move(name, group, phase string, mutate func(*sqlv1alpha1.SQLDatabaseMove)) *sqlv1alpha1.SQLDatabaseMove {
 	mv := &sqlv1alpha1.SQLDatabaseMove{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "sqlop"}}
 	mv.Spec.Group.Name = group
@@ -107,14 +109,14 @@ func TestSQLOP33MoveEventsQueueCutoverFirst(t *testing.T) {
 	for i := range 10 {
 		h.Create(ctx, event.CreateEvent{Object: sqlop33Move(fmt.Sprintf("f%02d", i), "g", PhaseFollowing, nil)}, q)
 	}
-	old := sqlop33Move("demo-3", "g", PhaseCuttingOver, cuttingOver)
+	old := sqlop33Move(demo3, "g", PhaseCuttingOver, cuttingOver)
 	cur := old.DeepCopy()
 	cur.ResourceVersion = "2"
 	h.Update(ctx, event.UpdateEvent{ObjectOld: old, ObjectNew: cur}, q)
-	if name, prio := next(t, q); name != "demo-3" || prio != PriorityUrgent {
+	if name, prio := next(t, q); name != demo3 || prio != PriorityUrgent {
 		t.Fatalf("first item %s (priority %d), want demo-3 at %d", name, prio, PriorityUrgent)
 	}
-	if name, prio := next(t, q); name == "demo-3" || prio != 0 {
+	if name, prio := next(t, q); name == demo3 || prio != 0 {
 		t.Fatalf("second item %s (priority %d), want a Following move at 0", name, prio)
 	}
 }
@@ -129,18 +131,18 @@ func sqlop33Client(t *testing.T, objs ...client.Object) client.Client {
 
 // A group event queues the moves that name the group; the cutting-over one is taken first.
 func TestSQLOP33GroupEventsQueueCutoverFirst(t *testing.T) {
-	var objs []client.Object
+	objs := make([]client.Object, 0, 10)
 	for i := range 8 {
 		objs = append(objs, sqlop33Move(fmt.Sprintf("f%02d", i), "g", PhaseFollowing, nil))
 	}
-	objs = append(objs, sqlop33Move("other", "h", PhaseCuttingOver, cuttingOver), sqlop33Move("demo-3", "g", PhaseCuttingOver, cuttingOver))
+	objs = append(objs, sqlop33Move("other", "h", PhaseCuttingOver, cuttingOver), sqlop33Move(demo3, "g", PhaseCuttingOver, cuttingOver))
 	q := newPQ(t)
 	g := &sqlv1alpha1.SQLDatabaseGroup{ObjectMeta: metav1.ObjectMeta{Name: "g", Namespace: "sqlop"}}
 	groupEvents(sqlop33Client(t, objs...)).Generic(context.Background(), event.GenericEvent{Object: g}, q)
 	if n := q.Len(); n != 9 {
 		t.Fatalf("queued %d moves, want the 9 that name group g", n)
 	}
-	if name, prio := next(t, q); name != "demo-3" || prio != PriorityUrgent {
+	if name, prio := next(t, q); name != demo3 || prio != PriorityUrgent {
 		t.Fatalf("first item %s (priority %d), want demo-3 at %d", name, prio, PriorityUrgent)
 	}
 }
@@ -151,10 +153,10 @@ func TestSQLOP33FinishedStatementQueuesCutoverFirst(t *testing.T) {
 	for i := range 5 {
 		q.Add(reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "sqlop", Name: fmt.Sprintf("f%02d", i)}})
 	}
-	h := byKeyEvents(sqlop33Client(t, sqlop33Move("demo-3", "g", PhaseCuttingOver, cuttingOver)))
-	stub := &sqlv1alpha1.SQLDatabaseMove{ObjectMeta: metav1.ObjectMeta{Namespace: "sqlop", Name: "demo-3"}}
+	h := byKeyEvents(sqlop33Client(t, sqlop33Move(demo3, "g", PhaseCuttingOver, cuttingOver)))
+	stub := &sqlv1alpha1.SQLDatabaseMove{ObjectMeta: metav1.ObjectMeta{Namespace: "sqlop", Name: demo3}}
 	h.Generic(context.Background(), event.GenericEvent{Object: stub}, q)
-	if name, prio := next(t, q); name != "demo-3" || prio != PriorityUrgent {
+	if name, prio := next(t, q); name != demo3 || prio != PriorityUrgent {
 		t.Fatalf("first item %s (priority %d), want demo-3 at %d", name, prio, PriorityUrgent)
 	}
 }
@@ -162,11 +164,11 @@ func TestSQLOP33FinishedStatementQueuesCutoverFirst(t *testing.T) {
 // The requeue of a pass carries the move's priority (a cutover's 2-3 s polls stay urgent, a
 // Following move's 30 s poll does not).
 func TestSQLOP33ReconcileResultCarriesPriority(t *testing.T) {
-	urgent := sqlop33Move("demo-3", "g", PhaseCuttingOver, cuttingOver)
+	urgent := sqlop33Move(demo3, "g", PhaseCuttingOver, cuttingOver)
 	following := sqlop33Move("f00", "g", PhaseFollowing, nil)
 	kc := sqlop33Client(t, urgent, following)
 	r := &Reconciler{Client: kc}
-	for name, want := range map[string]int{"demo-3": PriorityUrgent, "f00": 0} {
+	for name, want := range map[string]int{demo3: PriorityUrgent, "f00": 0} {
 		// no SQLInstanceSet: the pass ends early (Invalid, requeue in a minute)
 		res, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "sqlop", Name: name}})
 		if err != nil {
