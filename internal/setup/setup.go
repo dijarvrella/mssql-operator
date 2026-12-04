@@ -80,6 +80,10 @@ type Options struct {
 	// Capacity lets tests replace the capacity sampler; nil uses the real one. Used only with
 	// EnableCapacitySampler.
 	Capacity *capacity.Runner
+	// GroupConcurrency (--group-concurrency) and MoveConcurrency (--move-concurrency) are the
+	// reconcile workers of the SQLDatabaseGroup and SQLDatabaseMove controllers (0 = 1; SQLOP-33).
+	GroupConcurrency int
+	MoveConcurrency  int
 }
 
 // Controllers registers the controllers selected by opts.
@@ -112,6 +116,9 @@ func Controllers(mgr ctrl.Manager, opts Options) error {
 	gr.CheckGrace, gr.CheckSlow = opts.MemberCheckGrace, opts.MemberCheckSlow
 	gr.AllowCopyMoves = opts.AllowCopyMoves
 	gr.FaultAt = opts.CopyMoveFaultAt
+	if opts.GroupConcurrency > 0 {
+		gr.MaxConcurrentReconciles = opts.GroupConcurrency
+	}
 	if err := gr.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("SQLDatabaseGroup controller: %w", err)
 	}
@@ -134,6 +141,9 @@ func Controllers(mgr ctrl.Manager, opts Options) error {
 		// Read (and re-read on change) by the move controller itself: a bad or missing file
 		// disables only the move controller's source access; the operator keeps running.
 		mr.SourcesFile = opts.MoveSourcesFile
+	}
+	if opts.MoveConcurrency > 0 {
+		mr.MaxConcurrentReconciles = opts.MoveConcurrency
 	}
 	if err := mr.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("SQLDatabaseMove controller: %w", err)

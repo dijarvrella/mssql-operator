@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -64,6 +65,11 @@ func setChangeConcernsGroups() predicate.Predicate {
 			return !maps.Equal(ips(o), ips(n))
 		},
 	}
+}
+
+// Workers is the number of reconcile workers for a --*-concurrency value: at least 1.
+func Workers(n int) int {
+	return max(n, 1)
 }
 
 // SetupWithManager registers the controller with its own cache holding only Services and
@@ -127,8 +133,11 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return nil
 	})
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&sqlv1alpha1.SQLDatabaseGroup{}).
+		// SQLOP-33: the pass's own status patch (lastObserved, lastHardenedLSN) does not queue the
+		// group again; the periodic requeue (30 s healthy, 10 s otherwise) reads them.
+		For(&sqlv1alpha1.SQLDatabaseGroup{}, builder.WithPredicates(IgnoreObservationOnly())).
 		Named("sqldatabasegroup").
+		WithOptions(controller.Options{MaxConcurrentReconciles: Workers(r.MaxConcurrentReconciles)}).
 		Watches(&sqlv1alpha1.SQLInstanceSet{}, setToGroups, builder.WithPredicates(setChangeConcernsGroups())).
 		WatchesRawSource(source.Kind(c, client.Object(&discoveryv1.EndpointSlice{}), byLabel)).
 		Complete(r)

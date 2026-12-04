@@ -215,6 +215,11 @@ type Reconciler struct {
 	// StepsPerReconcile bounds the consecutive planned-move steps of one reconcile (0 = the default;
 	// tests set 1 to observe each step).
 	StepsPerReconcile int
+	// MaxConcurrentReconciles is --group-concurrency: how many groups are reconciled at once (one
+	// pass per group at a time; 0 = 1). SQLOP-33.
+	MaxConcurrentReconciles int
+	// sets serialises the cross-group sections of a pass per instance set (churn.go).
+	sets setLocks
 }
 
 // +kubebuilder:rbac:groups=sqlop.digitaldisruptors.tech,resources=sqldatabasegroups,verbs=get;list;watch;update;patch
@@ -240,6 +245,8 @@ type state struct {
 	unclearWhy map[string]string
 	set        *sqlv1alpha1.SQLInstanceSet
 	members    []string
+	// setLocked: this pass holds its instance set's lock (lockSet).
+	setLocked bool
 	// unrecorded: the group has no placement yet (status.placement and spec list empty); members
 	// are then every member the set lists, read only (placement.go)
 	unrecorded bool
@@ -912,6 +919,10 @@ func (r *Reconciler) membership(ctx context.Context, st *state) (time.Duration, 
 	if msg := st.membershipDrift(); msg != "" {
 		d, err := r.block(st, reasonMembershipDrift, msg)
 		return d, true, err
+	}
+	if _, asked := st.g.Annotations[sqlv1alpha1.AnnotationPlacementRequest]; asked || st.copyChange() != nil {
+		// admission and seeding of a copy read the other groups of the set (SQLOP-33, churn.go)
+		defer r.lockSet(st)()
 	}
 	return r.runCopyChange(ctx, st)
 }

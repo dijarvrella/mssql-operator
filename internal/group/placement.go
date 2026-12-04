@@ -260,6 +260,7 @@ func (r *Reconciler) recordBootstrapPlacement(ctx context.Context, st *state) (s
 	if !st.unrecorded {
 		return "", nil
 	}
+	defer r.lockSet(st)() // fewest copies is read from the other groups, then recorded (SQLOP-33)
 	members, source, msg, err := r.choosePlacement(ctx, st)
 	if err != nil || msg != "" {
 		return msg, err

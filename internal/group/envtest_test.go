@@ -38,6 +38,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -51,6 +52,8 @@ var (
 	k8sClient      client.Client
 	k8sWatchClient client.WithWatch
 	nsCounter      atomic.Int32
+	// testCfg is the envtest API server's config (tests that run the controller in a manager).
+	testCfg *rest.Config
 )
 
 func TestMain(m *testing.M) {
@@ -65,6 +68,7 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, "envtest:", err)
 		os.Exit(1)
 	}
+	testCfg = cfg
 	scheme := runtime.NewScheme()
 	_ = clientgoscheme.AddToScheme(scheme)
 	_ = sqlv1alpha1.AddToScheme(scheme)

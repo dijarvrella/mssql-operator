@@ -1,0 +1,181 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package move
+
+import (
+	"context"
+	"fmt"
+	"testing"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
+	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/controller/priorityqueue"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
+
+	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
+)
+
+// SQLOP-33: a move whose tenant waits (cutover, rollback) is queued ahead of the Following moves
+// by every path that queues a move.
+
+func sqlop33Move(name, group, phase string, mutate func(*sqlv1alpha1.SQLDatabaseMove)) *sqlv1alpha1.SQLDatabaseMove {
+	mv := &sqlv1alpha1.SQLDatabaseMove{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "sqlop"}}
+	mv.Spec.Group.Name = group
+	mv.Spec.InstanceSet = "tier1"
+	mv.Spec.DatabaseName = "OMS_" + name
+	mv.Status.Phase = phase
+	if mutate != nil {
+		mutate(mv)
+	}
+	return mv
+}
+
+func cuttingOver(mv *sqlv1alpha1.SQLDatabaseMove) {
+	mv.Spec.Cutover.Requested = true
+	mv.Status.Cutover = &sqlv1alpha1.MoveCutoverStatus{Step: StepCatchUp}
+}
+
+func newPQ(t *testing.T) priorityqueue.PriorityQueue[reconcile.Request] {
+	t.Helper()
+	q := priorityqueue.New[reconcile.Request]("sqlop33-test")
+	t.Cleanup(q.ShutDown)
+	return q
+}
+
+// next takes the next ready item; the queue hands out the highest priority first.
+func next(t *testing.T, q priorityqueue.PriorityQueue[reconcile.Request]) (string, int) {
+	t.Helper()
+	item, prio, shutdown := q.GetWithPriority()
+	if shutdown {
+		t.Fatal("queue shut down")
+	}
+	q.Done(item)
+	return item.Name, prio
+}
+
+func TestSQLOP33Urgent(t *testing.T) {
+	cases := []struct {
+		name string
+		mv   *sqlv1alpha1.SQLDatabaseMove
+		want bool
+	}{
+		{"following", sqlop33Move("a", "g", PhaseFollowing, nil), false},
+		{"restoring", sqlop33Move("a", "g", PhaseRestoring, nil), false},
+		{"ready", sqlop33Move("a", "g", PhaseReadyForCutover, nil), false},
+		{"cutover requested", sqlop33Move("a", "g", PhaseReadyForCutover, func(m *sqlv1alpha1.SQLDatabaseMove) { m.Spec.Cutover.Requested = true }), true},
+		{"cutting over", sqlop33Move("a", "g", PhaseCuttingOver, nil), true},
+		{"cutover blocked", sqlop33Move("a", "g", PhaseBlocked, cuttingOver), true},
+		{"rollback requested", sqlop33Move("a", "g", PhaseFollowing, func(m *sqlv1alpha1.SQLDatabaseMove) { m.Spec.Rollback.Requested = true }), true},
+		{"rolling back", sqlop33Move("a", "g", PhaseRollingBack, nil), true},
+		{"cut over", sqlop33Move("a", "g", PhaseCutOver, cuttingOver), false},
+		{"rolled back", sqlop33Move("a", "g", PhaseRolledBack, func(m *sqlv1alpha1.SQLDatabaseMove) { m.Spec.Rollback.Requested = true }), false},
+		{"finalized", sqlop33Move("a", "g", PhaseFinalized, cuttingOver), false},
+	}
+	for _, c := range cases {
+		if got := Urgent(c.mv); got != c.want {
+			t.Errorf("%s: Urgent=%v, want %v", c.name, got, c.want)
+		}
+	}
+}
+
+// The move's own events: ten Following moves are queued first, the cutting-over move last; the
+// next worker takes the cutting-over move.
+func TestSQLOP33MoveEventsQueueCutoverFirst(t *testing.T) {
+	q := newPQ(t)
+	h := moveEvents()
+	ctx := context.Background()
+	for i := range 10 {
+		h.Create(ctx, event.CreateEvent{Object: sqlop33Move(fmt.Sprintf("f%02d", i), "g", PhaseFollowing, nil)}, q)
+	}
+	old := sqlop33Move("demo-3", "g", PhaseCuttingOver, cuttingOver)
+	cur := old.DeepCopy()
+	cur.ResourceVersion = "2"
+	h.Update(ctx, event.UpdateEvent{ObjectOld: old, ObjectNew: cur}, q)
+	if name, prio := next(t, q); name != "demo-3" || prio != PriorityUrgent {
+		t.Fatalf("first item %s (priority %d), want demo-3 at %d", name, prio, PriorityUrgent)
+	}
+	if name, prio := next(t, q); name == "demo-3" || prio != 0 {
+		t.Fatalf("second item %s (priority %d), want a Following move at 0", name, prio)
+	}
+}
+
+func sqlop33Client(t *testing.T, objs ...client.Object) client.Client {
+	t.Helper()
+	sch := runtime.NewScheme()
+	_ = clientgoscheme.AddToScheme(sch)
+	_ = sqlv1alpha1.AddToScheme(sch)
+	return fake.NewClientBuilder().WithScheme(sch).WithObjects(objs...).WithStatusSubresource(&sqlv1alpha1.SQLDatabaseMove{}).Build()
+}
+
+// A group event queues the moves that name the group; the cutting-over one is taken first.
+func TestSQLOP33GroupEventsQueueCutoverFirst(t *testing.T) {
+	var objs []client.Object
+	for i := range 8 {
+		objs = append(objs, sqlop33Move(fmt.Sprintf("f%02d", i), "g", PhaseFollowing, nil))
+	}
+	objs = append(objs, sqlop33Move("other", "h", PhaseCuttingOver, cuttingOver), sqlop33Move("demo-3", "g", PhaseCuttingOver, cuttingOver))
+	q := newPQ(t)
+	g := &sqlv1alpha1.SQLDatabaseGroup{ObjectMeta: metav1.ObjectMeta{Name: "g", Namespace: "sqlop"}}
+	groupEvents(sqlop33Client(t, objs...)).Generic(context.Background(), event.GenericEvent{Object: g}, q)
+	if n := q.Len(); n != 9 {
+		t.Fatalf("queued %d moves, want the 9 that name group g", n)
+	}
+	if name, prio := next(t, q); name != "demo-3" || prio != PriorityUrgent {
+		t.Fatalf("first item %s (priority %d), want demo-3 at %d", name, prio, PriorityUrgent)
+	}
+}
+
+// A finished statement (by key only) of a cutting-over move is queued ahead of Following moves.
+func TestSQLOP33FinishedStatementQueuesCutoverFirst(t *testing.T) {
+	q := newPQ(t)
+	for i := range 5 {
+		q.Add(reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "sqlop", Name: fmt.Sprintf("f%02d", i)}})
+	}
+	h := byKeyEvents(sqlop33Client(t, sqlop33Move("demo-3", "g", PhaseCuttingOver, cuttingOver)))
+	stub := &sqlv1alpha1.SQLDatabaseMove{ObjectMeta: metav1.ObjectMeta{Namespace: "sqlop", Name: "demo-3"}}
+	h.Generic(context.Background(), event.GenericEvent{Object: stub}, q)
+	if name, prio := next(t, q); name != "demo-3" || prio != PriorityUrgent {
+		t.Fatalf("first item %s (priority %d), want demo-3 at %d", name, prio, PriorityUrgent)
+	}
+}
+
+// The requeue of a pass carries the move's priority (a cutover's 2-3 s polls stay urgent, a
+// Following move's 30 s poll does not).
+func TestSQLOP33ReconcileResultCarriesPriority(t *testing.T) {
+	urgent := sqlop33Move("demo-3", "g", PhaseCuttingOver, cuttingOver)
+	following := sqlop33Move("f00", "g", PhaseFollowing, nil)
+	kc := sqlop33Client(t, urgent, following)
+	r := &Reconciler{Client: kc}
+	for name, want := range map[string]int{"demo-3": PriorityUrgent, "f00": 0} {
+		// no SQLInstanceSet: the pass ends early (Invalid, requeue in a minute)
+		res, err := r.Reconcile(context.Background(), reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "sqlop", Name: name}})
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if res.Priority == nil || *res.Priority != want {
+			t.Fatalf("%s: priority %v, want %d", name, res.Priority, want)
+		}
+		if res.RequeueAfter == 0 {
+			t.Fatalf("%s: no requeue", name)
+		}
+	}
+}

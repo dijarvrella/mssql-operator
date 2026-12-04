@@ -69,6 +69,7 @@ func main() {
 	var allowAutomaticResync, allowAutomaticRejoin bool
 	var moveSourcesFile string
 	var capacitySampler bool
+	var groupConcurrency, moveConcurrency int
 	var memberCheckGrace, memberCheckSlow time.Duration
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
@@ -122,6 +123,10 @@ func main() {
 	flag.BoolVar(&capacitySampler, "capacity-sampler", false,
 		"If set, every SQLInstanceSet member is sampled once a minute (CPU, memory, workers, copies, "+
 			"data volume) and the set's condition ScaleOutRecommended is written; it only recommends.")
+	flag.IntVar(&groupConcurrency, "group-concurrency", 4,
+		"Reconcile workers of the SQLDatabaseGroup controller (different groups in parallel; one pass per group at a time).")
+	flag.IntVar(&moveConcurrency, "move-concurrency", 4,
+		"Reconcile workers of the SQLDatabaseMove controller (different moves in parallel; cutovers and rollbacks are queued first).")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
 	// Zap logger defaults to production (structured JSON). Pass --zap-devel=true on
@@ -241,6 +246,8 @@ func main() {
 		MemberCheckSlow:         memberCheckSlow,
 		MoveSourcesFile:         moveSourcesFile,
 		EnableCapacitySampler:   capacitySampler,
+		GroupConcurrency:        groupConcurrency,
+		MoveConcurrency:         moveConcurrency,
 	}); err != nil {
 		setupLog.Error(err, "Failed to set up controllers")
 		os.Exit(1)

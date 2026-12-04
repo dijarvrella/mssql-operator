@@ -33,6 +33,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -58,6 +59,9 @@ type Reconciler struct {
 	// source access: no move reads or writes any old-tier instance.
 	Sources     map[string]SourceEndpoint
 	SourcesFile string
+	// MaxConcurrentReconciles is --move-concurrency: how many moves are reconciled at once (one pass
+	// per move at a time; 0 = 1). SQLOP-33.
+	MaxConcurrentReconciles int
 
 	tails tailResults
 
@@ -282,9 +286,10 @@ func Validate(mv *sqlv1alpha1.SQLDatabaseMove, set *sqlv1alpha1.SQLInstanceSet) 
 	return p
 }
 
-// Reconcile drives one move.
-func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+// Reconcile drives one move. Its requeue carries the move's queue priority (priority.go).
+func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (out ctrl.Result, retErr error) {
 	mv := &sqlv1alpha1.SQLDatabaseMove{}
+	defer func() { out.Priority = ptr.To(priorityOf(mv)) }()
 	if err := r.reader().Get(ctx, req.NamespacedName, mv); err != nil {
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
