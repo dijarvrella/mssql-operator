@@ -648,14 +648,11 @@ func (r *Reconciler) startFull(ctx context.Context, st *state, m string, ms *sql
 		ms.State, ms.Message = MemberBlocked, err.Error()
 		return nil
 	}
-	_, reserved, err := r.slotState(ctx, st, m)
-	if err != nil {
-		return err
-	}
 	var existing map[string]int64
 	if replace {
 		// REPLACE overwrites the move's own copy at the same MOVE paths: only growth needs space.
-		// Unreadable: the whole size is counted (conservative).
+		// Unreadable: the whole size is counted (conservative). Read before reserveRestore takes
+		// the member lock: no SQL round trip while it is held (SQLOP-33).
 		if cur, err := r.SQL.CopyFiles(ctx, t, mv.Spec.DatabaseName); err == nil {
 			existing = map[string]int64{}
 			for _, f := range cur {
@@ -663,15 +660,14 @@ func (r *Reconciler) startFull(ctx context.Context, st *state, m string, ms *sql
 			}
 		}
 	}
-	need, why := budget(sp, files, moves, existing, reserved, mv.Spec.MinFreeGiB)
+	why, ok, busy, err := r.reserveRestore(ctx, st, m, sp, files, moves, existing)
+	if err != nil {
+		return err
+	}
 	if why != "" {
 		ms.State, ms.Message = MemberBlocked, "InsufficientSpace: "+why
 		st.want(5 * time.Minute)
 		return nil
-	}
-	ok, busy, err := r.takeSlot(ctx, st, m, need)
-	if err != nil {
-		return err
 	}
 	if !ok {
 		if ms.State != MemberReset {

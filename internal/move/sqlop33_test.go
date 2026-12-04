@@ -19,6 +19,7 @@ package move
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -177,5 +178,45 @@ func TestSQLOP33ReconcileResultCarriesPriority(t *testing.T) {
 		if res.RequeueAfter == 0 {
 			t.Fatalf("%s: no requeue", name)
 		}
+	}
+}
+
+// SQLOP-33 (review of #76): with several move workers, full restores of DIFFERENT moves onto the
+// SAME member must not both pass the disk budget on the same reservations. The volume holds one
+// 10 GiB restore; eight moves try at once (go test -race): exactly one takes a slot, the others
+// are refused by the budget, which counts the winner's reservation.
+func TestEnvSQLOP33ParallelFullRestoresKeepDiskBudget(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	set := &sqlv1alpha1.SQLInstanceSet{}
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: "tier1", Namespace: h.ns}, set); err != nil {
+		t.Fatal(err)
+	}
+	files := []FileInfo{{Type: "D", Size: 10 << 30}}
+	sp := &Space{DataFree: 15 << 30, LogFree: 15 << 30, SameVolume: true}
+	var mu sync.Mutex
+	won, refused := 0, 0
+	var wg sync.WaitGroup
+	for i := range 8 {
+		wg.Go(func() {
+			mv := sqlop33Move(fmt.Sprintf("p%d", i), "g", PhaseRestoring, nil)
+			mv.Namespace = h.ns
+			st := &state{mv: mv, set: set, now: h.clock()}
+			why, ok, _, err := h.r.reserveRestore(ctx, st, "a", sp, files, nil, nil)
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err != nil:
+				t.Errorf("move %d: %v", i, err)
+			case ok:
+				won++
+			case why != "":
+				refused++
+			}
+		})
+	}
+	wg.Wait()
+	if won != 1 || refused != 7 {
+		t.Fatalf("one 10 GiB restore fits: %d took a slot, %d refused by the budget", won, refused)
 	}
 }

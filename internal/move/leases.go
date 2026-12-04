@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
@@ -169,6 +170,30 @@ func (r *Reconciler) releaseSlots(ctx context.Context, mv *sqlv1alpha1.SQLDataba
 		}
 	}
 	return nil
+}
+
+// reserveRestore checks the member's disk budget and takes a restore slot for need bytes as ONE
+// step per member (SQLOP-33): with --move-concurrency above 1, two moves' passes restoring a full
+// onto the same member would otherwise both read the same reservations, both pass budget() and
+// overcommit the volume. The step holds this process's lock of the member (set/member) from the
+// read of the other restores' reservations until this move's slot (with its reservation) is
+// written; the slot Leases still serialise against the group controller's seeds. why non-empty:
+// the budget refuses (no slot taken); ok=false with busy: every slot is taken.
+func (r *Reconciler) reserveRestore(ctx context.Context, st *state, member string, sp *Space, files []FileInfo, moves []FileMove, existing map[string]int64) (why string, ok bool, busy string, err error) {
+	v, _ := r.memberLocks.LoadOrStore(st.mv.Namespace+"/"+st.set.Name+"/"+member, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	defer mu.Unlock()
+	_, reserved, err := r.slotState(ctx, st, member)
+	if err != nil {
+		return "", false, "", err
+	}
+	need, why := budget(sp, files, moves, existing, reserved, st.mv.Spec.MinFreeGiB)
+	if why != "" {
+		return why, false, "", nil
+	}
+	ok, busy, err = r.takeSlot(ctx, st, member, need)
+	return "", ok, busy, err
 }
 
 // budget checks that the member can hold the restored files and still keep MinFreeGiB free,

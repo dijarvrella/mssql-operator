@@ -62,6 +62,8 @@ type Reconciler struct {
 	// MaxConcurrentReconciles is --move-concurrency: how many moves are reconciled at once (one pass
 	// per move at a time; 0 = 1). SQLOP-33.
 	MaxConcurrentReconciles int
+	// memberLocks makes the disk budget and the restore slot one step per member (leases.go).
+	memberLocks sync.Map
 
 	tails tailResults
 
