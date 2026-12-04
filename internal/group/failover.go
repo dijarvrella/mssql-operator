@@ -333,6 +333,15 @@ func (r *Reconciler) failoverBypassesHold(st *state) bool {
 	return trig == TriggerPrimaryLost
 }
 
+// heldRecheckAfter is when a pass that held a member runs again: sooner while automatic failover
+// is active and the held member is the recorded primary, so the peers' evidence is seen promptly.
+func (r *Reconciler) heldRecheckAfter(st *state) time.Duration {
+	if reason, _ := r.failoverGate(st); reason == "" && slices.Contains(st.held, st.g.Status.Primary) {
+		return failoverHeldRecheck
+	}
+	return heldRecheck
+}
+
 // groupKey names the group in the operator's in-memory failover state.
 func (st *state) groupKey() string { return st.g.Namespace + "/" + st.g.Name }
 

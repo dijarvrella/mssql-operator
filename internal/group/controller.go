@@ -736,11 +736,7 @@ func (r *Reconciler) holdPass(ctx context.Context, st *state) (res ctrl.Result, 
 			}
 			return ctrl.Result{}, err, true
 		}
-		recheck := heldRecheck
-		if reason, _ := r.failoverGate(st); reason == "" && slices.Contains(st.held, st.g.Status.Primary) {
-			recheck = failoverHeldRecheck // automatic failover: see the peers' evidence promptly
-		}
-		return ctrl.Result{RequeueAfter: recheck}, nil, true
+		return ctrl.Result{RequeueAfter: r.heldRecheckAfter(st)}, nil, true
 	}
 	r.failingCondition(st)
 	return ctrl.Result{}, nil, false
