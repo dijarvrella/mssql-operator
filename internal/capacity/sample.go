@@ -65,8 +65,14 @@ type Raw struct {
 }
 
 // SampleSQL is the one batch a sample costs. counter_name and object_name are nchar: '=' and LIKE
-// ignore the padding.
-const SampleSQL = `SET NOCOUNT ON; SET LOCK_TIMEOUT 5000;
+// ignore the padding. The data volume reading applies sys.dm_os_volume_stats only to the data
+// files of ONLINE databases, listed in a statement of its own, and the batch runs LOW: it never
+// waits on a database being restored while holding a sys.sysbrickfiles lock, the deadlock that
+// made a member restore the victim on production 2026-12-04 (SQLOP-32).
+const SampleSQL = `SET NOCOUNT ON; SET DEADLOCK_PRIORITY LOW; SET LOCK_TIMEOUT 5000;
+DECLARE @f TABLE (database_id int NOT NULL, file_id int NOT NULL);
+INSERT INTO @f (database_id, file_id) SELECT mf.database_id, mf.file_id FROM sys.master_files mf
+WHERE mf.type = 0 AND mf.database_id IN (SELECT d.database_id FROM sys.databases d WHERE d.state = 0);
 SELECT CAST(i.process_kernel_time_ms + i.process_user_time_ms AS bigint), CAST(i.ms_ticks AS bigint),
   CAST(i.max_workers_count AS bigint),
   ISNULL((SELECT SUM(CAST(s.active_workers_count AS bigint)) FROM sys.dm_os_schedulers s WHERE s.status = N'VISIBLE ONLINE'), 0),
@@ -77,7 +83,7 @@ SELECT CAST(i.process_kernel_time_ms + i.process_user_time_ms AS bigint), CAST(i
     WHERE p.object_name LIKE N'%Memory Manager%' AND p.counter_name = N'Memory Grants Pending'), -1),
   (SELECT COUNT_BIG(*) FROM sys.dm_hadr_availability_replica_states rs WHERE rs.is_local = 1),
   ISNULL((SELECT MAX(CAST(100.0 * (v.total_bytes - v.available_bytes) / NULLIF(v.total_bytes, 0) AS float))
-    FROM sys.master_files mf CROSS APPLY sys.dm_os_volume_stats(mf.database_id, mf.file_id) v WHERE mf.type = 0), -1)
+    FROM @f f CROSS APPLY sys.dm_os_volume_stats(f.database_id, f.file_id) v), -1)
 FROM sys.dm_os_sys_info i;`
 
 // Sampler reads one member.

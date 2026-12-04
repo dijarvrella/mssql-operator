@@ -339,6 +339,11 @@ type MoveMemberStatus struct {
 	// the retry and reset-chain annotations.
 	// +optional
 	AutoResets int32 `json:"autoResets,omitempty"`
+	// RestartFromFull: the member's chain was reset (by the move after a broken restore, or by the
+	// reset-chain annotation) and its next restore is the full; the restores its copy holds are
+	// never continued. Cleared when the full restore is sent.
+	// +optional
+	RestartFromFull bool `json:"restartFromFull,omitempty"`
 	// FirstError is the error of the first failed restore of the current run of failures, and
 	// LastError that of the newest; both are cleared by a successful restore.
 	// +optional

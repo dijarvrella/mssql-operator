@@ -51,6 +51,8 @@ type fakeSQL struct {
 	failOnce map[string][]error
 	// noBreak: a failOnce restore does not break the copy (a statement refused before it began).
 	noBreak bool
+	// copyFilesErr makes CopyFiles fail.
+	copyFilesErr error
 	// failRead: host -> error for every read.
 	failRead map[string]error
 	// identity overrides what a host reports (server name, broker GUID) and what its guard sees.
@@ -412,6 +414,29 @@ func (f *fakeSQL) FileList(_ context.Context, t Target, devices []string, _ bool
 		return nil, &SQLError{Number: 3201, Message: "cannot open backup device"}
 	}
 	return slices.Clone(f.host(t.Host).files), nil
+}
+
+// CopyFiles lists the files of the host's copy of db at the paths the move's MOVE clauses give
+// them, sized like the backup's files (copyFilesErr: unreadable).
+func (f *fakeSQL) CopyFiles(_ context.Context, t Target, db string) ([]FileInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.copyFilesErr != nil {
+		return nil, f.copyFilesErr
+	}
+	x := f.host(t.Host)
+	if x.dbs[db] == nil {
+		return nil, nil
+	}
+	moves, err := MoveClauses(db, x.files, "/var/opt/mssql/data/", "/var/opt/mssql/data/")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]FileInfo, 0, len(moves))
+	for i, m := range moves {
+		out = append(out, FileInfo{PhysicalName: m.To, Type: x.files[i].Type, Size: x.files[i].Size})
+	}
+	return out, nil
 }
 
 func (f *fakeSQL) Space(_ context.Context, t Target) (*Space, error) {

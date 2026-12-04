@@ -665,7 +665,7 @@ func (r *Reconciler) honourAnnotations(st *state) {
 			// RestoreStartedAt is kept: a copy the move created can be restored over; any other
 			// copy still blocks (StaleCopy).
 			m.LastApplied, m.Failures, m.Message, m.State = nil, 0, "", MemberReset
-			m.Deadlocks, m.AutoResets, m.FirstError, m.LastError = 0, 0, "", ""
+			m.Deadlocks, m.AutoResets, m.FirstError, m.LastError, m.RestartFromFull = 0, 0, "", "", true
 		}
 		r.event(mv, corev1.EventTypeNormal, "ChainReset", "chain break and member progress cleared by annotation; pre-seed restarts from the newest full backup")
 	}

@@ -148,9 +148,36 @@ func TestOrphanedTailNotProvenWhenALaterBackupExists(t *testing.T) {
 	}
 }
 
+// Review 2 of #51 (minor): no file at the failed attempt's device while a BACKUP of the database
+// is still running on the source (an operator restart mid-statement) is not absence: the cutover
+// waits, then retries once the BACKUP has ended.
+func TestAbsentTailWhileABackupRunsWaits(t *testing.T) {
+	h := newHarness(t, nil)
+	h.until("ready", 40, ready)
+	h.fake.mu.Lock()
+	h.fake.failTail, h.fake.backupRunning = 1, true
+	h.fake.mu.Unlock()
+	h.requestCutover(true)
+	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) { mv.Spec.Cutover.TenantStopped = true })
+	h.untilNoMismatch("waiting for the BACKUP", 40, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+		c := cond(mv, CondBlocked)
+		return c != nil && c.Reason == "TailBackupRunning"
+	})
+	if rec := h.record(); len(rec.TailExamined) != 0 {
+		t.Fatalf("the device must not be recorded as examined while a BACKUP runs: %v", rec.TailExamined)
+	}
+	h.fake.mu.Lock()
+	h.fake.backupRunning = false
+	h.fake.mu.Unlock()
+	h.untilNoMismatch("retried", 20, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+		return mv.Status.Cutover != nil && mv.Status.Cutover.TailAttempt == 2
+	})
+}
+
 // Review 2 of #51 (minor): DEADLOCK_PRIORITY HIGH leads REMOVE DATABASE and the tail batch on the
 // source. SQLOP-32: it also leads every RESTORE of a member's copy (full, differential, log; the
-// pre-seed and the cutover's tail), and nothing else sent to a member.
+// pre-seed and the cutover's tail) and the recovery of the preferred primary, and nothing else
+// sent to a member.
 func TestDeadlockPriorityOnSourceStateChangesAndMemberRestores(t *testing.T) {
 	h := newHarness(t, nil)
 	h.until("ready", 40, ready)
@@ -170,9 +197,13 @@ func TestDeadlockPriorityOnSourceStateChangesAndMemberRestores(t *testing.T) {
 			remove = high
 		case c.Host == srcHost && strings.HasPrefix(c.Stmt, "BACKUP LOG"):
 			tail = high
-		case c.Host != srcHost && (strings.HasPrefix(c.Stmt, "RESTORE LOG") || (strings.HasPrefix(c.Stmt, "RESTORE DATABASE") && strings.Contains(c.Stmt, " FROM "))):
+		case c.Host != srcHost && strings.HasPrefix(c.Stmt, "RESTORE "):
 			if !c.High {
 				t.Fatalf("a member restore runs without DEADLOCK_PRIORITY HIGH: %s", c.Stmt)
+			}
+			if reRecover.MatchString(c.Stmt) {
+				kinds["recovery"] = true
+				continue
 			}
 			m := reRestoreDB.FindStringSubmatch(c.Stmt)
 			if m == nil {
@@ -191,7 +222,7 @@ func TestDeadlockPriorityOnSourceStateChangesAndMemberRestores(t *testing.T) {
 	if !remove || !tail {
 		t.Fatalf("REMOVE %v, tail %v: both must run with DEADLOCK_PRIORITY HIGH", remove, tail)
 	}
-	for _, k := range []string{TypeFull, TypeDiff, TypeLog, "tail"} {
+	for _, k := range []string{TypeFull, TypeDiff, TypeLog, "tail", "recovery"} {
 		if !kinds[k] {
 			t.Fatalf("no member restore of kind %q was seen (seen: %v)", k, kinds)
 		}

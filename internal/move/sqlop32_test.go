@@ -31,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
+	"github.com/dijarvrella/mssql-operator/internal/capacity"
 	"github.com/dijarvrella/mssql-operator/internal/group"
 )
 
@@ -348,5 +349,169 @@ func TestBrokenChainErrorClass(t *testing.T) {
 		if brokenChainError(&SQLError{Number: n, Numbers: []int32{n, 3013}}) {
 			t.Fatalf("%d is not a broken-chain error", n)
 		}
+	}
+}
+
+// fullB matches member b's full restores.
+const fullB = ipB + " RESTORE DATABASE [" + tdb + "] FROM DISK = N'" + diskPfx + "full_1.bak'"
+
+// countOnB counts the statements sent to member b that contain substr.
+func countOnB(f *fakeSQL, substr string) int {
+	n := 0
+	for _, s := range f.execs(ipB) {
+		if strings.Contains(s, substr) {
+			n++
+		}
+	}
+	return n
+}
+
+// Review of #76, finding 1: the auto reset's full is refused for space (InsufficientSpace). The
+// member is Blocked with that reason, and on every later pass it goes back to the full: the old
+// chain is never continued, no further reset is used up, and once the space is there the full
+// restores WITH REPLACE, needing only what it grows over the copy's own files (6 GiB free is
+// enough for the 1.5 GiB copy plus the 5 GiB reserve only because REPLACE reuses its files).
+func TestAutoResetThenInsufficientSpaceNeverContinuesTheOldChain(t *testing.T) {
+	h := newHarness(t, nil)
+	h.fake.failNext(diffB, deadlock())
+	h.fake.after = func(host, stmt string) {
+		if host == ipB && strings.Contains(stmt, "full_1.bak") {
+			h.fake.host(ipB).free = 1 << 30 // after b's first full: too little for any full
+		}
+	}
+	mv := h.until("b blocked for space", 40, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+		b := member(mv, "b")
+		return b.State == MemberBlocked && strings.Contains(b.Message, "InsufficientSpace")
+	})
+	b := member(mv, "b")
+	if !b.RestartFromFull || b.AutoResets != 1 || b.LastApplied != nil {
+		t.Fatalf("after the reset and the refused full: %+v", b)
+	}
+	if c := cond(mv, CondBlocked); c == nil || c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, "InsufficientSpace") {
+		t.Fatalf("the space problem must show in condition Blocked: %+v", c)
+	}
+	diffs, logs := countOnB(h.fake, "diff_1.bak"), countOnB(h.fake, "RESTORE LOG")
+	for range 8 {
+		h.step()
+		b := member(h.get(), "b")
+		if !b.RestartFromFull || b.AutoResets != 1 || b.LastApplied != nil || b.State == MemberFollowing {
+			t.Fatalf("the old chain came back: %+v", b)
+		}
+	}
+	if countOnB(h.fake, "diff_1.bak") != diffs || countOnB(h.fake, "RESTORE LOG") != logs {
+		t.Fatalf("the old chain was continued on b: %v", h.fake.execs(ipB))
+	}
+	h.fake.mu.Lock()
+	h.fake.after = nil
+	h.fake.host(ipB).free = 6 << 30
+	h.fake.mu.Unlock()
+	mv = h.until("ready again", 40, ready)
+	b = member(mv, "b")
+	if b.RestartFromFull || b.State != MemberFollowing || countOnB(h.fake, "REPLACE") != 1 {
+		t.Fatalf("b after the space came back: %+v; statements %v", b, h.fake.execs(ipB))
+	}
+}
+
+// Finding 1 (fix B): REPLACE needs only the growth over the copy's own files at the same paths;
+// files at other paths, or an unreadable copy (nil), count in full.
+func TestBudgetCreditsTheReplacedCopy(t *testing.T) {
+	files := []FileInfo{{LogicalName: "data", Type: "D", FileID: 1, Size: 10 << 30}, {LogicalName: "log", Type: "L", FileID: 2, Size: 2 << 30}}
+	moves, err := MoveClauses("OMS_X", files, "/d/", "/l/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sp := &Space{DataFree: 8 << 30, LogFree: 8 << 30, SameVolume: true}
+	if need, why := budget(sp, files, moves, nil, 0, 5); why == "" || need != 12<<30 {
+		t.Fatalf("without a copy: need %d, why %q", need, why)
+	}
+	same := map[string]int64{strings.ToLower(moves[0].To): 10 << 30, strings.ToLower(moves[1].To): 1 << 30}
+	if need, why := budget(sp, files, moves, same, 0, 5); why != "" || need != 1<<30 {
+		t.Fatalf("over the own copy: need %d, why %q", need, why)
+	}
+	elsewhere := map[string]int64{"/other/oms_x_data.mdf": 10 << 30}
+	if need, _ := budget(sp, files, moves, elsewhere, 0, 5); need != 12<<30 {
+		t.Fatalf("files at other paths must not be credited: need %d", need)
+	}
+}
+
+// Finding 1 (fix B): an unreadable copy is counted in full (InsufficientSpace, not a guess).
+func TestReplaceBudgetWithUnreadableCopyIsConservative(t *testing.T) {
+	h := newHarness(t, nil)
+	h.until("ready", 40, ready)
+	h.fake.mu.Lock()
+	h.fake.copyFilesErr = &SQLError{Number: 1222, Message: "Lock request time out period exceeded."}
+	h.fake.host(ipB).free = 6 << 30
+	h.fake.mu.Unlock()
+	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) { mv.Annotations = map[string]string{AnnotationResetChain: "1"} })
+	mv := h.until("b blocked for space", 20, func(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+		return strings.Contains(member(mv, "b").Message, "InsufficientSpace")
+	})
+	if b := member(mv, "b"); !b.RestartFromFull {
+		t.Fatalf("%+v", b)
+	}
+	h.fake.mu.Lock()
+	h.fake.copyFilesErr = nil
+	h.fake.mu.Unlock()
+	h.until("ready again", 40, ready)
+}
+
+// Review of #76, finding 2: a full that keeps failing is capped like the chain's restores.
+// Deadlocks count against the deadlock cap first; then maxMemberFailures failures block the member
+// and no further RESTORE is sent until the retry annotation.
+func TestFullRestoreFailuresAreCapped(t *testing.T) {
+	h := newHarness(t, nil)
+	errs := make([]error, 0, 22)
+	errs = append(errs, deadlock(), deadlock())
+	for range 20 {
+		errs = append(errs, &SQLError{Number: 3183, Numbers: []int32{3183, 3013}, Message: "RESTORE detected an error on page (1:42)"})
+	}
+	h.fake.failNext(fullB, errs...)
+	mv := h.until("b blocked", 80, func(mv *sqlv1alpha1.SQLDatabaseMove) bool { return member(mv, "b").State == MemberBlocked })
+	b := member(mv, "b")
+	if b.Deadlocks != 2 || b.Failures != maxMemberFailures {
+		t.Fatalf("deadlocks %d failures %d: %+v", b.Deadlocks, b.Failures, b)
+	}
+	if !strings.Contains(b.Message, "first: ") || !strings.Contains(b.Message, "1205") || !strings.Contains(b.Message, "3183") {
+		t.Fatalf("message: %s", b.Message)
+	}
+	sent := countOnB(h.fake, "full_1.bak")
+	if sent != 2+maxMemberFailures {
+		t.Fatalf("%d full restores sent to b, want %d", sent, 2+maxMemberFailures)
+	}
+	for range 6 {
+		h.step()
+	}
+	if n := countOnB(h.fake, "full_1.bak"); n != sent {
+		t.Fatalf("full restores kept being sent while blocked: %d after %d", n, sent)
+	}
+	if c := cond(h.get(), CondBlocked); c == nil || c.Status != metav1.ConditionTrue {
+		t.Fatalf("not blocked: %+v", c)
+	}
+	// With the fault gone, the retry annotation lets it try again.
+	h.fake.mu.Lock()
+	h.fake.failOnce[fullB] = nil
+	h.fake.mu.Unlock()
+	h.update(func(mv *sqlv1alpha1.SQLDatabaseMove) { mv.Annotations = map[string]string{AnnotationRetry: "1"} })
+	h.until("ready after the retry", 60, ready)
+}
+
+// Review of #76, finding 4: the capacity sample and the group's volume read never apply
+// sys.dm_os_volume_stats to a database that is not ONLINE, and run LOW with a lock timeout.
+func TestCapacityAndVolumeQueriesSkipRestoringDatabases(t *testing.T) {
+	for name, q := range map[string]string{"capacity.SampleSQL": capacity.SampleSQL, "group.VolumeSQL": group.VolumeSQL} {
+		for _, want := range []string{"SET DEADLOCK_PRIORITY LOW;", "SET LOCK_TIMEOUT 5000;"} {
+			if !strings.Contains(q, want) {
+				t.Fatalf("%s lacks %q", name, want)
+			}
+		}
+		if strings.Contains(q, "master_files mf CROSS APPLY") || strings.Contains(q, "master_files AS f CROSS APPLY") {
+			t.Fatalf("%s applies sys.dm_os_volume_stats to every file:\n%s", name, q)
+		}
+	}
+	if !strings.Contains(capacity.SampleSQL, "d.state = 0") || !strings.Contains(capacity.SampleSQL, "FROM @f f CROSS APPLY sys.dm_os_volume_stats") {
+		t.Fatalf("capacity.SampleSQL:\n%s", capacity.SampleSQL)
+	}
+	if !strings.Contains(group.VolumeSQL, "sys.dm_os_volume_stats(1, 1)") {
+		t.Fatalf("group.VolumeSQL:\n%s", group.VolumeSQL)
 	}
 }

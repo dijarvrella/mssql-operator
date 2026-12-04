@@ -71,6 +71,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
+	"github.com/dijarvrella/mssql-operator/internal/capacity"
 	"github.com/dijarvrella/mssql-operator/internal/group"
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 )
@@ -781,8 +782,9 @@ func (e *itEnv) backupRunningSeen(t *testing.T) {
 // spaceDuringRestores (SQLOP-32): two moves restore differentials at once on one member while the
 // move's space query runs in a loop on it, as on production 2026-12-04 (sqlop-prod-b-0: the space
 // query held a key lock on master.sys.sysbrickfiles and waited on DATABASE: 8:17, the copy a
-// differential was restoring; the restore was the deadlock victim). Every restore must succeed;
-// the space query may give way (1222 lock timeout or 1205 as the LOW victim) but never a restore.
+// differential was restoring; the restore was the deadlock victim). The group's VolumeSQL and the
+// capacity sampler's SampleSQL run in the same loop. Every restore must succeed; the queries may
+// give way (1222 lock timeout or 1205 as the LOW victim) but never a restore.
 func (e *itEnv) spaceDuringRestores(t *testing.T) {
 	tg := e.members[0].t
 	ctx := context.Background()
@@ -801,9 +803,9 @@ func (e *itEnv) spaceDuringRestores(t *testing.T) {
 		t.Cleanup(func() { run(t, tg, "master", drop) })
 		// About 100 MB of changed pages after the full: a differential that takes a while.
 		run(t, tg, c.src, "CREATE TABLE dbo.t (c char(8000) NOT NULL);")
-		run(t, tg, "master", "BACKUP DATABASE ["+c.src+"] TO DISK = N'"+c.full+"' WITH INIT, FORMAT;")
+		run(t, tg, "master", "BACKUP DATABASE ["+c.src+"] TO DISK = N'"+c.full+"' WITH INIT, FORMAT, CHECKSUM;")
 		run(t, tg, c.src, "INSERT dbo.t SELECT TOP (12500) REPLICATE('x', 8000) FROM sys.all_objects a CROSS JOIN sys.all_objects b;")
-		run(t, tg, "master", "BACKUP DATABASE ["+c.src+"] TO DISK = N'"+c.diff+"' WITH DIFFERENTIAL, INIT, FORMAT;")
+		run(t, tg, "master", "BACKUP DATABASE ["+c.src+"] TO DISK = N'"+c.diff+"' WITH DIFFERENTIAL, INIT, FORMAT, CHECKSUM;")
 		files, err := (TDS{}).FileList(ctx, tg, []string{c.full}, true)
 		if err != nil {
 			t.Fatal(err)
@@ -823,15 +825,35 @@ func (e *itEnv) spaceDuringRestores(t *testing.T) {
 	var spaceErr error
 	var wg sync.WaitGroup
 	wg.Add(1)
+	mon, err := openDB(tg, "master")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = mon.Close() }()
+	// The space query, the group's volume read and the capacity sample, in turn.
+	queries := []func() error{
+		func() error { _, err := (TDS{}).Space(ctx, tg); return err },
+		func() error {
+			var total, avail string
+			return sanitize(mon.QueryRowContext(ctx, group.VolumeSQL).Scan(&total, &avail))
+		},
+		func() error {
+			v := make([]any, 9)
+			for i := range v {
+				v[i] = new(any)
+			}
+			return sanitize(mon.QueryRowContext(ctx, capacity.SampleSQL).Scan(v...))
+		},
+	}
 	go func() {
 		defer wg.Done()
-		for {
+		for i := 0; ; i++ {
 			select {
 			case <-stop:
 				return
 			default:
 			}
-			_, err := (TDS{}).Space(ctx, tg)
+			err := queries[i%len(queries)]()
 			switch {
 			case err == nil:
 				spaceOK++
@@ -872,13 +894,18 @@ func (e *itEnv) spaceDuringRestores(t *testing.T) {
 		t.Fatalf("space query: %v", spaceErr)
 	}
 	if spaceOK == 0 {
-		t.Fatalf("the space query never succeeded (%d gave way)", spaceGaveWay)
+		t.Fatalf("the space, volume and sample queries never succeeded (%d gave way)", spaceGaveWay)
 	}
 	sp, err := (TDS{}).Space(ctx, tg)
 	if err != nil || sp.DataDir == "" || sp.DataFree <= 0 {
 		t.Fatalf("space with two RESTORING copies on the member: %+v, %v", sp, err)
 	}
-	t.Logf("%d rounds of two differentials at once: all restored; space query %d ok, %d gave way", rounds, spaceOK, spaceGaveWay)
+	for i, q := range queries {
+		if err := q(); err != nil {
+			t.Fatalf("query %d (space, volume, sample) with two RESTORING copies on the member: %v", i, err)
+		}
+	}
+	t.Logf("%d rounds of two differentials at once: all restored; space/volume/sample queries %d ok, %d gave way", rounds, spaceOK, spaceGaveWay)
 }
 
 func checkRows(t *testing.T, where string, tg Target, database string, acked []int64) {

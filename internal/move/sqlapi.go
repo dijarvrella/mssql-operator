@@ -173,6 +173,9 @@ type SQL interface {
 	PrimaryView(ctx context.Context, t Target, ag, db string) (map[string]ReplicaView, error)
 	FileList(ctx context.Context, t Target, devices []string, disk bool) ([]FileInfo, error)
 	Space(ctx context.Context, t Target) (*Space, error)
+	// CopyFiles lists the files of the existing database db on t (path, type D or L, size in
+	// bytes): what a full restore WITH REPLACE at the same paths overwrites (SQLOP-32).
+	CopyFiles(ctx context.Context, t Target, db string) ([]FileInfo, error)
 	// TableChecks reads metadata row counts (sys.dm_db_partition_stats, no scan) of the given
 	// tables (schema.table), or of the sample largest user tables when tables is empty.
 	TableChecks(ctx context.Context, t Target, db string, tables []string, sample int32) ([]TableCheck, error)

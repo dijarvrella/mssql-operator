@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 	"time"
 
 	coordinationv1 "k8s.io/api/coordination/v1"
@@ -171,14 +172,21 @@ func (r *Reconciler) releaseSlots(ctx context.Context, mv *sqlv1alpha1.SQLDataba
 }
 
 // budget checks that the member can hold the restored files and still keep MinFreeGiB free,
-// counting what other moves' running restores have reserved there.
-func budget(sp *Space, files []FileInfo, reservedByOthers int64, minFreeGiB int32) (int64, string) {
+// counting what other moves' running restores have reserved there. existing (lower-cased path ->
+// bytes, nil = none) are the files of the move's own copy that a restore WITH REPLACE overwrites:
+// a backup file restored to the same path (moves[i] of files[i]) needs only what it grows beyond
+// the file already there (SQLOP-32).
+func budget(sp *Space, files []FileInfo, moves []FileMove, existing map[string]int64, reservedByOthers int64, minFreeGiB int32) (int64, string) {
 	var data, log int64
-	for _, f := range files {
+	for i, f := range files {
+		size := f.Size
+		if i < len(moves) {
+			size = max(0, size-existing[strings.ToLower(moves[i].To)])
+		}
 		if f.Type == "L" {
-			log += f.Size
+			log += size
 		} else {
-			data += f.Size
+			data += size
 		}
 	}
 	reserve := int64(minFreeGiB) << 30

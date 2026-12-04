@@ -313,7 +313,7 @@ func (r *Reconciler) advance(ctx context.Context, st *state, m string, apply boo
 	}
 	switch {
 	case !tdb.Exists:
-		if ms.LastApplied != nil && ms.State != MemberReset {
+		if ms.LastApplied != nil && ms.State != MemberReset && !ms.RestartFromFull {
 			ms.State = MemberBlocked
 			ms.Message = fmt.Sprintf("the move's copy of %s on %s disappeared after it had restored up to LSN %s; set annotation %s to start again from the full backup",
 				mv.Spec.DatabaseName, m, ms.LastApplied.LastLSN, AnnotationResetChain)
@@ -334,9 +334,11 @@ func (r *Reconciler) advance(ctx context.Context, st *state, m string, apply boo
 		ms.Message = fmt.Sprintf("the move's copy on %s is %s (in a group: %v), not RESTORING: it was recovered or joined outside the move. A writable second copy must not exist before the cutover; "+
 			"check who did it, then drop it by hand and reset the chain", m, tdb.State, tdb.InGroup)
 		return nil
-	case tdb.Applied == nil || ms.State == MemberReset:
+	case tdb.Applied == nil || ms.State == MemberReset || ms.RestartFromFull:
 		// The move's own full restore never completed (cut off by a restart), or the chain was
-		// reset: restore the newest full over the move's own copy.
+		// reset: restore the newest full over the move's own copy. RestartFromFull holds until
+		// the full is sent, whatever the member's state meanwhile (a slot wait, InsufficientSpace):
+		// the restores the copy holds are never continued.
 		if !apply {
 			return nil
 		}
@@ -583,7 +585,7 @@ func (r *Reconciler) autoReset(st *state, m string, ms *sqlv1alpha1.MoveMemberSt
 	}
 	why := ms.LastError
 	ms.AutoResets++
-	ms.State, ms.LastApplied, ms.Failures, ms.Deadlocks = MemberReset, nil, 0, 0
+	ms.State, ms.LastApplied, ms.Failures, ms.Deadlocks, ms.RestartFromFull = MemberReset, nil, 0, 0, true
 	ms.FirstError, ms.LastError = "", ""
 	ms.Message = "restarting from the full backup: " + why
 	r.event(mv, corev1.EventTypeWarning, "MemberChainReset", fmt.Sprintf("%s: %s; the move's own copy cannot continue the chain, so this member restarts from the full backup (%d of %d); other members are not touched", m, why, ms.AutoResets, maxAutoResets))
@@ -601,6 +603,13 @@ func (r *Reconciler) startFull(ctx context.Context, st *state, m string, ms *sql
 		return nil
 	}
 	full := st.hist.Full
+	if ms.Failures >= maxMemberFailures {
+		// The full path is capped like the chain's restores (startNext): a full or its file list
+		// that keeps failing blocks the member until the retry annotation, instead of a RESTORE
+		// WITH REPLACE every pass on a member that serves live groups.
+		ms.State, ms.Message = MemberBlocked, blockedMessage(ms)
+		return nil
+	}
 	if _, err := NextBackup(st.hist, nil, mv.Status.SourceFamilyGUID, prefixes(mv)); err != nil {
 		var cb *ChainBreakError
 		if errors.As(err, &cb) && st.histOK {
@@ -636,7 +645,18 @@ func (r *Reconciler) startFull(ctx context.Context, st *state, m string, ms *sql
 	if err != nil {
 		return err
 	}
-	need, why := budget(sp, files, reserved, mv.Spec.MinFreeGiB)
+	var existing map[string]int64
+	if replace {
+		// REPLACE overwrites the move's own copy at the same MOVE paths: only growth needs space.
+		// Unreadable: the whole size is counted (conservative).
+		if cur, err := r.SQL.CopyFiles(ctx, t, mv.Spec.DatabaseName); err == nil {
+			existing = map[string]int64{}
+			for _, f := range cur {
+				existing[strings.ToLower(f.PhysicalName)] += f.Size
+			}
+		}
+	}
+	need, why := budget(sp, files, moves, existing, reserved, mv.Spec.MinFreeGiB)
 	if why != "" {
 		ms.State, ms.Message = MemberBlocked, "InsufficientSpace: "+why
 		st.want(5 * time.Minute)
@@ -666,6 +686,7 @@ func (r *Reconciler) startFull(ctx context.Context, st *state, m string, ms *sql
 	ms.ChainStartedAt = mt(clock)
 	ms.LastApplied = nil
 	ms.RestoresConfirmed, ms.RestoreDigest, ms.Sending, ms.CopyIdentity = 0, "", ref(full), nil
+	ms.RestartFromFull = false // from here the restore history since ChainStartedAt decides
 	desc := "full " + strings.Join(full.Devices, ",")
 	ms.State, ms.Running, ms.RunningSince, ms.Message = MemberRestoring, desc, mt(st.now), ""
 	// On record before the statement is sent.

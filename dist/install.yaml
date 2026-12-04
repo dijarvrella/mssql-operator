@@ -1806,6 +1806,12 @@ spec:
                     pendingBytes:
                       format: int64
                       type: integer
+                    restartFromFull:
+                      description: |-
+                        RestartFromFull: the member's chain was reset (by the move after a broken restore, or by the
+                        reset-chain annotation) and its next restore is the full; the restores its copy holds are
+                        never continued. Cleared when the full restore is sent.
+                      type: boolean
                     restoreBytesPerSecond:
                       description: RestoreBytesPerSecond measured from the move's
                         own restores on this member.

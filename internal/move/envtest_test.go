@@ -868,6 +868,21 @@ func TestRollbackAfterRecoveryShipsLogBack(t *testing.T) {
 					t.Fatalf("%+v", o)
 				}
 			}
+			// SQLOP-32: the new-tier tail-log backup runs HIGH, like the source's tail.
+			h.fake.mu.Lock()
+			tails, high := 0, 0
+			for _, c := range h.fake.calls {
+				if c.Host == ipB && strings.HasPrefix(c.Stmt, "BACKUP LOG") {
+					tails++
+					if c.High {
+						high++
+					}
+				}
+			}
+			h.fake.mu.Unlock()
+			if tails == 0 || high != tails {
+				t.Fatalf("new-tier tail-log backups: %d, %d of them with DEADLOCK_PRIORITY HIGH", tails, high)
+			}
 			h.noSecrets()
 		})
 	}

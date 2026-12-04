@@ -569,6 +569,37 @@ FROM @f f CROSS APPLY sys.dm_os_volume_stats(f.database_id, f.file_id) vs;`
 // spaceLockTimeoutMS bounds each lock wait of spaceSQL (milliseconds).
 const spaceLockTimeoutMS = "5000"
 
+// copyFilesSQL lists the files of one database (sys.master_files rows of that database only),
+// LOW and with a lock timeout like spaceSQL. size is in 8 KiB pages; type 1 is the log.
+const copyFilesSQL = `SET NOCOUNT ON; SET DEADLOCK_PRIORITY LOW; SET LOCK_TIMEOUT ` + spaceLockTimeoutMS + `;
+SELECT CAST(mf.physical_name AS nvarchar(260)), CAST(CASE WHEN mf.type = 1 THEN N'L' ELSE N'D' END AS nvarchar(1)), CAST(mf.size AS bigint) * 8192
+FROM sys.master_files mf WHERE mf.database_id = DB_ID(@p1);`
+
+// CopyFiles implements SQL.
+func (c TDS) CopyFiles(ctx context.Context, t Target, dbName string) ([]FileInfo, error) {
+	db, err := c.open(t, "", readTimeout)
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	rows, err := db.QueryContext(ctx, copyFilesSQL, dbName)
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []FileInfo
+	for rows.Next() {
+		var f FileInfo
+		if err := rows.Scan(&f.PhysicalName, &f.Type, &f.Size); err != nil {
+			return nil, sanitize(err)
+		}
+		out = append(out, f)
+	}
+	return out, sanitize(rows.Err())
+}
+
 // Space implements SQL: free bytes of the volumes holding the default data and log directories.
 func (c TDS) Space(ctx context.Context, t Target) (*Space, error) {
 	db, err := c.open(t, "", readTimeout)
