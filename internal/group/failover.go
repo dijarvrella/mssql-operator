@@ -608,7 +608,9 @@ func (r *Reconciler) automaticFailover(ctx context.Context, st *state) (time.Dur
 			return d, true, nil
 		}
 		r.setFailoverCond(g, CondAutomaticFailover, metav1.ConditionTrue, failoverArmed, nz(detail, "active; no trigger holds"), time.Time{})
-		return 0, false, nil
+		// the primary is in question: look again soon (the manual path's 15 s re-check delayed
+		// every failover of real-SQL run 47420360340 by up to 15 s)
+		return failoverHeldRecheck, false, nil
 	}
 	since := r.suspectSince(st, trig)
 	r.setFailoverCond(g, CondFailoverSuspect, metav1.ConditionTrue, trig, detail, since)

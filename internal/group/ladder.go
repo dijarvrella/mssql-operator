@@ -429,7 +429,9 @@ func (r *Reconciler) ladder(ctx context.Context, st *state, primary, oldPrimary 
 				m, primary, ri.view(), nz(ri.SuspendReason, "-"), m, primary, suspendFromPartner, quoteName(st.g.Spec.DatabaseName)))
 			continue
 		}
-		if idx < 0 {
+		// A move's own resynchronization (planned or automatic failover) is not a flap: the primary
+		// moved, the replica did not fail (real-SQL run 47420360340); the move's timeouts bound it.
+		if idx < 0 && !isMove(st.g.Status.Transition) {
 			if n := st.recentCycles(m, r.now(), r.flapWindow()); n >= r.flapLimit() {
 				lr.flapping = append(lr.flapping, fmt.Sprintf("%s: %d remedy cycles within %s (limit %d); automatic action for it stopped", m, n, r.flapWindow(), r.flapLimit()))
 				continue
@@ -732,7 +734,9 @@ func (r *Reconciler) rounds(ctx context.Context, st *state, primary, m string, l
 	if idx < 0 {
 		st.g.Status.Resync = append(st.g.Status.Resync, sqlv1alpha1.ReplicaRemedy{Member: m, Rung: RungSetRole})
 		idx = len(st.g.Status.Resync) - 1
-		st.startCycle(m, r.now(), r.flapWindow())
+		if !isMove(st.g.Status.Transition) {
+			st.startCycle(m, r.now(), r.flapWindow()) // a move's resynchronization is not counted
+		}
 	}
 	rem := &st.g.Status.Resync[idx]
 	lr.progress = true

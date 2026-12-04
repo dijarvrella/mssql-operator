@@ -391,7 +391,9 @@ runs 44219312407, 44223843697, 44225792820, 44231864816, 44233465469, 4423507716
   `ResyncNeedsRejoin`. Time during which a member cannot be read does not count against its attempts
   (item 4). More than `FlapLimit` remedy cycles of one replica within `FlapWindow` (default 3 in an
   hour; the cycles are kept after a remedy is cleared) stop automatic action for it: `ResyncFlapping`
-  and an event (item 5).
+  and an event (item 5). The resynchronization of a move (planned or automatic failover) is not counted
+  and not limited by it: the primary moved, the replica did not fail (SQLOP-6, real-SQL run 47420360340,
+  where the fourth failover within the hour left the new primary without a SYNCHRONIZED secondary).
 - **Suspend reasons (D2).** Only SUSPEND_FROM_PARTNER is resumed automatically. SUSPEND_FROM_USER and
   SUSPEND_FROM_RESTART are never resumed: a suspension on a secondary is the durable fence part 2 will
   use, and after a restart it reads SUSPEND_FROM_RESTART; resuming it would undo a fence or a person's

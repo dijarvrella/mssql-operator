@@ -32,7 +32,8 @@ import (
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 )
 
-// SQLOP-6 review of PR #72 (B1-B3, M1, M2, M5, M6): each test fails on e07ba55.
+// SQLOP-6 review of PR #72 (B1-B3, M1, M2, M5, M6): each test covers a behaviour the review found
+// wrong on e07ba55 (written against the analysis of that code; not run against it).
 
 func (h *harness) promotable() map[string]bool {
 	out := map[string]bool{}
@@ -320,5 +321,43 @@ func TestFailoverBudgetPerMember(t *testing.T) {
 	now = now.Add(failoverBudgetHold + time.Second)
 	if !r.takeBudget(g1, "a") {
 		t.Fatal("expired slots not freed")
+	}
+}
+
+// Real-SQL run 47420360340 (case F): the remaining replicas' resynchronization after each failover
+// counted as remedy cycles, so the fourth failover within the hour found them "flapping" and the
+// new primary never got a SYNCHRONIZED secondary (writes refused). A move's own resynchronization
+// is not a flap.
+func TestEnvAutomaticFailoverResyncIsNotAFlap(t *testing.T) {
+	h, ag := failoverHarness(t, true)
+	ctx := context.Background()
+	g := h.group("g")
+	g.Status.ResyncCycles = []sqlv1alpha1.ReplicaCycles{{Member: "b", Starts: []metav1.Time{
+		metav1.NewTime(h.now.Add(-30 * time.Minute)), metav1.NewTime(h.now.Add(-20 * time.Minute)), metav1.NewTime(h.now.Add(-10 * time.Minute)),
+	}}}
+	if err := k8sClient.Status().Update(ctx, g); err != nil {
+		t.Fatal(err)
+	}
+	h.setFake(func(c *fakeCluster) { c.byHost[ipB].down = true })
+	g = h.runFor(60, func(g *sqlv1alpha1.SQLDatabaseGroup) bool { return g.Status.Primary == "a" })
+	if g.Status.Primary != "a" {
+		t.Fatalf("not failed over: %+v", g.Status.Conditions)
+	}
+	h.setFake(func(c *fakeCluster) {
+		c.byHost[ipB].down = false
+		c.byHost[ipB].ags[ag].role = roleRESOLVING
+	})
+	flapped := false
+	g = h.runFor(200, func(g *sqlv1alpha1.SQLDatabaseGroup) bool {
+		if c := cond(g, CondResyncFlapping); c != nil && c.Status == metav1.ConditionTrue {
+			flapped = true
+		}
+		return g.Status.Transition == nil && g.Status.Phase == PhaseHealthy
+	})
+	if flapped {
+		t.Fatalf("the failover's resynchronization of b counted as flapping: %+v", cond(g, CondResyncFlapping))
+	}
+	if g.Status.Transition != nil || g.Status.Phase != PhaseHealthy {
+		t.Fatalf("not converged: phase %q transition %+v conditions %+v", g.Status.Phase, g.Status.Transition, g.Status.Conditions)
 	}
 }
