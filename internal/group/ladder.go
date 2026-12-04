@@ -429,13 +429,9 @@ func (r *Reconciler) ladder(ctx context.Context, st *state, primary, oldPrimary 
 				m, primary, ri.view(), nz(ri.SuspendReason, "-"), m, primary, suspendFromPartner, quoteName(st.g.Spec.DatabaseName)))
 			continue
 		}
-		// A move's own resynchronization (planned or automatic failover) is not a flap: the primary
-		// moved, the replica did not fail (real-SQL run 47420360340); the move's timeouts bound it.
-		if idx < 0 && !isMove(st.g.Status.Transition) {
-			if n := st.recentCycles(m, r.now(), r.flapWindow()); n >= r.flapLimit() {
-				lr.flapping = append(lr.flapping, fmt.Sprintf("%s: %d remedy cycles within %s (limit %d); automatic action for it stopped", m, n, r.flapWindow(), r.flapLimit()))
-				continue
-			}
+		if why := r.flapStopped(st, m, idx); why != "" {
+			lr.flapping = append(lr.flapping, why)
+			continue
 		}
 		// Every eligible replica starts in the same pass as the promotion (old primary first), so
 		// their waits run in parallel. This is resynchronization only: SET ROLE on a secondary
@@ -654,6 +650,20 @@ func (st *state) pauseClock(idx int, now metav1.Time) bool {
 		return true
 	}
 	return false
+}
+
+// flapStopped is why automatic action for m is stopped by the flap limit ("" = it is not): a new
+// remedy (idx < 0) after more than flapLimit cycles within flapWindow. A move's own
+// resynchronization (planned or automatic failover) is not a flap: the primary moved, the replica
+// did not fail (real-SQL run 47420360340); the move's timeouts bound it.
+func (r *Reconciler) flapStopped(st *state, m string, idx int) string {
+	if idx >= 0 || isMove(st.g.Status.Transition) {
+		return ""
+	}
+	if n := st.recentCycles(m, r.now(), r.flapWindow()); n >= r.flapLimit() {
+		return fmt.Sprintf("%s: %d remedy cycles within %s (limit %d); automatic action for it stopped", m, n, r.flapWindow(), r.flapLimit())
+	}
+	return ""
 }
 
 func (r *Reconciler) flapLimit() int {
