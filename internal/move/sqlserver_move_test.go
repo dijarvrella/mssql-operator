@@ -399,6 +399,7 @@ func TestSQLServerMove(t *testing.T) {
 	e.setup()
 	t.Run("create-date-in-utc", func(t *testing.T) { e.createDateInUTC(t) })
 	t.Run("backup-running-seen", func(t *testing.T) { e.backupRunningSeen(t) })
+	t.Run("space-during-restores", func(t *testing.T) { e.spaceDuringRestores(t) })
 	t.Run("absence-on-the-device", func(t *testing.T) { e.absenceOnTheDevice(t) })
 	t.Run("in-group,lost-recover-response,rollback-after-recovery", func(t *testing.T) { e.moveInGroup(t) })
 	t.Run("no-group,rollback-after-tail", func(t *testing.T) { e.moveRollbackAfterTail(t) })
@@ -775,6 +776,109 @@ func (e *itEnv) backupRunningSeen(t *testing.T) {
 		t.Fatalf("after the BACKUP: running %v, err %v", d != nil && d.BackupRunning, err)
 	}
 	t.Logf("BACKUP running seen (%d reads while it ran)", reads)
+}
+
+// spaceDuringRestores (SQLOP-32): two moves restore differentials at once on one member while the
+// move's space query runs in a loop on it, as on production 2026-12-04 (sqlop-prod-b-0: the space
+// query held a key lock on master.sys.sysbrickfiles and waited on DATABASE: 8:17, the copy a
+// differential was restoring; the restore was the deadlock victim). Every restore must succeed;
+// the space query may give way (1222 lock timeout or 1205 as the LOW victim) but never a restore.
+func (e *itEnv) spaceDuringRestores(t *testing.T) {
+	tg := e.members[0].t
+	ctx := context.Background()
+	const rounds = 3
+	type copyDB struct {
+		src, dst, full, diff string
+		moves                []FileMove
+	}
+	var dbs []copyDB
+	for i := range 2 {
+		c := copyDB{src: fmt.Sprintf("OMS_SpaceT%d", i), dst: fmt.Sprintf("OMS_SpaceT%d_copy", i),
+			full: fmt.Sprintf("/var/opt/mssql/data/sqlop32-space-%d.bak", i), diff: fmt.Sprintf("/var/opt/mssql/data/sqlop32-space-%d.dif", i)}
+		dbs = append(dbs, c)
+		drop := "IF DB_ID(N'" + c.src + "') IS NOT NULL DROP DATABASE [" + c.src + "]; IF DB_ID(N'" + c.dst + "') IS NOT NULL DROP DATABASE [" + c.dst + "];"
+		run(t, tg, "master", drop+" CREATE DATABASE ["+c.src+"];")
+		t.Cleanup(func() { run(t, tg, "master", drop) })
+		// About 100 MB of changed pages after the full: a differential that takes a while.
+		run(t, tg, c.src, "CREATE TABLE dbo.t (c char(8000) NOT NULL);")
+		run(t, tg, "master", "BACKUP DATABASE ["+c.src+"] TO DISK = N'"+c.full+"' WITH INIT, FORMAT;")
+		run(t, tg, c.src, "INSERT dbo.t SELECT TOP (12500) REPLICATE('x', 8000) FROM sys.all_objects a CROSS JOIN sys.all_objects b;")
+		run(t, tg, "master", "BACKUP DATABASE ["+c.src+"] TO DISK = N'"+c.diff+"' WITH DIFFERENTIAL, INIT, FORMAT;")
+		files, err := (TDS{}).FileList(ctx, tg, []string{c.full}, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var moves []FileMove
+		for _, f := range files {
+			ext := ".mdf"
+			if f.Type == "L" {
+				ext = ".ldf"
+			}
+			moves = append(moves, FileMove{Logical: f.LogicalName, To: "/var/opt/mssql/data/" + c.dst + "_" + f.LogicalName + ext})
+		}
+		dbs[i].moves = moves
+	}
+	stop := make(chan struct{})
+	var spaceOK, spaceGaveWay int
+	var spaceErr error
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			_, err := (TDS{}).Space(ctx, tg)
+			switch {
+			case err == nil:
+				spaceOK++
+			case HasErrorNumber(err, 1222) || HasErrorNumber(err, 1205):
+				spaceGaveWay++
+			default:
+				spaceErr = err
+				return
+			}
+		}
+	}()
+	for r := range rounds {
+		// Each round starts the copies from their full again (a differential applies once).
+		for _, c := range dbs {
+			if err := (TDS{}).Exec(ctx, tg, "", DeadlockPriority+RestoreFullSQL(c.dst, []string{c.full}, true, c.moves, r > 0), 10*time.Minute); err != nil {
+				close(stop)
+				wg.Wait()
+				t.Fatalf("round %d: full restore of %s: %v", r, c.dst, err)
+			}
+		}
+		errs := make(chan error, len(dbs))
+		for _, c := range dbs {
+			go func() {
+				errs <- (TDS{}).Exec(ctx, tg, "", DeadlockPriority+RestoreDiffSQL(c.dst, []string{c.diff}, true), 10*time.Minute)
+			}()
+		}
+		for range dbs {
+			if err := <-errs; err != nil {
+				close(stop)
+				wg.Wait()
+				t.Fatalf("round %d: a differential restore failed while the space query ran: %v", r, err)
+			}
+		}
+	}
+	close(stop)
+	wg.Wait()
+	if spaceErr != nil {
+		t.Fatalf("space query: %v", spaceErr)
+	}
+	if spaceOK == 0 {
+		t.Fatalf("the space query never succeeded (%d gave way)", spaceGaveWay)
+	}
+	sp, err := (TDS{}).Space(ctx, tg)
+	if err != nil || sp.DataDir == "" || sp.DataFree <= 0 {
+		t.Fatalf("space with two RESTORING copies on the member: %+v, %v", sp, err)
+	}
+	t.Logf("%d rounds of two differentials at once: all restored; space query %d ok, %d gave way", rounds, spaceOK, spaceGaveWay)
 }
 
 func checkRows(t *testing.T, where string, tg Target, database string, acked []int64) {
