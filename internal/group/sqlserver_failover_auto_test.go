@@ -229,10 +229,11 @@ func TestSQLServerOperatorAutomaticFailover(t *testing.T) {
 		k.Stop("the writer has no acknowledged write through the published address before the failures")
 	}
 
-	// firstAckAfter is the first acknowledged write after t0 (zero when none yet).
-	firstAckAfter := func(t0 time.Time) time.Time {
+	// firstAckOn is the first acknowledged write after t0 on host (zero when none yet): a write
+	// that was in flight on the old primary when the failure was injected does not count.
+	firstAckOn := func(t0 time.Time, host string) time.Time {
 		for _, a := range w.Acks() {
-			if a.At.After(t0) {
+			if a.At.After(t0) && a.Host == host {
 				return a.At
 			}
 		}
@@ -252,13 +253,16 @@ func TestSQLServerOperatorAutomaticFailover(t *testing.T) {
 		})
 		cur = get()
 		k.Number(name+": failure to new primary recorded ("+oldName+" -> "+cur.Status.Primary+")", "%s", promoted.Round(100*time.Millisecond))
+		newHost := e.Member(cur.Status.Primary).Conn().Host
 		var ack time.Time
-		drive(name+": first acknowledged write", failoverOutageLimit+30*time.Second, func(*sqlv1alpha1.SQLDatabaseGroup) bool {
-			ack = firstAckAfter(t0)
+		drive(name+": first acknowledged write on the new primary", failoverOutageLimit+30*time.Second, func(*sqlv1alpha1.SQLDatabaseGroup) bool {
+			ack = firstAckOn(t0, newHost)
 			return !ack.IsZero()
 		})
 		outage := ack.Sub(t0)
-		k.Number(name+": failure to first acknowledged write (write outage)", "%s", outage.Round(100*time.Millisecond))
+		gap := w.OutageIn(t0.Add(-2*time.Second), ack)
+		k.Number(name+": failure to first acknowledged write on the new primary (write outage)", "%s", outage.Round(100*time.Millisecond))
+		k.Number(name+": longest gap between acknowledged writes around the failure", "%s (%d failed attempts)", gap.MaxGap.Round(100*time.Millisecond), gap.Failed)
 		if outage > failoverOutageLimit {
 			k.Failf("%s: write outage %s exceeds the target %s", name, outage.Round(100*time.Millisecond), failoverOutageLimit)
 		}
