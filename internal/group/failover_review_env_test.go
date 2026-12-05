@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -321,6 +323,34 @@ func TestFailoverBudgetPerMember(t *testing.T) {
 	now = now.Add(failoverBudgetHold + time.Second)
 	if !r.takeBudget(g1, "a") {
 		t.Fatal("expired slots not freed")
+	}
+}
+
+// SQLOP-33 runs four group workers at once: many groups whose primary is on one lost member decide
+// their failovers concurrently, onto the same target. The per-member budget holds under that race:
+// exactly the budget's number of distinct groups get a slot.
+func TestFailoverBudgetConcurrentGroups(t *testing.T) {
+	now := time.Date(2026, 12, 5, 0, 0, 0, 0, time.UTC)
+	r := &Reconciler{FailoverBudgetPerMember: 4, Now: func() time.Time { return now }}
+	set := &sqlv1alpha1.SQLInstanceSet{ObjectMeta: metav1.ObjectMeta{Name: "s", Namespace: "ns"}}
+	var got atomic.Int32
+	var wg sync.WaitGroup
+	for i := range 30 {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			st := &state{g: &sqlv1alpha1.SQLDatabaseGroup{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("g%d", i), Namespace: "ns"}}, set: set}
+			r.suspectSince(st, TriggerPrimaryLost)
+			r.noPrimarySince(st)
+			if r.takeBudget(st, "a") {
+				got.Add(1)
+			}
+			r.clearFailoverSuspect(st)
+		}(i)
+	}
+	wg.Wait()
+	if n := got.Load(); n != 4 {
+		t.Fatalf("%d of 30 concurrent failovers onto a got a slot, want 4", n)
 	}
 }
 

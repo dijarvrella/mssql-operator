@@ -658,8 +658,10 @@ as a RESOLVING replica is undocumented, 3.5.1); it rejoins the promoted copy.
    5 min, then Done-degraded. Step timeouts of a failover count only after 10 passes of the group on the step
    (review M2: a starved work queue is not the group's failure).
 
-**Throughput (review M2).** The group controller reconciles `--group-max-concurrent-reconciles` groups at once
-(default 4; controller-runtime's default was 1). With automatic failover active a member whose node is not
+**Throughput (review M2).** Several groups are reconciled at once with SQLOP-33's `--group-concurrency`
+(PR #78, default 4; this PR rebases onto it). The failover state is per group and guarded, and the
+per-member budget (`--failover-budget-per-member`) is taken atomically, so groups on one lost member decide
+their failovers concurrently without exceeding it. With automatic failover active a member whose node is not
 Ready is not dialled (a dead node's pod IP costs a dial timeout per check). The two fresh reads of the
 decision read every member at once, each bounded by 4 s (a member that does not answer counts as not read), and
 a held recorded primary is re-checked every 2 s instead of 10 s: in real-SQL run 47415174159 sequential 10 s
