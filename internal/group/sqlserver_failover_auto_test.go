@@ -407,7 +407,54 @@ func TestSQLServerOperatorAutomaticFailover(t *testing.T) {
 			gens[gr.name] = get(gr).Status.Generation
 		}
 		k.Step(name+": before the failure (primary "+oldName+")", ins...)
+		// Where the seconds go (first group): sampled every 250 ms from the injection on.
+		var tlMu sync.Mutex
+		tl := map[string]time.Time{}
+		mark := func(what string, at time.Time) {
+			tlMu.Lock()
+			defer tlMu.Unlock()
+			if _, ok := tl[what]; !ok {
+				tl[what] = at
+			}
+		}
+		g0, ag0 := groups[0], AGName(get(groups[0]))
+		survivors := otherThan(ins, oldName)
+		tlStop := make(chan struct{})
+		tlDone := make(chan struct{})
 		t0 := time.Now()
+		go func() {
+			defer close(tlDone)
+			for {
+				select {
+				case <-tlStop:
+					return
+				case <-time.After(250 * time.Millisecond):
+				}
+				now := time.Now()
+				lost := 0
+				for _, sv := range survivors {
+					if l := e.Observe(sv, ag0, "").Local(); l.Connected == connDISCONNECTED || l.Role == roleRESOLVING {
+						lost++
+					}
+				}
+				if lost == len(survivors) {
+					mark("survivors report DISCONNECTED", now)
+				}
+				cur := &sqlv1alpha1.SQLDatabaseGroup{} // not get(): no t.Fatal off the test goroutine
+				if k8sClient.Get(context.Background(), g0.key, cur) != nil {
+					continue
+				}
+				if c := cond(cur, CondFailoverSuspect); c != nil && c.Status == metav1.ConditionTrue {
+					mark("operator sees the trigger (FailoverSuspect)", now)
+				}
+				if cur.Status.Generation > gens[g0.name] {
+					mark("decision recorded (generation + 1)", now)
+				}
+				if cur.Status.Primary != "" && cur.Status.Primary != oldName {
+					mark("new primary recorded", now)
+				}
+			}
+		}()
 		inject(old)
 		k.Note("%s: failure injected on %s at %s", name, oldName, t0.UTC().Format(time.RFC3339Nano))
 		promoted := waitAll(name+": automatic promotion", 3*time.Minute, func(c *sqlv1alpha1.SQLDatabaseGroup) bool {
@@ -441,6 +488,38 @@ func TestSQLServerOperatorAutomaticFailover(t *testing.T) {
 			}
 		}
 		k.Number(name+": slowest group's write outage", "%s", worst.Round(100*time.Millisecond))
+		close(tlStop)
+		<-tlDone
+		for _, r := range rec.records() {
+			if !r.At.After(t0) || r.Member == oldName {
+				continue
+			}
+			switch r.Kind {
+			case kForce:
+				mark("FORCE_FAILOVER sent", r.At)
+			case kSetRole:
+				mark("SET ROLE sent to a survivor", r.At)
+			case kResume:
+				mark("RESUME sent to a survivor", r.At)
+			}
+		}
+		if ack := firstAckOn(g0.w, t0, hostOf[get(g0).Status.Primary]); !ack.IsZero() {
+			mark("first acknowledged write ("+g0.name+")", ack)
+		}
+		type tlEntry struct {
+			what string
+			at   time.Duration
+		}
+		var entries []tlEntry
+		for w, at := range tl {
+			entries = append(entries, tlEntry{w, at.Sub(t0)})
+		}
+		sort.Slice(entries, func(i, j int) bool { return entries[i].at < entries[j].at })
+		var parts []string
+		for _, en := range entries {
+			parts = append(parts, fmt.Sprintf("+%s %s", en.at.Round(100*time.Millisecond), en.what))
+		}
+		k.Number(name+": where the seconds go ("+g0.name+"; FORCE/SET ROLE/RESUME: first of any group)", "%s", strings.Join(parts, "; "))
 		recover(old)
 		waitAll(name+": old primary back, every group Healthy (or waiting for a person)", 6*time.Minute, func(c *sqlv1alpha1.SQLDatabaseGroup) bool {
 			if b := cond(c, CondBlocked); staleHoldOK && b != nil && b.Status == metav1.ConditionTrue && b.Reason == reasonStaleHoldsBeyondFork {
