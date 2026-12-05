@@ -175,8 +175,10 @@ func TestAbsentTailWhileABackupRunsWaits(t *testing.T) {
 }
 
 // Review 2 of #51 (minor): DEADLOCK_PRIORITY HIGH leads REMOVE DATABASE and the tail batch on the
-// source, and no statement sent to a member.
-func TestDeadlockPriorityOnlyOnSourceStateChanges(t *testing.T) {
+// source. SQLOP-32: it also leads every RESTORE of a member's copy (full, differential, log; the
+// pre-seed and the cutover's tail) and the recovery of the preferred primary, and nothing else
+// sent to a member.
+func TestDeadlockPriorityOnSourceStateChangesAndMemberRestores(t *testing.T) {
 	h := newHarness(t, nil)
 	h.until("ready", 40, ready)
 	h.requestCutover(true)
@@ -187,6 +189,7 @@ func TestDeadlockPriorityOnlyOnSourceStateChanges(t *testing.T) {
 	h.fake.mu.Lock()
 	defer h.fake.mu.Unlock()
 	var remove, tail bool
+	kinds := map[string]bool{}
 	for _, c := range h.fake.calls {
 		high := strings.HasPrefix(c.Guard, DeadlockPriority)
 		switch {
@@ -194,12 +197,35 @@ func TestDeadlockPriorityOnlyOnSourceStateChanges(t *testing.T) {
 			remove = high
 		case c.Host == srcHost && strings.HasPrefix(c.Stmt, "BACKUP LOG"):
 			tail = high
-		case c.Host != srcHost && (strings.Contains(c.Guard, "DEADLOCK_PRIORITY") || strings.Contains(c.Stmt, "DEADLOCK_PRIORITY")):
-			t.Fatalf("a member statement carries the deadlock priority: %s", c.Stmt)
+		case c.Host != srcHost && strings.HasPrefix(c.Stmt, "RESTORE "):
+			if !c.High {
+				t.Fatalf("a member restore runs without DEADLOCK_PRIORITY HIGH: %s", c.Stmt)
+			}
+			if reRecover.MatchString(c.Stmt) {
+				kinds["recovery"] = true
+				continue
+			}
+			m := reRestoreDB.FindStringSubmatch(c.Stmt)
+			if m == nil {
+				m = reRestoreLog.FindStringSubmatch(c.Stmt)
+			}
+			if b, ok := h.fake.store[m[2]]; ok {
+				kinds[b.Type] = true
+			}
+			if strings.Contains(c.Stmt, "_tail_") {
+				kinds["tail"] = true
+			}
+		case c.Host != srcHost && (c.High || strings.Contains(c.Guard, "DEADLOCK_PRIORITY") || strings.Contains(c.Stmt, "DEADLOCK_PRIORITY")):
+			t.Fatalf("a member statement other than a restore carries the deadlock priority: %s", c.Stmt)
 		}
 	}
 	if !remove || !tail {
 		t.Fatalf("REMOVE %v, tail %v: both must run with DEADLOCK_PRIORITY HIGH", remove, tail)
+	}
+	for _, k := range []string{TypeFull, TypeDiff, TypeLog, "tail", "recovery"} {
+		if !kinds[k] {
+			t.Fatalf("no member restore of kind %q was seen (seen: %v)", k, kinds)
+		}
 	}
 }
 

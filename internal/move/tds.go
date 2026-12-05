@@ -541,15 +541,64 @@ func asString(v any) string {
 	}
 }
 
-// spaceSQL reads, in one result set, the default data and log directories and, for every database
-// file, its path, the mount point of its volume and the volume's free bytes. On SQL Server on Linux
-// (2025 RTM-CU11 in CI, 17.0.5005.3 on the dev cluster's PVC) sys.dm_os_volume_stats returns
-// volume_mount_point, volume_id and file_system_type as NULL; only total_bytes and available_bytes
-// are set. The directory of a file is therefore the reliable key, the mount point a fallback.
-const spaceSQL = `SET NOCOUNT ON;
+// spaceSQL reads, in one result set, the default data and log directories and, for the files of
+// the ONLINE databases, its path, the mount point of its volume and the volume's free bytes. On SQL
+// Server on Linux (2025 RTM-CU11 in CI, 17.0.5005.3 on the dev cluster's PVC)
+// sys.dm_os_volume_stats returns volume_mount_point, volume_id and file_system_type as NULL; only
+// total_bytes and available_bytes are set. The directory of a file is therefore the reliable key,
+// the mount point a fallback.
+//
+// It must not deadlock with a RESTORE on the same instance (SQLOP-32: on production 2026-12-04 the
+// earlier one-statement form held a key lock on master.sys.sysbrickfiles while
+// sys.dm_os_volume_stats waited on DATABASE: 8:17, the database a differential was restoring, and
+// the restore was chosen as the victim). So:
+//   - the file list is read in a statement of its own (its locks end with it) and holds only
+//     files of ONLINE databases (state 0): no RESTORING copy, in particular none being restored,
+//     is ever passed to sys.dm_os_volume_stats; master, model and msdb always qualify;
+//   - DEADLOCK_PRIORITY LOW makes this query the victim of any deadlock left, and LOCK_TIMEOUT
+//     bounds every wait (msg 1222; the caller reads the space again on its next pass).
+const spaceSQL = `SET NOCOUNT ON; SET DEADLOCK_PRIORITY LOW; SET LOCK_TIMEOUT ` + spaceLockTimeoutMS + `;
+DECLARE @f TABLE (database_id int NOT NULL, file_id int NOT NULL, physical_name nvarchar(260) NULL);
+INSERT INTO @f (database_id, file_id, physical_name)
+SELECT mf.database_id, mf.file_id, mf.physical_name FROM sys.master_files mf
+WHERE mf.database_id IN (SELECT d.database_id FROM sys.databases d WHERE d.state = 0);
 SELECT CAST(SERVERPROPERTY('InstanceDefaultDataPath') AS nvarchar(260)), CAST(SERVERPROPERTY('InstanceDefaultLogPath') AS nvarchar(260)),
-  CAST(mf.physical_name AS nvarchar(260)), CAST(vs.volume_mount_point AS nvarchar(260)), CAST(vs.available_bytes AS bigint)
-FROM sys.master_files mf CROSS APPLY sys.dm_os_volume_stats(mf.database_id, mf.file_id) vs;`
+  CAST(f.physical_name AS nvarchar(260)), CAST(vs.volume_mount_point AS nvarchar(260)), CAST(vs.available_bytes AS bigint)
+FROM @f f CROSS APPLY sys.dm_os_volume_stats(f.database_id, f.file_id) vs;`
+
+// spaceLockTimeoutMS bounds each lock wait of spaceSQL (milliseconds).
+const spaceLockTimeoutMS = "5000"
+
+// copyFilesSQL lists the files of one database (sys.master_files rows of that database only),
+// LOW and with a lock timeout like spaceSQL. size is in 8 KiB pages; type 1 is the log.
+const copyFilesSQL = `SET NOCOUNT ON; SET DEADLOCK_PRIORITY LOW; SET LOCK_TIMEOUT ` + spaceLockTimeoutMS + `;
+SELECT CAST(mf.physical_name AS nvarchar(260)), CAST(CASE WHEN mf.type = 1 THEN N'L' ELSE N'D' END AS nvarchar(1)), CAST(mf.size AS bigint) * 8192
+FROM sys.master_files mf WHERE mf.database_id = DB_ID(@p1);`
+
+// CopyFiles implements SQL.
+func (c TDS) CopyFiles(ctx context.Context, t Target, dbName string) ([]FileInfo, error) {
+	db, err := c.open(t, "", readTimeout)
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx, cancel := context.WithTimeout(ctx, readTimeout)
+	defer cancel()
+	rows, err := db.QueryContext(ctx, copyFilesSQL, dbName)
+	if err != nil {
+		return nil, sanitize(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []FileInfo
+	for rows.Next() {
+		var f FileInfo
+		if err := rows.Scan(&f.PhysicalName, &f.Type, &f.Size); err != nil {
+			return nil, sanitize(err)
+		}
+		out = append(out, f)
+	}
+	return out, sanitize(rows.Err())
+}
 
 // Space implements SQL: free bytes of the volumes holding the default data and log directories.
 func (c TDS) Space(ctx context.Context, t Target) (*Space, error) {

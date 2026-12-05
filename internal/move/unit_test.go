@@ -177,13 +177,13 @@ func TestStatements(t *testing.T) {
 
 func TestBudget(t *testing.T) {
 	files := []FileInfo{{Type: "D", Size: 10 << 30}, {Type: "L", Size: 2 << 30}}
-	if _, why := budget(&Space{DataFree: 20 << 30, LogFree: 20 << 30, SameVolume: true}, files, 0, 5); why != "" {
+	if _, why := budget(&Space{DataFree: 20 << 30, LogFree: 20 << 30, SameVolume: true}, files, nil, nil, 0, 5); why != "" {
 		t.Errorf("12 GiB + 5 in 20 fits: %s", why)
 	}
-	if _, why := budget(&Space{DataFree: 20 << 30, LogFree: 20 << 30, SameVolume: true}, files, 4<<30, 5); why == "" {
+	if _, why := budget(&Space{DataFree: 20 << 30, LogFree: 20 << 30, SameVolume: true}, files, nil, nil, 4<<30, 5); why == "" {
 		t.Error("another restore's reservation must count")
 	}
-	if _, why := budget(&Space{DataFree: 30 << 30, LogFree: 3 << 30}, files, 0, 5); why == "" || !strings.Contains(why, "log volume") {
+	if _, why := budget(&Space{DataFree: 30 << 30, LogFree: 3 << 30}, files, nil, nil, 0, 5); why == "" || !strings.Contains(why, "log volume") {
 		t.Errorf("separate log volume too small: %q", why)
 	}
 }

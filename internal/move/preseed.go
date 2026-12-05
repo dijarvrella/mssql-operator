@@ -283,7 +283,8 @@ func (r *Reconciler) advance(ctx context.Context, st *state, m string, apply boo
 		st.want(30 * time.Second)
 		return nil
 	}
-	if busy, err := r.collectJob(ctx, st, m, ms, key); err != nil || busy {
+	busy, broken, err := r.collectJob(ctx, st, m, ms, key)
+	if err != nil || busy {
 		return err
 	}
 	since := time.Time{}
@@ -296,6 +297,11 @@ func (r *Reconciler) advance(ctx context.Context, st *state, m string, apply boo
 		st.want(30 * time.Second)
 		return nil
 	}
+	if ms.State == MemberReset {
+		// A member left Reset by an earlier operator version carries no restartFromFull: set it,
+		// so a refused full (InsufficientSpace, MOVE, the cap) never lets the old chain continue.
+		ms.RestartFromFull = true
+	}
 	ms.DatabaseState = tdb.State
 	if !tdb.Exists {
 		ms.DatabaseState = "absent"
@@ -307,9 +313,12 @@ func (r *Reconciler) advance(ctx context.Context, st *state, m string, apply boo
 		// The copy this chain's full restore built (the "never recovered" proof is bound to it).
 		ms.CopyIdentity = &sqlv1alpha1.MoveCopyIdentity{DatabaseID: tdb.DatabaseID, Created: identityTime(tdb.CreatedUTC), DatabaseGUID: tdb.DatabaseGUID}
 	}
+	if broken {
+		r.autoReset(st, m, ms, owned, tdb)
+	}
 	switch {
 	case !tdb.Exists:
-		if ms.LastApplied != nil && ms.State != MemberReset {
+		if ms.LastApplied != nil && ms.State != MemberReset && !ms.RestartFromFull {
 			ms.State = MemberBlocked
 			ms.Message = fmt.Sprintf("the move's copy of %s on %s disappeared after it had restored up to LSN %s; set annotation %s to start again from the full backup",
 				mv.Spec.DatabaseName, m, ms.LastApplied.LastLSN, AnnotationResetChain)
@@ -330,9 +339,11 @@ func (r *Reconciler) advance(ctx context.Context, st *state, m string, apply boo
 		ms.Message = fmt.Sprintf("the move's copy on %s is %s (in a group: %v), not RESTORING: it was recovered or joined outside the move. A writable second copy must not exist before the cutover; "+
 			"check who did it, then drop it by hand and reset the chain", m, tdb.State, tdb.InGroup)
 		return nil
-	case tdb.Applied == nil || ms.State == MemberReset:
+	case tdb.Applied == nil || ms.State == MemberReset || ms.RestartFromFull:
 		// The move's own full restore never completed (cut off by a restart), or the chain was
-		// reset: restore the newest full over the move's own copy.
+		// reset: restore the newest full over the move's own copy. RestartFromFull holds until
+		// the full is sent, whatever the member's state meanwhile (a slot wait, InsufficientSpace):
+		// the restores the copy holds are never continued.
 		if !apply {
 			return nil
 		}
@@ -368,7 +379,7 @@ func (r *Reconciler) startNext(ctx context.Context, st *state, m string, ms *sql
 	key := memberKey(mv, m)
 	if ms.Failures >= maxMemberFailures {
 		ms.State = MemberBlocked
-		ms.Message = fmt.Sprintf("%d restores failed in a row (last: %s); set annotation %s to a new value to try again", ms.Failures, ms.Message, AnnotationRetry)
+		ms.Message = blockedMessage(ms)
 		return nil
 	}
 	ms.State = MemberRestoring
@@ -397,9 +408,9 @@ func (r *Reconciler) startNext(ctx context.Context, st *state, m string, ms *sql
 			st.want(30 * time.Second)
 			return nil
 		}
-		stmt, desc = RestoreDiffSQL(mv.Spec.DatabaseName, next.Devices, disk), "differential "+strings.Join(next.Devices, ",")
+		stmt, desc = DeadlockPriority+RestoreDiffSQL(mv.Spec.DatabaseName, next.Devices, disk), "differential "+strings.Join(next.Devices, ",")
 	case TypeLog:
-		stmt, desc = RestoreLogSQL(mv.Spec.DatabaseName, next.Devices, disk), "log "+strings.Join(next.Devices, ",")
+		stmt, desc = DeadlockPriority+RestoreLogSQL(mv.Spec.DatabaseName, next.Devices, disk), "log "+strings.Join(next.Devices, ",")
 	default:
 		// A newer full after progress is not restored again; logs continue the chain.
 		return nil
@@ -450,55 +461,140 @@ func (r *Reconciler) lag(st *state, ms *sqlv1alpha1.MoveMemberStatus, pending []
 }
 
 // collectJob reports a restore still running on the member (renewing its slot) or takes the
-// outcome of a finished one. busy=true: nothing else to do for the member this pass.
-func (r *Reconciler) collectJob(ctx context.Context, st *state, m string, ms *sqlv1alpha1.MoveMemberStatus, key string) (bool, error) {
+// outcome of a finished one. busy=true: nothing else to do for the member this pass. broken=true:
+// a differential or log restore failed with a broken-chain error (brokenChainError) right after an
+// earlier failed or cut-off restore; advance decides whether the member restarts from the full.
+func (r *Reconciler) collectJob(ctx context.Context, st *state, m string, ms *sqlv1alpha1.MoveMemberStatus, key string) (busy, broken bool, err error) {
 	mv := st.mv
 	if job, ok := r.Runner.Get(key); ok && job.Running() {
 		ms.Running, ms.RunningSince = job.Desc, mt(job.Started)
 		if strings.HasPrefix(job.Desc, "full") || strings.HasPrefix(job.Desc, "differential") {
 			if err := r.renewSlot(ctx, st, m); err != nil {
-				return true, err
+				return true, false, err
 			}
 		}
 		st.want(15 * time.Second)
-		return true, nil
+		return true, false, nil
 	}
 	if _, ok := r.Runner.Get(key); !ok && ms.Running != "" {
 		// Recorded by an earlier operator process: that statement ended with the process (its
 		// connection closed). What it achieved is read from the member below; it is not confirmed
-		// (if it completed, the restore history no longer matches the move's own restores).
+		// (if it completed, the restore history no longer matches the move's own restores). A
+		// differential cut off midway can leave the copy where the next one fails with 3136, so
+		// it counts as an earlier failed attempt for that decision (LastError), not as a failure.
+		ms.LastError = ms.Running + " was cut off: it ended with an earlier operator process"
 		ms.Running, ms.RunningSince, ms.Sending = "", nil, nil
 		if err := r.releaseSlots(ctx, mv, m); err != nil {
-			return false, err
+			return false, false, err
 		}
 	}
-	if job, ok := r.Runner.Take(key); ok {
-		ms.Running, ms.RunningSince = "", nil
-		if err := r.releaseSlots(ctx, mv, m); err != nil {
-			return false, err
-		}
-		if job.Err != nil {
-			ms.Failures++
-			ms.Message = fmt.Sprintf("%s failed: %v", job.Desc, job.Err)
-			if HasErrorNumber(job.Err, 3257) {
-				ms.Message += " (not enough disk space)"
+	job, ok := r.Runner.Take(key)
+	if !ok {
+		return false, false, nil
+	}
+	ms.Running, ms.RunningSince = "", nil
+	if err := r.releaseSlots(ctx, mv, m); err != nil {
+		return false, false, err
+	}
+	if job.Err == nil {
+		ms.Failures, ms.Deadlocks, ms.Message, ms.FirstError, ms.LastError = 0, 0, "", "", ""
+		if ms.Sending != nil {
+			if ms.Sending.Type != TypeFull {
+				ms.AutoResets = 0 // the chain continues past the full again
 			}
-			r.event(mv, corev1.EventTypeWarning, "RestoreFailed", m+": "+ms.Message)
-			r.forgetHistory(mv)
+			ms.RestoresConfirmed++
+			ms.RestoreDigest = foldRestore(ms.RestoreDigest, ms.Sending.Type, ms.Sending.FirstLSN, ms.Sending.LastLSN)
 			ms.Sending = nil
-		} else {
-			ms.Failures, ms.Message = 0, ""
-			if ms.Sending != nil {
-				ms.RestoresConfirmed++
-				ms.RestoreDigest = foldRestore(ms.RestoreDigest, ms.Sending.Type, ms.Sending.FirstLSN, ms.Sending.LastLSN)
-				ms.Sending = nil
-			}
-			if d := job.Finished.Sub(job.Started); d >= time.Second && job.Bytes > 0 {
-				ms.RestoreBytesPerSecond = int64(float64(job.Bytes) / d.Seconds())
-			}
+		}
+		if d := job.Finished.Sub(job.Started); d >= time.Second && job.Bytes > 0 {
+			ms.RestoreBytesPerSecond = int64(float64(job.Bytes) / d.Seconds())
+		}
+		return false, false, nil
+	}
+	// An earlier attempt failed (or was cut off) before this one: the condition under which a
+	// broken-chain error means this attempt found the copy left broken by that one.
+	earlierFailed := ms.Failures > 0 || ms.Deadlocks > 0 || ms.LastError != ""
+	sent := ms.Sending
+	ms.Sending = nil
+	r.forgetHistory(mv)
+	msg := fmt.Sprintf("%s failed: %v", job.Desc, job.Err)
+	if HasErrorNumber(job.Err, 3257) {
+		msg += " (not enough disk space)"
+	}
+	if HasErrorNumber(job.Err, 1205) && ms.Deadlocks < maxDeadlockRetries {
+		// Chosen as a deadlock victim: transient, the statement rolled back. Retried without
+		// counting toward maxMemberFailures, at most maxDeadlockRetries times in a row.
+		ms.Deadlocks++
+		ms.LastError = msg
+		if ms.FirstError == "" {
+			ms.FirstError = msg
+		}
+		ms.Message = fmt.Sprintf("%s (deadlock victim %d of %d in a row; retried, not counted as a failure)", msg, ms.Deadlocks, maxDeadlockRetries)
+		r.event(mv, corev1.EventTypeWarning, "RestoreDeadlocked", m+": "+ms.Message)
+		st.want(15 * time.Second)
+		return false, false, nil
+	}
+	recordFailure(ms, msg)
+	r.event(mv, corev1.EventTypeWarning, "RestoreFailed", m+": "+ms.Message)
+	broken = earlierFailed && sent != nil && sent.Type != TypeFull && brokenChainError(job.Err)
+	return false, broken, nil
+}
+
+// recordFailure counts one failed restore and keeps its error: FirstError holds the first of the
+// run, LastError and Message the newest. Message is never built from itself.
+func recordFailure(ms *sqlv1alpha1.MoveMemberStatus, msg string) {
+	ms.Failures++
+	ms.Message, ms.LastError = msg, msg
+	if ms.FirstError == "" {
+		ms.FirstError = msg
+	}
+}
+
+// brokenChainErrors are the RESTORE errors that say the copy is not at the point the backup
+// continues from: 3136 (differential: the database has not been restored to the correct earlier
+// state), 3117 (log or differential: no files are ready to roll forward), 4305 (log: starts too
+// late) and 4326 (log: ends too early).
+var brokenChainErrors = []int32{3136, 3117, 4305, 4326}
+
+func brokenChainError(err error) bool {
+	for _, n := range brokenChainErrors {
+		if HasErrorNumber(err, n) {
+			return true
 		}
 	}
-	return false, nil
+	return false
+}
+
+// blockedMessage is the message of a member blocked after maxMemberFailures failed restores: the
+// first and the newest error of the run, read from their own fields (never from Message).
+func blockedMessage(ms *sqlv1alpha1.MoveMemberStatus) string {
+	errs := "last: " + ms.LastError
+	if ms.FirstError != "" && ms.FirstError != ms.LastError {
+		errs = "first: " + ms.FirstError + "; " + errs
+	}
+	return fmt.Sprintf("%d restores failed in a row (%s); set annotation %s to a new value to try again", ms.Failures, errs, AnnotationRetry)
+}
+
+// autoReset restarts one member from the full backup after a differential or log restore broke
+// its copy (collectJob's broken). Only the move's own RESTORING copy outside any group, only before
+// the cutover, at most maxAutoResets times in a row; no other member is touched. false = not done
+// (the failure stays counted).
+func (r *Reconciler) autoReset(st *state, m string, ms *sqlv1alpha1.MoveMemberStatus, owned bool, tdb *TargetDB) bool {
+	mv := st.mv
+	if mv.Status.Cutover != nil || mv.Status.Rollback != nil || !owned || !tdb.Exists || tdb.InGroup || tdb.State != stateRESTORING {
+		return false
+	}
+	if ms.AutoResets >= maxAutoResets {
+		r.event(mv, corev1.EventTypeWarning, "ChainResetSkipped", fmt.Sprintf("%s: %s; the member was already restarted from the full %d times in a row, so it is not restarted again (set annotation %s)", m, ms.LastError, ms.AutoResets, AnnotationResetChain))
+		return false
+	}
+	why := ms.LastError
+	ms.AutoResets++
+	ms.State, ms.LastApplied, ms.Failures, ms.Deadlocks, ms.RestartFromFull = MemberReset, nil, 0, 0, true
+	ms.FirstError, ms.LastError = "", ""
+	ms.Message = "restarting from the full backup: " + why
+	r.event(mv, corev1.EventTypeWarning, "MemberChainReset", fmt.Sprintf("%s: %s; the move's own copy cannot continue the chain, so this member restarts from the full backup (%d of %d); other members are not touched", m, why, ms.AutoResets, maxAutoResets))
+	return true
 }
 
 // startFull restores the newest full on a member: file list, disk budget, slot, then the statement.
@@ -512,6 +608,13 @@ func (r *Reconciler) startFull(ctx context.Context, st *state, m string, ms *sql
 		return nil
 	}
 	full := st.hist.Full
+	if ms.Failures >= maxMemberFailures {
+		// The full path is capped like the chain's restores (startNext): a full or its file list
+		// that keeps failing blocks the member until the retry annotation, instead of a RESTORE
+		// WITH REPLACE every pass on a member that serves live groups.
+		ms.State, ms.Message = MemberBlocked, blockedMessage(ms)
+		return nil
+	}
 	if _, err := NextBackup(st.hist, nil, mv.Status.SourceFamilyGUID, prefixes(mv)); err != nil {
 		var cb *ChainBreakError
 		if errors.As(err, &cb) && st.histOK {
@@ -528,8 +631,9 @@ func (r *Reconciler) startFull(ctx context.Context, st *state, m string, ms *sql
 	disk := IsDisk(mv.Spec.Backup.URLPrefix)
 	files, err := r.SQL.FileList(ctx, t, full.Devices, disk)
 	if err != nil {
+		// Not a failed restore: FILELISTONLY only reads the backup file (a backup store briefly
+		// unreachable). Retried every minute without counting toward maxMemberFailures.
 		ms.Message = "RESTORE FILELISTONLY failed: " + err.Error()
-		ms.Failures++
 		st.want(time.Minute)
 		return nil
 	}
@@ -548,7 +652,18 @@ func (r *Reconciler) startFull(ctx context.Context, st *state, m string, ms *sql
 	if err != nil {
 		return err
 	}
-	need, why := budget(sp, files, reserved, mv.Spec.MinFreeGiB)
+	var existing map[string]int64
+	if replace {
+		// REPLACE overwrites the move's own copy at the same MOVE paths: only growth needs space.
+		// Unreadable: the whole size is counted (conservative).
+		if cur, err := r.SQL.CopyFiles(ctx, t, mv.Spec.DatabaseName); err == nil {
+			existing = map[string]int64{}
+			for _, f := range cur {
+				existing[strings.ToLower(f.PhysicalName)] += f.Size
+			}
+		}
+	}
+	need, why := budget(sp, files, moves, existing, reserved, mv.Spec.MinFreeGiB)
 	if why != "" {
 		ms.State, ms.Message = MemberBlocked, "InsufficientSpace: "+why
 		st.want(5 * time.Minute)
@@ -559,7 +674,12 @@ func (r *Reconciler) startFull(ctx context.Context, st *state, m string, ms *sql
 		return err
 	}
 	if !ok {
-		ms.State, ms.Message = MemberPending, busy
+		if ms.State != MemberReset {
+			// A reset member stays Reset while it waits: its copy still holds the old chain,
+			// which must not be continued.
+			ms.State = MemberPending
+		}
+		ms.Message = busy
 		st.want(30 * time.Second)
 		return nil
 	}
@@ -573,13 +693,14 @@ func (r *Reconciler) startFull(ctx context.Context, st *state, m string, ms *sql
 	ms.ChainStartedAt = mt(clock)
 	ms.LastApplied = nil
 	ms.RestoresConfirmed, ms.RestoreDigest, ms.Sending, ms.CopyIdentity = 0, "", ref(full), nil
+	ms.RestartFromFull = false // from here the restore history since ChainStartedAt decides
 	desc := "full " + strings.Join(full.Devices, ",")
 	ms.State, ms.Running, ms.RunningSince, ms.Message = MemberRestoring, desc, mt(st.now), ""
 	// On record before the statement is sent.
 	if err := r.persist(ctx, st); err != nil {
 		return err
 	}
-	r.start(st, memberKey(mv, m), desc, full.Bytes, t, RestoreFullSQL(mv.Spec.DatabaseName, full.Devices, disk, moves, replace))
+	r.start(st, memberKey(mv, m), desc, full.Bytes, t, DeadlockPriority+RestoreFullSQL(mv.Spec.DatabaseName, full.Devices, disk, moves, replace))
 	r.event(mv, corev1.EventTypeNormal, "RestoreStarted", fmt.Sprintf("%s: restoring the full backup %s (%s) WITH NORECOVERY", m, strings.Join(full.Devices, ","), gib(full.Bytes)))
 	st.want(10 * time.Second)
 	return nil

@@ -329,6 +329,27 @@ type MoveMemberStatus struct {
 	// Failures counts consecutive failed restores (reset by success).
 	// +optional
 	Failures int32 `json:"failures,omitempty"`
+	// Deadlocks counts consecutive restores chosen as a deadlock victim (msg 1205). They are
+	// retried without counting as Failures, up to a cap (reset by success).
+	// +optional
+	Deadlocks int32 `json:"deadlocks,omitempty"`
+	// AutoResets counts the times the move restarted this member from the full backup by itself,
+	// after a differential or log restore left its own copy in a state the next one cannot continue
+	// (msg 3136 and the like). Capped; cleared by a later restore that continues the chain and by
+	// the retry and reset-chain annotations.
+	// +optional
+	AutoResets int32 `json:"autoResets,omitempty"`
+	// RestartFromFull: the member's chain was reset (by the move after a broken restore, or by the
+	// reset-chain annotation) and its next restore is the full; the restores its copy holds are
+	// never continued. Cleared when the full restore is sent.
+	// +optional
+	RestartFromFull bool `json:"restartFromFull,omitempty"`
+	// FirstError is the error of the first failed restore of the current run of failures, and
+	// LastError that of the newest; both are cleared by a successful restore.
+	// +optional
+	FirstError string `json:"firstError,omitempty"`
+	// +optional
+	LastError string `json:"lastError,omitempty"`
 	// Sending is the backup the restore in flight restores (set before it is sent).
 	// +optional
 	Sending *MoveBackupRef `json:"sending,omitempty"`

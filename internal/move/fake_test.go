@@ -44,6 +44,17 @@ type fakeSQL struct {
 	calls []fakeCall
 	// fail: statement substring -> error returned (until removed).
 	fail map[string]error
+	// failOnce: substring of "<host> <statement>" -> errors returned by the next matching
+	// statements, one each.
+	// A RESTORE of a differential or log that fails this way leaves the copy broken (breakOnFail):
+	// later differential or log restores fail with 3136 until a full replaces the copy.
+	failOnce map[string][]error
+	// noBreak: a failOnce restore does not break the copy (a statement refused before it began).
+	noBreak bool
+	// copyFilesErr makes CopyFiles fail.
+	copyFilesErr error
+	// fileListFails: host -> the next FileList calls there that fail (the store unreachable).
+	fileListFails map[string]int
 	// failRead: host -> error for every read.
 	failRead map[string]error
 	// identity overrides what a host reports (server name, broker GUID) and what its guard sees.
@@ -93,6 +104,8 @@ type fakeCall struct {
 	Guarded        bool
 	// Guard is everything before the statement: session settings and the guard.
 	Guard string
+	// High: the statement itself (after any guard) began with DeadlockPriority (stripped from Stmt).
+	High bool
 }
 
 type fakeBackup struct {
@@ -114,6 +127,8 @@ type fakeDB struct {
 	recovery string // last applied LSN at recovery
 	id       int32  // database_id
 	guid     string // database_guid
+	// broken: a differential or log restore failed midway; the next ones fail with 3136.
+	broken bool
 }
 
 type fakeHost struct {
@@ -136,7 +151,7 @@ type fakeRestore struct {
 }
 
 func newFakeSQL(now func() time.Time) *fakeSQL {
-	return &fakeSQL{now: now, hosts: map[string]*fakeHost{}, store: map[string]*fakeBackup{}, fail: map[string]error{}, failRead: map[string]error{},
+	return &fakeSQL{now: now, hosts: map[string]*fakeHost{}, store: map[string]*fakeBackup{}, fail: map[string]error{}, failOnce: map[string][]error{}, failRead: map[string]error{},
 		identity: map[string][2]string{}, guardIdentity: map[string][2]string{}, reads: map[string]int{}}
 }
 
@@ -217,6 +232,13 @@ func (f *fakeSQL) setFail(substr string, err error) {
 	} else {
 		f.fail[substr] = err
 	}
+}
+
+// failNext queues errors for the next statements containing substr (one each).
+func (f *fakeSQL) failNext(substr string, errs ...error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failOnce[substr] = append(f.failOnce[substr], errs...)
 }
 
 func (f *fakeSQL) db(h string) *fakeDB {
@@ -390,10 +412,37 @@ func (f *fakeSQL) PrimaryView(_ context.Context, t Target, ag, db string) (map[s
 func (f *fakeSQL) FileList(_ context.Context, t Target, devices []string, _ bool) ([]FileInfo, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.fileListFails[t.Host] > 0 {
+		f.fileListFails[t.Host]--
+		return nil, &SQLError{Number: 3201, Numbers: []int32{3201, 3013}, Message: "Cannot open backup device. Operating system error 5(Access is denied.)."}
+	}
 	if _, ok := f.store[devices[0]]; !ok {
 		return nil, &SQLError{Number: 3201, Message: "cannot open backup device"}
 	}
 	return slices.Clone(f.host(t.Host).files), nil
+}
+
+// CopyFiles lists the files of the host's copy of db at the paths the move's MOVE clauses give
+// them, sized like the backup's files (copyFilesErr: unreadable).
+func (f *fakeSQL) CopyFiles(_ context.Context, t Target, db string) ([]FileInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.copyFilesErr != nil {
+		return nil, f.copyFilesErr
+	}
+	x := f.host(t.Host)
+	if x.dbs[db] == nil {
+		return nil, nil
+	}
+	moves, err := MoveClauses(db, x.files, "/var/opt/mssql/data/", "/var/opt/mssql/data/")
+	if err != nil {
+		return nil, err
+	}
+	out := make([]FileInfo, 0, len(moves))
+	for i, m := range moves {
+		out = append(out, FileInfo{PhysicalName: m.To, Type: x.files[i].Type, Size: x.files[i].Size})
+	}
+	return out, nil
 }
 
 func (f *fakeSQL) Space(_ context.Context, t Target) (*Space, error) {
@@ -629,7 +678,12 @@ func (f *fakeSQL) Exec(_ context.Context, t Target, dbName, stmt string, _ time.
 		// tier. Every envtest test runs through this fake, so any code path that sends it fails.
 		panic("ADD DATABASE reached the SQL side: " + stmt)
 	}
-	f.calls = append(f.calls, fakeCall{Host: t.Host, DB: dbName, Stmt: stmt, Guarded: guard != "", Guard: guard})
+	high := strings.HasPrefix(stmt, DeadlockPriority)
+	stmt = strings.TrimPrefix(stmt, DeadlockPriority)
+	f.calls = append(f.calls, fakeCall{Host: t.Host, DB: dbName, Stmt: stmt, Guarded: guard != "", Guard: guard, High: high})
+	if err := f.takeFailOnce(t.Host, stmt); err != nil {
+		return err
+	}
 	for k, err := range f.fail {
 		if strings.Contains(stmt, k) {
 			return err
@@ -735,6 +789,54 @@ func (f *fakeSQL) Exec(_ context.Context, t Target, dbName, stmt string, _ time.
 
 // remove applies ALTER AVAILABILITY GROUP ... REMOVE DATABASE on host (locked by the caller).
 // Removing the database on a group's primary leaves every secondary copy RESTORING outside the group.
+// takeFailOnce returns the next queued error of a failOnce key the statement matches (marking a
+// failed differential or log restore's copy broken), or the error a broken copy gives the next
+// differential (3136) or log (3117) restore.
+func (f *fakeSQL) takeFailOnce(host, stmt string) error {
+	for k, errs := range f.failOnce {
+		if !strings.Contains(host+" "+stmt, k) || len(errs) == 0 {
+			continue
+		}
+		f.failOnce[k] = errs[1:]
+		f.breakOnFail(host, stmt)
+		return errs[0]
+	}
+	var db, dev string
+	if m := reRestoreDB.FindStringSubmatch(stmt); m != nil {
+		db, dev = m[1], m[2]
+	} else if m := reRestoreLog.FindStringSubmatch(stmt); m != nil {
+		db, dev = m[1], m[2]
+	}
+	d, b := f.host(host).dbs[db], f.store[dev]
+	if d == nil || !d.broken || b == nil || b.Type == TypeFull || d.state != stateRESTORING {
+		return nil
+	}
+	if b.Type == TypeDiff {
+		return &SQLError{Number: 3136, Numbers: []int32{3136, 3013}, Message: "This differential backup cannot be restored because the database has not been restored to the correct earlier state."}
+	}
+	return &SQLError{Number: 3117, Numbers: []int32{3117, 3013}, Message: "The log or differential backup cannot be restored because no files are ready to rollforward."}
+}
+
+// breakOnFail marks the copy broken when a differential or log restore of it fails (failOnce).
+func (f *fakeSQL) breakOnFail(host, stmt string) {
+	if f.noBreak {
+		return
+	}
+	var db, dev string
+	if m := reRestoreDB.FindStringSubmatch(stmt); m != nil {
+		db, dev = m[1], m[2]
+	} else if m := reRestoreLog.FindStringSubmatch(stmt); m != nil {
+		db, dev = m[1], m[2]
+	} else {
+		return
+	}
+	b, ok := f.store[dev]
+	d := f.host(host).dbs[db]
+	if ok && b.Type != TypeFull && d != nil {
+		d.broken = true
+	}
+}
+
 func (f *fakeSQL) remove(host string, m []string) error {
 	d := f.host(host).dbs[m[2]]
 	if d == nil || d.group != m[1] {

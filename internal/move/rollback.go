@@ -1214,7 +1214,8 @@ func (r *Reconciler) rNewTierTail(ctx context.Context, st *state) error {
 	if err := r.persist(ctx, st); err != nil {
 		return err
 	}
-	r.start(st, key, "new-tier tail-log backup "+rb.NewTierTailURL, 0, t, TailLogBackupSQL(mv.Spec.DatabaseName, rb.NewTierTailURL, IsDisk(mv.Spec.Backup.URLPrefix)))
+	// HIGH like the source's tail and the member restores (SQLOP-32): the tenant is stopped.
+	r.start(st, key, "new-tier tail-log backup "+rb.NewTierTailURL, 0, t, DeadlockPriority+TailLogBackupSQL(mv.Spec.DatabaseName, rb.NewTierTailURL, IsDisk(mv.Spec.Backup.URLPrefix)))
 	st.want(3 * time.Second)
 	return nil
 }

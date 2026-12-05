@@ -132,6 +132,12 @@ const (
 	maxAttempts = 3
 	// maxMemberFailures: consecutive failed restores on a member before it is Blocked.
 	maxMemberFailures = 5
+	// maxDeadlockRetries: consecutive deadlock-victim restores (msg 1205) on a member retried
+	// without counting as a failure; beyond it a 1205 counts like any other failure.
+	maxDeadlockRetries = 10
+	// maxAutoResets: times the move restarts a member from the full by itself after a broken
+	// differential or log restore, until a restore continues the chain again.
+	maxAutoResets = 3
 	// historyEvery is how often the source's backup history is read while following.
 	historyEvery = time.Minute
 	// historyLimit bounds the log rows of one history read (a week of 15-minute log backups is 672).

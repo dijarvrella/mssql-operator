@@ -1108,7 +1108,8 @@ func (r *Reconciler) stepRecover(ctx context.Context, st *state) {
 		r.cutoverBlocked(st, "StatusNotWritten", "recording the recovery target failed ("+err.Error()+"); nothing is sent")
 		return
 	}
-	r.start(st, key, "recovery", 0, t, RecoverSQL(mv.Spec.DatabaseName))
+	// HIGH like every member restore (SQLOP-32): the tenant is stopped until this completes.
+	r.start(st, key, "recovery", 0, t, DeadlockPriority+RecoverSQL(mv.Spec.DatabaseName))
 	st.want(3 * time.Second)
 }
 

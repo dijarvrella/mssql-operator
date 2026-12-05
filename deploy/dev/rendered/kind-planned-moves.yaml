@@ -1752,6 +1752,14 @@ spec:
                 items:
                   description: MoveMemberStatus is the pre-seed state of one member.
                   properties:
+                    autoResets:
+                      description: |-
+                        AutoResets counts the times the move restarted this member from the full backup by itself,
+                        after a differential or log restore left its own copy in a state the next one cannot continue
+                        (msg 3136 and the like). Capped; cleared by a later restore that continues the chain and by
+                        the retry and reset-chain annotations.
+                      format: int32
+                      type: integer
                     chainStartedAt:
                       description: |-
                         ChainStartedAt is the member's clock when the current chain's full restore started; the
@@ -1783,6 +1791,12 @@ spec:
                       description: DatabaseState as the member reports it (RESTORING,
                         ONLINE, absent).
                       type: string
+                    deadlocks:
+                      description: |-
+                        Deadlocks counts consecutive restores chosen as a deadlock victim (msg 1205). They are
+                        retried without counting as Failures, up to a cap (reset by success).
+                      format: int32
+                      type: integer
                     expectedCatchUpSeconds:
                       description: ExpectedCatchUpSeconds from PendingBytes and the
                         restore rate measured on this member.
@@ -1793,6 +1807,11 @@ spec:
                         by success).
                       format: int32
                       type: integer
+                    firstError:
+                      description: |-
+                        FirstError is the error of the first failed restore of the current run of failures, and
+                        LastError that of the newest; both are cleared by a successful restore.
+                      type: string
                     lagSeconds:
                       description: 'LagSeconds: source''s last log backup finish minus
                         the last applied backup''s finish.'
@@ -1824,6 +1843,8 @@ spec:
                       required:
                       - type
                       type: object
+                    lastError:
+                      type: string
                     member:
                       type: string
                     message:
@@ -1836,6 +1857,12 @@ spec:
                     pendingBytes:
                       format: int64
                       type: integer
+                    restartFromFull:
+                      description: |-
+                        RestartFromFull: the member's chain was reset (by the move after a broken restore, or by the
+                        reset-chain annotation) and its next restore is the full; the restores its copy holds are
+                        never continued. Cleared when the full restore is sent.
+                      type: boolean
                     restoreBytesPerSecond:
                       description: RestoreBytesPerSecond measured from the move's
                         own restores on this member.

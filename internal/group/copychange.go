@@ -1200,11 +1200,12 @@ const (
 )
 
 // VolumeSQL reads the data volume of an instance (the volume of master's data file, where the
-// databases are): total and available bytes.
-const VolumeSQL = `SET NOCOUNT ON;
+// databases are): total and available bytes. It asks sys.dm_os_volume_stats for master's primary
+// data file (database 1, file 1) directly, without reading sys.master_files, and runs LOW with a
+// lock timeout: it never touches a database being restored (SQLOP-32).
+const VolumeSQL = `SET NOCOUNT ON; SET DEADLOCK_PRIORITY LOW; SET LOCK_TIMEOUT 5000;
 SELECT TOP (1) CAST(vs.total_bytes AS nvarchar(30)), CAST(vs.available_bytes AS nvarchar(30))
-FROM sys.master_files AS f CROSS APPLY sys.dm_os_volume_stats(f.database_id, f.file_id) AS vs
-WHERE f.database_id = 1 AND f.type = 0;`
+FROM sys.dm_os_volume_stats(1, 1) AS vs;`
 
 // ReadVolume returns a member's data volume (total, available bytes); ok=false when unknown.
 func ReadVolume(ctx context.Context, q Querier, t instanceset.Target) (total, avail int64, ok bool) {

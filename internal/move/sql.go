@@ -143,8 +143,15 @@ func FileListSQL(devices []string, disk bool) string {
 // DATABASE, the tail-log backup batch and the source's recovery (SQLOP-21). On dev 2026-11-24 the
 // tail's Restore:TransitionFromOnline was chosen as the deadlock victim on a key lock in
 // master.sys.sysbrickfiles against a monitoring query on sys.dm_os_volume_stats, which runs on the
-// production primaries too. Member restores and joins run beside other tenants' live groups and
-// keep the normal priority.
+// production primaries too. It also leads every RESTORE of a member's copy (full, differential
+// and log, in the pre-seed and in the cutover's catch-up and tail; SQLOP-32): on production
+// 2026-12-04 a differential was the victim of the move's own space query (key lock on
+// master.sys.sysbrickfiles against DATABASE: 8:17), and a differential cut off midway breaks the
+// copy's chain. A RESTORE runs in a batch of its own (not inside a transaction), so the SET is
+// allowed before it. The cutover's RESTORE ... WITH RECOVERY on the preferred primary and the
+// rollback's new-tier tail-log backup run HIGH too: the tenant is stopped while they run, and at
+// normal priority they would lose every deadlock to other moves' member restores. Joins keep the
+// normal priority; the space query and the capacity and volume reads run LOW.
 const DeadlockPriority = "SET DEADLOCK_PRIORITY HIGH;\n"
 
 // RemoveFromGroupSQL removes the database from an availability group on that group's primary.
