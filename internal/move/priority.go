@@ -29,6 +29,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
+	"github.com/dijarvrella/mssql-operator/internal/group"
 )
 
 // Scheduling of moves (SQLOP-33). The controller's queue is controller-runtime's priority queue
@@ -41,20 +42,10 @@ import (
 // PriorityUrgent is the queue priority of an Urgent move.
 const PriorityUrgent = 100
 
-// Urgent says whether the move is in or about to start the part of its life the customer waits
-// for: a requested or running cutover, a requested or running rollback. Finished moves (CutOver,
-// RolledBack, Finalized) are not urgent.
+// Urgent says whether the move's tenant waits on it (group.MoveUrgent: a requested or running
+// cutover or rollback, also a rollback after CutOver; the phase names there are this package's).
 func Urgent(mv *sqlv1alpha1.SQLDatabaseMove) bool {
-	if mv == nil {
-		return false
-	}
-	switch mv.Status.Phase {
-	case PhaseCutOver, PhaseRolledBack, PhaseFinalized:
-		return false
-	case PhaseCuttingOver, PhaseRollingBack:
-		return true
-	}
-	return mv.Spec.Cutover.Requested || mv.Spec.Rollback.Requested || mv.Status.Cutover != nil || mv.Status.Rollback != nil
+	return group.MoveUrgent(mv)
 }
 
 // priorityOf is the queue priority of the move after a pass.

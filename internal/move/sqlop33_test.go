@@ -19,9 +19,12 @@ package move
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"sync"
 	"testing"
+	"time"
 
+	coordinationv1 "k8s.io/api/coordination/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -90,6 +93,14 @@ func TestSQLOP33Urgent(t *testing.T) {
 		{"rollback requested", sqlop33Move("a", "g", PhaseFollowing, func(m *sqlv1alpha1.SQLDatabaseMove) { m.Spec.Rollback.Requested = true }), true},
 		{"rolling back", sqlop33Move("a", "g", PhaseRollingBack, nil), true},
 		{"cut over", sqlop33Move("a", "g", PhaseCutOver, cuttingOver), false},
+		{"rollback after cut over", sqlop33Move("a", "g", PhaseCutOver, func(m *sqlv1alpha1.SQLDatabaseMove) {
+			cuttingOver(m)
+			m.Spec.Rollback.Requested = true
+		}), true},
+		{"rollback running after cut over", sqlop33Move("a", "g", PhaseCutOver, func(m *sqlv1alpha1.SQLDatabaseMove) {
+			cuttingOver(m)
+			m.Status.Rollback = &sqlv1alpha1.MoveRollbackStatus{}
+		}), true},
 		{"rolled back", sqlop33Move("a", "g", PhaseRolledBack, func(m *sqlv1alpha1.SQLDatabaseMove) { m.Spec.Rollback.Requested = true }), false},
 		{"finalized", sqlop33Move("a", "g", PhaseFinalized, cuttingOver), false},
 	}
@@ -221,4 +232,109 @@ func TestEnvSQLOP33ParallelFullRestoresKeepDiskBudget(t *testing.T) {
 	if won != 1 || refused != 7 {
 		t.Fatalf("one 10 GiB restore fits: %d took a slot, %d refused by the budget", won, refused)
 	}
+}
+
+// SQLOP-33 review (IMPORTANT 2): a differential's slot carries its reservation too, so it is taken
+// under the same member lock as a full's budget check. A full and a differential race onto one
+// member many times; whenever the full took its slot, the differential's reservation was written
+// after it (a lower resourceVersion would mean the full passed the budget on a read that missed a
+// reservation already on its way).
+func TestEnvSQLOP33FullAndDiffSlotsAreOrdered(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	set := &sqlv1alpha1.SQLInstanceSet{}
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: "tier1", Namespace: h.ns}, set); err != nil {
+		t.Fatal(err)
+	}
+	files := []FileInfo{{Type: "D", Size: 10 << 30}}
+	sp := &Space{DataFree: 15 << 30, LogFree: 15 << 30, SameVolume: true}
+	fullWon := 0
+	for i := range 30 {
+		member := fmt.Sprintf("m%02d", i)
+		full := sqlop33Move(fmt.Sprintf("full%02d", i), "g", PhaseRestoring, nil)
+		diff := sqlop33Move(fmt.Sprintf("diff%02d", i), "g", PhaseFollowing, nil)
+		full.Namespace, diff.Namespace = h.ns, h.ns
+		var fullOK bool
+		var wg sync.WaitGroup
+		start := make(chan struct{})
+		wg.Go(func() {
+			<-start
+			_, ok, _, err := h.r.reserveRestore(ctx, &state{mv: full, set: set, now: h.clock()}, member, sp, files, nil, nil)
+			if err != nil {
+				t.Error(err)
+			}
+			fullOK = ok
+		})
+		wg.Go(func() {
+			<-start
+			if _, _, err := h.r.takeSlotLocked(ctx, &state{mv: diff, set: set, now: h.clock()}, member, 10<<30); err != nil {
+				t.Error(err)
+			}
+		})
+		close(start)
+		wg.Wait()
+		if !fullOK {
+			continue
+		}
+		fullWon++
+		list := &coordinationv1.LeaseList{}
+		if err := k8sClient.List(ctx, list, client.InNamespace(h.ns), client.MatchingLabels{labelMember: member}); err != nil {
+			t.Fatal(err)
+		}
+		rv := map[string]int64{}
+		for _, l := range list.Items {
+			n, _ := strconv.ParseInt(l.ResourceVersion, 10, 64)
+			rv[*l.Spec.HolderIdentity] = n
+		}
+		if rv[holder(diff)] != 0 && rv[holder(diff)] < rv[holder(full)] {
+			t.Fatalf("iteration %d: the full passed the budget although the differential's reservation (rv %d) was written before its slot (rv %d)", i, rv[holder(diff)], rv[holder(full)])
+		}
+	}
+	t.Logf("the full took its slot in %d of 30 races", fullWon)
+}
+
+// SQLOP-33 review (4): the per-member cap of restore statements holds with parallel passes:
+// Reserve counts and holds a place in one step; Start fills the place, Unreserve drops an unused one.
+func TestSQLOP33RunnerReserveCapsJobsPerMember(t *testing.T) {
+	r := &Runner{}
+	var mu sync.Mutex
+	got := 0
+	var wg sync.WaitGroup
+	for i := range 12 {
+		wg.Go(func() {
+			if r.Reserve(fmt.Sprintf("sqlop/mv%02d@tier1/a", i), "@tier1/a", maxJobsPerMember) {
+				mu.Lock()
+				got++
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	if got != maxJobsPerMember || r.Count("@tier1/a") != maxJobsPerMember {
+		t.Fatalf("%d places held (count %d), want %d", got, r.Count("@tier1/a"), maxJobsPerMember)
+	}
+	if !r.Reserve("sqlop/x@tier1/b", "@tier1/b", maxJobsPerMember) {
+		t.Fatal("another member has its own cap")
+	}
+	// one place is used, one dropped
+	done := make(chan struct{})
+	var key string
+	for k := range r.jobs {
+		if k != "sqlop/x@tier1/b" {
+			key = k
+			break
+		}
+	}
+	if !r.Start(key, "restore", 1, time.Now(), func(context.Context) error { <-done; return nil }) {
+		t.Fatal("Start must fill a reserved place")
+	}
+	r.Unreserve(key) // no-op: started
+	if j, ok := r.Get(key); !ok || !j.Running() || j.Desc != "restore" {
+		t.Fatalf("started job lost: %+v %v", j, ok)
+	}
+	r.Unreserve("sqlop/x@tier1/b")
+	if r.Count("@tier1/b") != 0 {
+		t.Fatal("an unused place must be dropped")
+	}
+	close(done)
 }

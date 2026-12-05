@@ -180,10 +180,7 @@ func (r *Reconciler) releaseSlots(ctx context.Context, mv *sqlv1alpha1.SQLDataba
 // written; the slot Leases still serialise against the group controller's seeds. why non-empty:
 // the budget refuses (no slot taken); ok=false with busy: every slot is taken.
 func (r *Reconciler) reserveRestore(ctx context.Context, st *state, member string, sp *Space, files []FileInfo, moves []FileMove, existing map[string]int64) (why string, ok bool, busy string, err error) {
-	v, _ := r.memberLocks.LoadOrStore(st.mv.Namespace+"/"+st.set.Name+"/"+member, &sync.Mutex{})
-	mu := v.(*sync.Mutex)
-	mu.Lock()
-	defer mu.Unlock()
+	defer r.lockMember(st, member)()
 	_, reserved, err := r.slotState(ctx, st, member)
 	if err != nil {
 		return "", false, "", err
@@ -194,6 +191,22 @@ func (r *Reconciler) reserveRestore(ctx context.Context, st *state, member strin
 	}
 	ok, busy, err = r.takeSlot(ctx, st, member, need)
 	return "", ok, busy, err
+}
+
+// takeSlotLocked takes a restore slot (a differential's, no disk check) under the member's lock:
+// its reservation is never written between another move's read of the reservations and its slot
+// (reserveRestore).
+func (r *Reconciler) takeSlotLocked(ctx context.Context, st *state, member string, bytes int64) (bool, string, error) {
+	defer r.lockMember(st, member)()
+	return r.takeSlot(ctx, st, member, bytes)
+}
+
+// lockMember takes this process's lock of a member of the move's set and returns its release.
+func (r *Reconciler) lockMember(st *state, member string) func() {
+	v, _ := r.memberLocks.LoadOrStore(st.mv.Namespace+"/"+st.set.Name+"/"+member, &sync.Mutex{})
+	mu := v.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
 }
 
 // budget checks that the member can hold the restored files and still keep MinFreeGiB free,

@@ -390,16 +390,17 @@ func (r *Reconciler) startNext(ctx context.Context, st *state, m string, ms *sql
 		return nil
 	}
 	next := pending[0]
-	if r.Runner.Count("@"+st.set.Name+"/"+m) >= maxJobsPerMember {
+	if !r.Runner.Reserve(key, "@"+st.set.Name+"/"+m, maxJobsPerMember) {
 		ms.Message = fmt.Sprintf("waiting: %d restores already run on %s", maxJobsPerMember, m)
 		st.want(30 * time.Second)
 		return nil
 	}
+	defer r.Runner.Unreserve(key) // a no-op once the statement started
 	disk := IsDisk(mv.Spec.Backup.URLPrefix)
 	var stmt, desc string
 	switch next.Type {
 	case TypeDiff:
-		ok, why, err := r.takeSlot(ctx, st, m, next.Bytes)
+		ok, why, err := r.takeSlotLocked(ctx, st, m, next.Bytes)
 		if err != nil {
 			return err
 		}
@@ -623,11 +624,12 @@ func (r *Reconciler) startFull(ctx context.Context, st *state, m string, ms *sql
 		ms.Message = err.Error()
 		return nil
 	}
-	if r.Runner.Count("@"+st.set.Name+"/"+m) >= maxJobsPerMember {
+	if !r.Runner.Reserve(memberKey(mv, m), "@"+st.set.Name+"/"+m, maxJobsPerMember) {
 		ms.Message = fmt.Sprintf("waiting: %d restores already run on %s", maxJobsPerMember, m)
 		st.want(30 * time.Second)
 		return nil
 	}
+	defer r.Runner.Unreserve(memberKey(mv, m)) // a no-op once the statement started
 	disk := IsDisk(mv.Spec.Backup.URLPrefix)
 	files, err := r.SQL.FileList(ctx, t, full.Devices, disk)
 	if err != nil {

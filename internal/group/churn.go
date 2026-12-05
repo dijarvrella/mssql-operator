@@ -17,9 +17,13 @@ limitations under the License.
 package group
 
 import (
+	"context"
 	"sync"
+	"time"
 
 	"k8s.io/apimachinery/pkg/api/equality"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 
@@ -95,4 +99,66 @@ func (r *Reconciler) lockSet(st *state) func() {
 		st.setLocked = false
 		mu.Unlock()
 	}
+}
+
+// cutoverPoll is how often a group is read while a cutover or rollback waits on it, and
+// cutoverAfterStatement how soon after a pass of such a group that sent a statement.
+const (
+	cutoverPoll           = 2 * time.Second
+	cutoverAfterStatement = 250 * time.Millisecond
+)
+
+// cutoverWaiting says whether a move that names the group is cutting over or rolling back (its
+// tenant is stopped or about to be): the move's StepGroup waits for this group to read Healthy,
+// Ready, Protected and every member joined and SYNCHRONIZED. Before SQLOP-33 the group's own
+// status patch (lastObserved) queued the next pass at once, so a member's SYNCHRONIZED was seen
+// within seconds; with that self-trigger gone a not-Healthy group would wait its 10 s requeue.
+// So for such a group every pass reads its members fresh (no cached snapshot) and the next pass
+// comes within cutoverPoll. The phases are the move's (internal/move/names.go; move imports this
+// package, not the other way round). A list error reads as false: the normal requeue applies.
+func (r *Reconciler) cutoverWaiting(ctx context.Context, g *sqlv1alpha1.SQLDatabaseGroup) bool {
+	list := &sqlv1alpha1.SQLDatabaseMoveList{}
+	if err := r.reader().List(ctx, list, client.InNamespace(g.Namespace)); err != nil {
+		return false
+	}
+	for i := range list.Items {
+		if mv := &list.Items[i]; mv.Spec.Group.Name == g.Name && MoveUrgent(mv) {
+			return true
+		}
+	}
+	return false
+}
+
+// cutoverRequeue: while a move's cutover or rollback waits on the group (the tenant is stopped),
+// the group is read again every cutoverPoll whatever the pass asked for, and at once
+// (cutoverAfterStatement) after a pass that sent a statement: its effect is read next.
+func cutoverRequeue(st *state, out ctrl.Result, err error) ctrl.Result {
+	if st == nil || !st.cutover || err != nil || out.RequeueAfter == 0 {
+		return out
+	}
+	limit := cutoverPoll
+	if st.statements > 0 {
+		limit = cutoverAfterStatement
+	}
+	out.RequeueAfter = min(out.RequeueAfter, limit)
+	return out
+}
+
+// MoveUrgent says whether a move is in, or about to start, the part of its life its tenant waits
+// for: a requested or running cutover, a requested or running rollback (also after CutOver).
+// Finished moves (CutOver without a rollback, RolledBack, Finalized) are not urgent. The move
+// controller queues urgent moves first (move.Urgent) and this controller polls their groups.
+func MoveUrgent(mv *sqlv1alpha1.SQLDatabaseMove) bool {
+	if mv == nil {
+		return false
+	}
+	switch mv.Status.Phase {
+	case "CuttingOver", "RollingBack":
+		return true
+	case "CutOver":
+		return mv.Spec.Rollback.Requested || mv.Status.Rollback != nil
+	case "RolledBack", "Finalized":
+		return false
+	}
+	return mv.Spec.Cutover.Requested || mv.Spec.Rollback.Requested || mv.Status.Cutover != nil || mv.Status.Rollback != nil
 }

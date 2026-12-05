@@ -230,3 +230,185 @@ func TestEnvSQLOP33ParallelGroupsKeepSeedingBound(t *testing.T) {
 		t.Fatalf("%d of %d groups bootstrapped", bootstrapped, len(names))
 	}
 }
+
+// SQLOP-33 review (IMPORTANT 1): a cutover's StepGroup runs while the tenant is stopped and waits
+// for the group to read Healthy with every member joined and SYNCHRONIZED. With the self-trigger
+// gone, a not-Healthy group would be read again only after 10 s, from a snapshot up to the cache
+// TTL old. While a move that names the group is cutting over, every pass reads the members fresh
+// and asks for the next pass within cutoverPoll (2 s), 250 ms after a pass that sent a statement:
+// SYNCHRONIZED is seen by the first pass after it happens (which sets REQUIRED), the pass 250 ms
+// later reads Healthy, so StepGroup sees the group ready within ~2.3 s instead of 10 s or more.
+func TestEnvSQLOP33CutoverWaitingGroupConvergesFast(t *testing.T) {
+	h := newHarness(t, "")
+	h.fake.seedDone = false
+	h.fake.addDB(ipB, stateONLINE)
+	h.newGroup("g", "b", nil)
+	h.reconcileN("g", 8)
+	if g := h.group("g"); g.Status.Phase == PhaseHealthy {
+		t.Fatalf("the secondaries were expected to be still synchronizing: %+v", g.Status.Replicas)
+	}
+	h.cache.TTL = time.Hour // a cached snapshot stays stale for the whole test
+	h.reconcile("g")        // and is now cached
+	h.fake.mu.Lock()
+	h.fake.seedDone = true // both secondaries are SYNCHRONIZED from now on
+	h.fake.mu.Unlock()
+
+	// Control, no move waits: the normal requeue (10 s, not Healthy), from the cached snapshot.
+	if res := h.reconcile("g"); res.RequeueAfter != 10*time.Second {
+		t.Fatalf("without a cutover: requeue %s, want 10s", res.RequeueAfter)
+	}
+	if g := h.group("g"); g.Status.Phase == PhaseHealthy {
+		t.Fatalf("control: the cached snapshot was expected to hide SYNCHRONIZED")
+	}
+
+	// A move that names the group is cutting over.
+	mv := &sqlv1alpha1.SQLDatabaseMove{
+		ObjectMeta: metav1.ObjectMeta{Name: "move-g", Namespace: h.ns},
+		Spec: sqlv1alpha1.SQLDatabaseMoveSpec{
+			InstanceSet: "tier1", DatabaseName: db,
+			Source: sqlv1alpha1.MoveSource{Endpoint: "oms-ag", AvailabilityGroup: "OMS_AG"},
+			Backup: sqlv1alpha1.MoveBackupSpec{URLPrefix: "/var/opt/mssql/backup/x/"},
+			Group:  sqlv1alpha1.MoveGroupSpec{Name: "g", PreferredPrimary: "b"},
+		},
+	}
+	if err := k8sClient.Create(context.Background(), mv); err != nil {
+		t.Fatal(err)
+	}
+	mv.Status.Phase = "CuttingOver"
+	if err := k8sClient.Status().Update(context.Background(), mv); err != nil {
+		t.Fatal(err)
+	}
+	passes := 0
+	for h.group("g").Status.Phase != PhaseHealthy {
+		passes++
+		if passes > 2 {
+			t.Fatalf("not Healthy after %d passes (%d s at the cutover poll): %+v", passes-1, 2*(passes-1), h.group("g").Status.Replicas)
+		}
+		before := len(h.fake.all())
+		res := h.reconcile("g")
+		t.Logf("pass %d: requeue %s, phase %s, statements %v", passes, res.RequeueAfter, h.group("g").Status.Phase, h.fake.all()[before:])
+		want := cutoverPoll
+		if len(h.fake.all()) > before {
+			want = cutoverAfterStatement // a statement was sent: its effect is read at once
+		}
+		if res.RequeueAfter > want {
+			t.Fatalf("pass %d during a cutover: requeue %s, want <= %s", passes, res.RequeueAfter, want)
+		}
+	}
+	for _, rs := range h.group("g").Status.Replicas {
+		if !rs.Joined || (rs.Member != "b" && rs.SynchronizationState != "SYNCHRONIZED") {
+			t.Fatalf("Healthy but %s is %+v", rs.Member, rs)
+		}
+	}
+	t.Logf("Healthy after %d pass(es) at the %s cutover poll", passes, cutoverPoll)
+}
+
+// parallel runs one pass of each named group at once (one pass per group at a time, as
+// controller-runtime guarantees with several workers), with the harness clock held still.
+func (h *harness) parallel(names ...string) {
+	h.t.Helper()
+	var wg sync.WaitGroup
+	for _, n := range names {
+		wg.Go(func() {
+			if _, err := h.r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: n, Namespace: h.ns}}); err != nil {
+				h.t.Errorf("reconcile %s: %v", n, err)
+			}
+		})
+	}
+	wg.Wait()
+}
+
+// SQLOP-33 review (5a): the bootstrap placement is chosen from the other groups' copies (fewest
+// copies first) and recorded under the instance set's lock. 12 groups on a Standard set (two
+// copies: the preferred primary b and one of a, c) bootstrapped by parallel passes spread their
+// second copy evenly over a and c; without the lock, passes that read the same counts pick the
+// same member.
+func TestEnvSQLOP33ParallelBootstrapSpreadsPlacements(t *testing.T) {
+	h := newHarness(t, sqlv1alpha1.EditionStandardDeveloper)
+	names := make([]string, 0, 12)
+	for i := range 12 {
+		name, dbName := fmt.Sprintf("s%02d", i), fmt.Sprintf("OMS_S%02d", i)
+		h.fake.addDBNamed(dbName)
+		h.newGroup(name, "b", func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Spec.DatabaseName = dbName })
+		names = append(names, name)
+	}
+	for range 3 {
+		h.parallel(names...)
+	}
+	copies := map[string]int{}
+	for _, n := range names {
+		p := h.group(n).Status.Placement
+		if p == nil {
+			t.Fatalf("%s: no placement recorded", n)
+		}
+		for _, m := range p.Members {
+			copies[m]++
+		}
+	}
+	if copies["b"] != 12 || copies["a"]+copies["c"] != 12 || copies["a"]-copies["c"] > 1 || copies["c"]-copies["a"] > 1 {
+		t.Fatalf("placements not spread by fewest copies: %v", copies)
+	}
+}
+
+// SQLOP-33 review (5b): two groups asked at once to move a copy onto the same member d. The
+// admission (maxCopiesPerMember, the volume) and the one-seed-at-a-time gate read the other
+// groups and then record the step: with parallel passes, never two copies seed onto d together.
+func TestEnvSQLOP33ParallelCopyChangesSeedOneAtATime(t *testing.T) {
+	c := newCopyHarness(t, nil)
+	c.tick = 0
+	ctx := context.Background()
+	c.fake.mu.Lock()
+	c.fake.byHost[ipB].dbs[dbG2] = DatabaseInfo{Name: dbG2, State: stateONLINE, RecoveryModel: "FULL", Updateability: updRW, LogChain: true, SizeMB: 10}
+	c.fake.mu.Unlock()
+	c.newGroup("g2", "b", func(g *sqlv1alpha1.SQLDatabaseGroup) {
+		g.Spec.DatabaseName = dbG2
+		g.Spec.Placement.Members = []string{"a", "b", "c"}
+	})
+	c.reconcileN("g2", 8)
+	if g2 := c.group("g2"); g2.Status.Phase != PhaseHealthy {
+		t.Fatalf("setup g2: %+v", g2.Status)
+	}
+	g2 := c.group("g2")
+	g2.Spec.Placement.Members = nil
+	if err := k8sClient.Update(ctx, g2); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{"g", "g2"} {
+		g := c.group(n)
+		if g.Annotations == nil {
+			g.Annotations = map[string]string{}
+		}
+		g.Annotations[sqlv1alpha1.AnnotationPlacementRequest] = CopyRequest(sqlv1alpha1.CopyChangeMove, "c", "d", "planner-"+n)
+		if err := k8sClient.Update(ctx, g); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seeding := func(g *sqlv1alpha1.SQLDatabaseGroup) bool {
+		p := g.Status.Placement
+		if p == nil || p.Change == nil || p.Change.To != "d" {
+			return false
+		}
+		switch p.Change.Step {
+		case sqlv1alpha1.CopyStepAddReplica, sqlv1alpha1.CopyStepJoin, sqlv1alpha1.CopyStepSeeding:
+			return true
+		}
+		return false
+	}
+	seen := 0
+	for round := range 40 {
+		c.parallel("g", "g2")
+		n := 0
+		for _, name := range []string{"g", "g2"} {
+			if seeding(c.group(name)) {
+				n++
+			}
+		}
+		if n > 1 {
+			t.Fatalf("round %d: two copies seed onto d at once", round)
+		}
+		seen += n
+	}
+	if seen == 0 {
+		t.Fatalf("no copy ever seeded onto d: g %+v, g2 %+v", c.group("g").Status.Placement, c.group("g2").Status.Placement)
+	}
+}
