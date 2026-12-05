@@ -264,6 +264,12 @@ type checkHistory struct {
 // histForget: a member/address pair not checked for this long is forgotten (pod gone, IP changed).
 const histForget = 30 * time.Minute
 
+// cacheEntry is one host's cached snapshot. mu guards the fields only and is never held during a
+// read: a read of a hung member runs to the driver's 15 s connection timeout whatever its context
+// says, and holding the lock through it made every group's pass (and every Invalidate) wait for it
+// in turn (real-SQL run 47500628220, case F: SET ROLE then RESUME went out 15 s apart per group,
+// 2 min after the failover, while the same statements on a SQL Server with a paused primary
+// resynchronised the remaining secondary in 0.2 s, run 47502504265).
 type cacheEntry struct {
 	mu   sync.Mutex
 	snap *MemberSnapshot
@@ -319,29 +325,68 @@ func (c *SnapshotCache) SnapshotMember(ctx context.Context, t instanceset.Target
 		return c.snapshotBackground(ctx, t, member)
 	}
 	e := c.entry(t.Host)
-	e.mu.Lock()
-	defer e.mu.Unlock()
 	ttl := c.TTL
 	if ttl <= 0 {
 		ttl = 5 * time.Second
 	}
-	if !e.at.IsZero() && c.now().Sub(e.at) < ttl {
-		return e.snap, e.err
+	for {
+		e.mu.Lock()
+		if !e.at.IsZero() && c.now().Sub(e.at) < ttl {
+			snap, err := e.snap, e.err
+			e.mu.Unlock()
+			return snap, err
+		}
+		if ch := e.inflight; ch != nil {
+			if e.err != nil && !IsContended(e.err) {
+				// The host's last check failed and the next is still running (a hung member
+				// holds it to the driver's timeout): the member is not read again, and its last
+				// failure stands. Nothing is recorded: no check ran.
+				err := e.err
+				e.mu.Unlock()
+				return nil, err
+			}
+			e.mu.Unlock()
+			select {
+			case <-ch:
+				continue // its result, when no Invalidate came during it; else a read of our own
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		ch := make(chan struct{})
+		gen := e.gen
+		e.inflight = ch
+		e.mu.Unlock()
+		return c.read(ctx, e, ch, gen, t, member)
 	}
+}
+
+// read runs one check of t for SnapshotMember (e.inflight is ch) and stores its result.
+func (c *SnapshotCache) read(ctx context.Context, e *cacheEntry, ch chan struct{}, gen uint64, t instanceset.Target, member string) (*MemberSnapshot, error) {
 	select {
 	case c.sem <- struct{}{}:
 	case <-ctx.Done():
+		e.mu.Lock()
+		e.inflight = nil
+		e.mu.Unlock()
+		close(ch)
 		return nil, ctx.Err()
 	}
 	start := c.now()
 	snap, err := c.Observer.Snapshot(withMember(ctx, member), t)
 	<-c.sem
+	end := c.now()
+	e.mu.Lock()
+	e.snap, e.err, e.at = snap, err, end
+	if e.gen != gen {
+		e.at = time.Time{}
+	}
+	e.inflight = nil
+	e.mu.Unlock()
+	close(ch)
 	c.mu.Lock()
 	c.reads++
-	c.mu.Unlock()
-	e.snap, e.err, e.at = snap, err, c.now()
-	c.mu.Lock()
-	c.record(c.history(member, t.Host, e.at), member, snap, err, start, e.at)
+	c.record(c.history(member, t.Host, end), member, snap, err, start, end)
 	c.mu.Unlock()
 	return snap, err
 }
@@ -512,7 +557,8 @@ func (c *SnapshotCache) LoginsHeld(s *MemberSnapshot) bool {
 	return c.now().Sub(s.LoginsUnknownSince) < c.Grace
 }
 
-// Invalidate drops a member's snapshot after a statement changed its state.
+// Invalidate drops a member's snapshot after a statement changed its state. It does not wait for a
+// read in progress; that read's result is not cached.
 func (c *SnapshotCache) Invalidate(host string) {
 	e := c.entry(host)
 	e.mu.Lock()

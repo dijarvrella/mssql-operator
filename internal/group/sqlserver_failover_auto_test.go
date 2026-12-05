@@ -462,6 +462,9 @@ func TestSQLServerOperatorAutomaticFailover(t *testing.T) {
 			return c.Status.Generation > gens[c.Name] && c.Status.Primary != "" && c.Status.Primary != oldName
 		})
 		var worst time.Duration
+		// failures are reported after the timeline below: Failf ends the case, and a failing case
+		// is the one whose breakdown matters most
+		var outageFails []string
 		for _, gr := range groups {
 			cur := get(gr)
 			k.Number(fmt.Sprintf("%s: %s failure to new primary recorded (%s -> %s)", name, gr.name, oldName, cur.Status.Primary), "%s", promoted[gr.name].Round(100*time.Millisecond))
@@ -475,7 +478,7 @@ func TestSQLServerOperatorAutomaticFailover(t *testing.T) {
 				time.Sleep(200 * time.Millisecond)
 			}
 			if ack.IsZero() {
-				k.Failf("%s: %s: no acknowledged write on the new primary %s within %s", name, gr.name, cur.Status.Primary, failoverOutageLimit+30*time.Second)
+				outageFails = append(outageFails, fmt.Sprintf("%s: %s: no acknowledged write on the new primary %s within %s", name, gr.name, cur.Status.Primary, failoverOutageLimit+30*time.Second))
 				continue
 			}
 			outage := ack.Sub(t0)
@@ -484,7 +487,7 @@ func TestSQLServerOperatorAutomaticFailover(t *testing.T) {
 			k.Number(fmt.Sprintf("%s: %s failure to first acknowledged write on the new primary (write outage)", name, gr.name), "%s", outage.Round(100*time.Millisecond))
 			k.Number(fmt.Sprintf("%s: %s longest gap between acknowledged writes around the failure", name, gr.name), "%s (%d failed attempts)", gap.MaxGap.Round(100*time.Millisecond), gap.Failed)
 			if outage > failoverOutageLimit {
-				k.Failf("%s: %s: write outage %s exceeds the target %s", name, gr.name, outage.Round(100*time.Millisecond), failoverOutageLimit)
+				outageFails = append(outageFails, fmt.Sprintf("%s: %s: write outage %s exceeds the target %s", name, gr.name, outage.Round(100*time.Millisecond), failoverOutageLimit))
 			}
 		}
 		k.Number(name+": slowest group's write outage", "%s", worst.Round(100*time.Millisecond))
@@ -520,6 +523,9 @@ func TestSQLServerOperatorAutomaticFailover(t *testing.T) {
 			parts = append(parts, fmt.Sprintf("+%s %s", en.at.Round(100*time.Millisecond), en.what))
 		}
 		k.Number(name+": where the seconds go ("+g0.name+"; FORCE/SET ROLE/RESUME: first of any group)", "%s", strings.Join(parts, "; "))
+		for _, f := range outageFails {
+			k.Failf("%s", f)
+		}
 		recover(old)
 		waitAll(name+": old primary back, every group Healthy (or waiting for a person)", 6*time.Minute, func(c *sqlv1alpha1.SQLDatabaseGroup) bool {
 			if b := cond(c, CondBlocked); staleHoldOK && b != nil && b.Status == metav1.ConditionTrue && b.Reason == reasonStaleHoldsBeyondFork {

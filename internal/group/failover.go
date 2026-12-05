@@ -554,8 +554,9 @@ func (r *Reconciler) refreshFailover(ctx context.Context, st *state) {
 			out <- res{m: m, snap: snap, err: err}
 		}(m, t)
 	}
-	// A read that waits behind another group's read of the same host (the cache entry's lock) is
-	// not waited for past the bound either: that member is not read in this pass.
+	// A read that waits for another group's read of the same host is not waited for past the bound
+	// either (and a host whose last check failed is not waited for at all while its next check
+	// runs): that member is not read in this pass.
 	pending := map[string]bool{}
 	for m := range st.targets {
 		if slices.Contains(st.members, m) {
