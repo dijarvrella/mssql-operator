@@ -53,6 +53,8 @@ type fakeSQL struct {
 	noBreak bool
 	// copyFilesErr makes CopyFiles fail.
 	copyFilesErr error
+	// fileListFails: host -> the next FileList calls there that fail (the store unreachable).
+	fileListFails map[string]int
 	// failRead: host -> error for every read.
 	failRead map[string]error
 	// identity overrides what a host reports (server name, broker GUID) and what its guard sees.
@@ -410,6 +412,10 @@ func (f *fakeSQL) PrimaryView(_ context.Context, t Target, ag, db string) (map[s
 func (f *fakeSQL) FileList(_ context.Context, t Target, devices []string, _ bool) ([]FileInfo, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.fileListFails[t.Host] > 0 {
+		f.fileListFails[t.Host]--
+		return nil, &SQLError{Number: 3201, Numbers: []int32{3201, 3013}, Message: "Cannot open backup device. Operating system error 5(Access is denied.)."}
+	}
 	if _, ok := f.store[devices[0]]; !ok {
 		return nil, &SQLError{Number: 3201, Message: "cannot open backup device"}
 	}

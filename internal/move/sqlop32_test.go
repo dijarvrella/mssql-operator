@@ -515,3 +515,68 @@ func TestCapacityAndVolumeQueriesSkipRestoringDatabases(t *testing.T) {
 		t.Fatalf("group.VolumeSQL:\n%s", group.VolumeSQL)
 	}
 }
+
+// Re-review of #76, follow-up 1: RESTORE FILELISTONLY failing (the backup store unreachable for a
+// while) is not a failed restore: the member is retried every pass, never Blocked, no failure is
+// counted, and it restores once the file list reads again.
+func TestFileListFailuresDoNotBlockTheMember(t *testing.T) {
+	h := newHarness(t, nil)
+	h.fake.mu.Lock()
+	h.fake.fileListFails = map[string]int{ipB: 2*maxMemberFailures + 2}
+	h.fake.mu.Unlock()
+	for range 2*maxMemberFailures + 2 {
+		h.step()
+		b := member(h.get(), "b")
+		if b.State == MemberBlocked || b.Failures != 0 {
+			t.Fatalf("a file-list failure blocked or counted: %+v", b)
+		}
+	}
+	if b := member(h.get(), "b"); !strings.Contains(b.Message, "RESTORE FILELISTONLY failed") {
+		t.Fatalf("the file-list failure is not reported: %+v", b)
+	}
+	h.until("ready once the file list reads", 60, ready)
+}
+
+// Re-review of #76, follow-up 2: a member an earlier operator version left in State=Reset (no
+// restartFromFull) whose full is then refused for space never continues the old chain, and its
+// full goes out once the space is there.
+func TestLegacyResetMemberRefusedForSpaceNeverContinuesTheOldChain(t *testing.T) {
+	h := newHarness(t, nil)
+	h.until("ready", 40, ready)
+	mv := h.get()
+	for i := range mv.Status.Members {
+		if mv.Status.Members[i].Member == "b" {
+			m := &mv.Status.Members[i]
+			m.State, m.LastApplied, m.Failures, m.Message, m.RestartFromFull = MemberReset, nil, 0, "", false
+		}
+	}
+	if err := k8sClient.Status().Update(context.Background(), mv); err != nil {
+		t.Fatal(err)
+	}
+	h.fake.mu.Lock()
+	h.fake.host(ipB).free = 1 << 30
+	h.fake.mu.Unlock()
+	h.write(5)
+	h.fake.takeBackup(srcHost, TypeLog, diskPfx+"log_4.trn", h.clock())
+	h.tick(2 * time.Minute)
+	logs, fulls := countOnB(h.fake, "RESTORE LOG"), countOnB(h.fake, "full_1.bak")
+	for range 8 {
+		h.step()
+		if b := member(h.get(), "b"); b.State == MemberFollowing || b.LastApplied != nil {
+			t.Fatalf("the old chain came back: %+v", b)
+		}
+	}
+	if b := member(h.get(), "b"); b.State != MemberBlocked || !strings.Contains(b.Message, "InsufficientSpace") || !b.RestartFromFull {
+		t.Fatalf("b: %+v", b)
+	}
+	if countOnB(h.fake, "RESTORE LOG") != logs || countOnB(h.fake, "full_1.bak") != fulls {
+		t.Fatalf("statements sent to b while its full is refused: %v", h.fake.execs(ipB))
+	}
+	h.fake.mu.Lock()
+	h.fake.host(ipB).free = 100 << 30
+	h.fake.mu.Unlock()
+	h.until("ready again", 40, ready)
+	if n := countOnB(h.fake, "full_1.bak"); n != fulls+1 {
+		t.Fatalf("full restores sent to b after the space came back: %d, want 1", n-fulls)
+	}
+}

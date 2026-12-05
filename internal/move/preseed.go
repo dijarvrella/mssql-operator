@@ -297,6 +297,11 @@ func (r *Reconciler) advance(ctx context.Context, st *state, m string, apply boo
 		st.want(30 * time.Second)
 		return nil
 	}
+	if ms.State == MemberReset {
+		// A member left Reset by an earlier operator version carries no restartFromFull: set it,
+		// so a refused full (InsufficientSpace, MOVE, the cap) never lets the old chain continue.
+		ms.RestartFromFull = true
+	}
 	ms.DatabaseState = tdb.State
 	if !tdb.Exists {
 		ms.DatabaseState = "absent"
@@ -626,7 +631,9 @@ func (r *Reconciler) startFull(ctx context.Context, st *state, m string, ms *sql
 	disk := IsDisk(mv.Spec.Backup.URLPrefix)
 	files, err := r.SQL.FileList(ctx, t, full.Devices, disk)
 	if err != nil {
-		recordFailure(ms, "RESTORE FILELISTONLY failed: "+err.Error())
+		// Not a failed restore: FILELISTONLY only reads the backup file (a backup store briefly
+		// unreachable). Retried every minute without counting toward maxMemberFailures.
+		ms.Message = "RESTORE FILELISTONLY failed: " + err.Error()
 		st.want(time.Minute)
 		return nil
 	}
