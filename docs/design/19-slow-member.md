@@ -38,9 +38,16 @@ dev cluster with an artificially slowed disk:
    the other members, the busiest first, one or two at a time, using the existing planned move (a few seconds of outage
    each).
 4. **Never make it worse.** It never removes the last in-step copy, never makes an asynchronous copy the live one, never
-   changes more than one member at a time, never lowers the "copies needed to commit" setting, and when a server is
-   lost while another copy is asynchronous, it puts that copy back to "must confirm" at once: slow saves are better than
-   refused saves (today, losing a or c refuses every save on the survivor until a person acts).
+   changes more than one member at a time, never lowers the "copies needed to commit" setting, never judges a member
+   slow just because it is the busiest, and when a server is lost (gone for over a minute, so the known short freezes
+   do not count) while another copy is asynchronous, it puts that copy back to "must confirm", resuming it if a failover
+   suspended it: slow saves are better than refused saves (today, losing a or c refuses every save on the survivor
+   until a person acts).
+
+Revision 2 (after review, 2026-12-15): re-protection now resumes a suspended copy itself and triggers only on a
+sustained loss with its own limits (5); a busy member is never Slow and Slow needs the commit waits to point at that
+member alone (2.3); evacuation cannot pile the primaries onto one member (4.2); failover decisions re-read the target's
+mode instead of trusting status, and a person's manual switch is covered (3.5); section 13 covers replacing the member.
 
 ## 0. The incident in the operator's terms
 
@@ -157,7 +164,15 @@ For member m of a set with Active members M (|M| >= 3; a 2-member set has no pee
 | G: m's own primaries | informative | average `WRITELOG` on m; reported, never a trigger (moving m's primaries away is section 4's job) |
 
 A window of m is:
-- **Slow** when L is an outlier **and** (T implicates m, or W has impact on at least one host and L(m) >= 2 x the floor);
+- **Busy** (never Slow) when m's log writes per second or log bytes per second in the window are above
+  `busyRatio = 2` x the median of the other members'. Latency per write rises with queue depth, so a member doing much
+  more work than its peers is not compared on L alone: the window is reported (reason `Busy`, with both ratios) and
+  counts as Suspect at most. Review 2026-12-15: member a, holding 42 of 86 primaries with checks timing out, would
+  otherwise be the likeliest false Slow, and evacuating it could only target c;
+- **Slow** when m is not Busy, L is an outlier **and** T implicates m **uniquely** (m is the only member implicated by
+  every host with impact). When impact implicates more than one member (for example impact on c alone implicates a and
+  b) the window is at most Suspect; the earlier clause "impact anywhere and L >= 2 x the floor" is dropped, because it
+  let a member be judged Slow without the commit waits pointing at it;
 - **Suspect** when L is an outlier without impact (quiet hours: the disk is slow but nobody waits yet), or impact with T
   implicating m but L not an outlier;
 - **Healthy** when L(m) < 1.5 x the peer median (or below the floor) and no host's impact implicates m;
@@ -205,7 +220,9 @@ reads them back from status and continues (the sustain clock restarts only if th
 - A 2-member set has no peer median: detection reports L and W only, verdicts are `Unknown`, nothing acts (and making
   the only standby asynchronous would leave none anyway).
 - With 4 or more members and 3 copies per group, triangulation narrows to the members shared by the impacted hosts'
-  copies; if more than one candidate remains, L decides alone (Slow needs L outlier plus impact anywhere).
+  copies; if more than one candidate remains, no member is Slow: the windows are Suspect and only the alerts act.
+- A member that is both the busiest and genuinely slow is reported `Busy`, not Slow, so nothing acts on it. The alerting
+  layer covers that case with an absolute-latency critical (squiderp/k8s#1138, `SqlopMemberStorageVerySlow` over 15 ms).
 - The detector reads cumulative DMVs; a member restart resets them (2.2). It knows nothing of the storage backend: the
   node-level view (node_exporter) stays the alerting layer's input (section 7), not the operator's.
 
@@ -228,6 +245,11 @@ spec:
     maxAsyncPerPass: 8           # groups switched to asynchronous per 10 s pass
     maxConcurrentEvacuations: 1  # 1..4, and never above failover.maxParallelRoleChanges
     maxEvacuationsPerHour: 30
+    busyRatio: 2                 # a member writing over 2 x its peers' median is Busy, never Slow (2.3)
+    maxPrimaryShare: 60          # percent; evacuation never concentrates more primaries on one member (4.2)
+    reprotectAfter: 60s          # sustained loss before re-protection, longer than the ~25 s freezes (5)
+    maxReprotectsPerMemberPerHour: 2
+    replaceAfter: 6h             # Slow this long -> SlowMemberHandling reason ReplaceSuggested (13)
 status:
   memberHealth:
   - name: b
@@ -246,7 +268,8 @@ status:
     actions: "Report: would switch 58 copies on b to asynchronous (81 eligible, 0 refused); would move 5 primaries off b"
   conditions:
   - type: MemberSlow             # True naming the member and the numbers; reason Slow | TierSlow | Suspect
-  - type: SlowMemberHandling     # what was done or would be done; reason ReportOnly | Acting | Stalled | Done | Off
+  - type: SlowMemberHandling     # what was done or would be done; reason ReportOnly | Acting | Stalled | Done | Off |
+                                 #   EvacuationCapped | ReprotectLimited | ReplaceSuggested
   - type: CommitPathReduced      # True while any group of the set has an asynchronous copy; counts by member and by whom
 ```
 
@@ -301,7 +324,7 @@ after 20:49, brief) but not measured per statement; T58 measures it.
 | `replicaStatuses`, Phase, Protected (`controller.go:1778-1857`) | async copy = not synchronized: `Seeding`, `Protected=False` | `allSynced` counts only synchronous-commit secondaries; an async copy that is CONNECTED, not suspended and SYNCHRONIZING is "in step as asynchronous". Phase `Healthy`; `Protected=True` reason `SynchronizedWithAsyncCopy` when the synchronous secondaries are all SYNCHRONIZED and >= REQUIRED (no acknowledged write can be lost to a single failure); a new condition `CommitPathReduced=True` on the group names the async copy, who made it, since when, and that one more loss stops writes unless re-protection (section 5) is on |
 | `Promotable` (`controller.go:1845`) | synchronized && REQUIRED >= 1 | additionally `Mode == SYNCHRONOUS_COMMIT`; after a return to synchronous it becomes true only once the primary shows it SYNCHRONIZED in synchronous mode (the continuity rule of design 18 4.4) |
 | Planned move `targetReady` (`move.go:159`) | synchronized | plus mode synchronous (belt and braces; F3) |
-| Automatic failover candidate (PR #72 `failover.go:215-218`) | promotable flags | plus mode synchronous from the same observation; FORCE_FAILOVER is never sent to an asynchronous copy (SQL Server would accept it: to verify in T58) |
+| Automatic failover candidate (PR #72 `failover.go:215-218`) | promotable flags | plus mode synchronous; FORCE_FAILOVER is never sent to an asynchronous copy (SQL Server would accept it: to verify in T58). The mode is read **at decision time**, not taken from status: immediately before the statement the operator reads `sys.availability_replicas.availability_mode` for the target from the primary when it answers, and the target's own `sys.dm_hadr_database_replica_cluster_states.is_failover_ready` for the group's database; the target is refused unless both say synchronous and failover-ready, or, when the primary does not answer, unless the target's own view says so and status recorded it synchronous at its last read. See 3.5 for why status alone is not enough |
 | Ladder `replicaCase` (`ladder.go:297-345`) | async copy = `rcOther`; after a failover it is RESUMEd and then expected SYNCHRONIZED | new case `rcAsync`: CONNECTED, not suspended, SYNCHRONIZING, mode asynchronous = done. A SUSPEND_FROM_PARTNER async copy is RESUMEd as today; "SYNCHRONIZED after RESUME" is "SYNCHRONIZING and not suspended" for it; it never reaches `RoundsDone`/rejoin for staying asynchronous |
 | `resyncExit` (`move.go:489-510`) | every replica SYNCHRONIZED | an `rcAsync` copy counts as done; so a planned move of a group with an async copy ends `Done`, not `DoneDegraded` (F4) |
 | Rejoin re-add (`ladder.go:860`), `ADD REPLICA` (`sql.go:195`) | always synchronous | `ASYNCHRONOUS_COMMIT` when the member is Slow or the group records it async; recorded the same way |
@@ -332,6 +355,16 @@ Starts when m is `Healthy` again (that is, `Recovering` for `healthyFor`, 30 min
 
 The 58 groups switched by hand on 2026-12-15 (and the 23 the script switched on the new primary) carry no operator
 record. On the first pass of the new code each observed asynchronous copy without a record is recorded as `by: Person`.
+
+A person's `ALTER ... ASYNCHRONOUS_COMMIT` skips the operator's "status first" order (3.2), so between the statement and
+the group's next pass (60-300 s with today's queue) status can still say `promotable=true` from before the switch, and
+PR #72 accepts a promotable flag confirmed within 2 minutes. Today this is masked only because the operator misreads
+asynchronous copies as not caught up (F1); once F1 is fixed it no longer protects. Two guards, both required:
+1. Every FORCE_FAILOVER decision (automatic failover, planned move, evacuation) re-reads the target's mode and
+   failover readiness at decision time, as in 3.3 ("Automatic failover candidate"); status is never the only source.
+2. The runbook (section 11) sets the group annotation `sqlop.digitaldisruptors.tech/never-promote=<member>` **before**
+   any manual switch to asynchronous; the operator treats it like its own record (promotable false for that member) and
+   removes it only when the copy is synchronous and SYNCHRONIZED again.
 The operator **never** returns a person's copy to synchronous by itself (except section 5, re-protection, which applies to
 every asynchronous copy). A person hands them to the operator with the set annotation
 `sqlop.digitaldisruptors.tech/adopt-async-copies=<member>` (recorded as `by: Operator`, then 3.4 applies once the member
@@ -362,6 +395,13 @@ member is not a target when CPU used is above 70 % of its limit, grants are pend
 `commitWaitMs`. Among the rest: lowest of (CPU share + workers share), then fewest primaries, then name. The choice and
 the numbers go into the request reason and the event.
 
+Concentration guard: no evacuation move is requested if, after it, one member would hold more than
+`maxPrimaryShare = 60 %` of the set's primaries, or if the moved group would be left with no synchronized synchronous
+standby on its new primary (its only other copy is the Slow member's, made asynchronous by the move). With three
+members and b Slow this caps a or c at about 52 of 86 primaries; the remaining groups stay on the Slow member with its
+copies elsewhere synchronous, and the set reports `SlowMemberHandling=True/EvacuationCapped` for a person to decide
+(replace the member, section 13).
+
 The request is today's `move-primary-to=<target>` annotation (`move.go:73`), so the move runs the proven T01 sequence
 (EmptyEndpoint, OFFLINE, LSN compare, FORCE_FAILOVER, SET ROLE, Resync) with its existing checks. Two changes inside
 the move when the old primary is the Slow member:
@@ -391,18 +431,39 @@ generation exists to stop.
 ## 5. Re-protection: a loss while another copy is asynchronous
 
 The rule that removes today's exposure (0.2). When a group's primary p is observed with **no** synchronized synchronous
-secondary (so with REQUIRED 1 it refuses writes, msg 988; `acceptsWrites` false, F7) and an asynchronous copy x of the
-group is CONNECTED and not suspended on p:
-1. Status: event `Reprotect`, record `commitPath.reprotected = {member: x, at, reason}` (generation + 1).
+secondary (so with REQUIRED 1 it refuses writes, msg 988; `acceptsWrites` false, F7), the loss is **sustained** (below),
+and an asynchronous copy x of the group is CONNECTED on p, suspended or not:
+1. Status: event `Reprotect`, record `commitPath.reprotected = {member: x, lost: <member>, at, reason}` (generation + 1).
 2. On p: `MODIFY REPLICA ON <x> ... AVAILABILITY_MODE = SYNCHRONOUS_COMMIT`.
-3. x catches up and becomes SYNCHRONIZED (it was connected and receiving log, so the gap is small: T52 measures); from
+3. If p shows x suspended (after a FORCE_FAILOVER every other copy is SUSPEND_FROM_PARTNER on the new primary, F5;
+   live on 2026-12-15 for oms-skoolkraft), re-protection resumes x itself with the ladder's own attempts rung for that
+   one copy (SET ROLE once, wait for the end of x's recovery and the primary's SUSPEND_FROM_PARTNER, then
+   `ALTER DATABASE ... SET HADR RESUME` on x; `ladder.go:36-45, 84-87`). This runs under `--allow-reprotect`, not under
+   `--allow-automatic-resync` (off in production, `ladder.go:1590, 1633`), because without it re-protection does nothing
+   after a failover: the copy stays suspended and writes stay refused. Only SUSPEND_FROM_PARTNER is resumed; any other
+   suspend reason (a fence or a person's act, D2) is reported and left alone, and rejoin is never started from here.
+4. x catches up and becomes SYNCHRONIZED (it was connected and receiving log, so the gap is small: T52 measures); from
    then on p accepts writes again, at x's speed. `promotable` for x follows the normal rule.
-4. Whatever x's verdict: slow commits are better than refused commits. The group's async record for x is closed; when
-   the lost member returns and is SYNCHRONIZED, section 3 may make x asynchronous again if it is still Slow.
+5. Whatever x's verdict: slow commits are better than refused commits.
+6. Undo, controlled: when the lost member is back, synchronous and SYNCHRONIZED on p for 5 minutes, and x's member is
+   still Slow or Recovering, x goes back to asynchronous through 3.2's order (status first, the same N1 guard), without
+   waiting for new detection windows, one group at a time per member. If x's member is Healthy the record is just closed.
 
-Triggers: the synchronous standby's member is lost or restarted (pod gone, node down, a freeze longer than the session
-timeout), or a failover (manual or SQLOP-6) leaves the new primary with only an asynchronous copy (F13). Confirmation:
-the condition held on two reads 2 s apart (a member that returns within that time needs nothing).
+Sustained loss, not a freeze. The known ~25 s node freezes (2.5) exceed the 10 s SESSION_TIMEOUT, so "the standby is
+disconnected" alone would make every freeze of a or c put b back into the commit path of every group whose primary is
+on the other member, and section 3 would switch it out again minutes later. Re-protection therefore triggers only when:
+- the lost standby's pod is gone or NotReady, or its node is NotReady; or
+- p has shown no synchronized synchronous secondary on every read for `reprotectAfter = 60 s` (longer than any freeze
+  measured, 2.5), confirmed by a fresh read of p at the end; or
+- a failover (manual or SQLOP-6) left the new primary with only an asynchronous copy (F13); this is not a blip.
+The cost: on a real loss, writes of the affected groups stay refused for up to about 60 s plus x's catch-up, instead of a
+few seconds. A short freeze refuses those writes for its own duration anyway; a slow x needs time to become SYNCHRONIZED,
+so re-protecting during a 25 s freeze would not have shortened it much (inferred).
+
+Limits (N3): at most `maxReprotectsPerMemberPerHour = 2` re-protection episodes per lost member (an episode covers every
+group affected by one loss), and none while the set is `TierSlow`. A third loss of the same member within the hour is
+reported (`SlowMemberHandling=True/ReprotectLimited`) and left to a person, because a member that keeps dropping out is
+the failover path's case (SQLOP-6), not this one.
 
 It needs no new trust: it adds a synchronous replica, which never loses data, and it is the opposite of 3.2. It does not
 lower REQUIRED (F6; design 3.2's Exposed path stays SQLOP-6's) and it never promotes x. Of the four pieces it is the
@@ -413,8 +474,8 @@ cheapest and the most valuable, and the first proposed for `Act` (section 9).
 | # | Never | Enforced by |
 |---|---|---|
 | N1 | Leave a group without a synchronized synchronous standby by its own action | 3.1: another synchronous secondary SYNCHRONIZED on a fresh read of the primary, and the count after the switch >= REQUIRED, checked in the group reconciler immediately before the statement; at most one asynchronous copy per group made by the operator; one Slow member per set (TierSlow acts on nothing) |
-| N2 | Promote an asynchronous copy | `promotable=false` written before the switch (3.2); promotable needs synchronous mode (3.3); `targetReady` and the failover candidate check the observed mode; FORCE_FAILOVER is never sent to a copy the latest read shows asynchronous |
-| N3 | Flap | verdict hysteresis (4 of 5 slow windows in; 30 min healthy out); returns one group at a time with a 2-min watch; a failed return blocks returns for 2 h and 3 failures in 24 h stop them; per-pass and per-hour caps; nothing acts while another member is Suspect |
+| N2 | Promote an asynchronous copy | `promotable=false` written before the switch (3.2); promotable needs synchronous mode (3.3); `targetReady` and the failover candidate re-read the target's mode and `is_failover_ready` at decision time, not from status (3.3, 3.5); the `never-promote` annotation for copies a person switches; FORCE_FAILOVER is never sent to a copy the latest read shows asynchronous |
+| N3 | Flap | verdict hysteresis (4 of 5 slow windows in; 30 min healthy out); returns one group at a time with a 2-min watch; a failed return blocks returns for 2 h and 3 failures in 24 h stop them; per-pass and per-hour caps; nothing acts while another member is Suspect; re-protection only on a sustained loss (60 s, pod or node down, or a failover), at most 2 episodes per lost member per hour, undone in the controlled way of section 5 step 6 |
 | N4 | Act on a blip | 4 of 5 one-minute windows; exclusions of 2.5 (seeding, restores, freezes as Unknown, minimum counts, uniform rises); impact and attribution both required |
 | N5 | Lower `REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT` | not in any path of this design |
 | N6 | Touch a person's asynchronous copy (except re-protection) | 3.5 |
@@ -502,7 +563,10 @@ from a sidecar sharing the pod (same device queue), which is less controllable.
 | T49 | Last-standby guard: for group X, suspend c's copy (or cut c's network for X's port) before throttling b | X is not switched; `SlowMemberHandling` says why; a group where b is the only standby stays as is |
 | T50 | Return: remove the throttle; then re-apply it in the middle of the returns | groups return one at a time after 30 min healthy, each SYNCHRONIZED within the 2 min watch (time recorded), promotable only after that; the re-throttled group goes back to asynchronous, returns pause 2 h; 3 failures in 24 h stop them |
 | T51 | Flap: toggle the throttle every 3 min for 1 h, then every 10 min for 2 h | at most one switch to asynchronous per group, no oscillation, return attempts within the caps |
-| T52 | Re-protection: with b's copies asynchronous, kill c's pod; separately cut c's node network 60 s; separately fail over a group from a to c by hand | groups with primary on a: b synchronous within 2-5 s of the loss being confirmed, writes resume (988 duration recorded per group); with `reprotect: Off`, 988 until a person acts (baseline recorded); b never promoted |
+| T52 | Re-protection: with b's copies asynchronous, kill c's pod; separately cut c's node network 90 s; separately fail over a group from a to c by hand (b's copy then SUSPEND_FROM_PARTNER), all with `--allow-automatic-resync=false` as in production | groups with primary on a: b synchronous (and, after the failover, resumed) within 2-5 s of the loss being confirmed, writes resume (988 duration recorded per group); with `reprotect: Off`, 988 until a person acts (baseline recorded); b never promoted; when c is back SYNCHRONIZED for 5 min, b returns to asynchronous one group at a time |
+| T52a | Freeze is not a loss: SIGSTOP c's sqlservr for 25 s every 10 min for 1 h while b's copies are asynchronous | no re-protection; b's mode unchanged in every group; 988 only for the freeze's duration |
+| T52b | Busy is not slow: give a 3 x the log writes of b and c (synthetic writers) with all disks equal, then throttle a's disk too | a reported `Busy`, never Slow; no switch, no evacuation; the alerting layer's absolute-latency critical fires for the throttled case |
+| T52c | Person's switch: set b's copy asynchronous by hand on one group with and without the `never-promote` annotation, then trigger an automatic failover (PR #72 on dev) within 30 s | b is never chosen; the decision log shows the fresh mode read |
 | T53 | Evacuation: b Slow holding 3 primaries, group queue artificially saturated (#78's test harness or a flood of no-op annotations) | moves start within 60 s of the request, most active first, at most `maxConcurrentEvacuations`, target by headroom (choice and numbers in the event), outage per move recorded (expect 2-7 s), each move `Done` with b asynchronous on the new primary |
 | T54 | Operator killed / leader changed at every step of 3.2, 3.4, 4.2, 5 (`SQLOP_FAULT_AT`) | resumes from the record, no duplicate statement effect, no copy marked promotable early, verdict continues from status |
 | T55 | Rollout restart of c while b is asynchronous for groups with primary on a; restart of b | c refused naming the groups (or, with reprotect Act, allowed and covered); b's restart allowed after its primaries are off; b's copies return asynchronous |
@@ -517,7 +581,8 @@ from a sidecar sharing the pod (same device queue), which is less controllable.
 2. Detection code with all modes `Report`; dev T46, T47, T54 (detection part). Production with
    `--slow-member-detection`, `detection: Report` and everything else `Report` for two weeks: thresholds calibrated
    from the recorded windows (false Suspect/Slow counted against real events), numbers added to this document.
-3. `reprotect: Act` (dev T52, T55, T56 first). Lowest risk, removes the "lose a or c and saves stop" exposure.
+3. `reprotect: Act` (dev T52, T52a, T55, T56 first). Lowest risk, removes the "lose a or c and saves stop" exposure.
+   It needs `--allow-reprotect` only, not `--allow-automatic-resync` (section 5 step 3).
 4. `commitPath: Act`, then `returnToSync: Act` (dev T48-T51).
 5. `evacuation: Act` (dev T53).
 
@@ -540,8 +605,14 @@ Each step needs its operator flag and the owner's go; each can be set back to `R
 
 - Re-protection by hand: if a (or c) is lost while b's copies are asynchronous, on the surviving primary of each group:
   `ALTER AVAILABILITY GROUP [<ag>] MODIFY REPLICA ON N'sqlop-prod-b-0' WITH (AVAILABILITY_MODE = SYNCHRONOUS_COMMIT);`
-  (with the `external_cluster` session context, as in `cut3.sh`). It adds a synchronous standby; it never loses data;
-  writes resume once b is SYNCHRONIZED, at b's disk speed.
+  (with the `external_cluster` session context, as in `cut3.sh`). It adds a synchronous standby; it never loses data.
+  Then check b's copy on that primary (`sys.dm_hadr_database_replica_states`, `is_suspended`, `suspend_reason_desc`).
+  If it is suspended (always after a FORCE_FAILOVER: SUSPEND_FROM_PARTNER), resume it **on b**:
+  `ALTER DATABASE [<db>] SET HADR RESUME;` Without the RESUME writes stay refused. Writes resume once b is
+  SYNCHRONIZED, at b's disk speed.
+- Before switching any copy to asynchronous by hand, annotate the group
+  `sqlop.digitaldisruptors.tech/never-promote=<member>` once the operator supports it (3.5). Until then: automatic
+  failover is off in production (`failover.automatic=false`), so nothing promotes it, and nobody fails over to it by hand.
 - Never fail over by hand to b's copies while they are asynchronous (they do not hold every acknowledged write).
 - Do not restart a or c while b's copies are asynchronous: every group whose primary is on the other one would refuse
   writes for the restart's duration (F12).
@@ -559,6 +630,17 @@ Each step needs its operator flag and the owner's go; each can be set back to `R
    question for SQLOP-20, not this design).
 5. Whether the hub should show `status.memberHealth` directly (a K8s view in the ops portal) beyond the alerts; the
    portal work is outside this repository.
+
+## 13. Replacing a slow member instead of waiting for it
+
+The pieces above keep the tier safe and fast while a member is slow; they do not make it whole. While b's copies are
+asynchronous every group has one synchronized standby, so the tier survives no further loss without re-protection,
+and re-protection puts the slow disk back in the commit path. When the storage provider gives no cause and no date, the
+quicker way back to three synchronous copies is a new member: scale out to d (the set allows `maxMembers 4`), seed d's
+copies (synchronous, on a healthy disk), and only then remove b. That is a person's decision (cost, OVH volume, the
+seeding load on a and c; about 850 GB per member), and design 18's copy changes carry it; `--allow-copy-moves` is off
+in production. This design only reports `SlowMemberHandling=True/ReplaceSuggested` when a member has been Slow for
+`replaceAfter = 6 h`, with its async copy count.
 
 ## What was measured, what is inferred, what was not verified
 
