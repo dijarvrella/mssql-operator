@@ -148,8 +148,10 @@ lock on user data):
    per remote replica and rise when that replica is slow; if they do, they attribute commit waits to a replica directly
    and replace the triangulation of 2.3.
 
-Deltas between two reads give the averages of the interval. Counters that went backwards (instance restart) or a
-previous read older than 30 s are not compared (`ioVerdict`'s rules, `seedpressure.go:206-208`). A member whose read
+Deltas between two reads give the averages of the interval. A read is compared only with the one directly before it
+(at most 15 s older). The first version said 30 s; a 25 s node freeze (2.5) fits into that, and the first interval after
+it would have held the whole freeze and read as a slow disk. Counters that went backwards (instance restart) are not
+compared either, and a log file whose database changed role in between is left out of that interval. A member whose read
 fails or times out has **no sample** for that interval; that is not slowness (2.5).
 
 ### 2.3 Signals per 1-minute window (six 10-s intervals)
@@ -160,15 +162,15 @@ For member m of a set with Active members M (|M| >= 3; a 2-member set has no pee
 |---|---|---|
 | L: m's secondary-log write latency | attribution | average over the window, at least 100 log writes; **outlier** when `L(m) >= max(logWriteFloorMs = 4, peerRatio = 3 x median(L of the other members))` |
 | W: commit wait on primary host p | impact | average `HADR_SYNC_COMMIT` per wait on p over the window, at least 20 waits; **impact** when `W(p) >= commitWaitMs = 50` |
-| T: triangulation | attribution | m is **implicated** when every member p != m that has impact holds at least one primary with a synchronous copy on m (from the groups' recorded placement and the observed modes), and m is the only member implicated by all hosts with impact. With three members: impact on a implicates {b, c}, impact on c implicates {a, b}; b is the one implicated by both |
+| T: triangulation | attribution | m is **implicated** when every host p that has impact holds at least one primary with a connected synchronous copy on m (read on p), and m is the only such member. **A host whose own L is an outlier is not heard**: its commits wait for its own disk too. With three members: impact on a implicates {b, c}, impact on c implicates {a, b}; b is the one implicated by both |
 | G: m's own primaries | informative | average `WRITELOG` on m; reported, never a trigger (moving m's primaries away is section 4's job) |
 
 A window of m is:
-- **Busy** (never Slow) when m's log writes per second or log bytes per second in the window are above
-  `busyRatio = 2` x the median of the other members'. Latency per write rises with queue depth, so a member doing much
-  more work than its peers is not compared on L alone: the window is reported (reason `Busy`, with both ratios) and
-  counts as Suspect at most. Review 2026-12-15: member a, holding 42 of 86 primaries with checks timing out, would
-  otherwise be the likeliest false Slow, and evacuating it could only target c;
+- **Busy** (never Slow) when m's log writes or log bytes in the window are above `busyRatio = 2` x the median of the
+  other members', **and its latency is no further from theirs than its work is** (L / median(L) <= work / median(work)).
+  Latency per write rises with queue depth, so a member doing much more work than its peers is not compared on L alone:
+  the window is reported (reason `Busy`) and counts as Suspect at most. Review 2026-12-15: member a, holding 42 of 86
+  primaries with checks timing out, would otherwise be the likeliest false Slow, and evacuating it could only target c;
 - **Slow** when m is not Busy, L is an outlier **and** T implicates m **uniquely** (m is the only member implicated by
   every host with impact). When impact implicates more than one member (for example impact on c alone implicates a and
   b) the window is at most Suspect; the earlier clause "impact anywhere and L >= 2 x the floor" is dropped, because it
@@ -178,12 +180,46 @@ A window of m is:
 - **Healthy** when L(m) < 1.5 x the peer median (or below the floor) and no host's impact implicates m;
 - **Unknown** when m's sample is missing for 2 or more of the window's intervals, or the window is excluded (2.5).
 
-Expected on the incident's numbers (inference, to calibrate in report-only, section 9): at 20:25 L(b) = 8.0 ms against
-1.6 ms on a (ratio 5, above the floor of 4 ms) and commit waits of about 2 s on a and c both implicating b: Slow. Before
-20:39 there are no SQL-level samples of L to replay (the operator did not keep them), so when the verdict would have
-been reached is not known; the node-level 15-minute averages (ratio about 2-3 from 19:30) suggest it would have been
-between 19:30 and 20:39. The thresholds are deliberately low because the cost of acting (an asynchronous copy while
-another is synchronized) is small and reversible; the gates of section 6 and the sustain rule below carry the safety.
+The **tier** is slow in a window when at least two members could be judged and L of every one of them is at least
+`tierLogWriteMs`; then no member's window is worse than Suspect.
+
+#### Changes made while building it, with the recorded numbers (accepted for report-only mode)
+
+1. **Busy needs the work to explain the latency.** At 2026-12-15 20:25Z (30 s `07-filestats` samples of a and b) b wrote
+   382 log writes/s against a's 175, 2.2 x, over `busyRatio`. The first version of this rule would have called the
+   incident Busy and never Slow. b's secondary-log latency was 8.0 ms against 1.6 ms, 5 x: more than 2.2 x the work
+   explains, so it is Slow.
+2. **A host with a slow disk of its own does not vote.** In the same sample the average `HADR_SYNC_COMMIT` wait was
+   992 ms on a and 171 ms on b. b's waits implicate {a, c}, a's {b, c}; with b heard, the waits never point at b alone.
+3. **Short stalls: a second signal, report only. PROVISIONAL.** 4 of 5 one-minute windows cannot see a disk that stops
+   for seconds. On 2026-12-17, with b synchronous again from 19:09Z to 19:57Z, commits waited on average 109 ms on a and
+   155 ms on c in the 8 s sample of 19:22:14Z, and 238 ms on a (longest wait 1257 ms) in the one of 19:56:18Z; the
+   samples of that hour were mostly at 10-40 ms. b's own `WRITELOG` averaged 11.9 and 11.2 ms then, 1-2 ms otherwise, because
+   thousands of fast writes hide the stop in the average. The rule: a 10 s interval in which m's secondary-log latency is
+   at least 10 ms and 4 x the peers' median, and a host with synchronous copies on m waited at least 100 ms per commit in
+   the same or the next interval. Intervals within 60 s are one stall; two stalls in an hour give the event
+   `MemberStalls` and `memberHealth[].stalls`. It never changes the verdict. Missing readings, the interval after one,
+   and seeding are excluded, so the node freezes of 2.5 do not count. The limits rest on one evening, and b's *secondary*
+   log latency was not recorded then: the 10 ms is taken from its `WRITELOG` waits. T46/T47 and report-only must confirm
+   them.
+4. **`tierLogWriteMs = 5` ms, on SQL Server's own log latency. PROVISIONAL.** Not the node-level 10 ms of the alerts
+   (squiderp/k8s#1138): the two scales differ. What exists at SQL level: a healthy member's secondary log 1.6 ms
+   (a, 20:25Z); b's in the incident 8.0 ms; b's `WRITELOG` wait by the minute after the incident, median 2.5 ms
+   (9 minutes, 2026-12-15 22:04-22:20Z) and 1.3 ms, 95th percentile 4.3 ms, stalls included (48 minutes, 2026-12-17
+   19:07-19:56Z; minutes with under 100 waits left out). 5 ms
+   is about 3 x the healthy value and above that 95th percentile. In the one minute of that evening in which all three
+   disks were at 10 ms or more at node level (b 24.9 ms), b's `WRITELOG` was 1.2 ms. There is no SQL-level record of a
+   tier-wide slow spell, so whether 5 ms catches one is not known. The state ends `healthyFor` after the last bad
+   window: ending it at the first five good windows made it switch about 60 times in the 32 hours recorded on
+   2026-12-16/17 (node-level data, limit 10 ms); now there are two spells, the first lasting more than a day.
+
+Replay of the node-level one-minute data (`internal/health/testdata`). Commit waits were not recorded by the minute, so
+they are assumed. 2026-12-15 15:30-21:15Z, waits on every host: b is Slow from 19:59Z, 40 minutes before the stall at
+20:39Z; a and c never. 2026-12-16 12:00Z to 12-17 20:20Z, with b's real asynchronous and synchronous times and every
+combination of waiting hosts: no member is ever Slow. Node-level latency is not what the detector reads (at 20:25Z: node
+b 8.6 and a 1.2 ms in that minute, SQL log 8.0 and 1.6 ms), so this tests the rule, not the thresholds at SQL level.
+The thresholds are deliberately low because the cost of acting (an asynchronous copy while another is synchronized) is
+small and reversible; the gates of section 6 and the sustain rule below carry the safety.
 
 ### 2.4 Verdict
 
@@ -212,8 +248,9 @@ reads them back from status and continues (the sustain clock restarts only if th
 | ~25 s node freeze (2026-12-04/05: each node stops answering ~25 s, rotating, gaps of 16-94 min) | commits elsewhere wait for the frozen member; its own reads time out | m's reads time out: its intervals have no sample, so the window is Unknown, not Slow; one freeze covers at most 3 of 6 intervals of one or two windows. Impact on other hosts during a freeze implicates m but L(m) is missing, so the window is at most Suspect. A member that stops answering for long is the failover path (SQLOP-6), not this one |
 | Backups (full, log) and `sql-stats-refresh` | read I/O and some log writes | reads are not a signal; a log backup on m does not write log |
 | Very low traffic (night) | averages of 3 writes are noise | minimum counts (100 log writes, 20 commit waits per window); below them the signal is "no data", not Healthy |
+| Short log stalls (seconds, 2026-12-17) | real, but not a lasting slowness | no verdict; counted and reported as `MemberStalls` (2.3, change 3) |
 | Operator restart | no previous sample | first interval after start is never compared (2.2) |
-| All members slow together (OVH-wide storage event; the week-long rise from ~1.5 ms to 4-5 ms on all three volumes, OVH ticket notes) | every L rises | the rule is relative to peers; a uniform rise is never member-slow. `TierSlow` reports a rise of the median itself above 4 x its 7-day level (metric only, alert in section 7) |
+| All members slow together (OVH-wide storage event; the week-long rise from ~1.5 ms to 4-5 ms on all three volumes, OVH ticket notes) | every L rises | the rule is relative to peers; a uniform rise is never member-slow. `TierSlow` reports it when every member is over `tierLogWriteMs` (2.3); a rise of the median above 4 x its 7-day level is an alert (section 7) |
 
 ### 2.6 Limits of detection
 
@@ -221,8 +258,11 @@ reads them back from status and continues (the sustain clock restarts only if th
   the only standby asynchronous would leave none anyway).
 - With 4 or more members and 3 copies per group, triangulation narrows to the members shared by the impacted hosts'
   copies; if more than one candidate remains, no member is Slow: the windows are Suspect and only the alerts act.
-- A member that is both the busiest and genuinely slow is reported `Busy`, not Slow, so nothing acts on it. The alerting
-  layer covers that case with an absolute-latency critical (squiderp/k8s#1138, `SqlopMemberStorageVerySlow` over 15 ms).
+- A member that is both the busiest and slow by no more than its extra work is reported `Busy`, not Slow, so nothing acts
+  on it. The alerting layer (squiderp/k8s#1138) has no absolute limit for that case any more: it was the main source of
+  false pages on 2026-12-16/17.
+- One lost reading costs two of a window's six intervals, which makes that window Unknown. A member whose reads fail often
+  is therefore reported `Unknown` rather than Slow.
 - The detector reads cumulative DMVs; a member restart resets them (2.2). It knows nothing of the storage backend: the
   node-level view (node_exporter) stays the alerting layer's input (section 7), not the operator's.
 
@@ -245,7 +285,8 @@ spec:
     maxAsyncPerPass: 8           # groups switched to asynchronous per 10 s pass
     maxConcurrentEvacuations: 1  # 1..4, and never above failover.maxParallelRoleChanges
     maxEvacuationsPerHour: 30
-    busyRatio: 2                 # a member writing over 2 x its peers' median is Busy, never Slow (2.3)
+    busyRatio: 2                 # a member writing over 2 x its peers' median is Busy unless its latency is further off (2.3)
+    tierLogWriteMs: 5            # every member at least this slow: TierSlow (2.3, provisional)
     maxPrimaryShare: 60          # percent; evacuation never concentrates more primaries on one member (4.2)
     reprotectAfter: 60s          # sustained loss before re-protection, longer than the ~25 s freezes (5)
     maxReprotectsPerMemberPerHour: 2
@@ -565,7 +606,7 @@ from a sidecar sharing the pod (same device queue), which is less controllable.
 | T51 | Flap: toggle the throttle every 3 min for 1 h, then every 10 min for 2 h | at most one switch to asynchronous per group, no oscillation, return attempts within the caps |
 | T52 | Re-protection: with b's copies asynchronous, kill c's pod; separately cut c's node network 90 s; separately fail over a group from a to c by hand (b's copy then SUSPEND_FROM_PARTNER), all with `--allow-automatic-resync=false` as in production | groups with primary on a: b synchronous (and, after the failover, resumed) within 2-5 s of the loss being confirmed, writes resume (988 duration recorded per group); with `reprotect: Off`, 988 until a person acts (baseline recorded); b never promoted; when c is back SYNCHRONIZED for 5 min, b returns to asynchronous one group at a time |
 | T52a | Freeze is not a loss: SIGSTOP c's sqlservr for 25 s every 10 min for 1 h while b's copies are asynchronous | no re-protection; b's mode unchanged in every group; 988 only for the freeze's duration |
-| T52b | Busy is not slow: give a 3 x the log writes of b and c (synthetic writers) with all disks equal, then throttle a's disk too | a reported `Busy`, never Slow; no switch, no evacuation; the alerting layer's absolute-latency critical fires for the throttled case |
+| T52b | Busy is not slow: give a 3 x the log writes of b and c (synthetic writers) with all disks equal, then throttle a's disk too | first a reported `Busy`, not Slow; throttled to more than 3 x the latency its work explains, Slow (2.3, change 1); no switch, no evacuation; the alerting layer's critical fires for the throttled case once a is over 15 ms and 2.5 x its peers |
 | T52c | Person's switch: set b's copy asynchronous by hand on one group with and without the `never-promote` annotation, then trigger an automatic failover (PR #72 on dev) within 30 s | b is never chosen; the decision log shows the fresh mode read |
 | T53 | Evacuation: b Slow holding 3 primaries, group queue artificially saturated (#78's test harness or a flood of no-op annotations) | moves start within 60 s of the request, most active first, at most `maxConcurrentEvacuations`, target by headroom (choice and numbers in the event), outage per move recorded (expect 2-7 s), each move `Done` with b asynchronous on the new primary |
 | T54 | Operator killed / leader changed at every step of 3.2, 3.4, 4.2, 5 (`SQLOP_FAULT_AT`) | resumes from the record, no duplicate statement effect, no copy marked promotable early, verdict continues from status |
