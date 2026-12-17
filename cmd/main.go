@@ -69,7 +69,8 @@ func main() {
 	var allowAutomaticResync, allowAutomaticRejoin bool
 	var moveSourcesFile string
 	var capacitySampler bool
-	var groupConcurrency, moveConcurrency int
+	var groupConcurrency, moveConcurrency, maxMovesPerMember int
+	var groupMovePriority bool
 	var memberCheckGrace, memberCheckSlow time.Duration
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
@@ -125,8 +126,13 @@ func main() {
 			"data volume) and the set's condition ScaleOutRecommended is written; it only recommends.")
 	flag.IntVar(&groupConcurrency, "group-concurrency", 1,
 		"Reconcile workers of the SQLDatabaseGroup controller (different groups in parallel; one pass per group at a time). "+
-			"Above 1, planned moves requested by annotation are not limited per member: several OFFLINE / FORCE_FAILOVER "+
-			"statements can run on one member at once (not tested on real SQL Server).")
+			"Above 1, --max-moves-per-member applies.")
+	flag.IntVar(&maxMovesPerMember, "max-moves-per-member", 0,
+		"Planned moves of groups that may switch their primary on one member at once, as source or target. "+
+			"0 = no limit with one group worker, 2 with --group-concurrency above 1 or --group-move-priority.")
+	flag.BoolVar(&groupMovePriority, "group-move-priority", false,
+		"If set, requested and running planned moves and groups without an address are reconciled before the others, "+
+			"groups without a pass for 60 s before routine ones, and a move's steps read only the members they decide on.")
 	flag.IntVar(&moveConcurrency, "move-concurrency", 1,
 		"Reconcile workers of the SQLDatabaseMove controller (different moves in parallel; "+
 			"cutovers and rollbacks are queued first).")
@@ -251,6 +257,8 @@ func main() {
 		EnableCapacitySampler:   capacitySampler,
 		GroupConcurrency:        groupConcurrency,
 		MoveConcurrency:         moveConcurrency,
+		GroupMovePriority:       groupMovePriority,
+		MaxMovesPerMember:       maxMovesPerMember,
 	}); err != nil {
 		setupLog.Error(err, "Failed to set up controllers")
 		os.Exit(1)

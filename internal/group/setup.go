@@ -33,6 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
@@ -112,6 +113,9 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Moves == nil {
 		r.Moves = mgr.GetCache() // the move controller watches them anyway: no list from the API server per pass
 	}
+	if r.Groups == nil {
+		r.Groups = mgr.GetCache()
+	}
 	if r.Recorder == nil {
 		r.Recorder = mgr.GetEventRecorder("sqldatabasegroup-controller")
 	}
@@ -135,13 +139,20 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		}
 		return nil
 	})
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr).
 		// SQLOP-33: the pass's own status patch (lastObserved, lastHardenedLSN) does not queue the
 		// group again; the periodic requeue (30 s healthy, 10 s otherwise) reads them.
 		For(&sqlv1alpha1.SQLDatabaseGroup{}, builder.WithPredicates(IgnoreObservationOnly())).
 		Named("sqldatabasegroup").
 		WithOptions(controller.Options{MaxConcurrentReconciles: Workers(r.MaxConcurrentReconciles)}).
 		Watches(&sqlv1alpha1.SQLInstanceSet{}, setToGroups, builder.WithPredicates(setChangeConcernsGroups())).
-		WatchesRawSource(source.Kind(c, client.Object(&discoveryv1.EndpointSlice{}), byLabel)).
-		Complete(r)
+		WatchesRawSource(source.Kind(c, client.Object(&discoveryv1.EndpointSlice{}), byLabel))
+	if r.MovePriority {
+		late := make(chan event.GenericEvent)
+		if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error { return r.sweepOverdue(ctx, late) })); err != nil {
+			return err
+		}
+		b = b.Watches(&sqlv1alpha1.SQLDatabaseGroup{}, r.moveEvents()).WatchesRawSource(source.Channel(late, overdueEvents()))
+	}
+	return b.Complete(r)
 }

@@ -204,9 +204,13 @@ func (st *state) primaryViewLSNs(from string) string {
 // refresh re-reads the members' snapshots, bypassing the 5 s cache: the move decides on what the
 // members say now.
 func (r *Reconciler) refresh(ctx context.Context, st *state) {
+	r.refreshMembers(ctx, st, st.members)
+}
+
+func (r *Reconciler) refreshMembers(ctx context.Context, st *state, members []string) {
 	for _, m := range st.members {
 		t, ok := st.targets[m]
-		if !ok {
+		if !ok || !contains(members, m) {
 			continue
 		}
 		r.Snapshots.Invalidate(t.Host)
@@ -217,6 +221,32 @@ func (r *Reconciler) refresh(ctx context.Context, st *state) {
 		}
 		st.snaps[m] = snap
 	}
+}
+
+// stepMembers are the members a move's step decides on: the two it switches and every copy it
+// compares before FORCE_FAILOVER (recorded with OFFLINE; before it, the ones OFFLINE will record).
+// The resynchronization works on every member. Another member keeps what this pass read of it.
+func (r *Reconciler) stepMembers(st *state, t *sqlv1alpha1.GroupTransition) []string {
+	if !r.MovePriority || t.Step == StepResync || t.Step == StepResume {
+		return st.members
+	}
+	compared := t.Candidates
+	if t.Step == StepEmptyEndpoint {
+		compared = st.candidates(t.From, t.To)
+	}
+	return append([]string{t.From, t.To}, compared...)
+}
+
+// unreadCandidate names a SYNCHRONIZED copy besides the target that this pass could not read ("" =
+// none). After OFFLINE the target is compared with it before FORCE_FAILOVER: a move begun without
+// it leaves the group with no primary and no address until it answers, then Blocked (SQLOP-33).
+func (st *state) unreadCandidate(from, to string) string {
+	for _, m := range st.candidates(from, to) {
+		if s := st.snaps[m]; s == nil || s.Groups[st.ag] == nil {
+			return fmt.Sprintf("member %s holds a SYNCHRONIZED copy but does not answer its check; the target could not be compared with it after OFFLINE", m)
+		}
+	}
+	return ""
 }
 
 // maybeStartMove starts a planned move when one is requested and allowed.
@@ -230,28 +260,42 @@ func (r *Reconciler) maybeStartMove(ctx context.Context, st *state) (time.Durati
 		}
 		return 0, r.clearMoveAnnotations(ctx, st)
 	}
-	refuse := func(msg string) (time.Duration, error) {
+	refuse := func(msg string) time.Duration {
 		if c := findCond(st.orig, CondMove); c == nil || c.Message != msg {
 			r.event(g, corev1.EventTypeWarning, "MoveRefused", msg)
 		}
 		setCond(g, CondMove, metav1.ConditionFalse, reasonRefused, msg)
-		return 30 * time.Second, nil
+		return 30 * time.Second
 	}
 	if ok, msg := r.plannedMovesAllowed(st.set); !ok {
-		return refuse(msg + ": " + why)
+		return refuse(msg + ": " + why), nil
 	}
 	if c := st.copyChange(); c != nil {
-		return refuse(fmt.Sprintf("a copy change (%s, step %s) is open; a planned move waits until it ends: %s", copyLabel(c), c.Step, why))
+		return refuse(fmt.Sprintf("a copy change (%s, step %s) is open; a planned move waits until it ends: %s", copyLabel(c), c.Step, why)), nil
 	}
 	if to == "-" {
-		return refuse(why)
+		return refuse(why), nil
 	}
 	if c := findCond(g, CondResyncIncomplete); c != nil && c.Status == metav1.ConditionTrue {
-		return refuse("the last planned move ended degraded (ResyncIncomplete: " + c.Message + "); planned moves of this group are refused until every replica is SYNCHRONIZED")
+		return refuse("the last planned move ended degraded (ResyncIncomplete: " + c.Message + "); planned moves of this group are refused until every replica is SYNCHRONIZED"), nil
 	}
 	old := g.Status.Primary
 	if msg := st.targetReady(old, to); msg != "" {
-		return refuse(msg + "; not moving")
+		return refuse(msg + "; not moving"), nil
+	}
+	if msg := st.unreadCandidate(old, to); msg != "" {
+		return refuse(msg + "; not moving"), nil
+	}
+	if r.movesPerMember() > 0 {
+		defer r.lockSet(st)() // the open moves are counted, then this one is recorded
+		msg, err := r.moveSlotFull(ctx, st, old, to)
+		if err != nil {
+			return 0, err
+		}
+		if msg != "" {
+			setCond(g, CondMove, metav1.ConditionFalse, reasonMoveWaiting, msg)
+			return 10 * time.Second, nil
+		}
 	}
 	if err := r.bump(ctx, st, sqlv1alpha1.GroupTransition{Kind: KindPlannedMove, From: old, To: to, Step: StepEmptyEndpoint, Reason: why}); err != nil {
 		return 0, err
@@ -345,7 +389,7 @@ func (r *Reconciler) moveStep(ctx context.Context, st *state) (time.Duration, er
 	g := st.g
 	t := *g.Status.Transition
 	from, to := t.From, t.To
-	r.refresh(ctx, st)
+	r.refreshMembers(ctx, st, r.stepMembers(st, &t))
 	mv := &moveRun{ctx: ctx, r: r, st: st, t: &t, age: r.stepAge(&t), roles: st.localRoles()}
 	mv.allowed, mv.gateMsg = r.plannedMovesAllowed(st.set)
 
@@ -366,11 +410,18 @@ func (r *Reconciler) moveStep(ctx context.Context, st *state) (time.Duration, er
 		if !mv.allowed {
 			return mv.abort(mv.gateMsg)
 		}
+		// Both checks decide on the read at the top of this step, before the address is withdrawn:
+		// a move that cannot go on leaves the clients' address as it was. Withdrawing it first left a
+		// group whose primary stopped answering after the request without an address until that
+		// primary answered again (SQLOP-33 T-Q1).
+		if msg := st.targetReady(from, to); msg != "" {
+			return mv.abort("check before OFFLINE failed: " + msg + "; nothing was sent, the address stays on " + from)
+		}
+		if msg := st.unreadCandidate(from, to); msg != "" {
+			return mv.abort("check before OFFLINE failed: " + msg + "; nothing was sent, the address stays on " + from)
+		}
 		if err := r.setEndpoint(ctx, st, ""); err != nil {
 			return 0, err
-		}
-		if msg := st.targetReady(from, to); msg != "" {
-			return mv.abort("check before OFFLINE failed: " + msg + "; nothing was sent, the address returns to " + from)
 		}
 		return offlineBegin(ctx, mv)
 	case StepResync, StepResume:

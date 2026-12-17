@@ -84,6 +84,10 @@ type Options struct {
 	// reconcile workers of the SQLDatabaseGroup and SQLDatabaseMove controllers (0 = 1; SQLOP-33).
 	GroupConcurrency int
 	MoveConcurrency  int
+	// GroupMovePriority (--group-move-priority) and MaxMovesPerMember (--max-moves-per-member): see
+	// group.Reconciler (SQLOP-33).
+	GroupMovePriority bool
+	MaxMovesPerMember int
 }
 
 // Controllers registers the controllers selected by opts.
@@ -119,6 +123,7 @@ func Controllers(mgr ctrl.Manager, opts Options) error {
 	if opts.GroupConcurrency > 0 {
 		gr.MaxConcurrentReconciles = opts.GroupConcurrency
 	}
+	gr.MovePriority, gr.MaxMovesPerMember = opts.GroupMovePriority, opts.MaxMovesPerMember
 	if err := gr.SetupWithManager(mgr); err != nil {
 		return fmt.Errorf("SQLDatabaseGroup controller: %w", err)
 	}

@@ -81,6 +81,27 @@ some seconds after OFFLINE (retry after about 20 s); done only when the new prim
 replica CONNECTED, SYNCHRONIZED and not suspended (with REQUIRED 1 it refuses writes, msg 988, until
 one is).
 
+### When a requested move starts (SQLOP-33)
+
+- A move is refused (`PlannedMove` `Refused`, the request is kept and tried again every 30 s) while a
+  SYNCHRONIZED copy besides the target does not answer its check: after OFFLINE the target is
+  compared with that copy before FORCE_FAILOVER, so a move begun without it left the group with no
+  primary and no address until the copy answered, then Blocked `TargetBehind`. Always on.
+- `--max-moves-per-member` (default 0: no limit with one group worker; 2 with `--group-concurrency`
+  above 1 or with `--group-move-priority`): a member takes part, as source or target, in at most
+  that many moves between their start and the target observed PRIMARY. A further move waits
+  (`PlannedMove` `Waiting`, request kept) and starts when one of them is past its promotion. A move
+  Blocked for longer than its step bound (60 s) is not counted.
+- `--group-move-priority` (default off) orders the group queue: groups without an address or whose
+  primary is in question, moves up to their promotion, and the first
+  `spec.failover.maxParallelRoleChanges` requested moves first (100); groups without a pass for 60 s
+  (60; after 90 s, 100); waiting or refused requests and moves resynchronizing with their address published (50);
+  everything else (0). With it a move's steps read again only the members they decide on (the source,
+  the target, and the copies compared before FORCE_FAILOVER); the resynchronization reads every
+  member. Metric: `sqlop_group_oldest_pass_seconds`.
+- Not yet: a move off a member whose check is contended or failing does not start (the whole-instance
+  check of that member holds the group, design 19 / queue-fix PR 2).
+
 ## 4.3 Draining a member
 
 Trigger: `spec.members[].drain: true` or the preStop path (below).
