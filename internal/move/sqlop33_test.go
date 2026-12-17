@@ -338,3 +338,123 @@ func TestSQLOP33RunnerReserveCapsJobsPerMember(t *testing.T) {
 	}
 	close(done)
 }
+
+// blockingCopySQL holds CopyFiles of one database until release is closed, after checking that
+// no pass holds the member's lock while it reads (the read is a SQL round trip).
+type blockingCopySQL struct {
+	SQL
+	t       *testing.T
+	r       *Reconciler
+	lockKey string
+	db      string
+	entered chan struct{}
+	release chan struct{}
+	shrink  int64 // the copy's files are this much smaller than the backup's (growth to reserve)
+}
+
+func (b *blockingCopySQL) CopyFiles(ctx context.Context, t Target, db string) ([]FileInfo, error) {
+	if v, ok := b.r.memberLocks.Load(b.lockKey); ok {
+		mu := v.(*sync.Mutex)
+		if !mu.TryLock() {
+			b.t.Errorf("CopyFiles of %s called while the member lock is held", db)
+		} else {
+			mu.Unlock()
+		}
+	}
+	if db == b.db {
+		close(b.entered)
+		select {
+		case <-b.release:
+		case <-time.After(20 * time.Second):
+			b.t.Errorf("CopyFiles of %s was never released", db)
+		}
+	}
+	files, err := b.SQL.CopyFiles(ctx, t, db)
+	for i := range files {
+		files[i].Size -= b.shrink
+	}
+	return files, err
+}
+
+// SQLOP-33 after the rebase onto #76: two moves restore a full WITH REPLACE over their own copies
+// on one member at the same time. (a) The REPLACE credit is inside the atomic budget check: each
+// reserves only the growth over its copy (0.5 GiB), so both fit on a volume that holds neither
+// without the credit. (b) The copy's files are read before the member lock is taken: move 1 is
+// held inside CopyFiles while move 2 checks its budget and takes its slot on the same member.
+func TestEnvSQLOP33ParallelReplaceRestoresCreditCopyOutsideLock(t *testing.T) {
+	h := newHarness(t, nil)
+	ctx := context.Background()
+	set := &sqlv1alpha1.SQLInstanceSet{}
+	if err := k8sClient.Get(ctx, types.NamespacedName{Name: "tier1", Namespace: h.ns}, set); err != nil {
+		t.Fatal(err)
+	}
+	files := []FileInfo{{LogicalName: "data", Type: "D", FileID: 1, Size: 10 << 30}, {LogicalName: "log", Type: "L", FileID: 2, Size: 2 << 30}}
+	mv1 := sqlop33Move("r1", "g1", PhaseRestoring, func(mv *sqlv1alpha1.SQLDatabaseMove) { mv.Spec.MinFreeGiB = 5 })
+	mv2 := sqlop33Move("r2", "g2", PhaseRestoring, func(mv *sqlv1alpha1.SQLDatabaseMove) { mv.Spec.MinFreeGiB = 5 })
+	h.fake.mu.Lock()
+	h.fake.host(ipB).files = files
+	for _, mv := range []*sqlv1alpha1.SQLDatabaseMove{mv1, mv2} {
+		mv.Namespace = h.ns
+		h.fake.host(ipB).dbs[mv.Spec.DatabaseName] = &fakeDB{state: stateRESTORING}
+	}
+	h.fake.mu.Unlock()
+	// 6 GiB free, 5 GiB kept free: room for 1 GiB of growth, never for a 12 GiB restore.
+	sp := &Space{DataDir: "/var/opt/mssql/data/", LogDir: "/var/opt/mssql/data/", DataFree: 6 << 30, LogFree: 6 << 30, SameVolume: true}
+	bs := &blockingCopySQL{SQL: h.fake, t: t, r: h.r, lockKey: h.ns + "/tier1/b", db: mv1.Spec.DatabaseName,
+		entered: make(chan struct{}), release: make(chan struct{}), shrink: 256 << 20}
+	h.r.SQL = bs
+	target := Target{Host: ipB}
+	reserve := func(mv *sqlv1alpha1.SQLDatabaseMove) (string, bool, string, error) {
+		moves, err := MoveClauses(mv.Spec.DatabaseName, files, sp.DataDir, sp.LogDir)
+		if err != nil {
+			return "", false, "", err
+		}
+		if _, why := budget(sp, files, moves, nil, 0, mv.Spec.MinFreeGiB); why == "" {
+			t.Errorf("%s: fits without the REPLACE credit; the test proves nothing", mv.Name)
+		}
+		return h.r.reserveFull(ctx, &state{mv: mv, set: set, now: h.clock()}, "b", target, sp, files, moves, true)
+	}
+	type result struct {
+		why, busy string
+		ok        bool
+		err       error
+	}
+	first := make(chan result, 1)
+	go func() {
+		why, ok, busy, err := reserve(mv1)
+		first <- result{why, busy, ok, err}
+	}()
+	select {
+	case <-bs.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("move 1 never read its copy")
+	}
+	second := make(chan result, 1)
+	go func() {
+		why, ok, busy, err := reserve(mv2)
+		second <- result{why, busy, ok, err}
+	}()
+	var r2 result
+	select {
+	case r2 = <-second:
+	case <-time.After(10 * time.Second):
+		close(bs.release)
+		t.Fatal("move 2 could not take its slot while move 1 read its copy: the member lock is held across CopyFiles")
+	}
+	close(bs.release)
+	r1 := <-first
+	for i, r := range []result{r1, r2} {
+		if r.err != nil || !r.ok || r.why != "" {
+			t.Fatalf("move %d: ok=%v why=%q busy=%q err=%v; with the REPLACE credit both fit", i+1, r.ok, r.why, r.busy, r.err)
+		}
+	}
+	other := sqlop33Move("r3", "g3", PhaseRestoring, nil)
+	other.Namespace = h.ns
+	_, reserved, err := h.r.slotState(ctx, &state{mv: other, set: set, now: h.clock()}, "b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reserved != 1<<30 {
+		t.Fatalf("reserved on b: %d, want 1 GiB (0.5 GiB growth per move)", reserved)
+	}
+}

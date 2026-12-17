@@ -598,6 +598,24 @@ func (r *Reconciler) autoReset(st *state, m string, ms *sqlv1alpha1.MoveMemberSt
 	return true
 }
 
+// reserveFull reads the files of the move's own copy that a restore WITH REPLACE overwrites, then
+// checks the disk budget and takes the slot (reserveRestore). The copy is read BEFORE the member
+// lock is taken: no SQL round trip while it is held (SQLOP-33).
+func (r *Reconciler) reserveFull(ctx context.Context, st *state, m string, t Target, sp *Space, files []FileInfo, moves []FileMove, replace bool) (why string, ok bool, busy string, err error) {
+	var existing map[string]int64
+	if replace {
+		// REPLACE overwrites the move's own copy at the same MOVE paths: only growth needs space.
+		// Unreadable: the whole size is counted (conservative).
+		if cur, err := r.SQL.CopyFiles(ctx, t, st.mv.Spec.DatabaseName); err == nil {
+			existing = map[string]int64{}
+			for _, f := range cur {
+				existing[strings.ToLower(f.PhysicalName)] += f.Size
+			}
+		}
+	}
+	return r.reserveRestore(ctx, st, m, sp, files, moves, existing)
+}
+
 // startFull restores the newest full on a member: file list, disk budget, slot, then the statement.
 // The member's own clock is recorded before the statement is sent, so a copy created afterwards is
 // provably the move's own.
@@ -650,19 +668,7 @@ func (r *Reconciler) startFull(ctx context.Context, st *state, m string, ms *sql
 		ms.State, ms.Message = MemberBlocked, err.Error()
 		return nil
 	}
-	var existing map[string]int64
-	if replace {
-		// REPLACE overwrites the move's own copy at the same MOVE paths: only growth needs space.
-		// Unreadable: the whole size is counted (conservative). Read before reserveRestore takes
-		// the member lock: no SQL round trip while it is held (SQLOP-33).
-		if cur, err := r.SQL.CopyFiles(ctx, t, mv.Spec.DatabaseName); err == nil {
-			existing = map[string]int64{}
-			for _, f := range cur {
-				existing[strings.ToLower(f.PhysicalName)] += f.Size
-			}
-		}
-	}
-	why, ok, busy, err := r.reserveRestore(ctx, st, m, sp, files, moves, existing)
+	why, ok, busy, err := r.reserveFull(ctx, st, m, t, sp, files, moves, replace)
 	if err != nil {
 		return err
 	}
