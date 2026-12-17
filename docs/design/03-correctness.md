@@ -618,6 +618,18 @@ commit with it).
    Ready). This evidence also lifts the member-check hold (SQLOP-21) for the recorded primary.
 2. `RestartedInPlace`: the recorded primary answers with role RESOLVING or SECONDARY.
 
+**Detection** does not depend on how often a group is reconciled (a Healthy group: every 30 s since SQLOP-33). The
+failover watch (`internal/group/failoverwatch.go`, on the leader, only with `--allow-automatic-failover`) asks every
+member that holds an armed group, every 2 s on a separate connection, for its own role and connected state. When the
+recorded primary does not answer (or answers RESOLVING/SECONDARY) and every other member answered and reports itself
+RESOLVING or DISCONNECTED, it drops the members' cached snapshots, queues the group ahead of routine passes
+(priority 100) and releases a pass that is waiting for the primary's read. It decides nothing: the pass reads the
+members itself and applies the trigger, the confirmation, the target rule and both fresh reads as below. It reads
+nothing from the API server: each pass tells it the group's members and recorded primary. A read a pass stopped
+waiting for is not a failed check: the pass holds (as for a first failed check) and the check is recorded when it ends.
+Measured before it (run 50148123513): the peers reported DISCONNECTED 10 s after the failure, the operator looked at
+the group at +29 s (case C) and +40 s (case F).
+
 **Confirmation** (review B2). A trigger must hold for `FailoverConfirm` (5 s) on consecutive passes. The run is
 kept in the operator's memory and restarts on any pass that sees a primary or a transition, on a new trigger,
 after a gap of 30 s between passes that see it, and on an operator restart (all of which only lengthen the
@@ -634,7 +646,12 @@ the flags: peers report CONNECTED for some seconds after their primary died (ses
 47411694703 cleared them that way and blocked a valid failover). The target is the promotable copy with the
 highest own LSN (tie: the preferred primary, then the name; among equal copies the first that is Placeable and
 has its Resource Governor configuration). If a copy that was NOT confirmed is ahead of it, the flags are stale:
-`NeedsPerson`, nothing is promoted. The restarted member of `RestartedInPlace` is not re-promoted (its own LSN
+`NeedsPerson`, nothing is promoted. **An asynchronous copy is never the target** (design 19 3.3, N2): a primary does not wait for it. `promotable` needs
+SYNCHRONOUS_COMMIT, and since a person can switch a copy after the last pass, the mode is read again at the decision's
+fresh reads and before every FORCE_FAILOVER: the copy itself must report SYNCHRONOUS_COMMIT
+(`sys.availability_replicas`) and no other member that answered may show it asynchronous. An asynchronous copy that is
+ahead of the synchronous one is a copy "not confirmed and ahead": `NeedsPerson`.
+The restarted member of `RestartedInPlace` is not re-promoted (its own LSN
 as a RESOLVING replica is undocumented, 3.5.1); it rejoins the promoted copy.
 
 **Sequence** (transition kind `Failover`):
@@ -685,6 +702,9 @@ beyond the fork LSN, else `StaleHoldsBeyondFork` for a person; the two-primaries
 `group_id`.
 
 **Not built (residual risk, stated plainly).**
+- With one copy asynchronous, a failover leaves the new primary with that copy only: it has no synchronous secondary,
+  so with REQUIRED 1 writes stay refused (msg 988) until the old primary is back or a person makes the copy
+  synchronous. Re-protection is design 19 section 5, not built. Nothing is lost; the outage is not ended.
 - A primary cut off from its peers but still reachable by the operator is read as PRIMARY: nothing triggers,
   its commits fail (REQUIRED 1) and the outage lasts until the network heals (real-SQL case E records it). A
   follow-up can fence it (OFFLINE, which the operator can reach) and promote.
