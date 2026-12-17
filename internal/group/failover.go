@@ -221,18 +221,7 @@ func (r *Reconciler) failoverTarget(st *state) failoverChoice {
 			promotable[rs.Member] = true
 		}
 	}
-	// named in every refusal: an asynchronous copy never had its flag, or lost it on an earlier pass
-	var notSync []string
-	for _, m := range st.members {
-		if m == rec || st.snaps[m] == nil || st.snaps[m].Groups[st.ag] == nil {
-			continue
-		}
-		if why := st.notSynchronousCommit(m); why != "" {
-			notSync = append(notSync, why)
-			delete(promotable, m)
-		}
-	}
-	modes := suffix("; ", strings.Join(notSync, "; "))
+	modes := st.dropNotSynchronous(promotable)
 	if len(promotable) == 0 {
 		return failoverChoice{why: fmt.Sprintf("no copy was SYNCHRONIZED on %s with REQUIRED >= 1 at its last observation (status.replicas[].promotable), so none provably holds every acknowledged write%s", rec, modes), blocked: true}
 	}
@@ -345,11 +334,21 @@ func (st *state) notSynchronousCommit(m string) string {
 	return ""
 }
 
-func suffix(sep, s string) string {
-	if s == "" {
-		return ""
+// dropNotSynchronous removes the copies that are not synchronous-commit from promotable and returns
+// them as text for every refusal ("; " and the reasons, or ""): an asynchronous copy is named even
+// when it never had the flag or lost it on an earlier pass.
+func (st *state) dropNotSynchronous(promotable map[string]bool) string {
+	var text strings.Builder
+	for _, m := range st.members {
+		if m == st.g.Status.Primary || st.snaps[m] == nil || st.snaps[m].Groups[st.ag] == nil {
+			continue
+		}
+		if why := st.notSynchronousCommit(m); why != "" {
+			text.WriteString("; " + why)
+			delete(promotable, m)
+		}
 	}
-	return sep + s
+	return text.String()
 }
 
 // setFailoverCond writes a failover condition with the given transition time (zero: the

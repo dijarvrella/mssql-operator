@@ -29,9 +29,9 @@ import (
 
 // watchHarness is failoverHarness with the failover watch running against the fake cluster; wakes
 // receives the groups it queues.
-func watchHarness(t *testing.T) (*harness, string, chan types.NamespacedName) {
+func watchHarness(t *testing.T) (*harness, chan types.NamespacedName) {
 	t.Helper()
-	h, ag := failoverHarness(t, true)
+	h, _ := failoverHarness(t, true)
 	wakes := make(chan types.NamespacedName, 100)
 	h.r.failWatch = newFailoverWatch(h.fake, h.cache.Invalidate)
 	h.r.failWatch.wake = func(k types.NamespacedName) { wakes <- k }
@@ -40,7 +40,7 @@ func watchHarness(t *testing.T) (*harness, string, chan types.NamespacedName) {
 	done := make(chan struct{})
 	go func() { defer close(done); h.r.failWatch.run(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
-	return h, ag, wakes
+	return h, wakes
 }
 
 func noWake(t *testing.T, wakes chan types.NamespacedName, d time.Duration, why string) {
@@ -55,7 +55,7 @@ func noWake(t *testing.T, wakes chan types.NamespacedName, d time.Duration, why 
 // Detection does not depend on how often a Healthy group is reconciled (SQLOP-33 makes that 30 s):
 // no pass runs here, and the watch queues the group within two of its ticks.
 func TestFailoverWatchWakesALostPrimary(t *testing.T) {
-	h, _, wakes := watchHarness(t)
+	h, wakes := watchHarness(t)
 	noWake(t, wakes, failoverWatchEvery+500*time.Millisecond, "the primary is well")
 	h.setFake(func(c *fakeCluster) { c.byHost[ipB].down = true })
 	select {
@@ -78,7 +78,7 @@ func TestFailoverWatchWakesALostPrimary(t *testing.T) {
 // What is no trigger for a pass does not wake one: the operator's path to the primary is cut while
 // its secondaries are connected; a secondary is lost; one of the peers cannot be read.
 func TestFailoverWatchStaysQuietWithoutATrigger(t *testing.T) {
-	h, _, wakes := watchHarness(t)
+	h, wakes := watchHarness(t)
 	h.setFake(func(c *fakeCluster) { c.opCut = map[string]bool{ipB: true} })
 	noWake(t, wakes, 2*failoverWatchEvery, "both peers report CONNECTED")
 	h.setFake(func(c *fakeCluster) { c.opCut = nil; c.byHost[ipC].down = true })
@@ -89,7 +89,7 @@ func TestFailoverWatchStaysQuietWithoutATrigger(t *testing.T) {
 
 // Automatic failover switched off, or a transition: the group is not watched.
 func TestFailoverWatchOnlyArmedGroups(t *testing.T) {
-	h, _, _ := watchHarness(t)
+	h, _ := watchHarness(t)
 	watched := func() bool {
 		h.r.failWatch.mu.Lock()
 		defer h.r.failWatch.mu.Unlock()
@@ -109,7 +109,7 @@ func TestFailoverWatchOnlyArmedGroups(t *testing.T) {
 // waiting for it is released when the watch sees it lost, and the failover completes while every
 // read of the hung member is still open.
 func TestEnvAutomaticFailoverHungPrimaryDoesNotHoldPasses(t *testing.T) {
-	h, _, wakes := watchHarness(t)
+	h, wakes := watchHarness(t)
 	gate := make(chan struct{})
 	defer close(gate)
 	h.setFake(func(c *fakeCluster) { c.hang = map[string]chan struct{}{ipB: gate} })
