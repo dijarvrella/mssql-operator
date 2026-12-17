@@ -29,6 +29,7 @@ import (
 	"github.com/dijarvrella/mssql-operator/internal/capacity"
 	"github.com/dijarvrella/mssql-operator/internal/controller"
 	"github.com/dijarvrella/mssql-operator/internal/group"
+	"github.com/dijarvrella/mssql-operator/internal/health"
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 	"github.com/dijarvrella/mssql-operator/internal/move"
 	"github.com/dijarvrella/mssql-operator/internal/rg"
@@ -87,6 +88,11 @@ type Options struct {
 	// reconcile workers of the SQLDatabaseGroup and SQLDatabaseMove controllers (0 = 1; SQLOP-33).
 	GroupConcurrency int
 	MoveConcurrency  int
+	// EnableSlowMemberDetection is --slow-member-detection (default off): the sets with
+	// spec.slowMember.detection=Report are judged (SQLOP-48; reads and status only).
+	EnableSlowMemberDetection bool
+	// Health lets tests replace the detector; nil uses the real one.
+	Health *health.Runner
 }
 
 // Controllers registers the controllers selected by opts.
@@ -162,6 +168,19 @@ func Controllers(mgr ctrl.Manager, opts Options) error {
 		}
 		if err := mgr.Add(cr); err != nil {
 			return fmt.Errorf("capacity sampler: %w", err)
+		}
+	}
+	if opts.EnableSlowMemberDetection {
+		hr := opts.Health
+		if hr == nil {
+			hr = &health.Runner{}
+		}
+		hr.Reader, hr.Client = mgr.GetAPIReader(), mgr.GetClient()
+		if hr.Recorder == nil {
+			hr.Recorder = mgr.GetEventRecorder("sqlinstanceset-health")
+		}
+		if err := mgr.Add(hr); err != nil {
+			return fmt.Errorf("slow-member detection: %w", err)
 		}
 	}
 

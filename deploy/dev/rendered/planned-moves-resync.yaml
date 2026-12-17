@@ -3418,6 +3418,71 @@ spec:
                   - secretRef
                   type: object
                 type: array
+              slowMember:
+                description: 'SlowMember configures the detection of a member with
+                  a slow disk (SQLOP-48). Unset: off.'
+                properties:
+                  busyRatio:
+                    default: 2
+                    description: |-
+                      BusyRatio: a member that writes more than this many times the median of the others is Busy, not
+                      slow, unless its latency is further from theirs than its work is.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  commitWaitMs:
+                    default: 50
+                    description: 'CommitWaitMs: commits on a member wait for other
+                      members from this average HADR_SYNC_COMMIT wait.'
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  detection:
+                    default: "Off"
+                    description: |-
+                      Detection: Report = judge every member once a minute and write status.memberHealth, the
+                      conditions MemberSlow and CommitPathReduced, events and metrics. Needs the operator flag
+                      --slow-member-detection.
+                    enum:
+                    - "Off"
+                    - Report
+                    type: string
+                  healthyFor:
+                    default: 30m
+                    description: HealthyFor is how long a member that was Slow stays
+                      Recovering.
+                    type: string
+                  logWriteFloorMs:
+                    default: 4
+                    description: 'LogWriteFloorMs: a log write faster than this is
+                      never slow, whatever the other members do.'
+                    format: int32
+                    minimum: 1
+                    type: integer
+                  peerRatio:
+                    default: 3
+                    description: 'PeerRatio: slow is at least this many times the
+                      median of the other members.'
+                    format: int32
+                    minimum: 2
+                    type: integer
+                  slowWindows:
+                    default: 4
+                    description: SlowWindows of the last five one-minute windows must
+                      be slow before the member is Slow.
+                    format: int32
+                    maximum: 5
+                    minimum: 3
+                    type: integer
+                  tierLogWriteMs:
+                    default: 10
+                    description: |-
+                      TierLogWriteMs: when every member needs at least this much per log write, the whole tier is slow
+                      and no member is singled out.
+                    format: int32
+                    minimum: 1
+                    type: integer
+                type: object
               sqlConfig:
                 description: InstanceSQLConfig holds sp_configure values applied on
                   every member.
@@ -3662,6 +3727,80 @@ spec:
                     - open
                     type: object
                 type: object
+              memberHealth:
+                description: MemberHealth is written by the slow-member detector only
+                  (SQLOP-48).
+                items:
+                  description: |-
+                    MemberHealthStatus is the detector's view of one member's log disk (SQLOP-48). Latencies are
+                    averages over the last one-minute window, in milliseconds.
+                  properties:
+                    asyncCopies:
+                      description: 'AsyncCopies on this member: copies of other members''
+                        primaries in asynchronous commit.'
+                      format: int32
+                      type: integer
+                    before:
+                      description: Before is Slow when the member became Unknown while
+                        it was Slow or Recovering.
+                      type: string
+                    commitWaitMs:
+                      additionalProperties:
+                        format: int64
+                        type: integer
+                      description: CommitWaitMs per member whose commits wait for
+                        this one (HADR_SYNC_COMMIT on that member).
+                      type: object
+                    logWriteMs:
+                      description: LogWriteMs per write on the log files of the member's
+                        secondary copies.
+                      type: string
+                    name:
+                      type: string
+                    peerMedianMs:
+                      description: PeerMedianMs is the median of the other members'
+                        LogWriteMs, Ratio the member's over it.
+                      type: string
+                    ratio:
+                      type: string
+                    reason:
+                      description: Reason of the last window, when it was not healthy.
+                      type: string
+                    since:
+                      description: Since is when the verdict was reached.
+                      format: date-time
+                      type: string
+                    stalls:
+                      description: Stalls of the member's log disk, seconds long,
+                        in the last hour.
+                      format: int32
+                      type: integer
+                    verdict:
+                      description: 'Verdict: Healthy, Suspect, Slow, Recovering or
+                        Unknown.'
+                      type: string
+                    windowAt:
+                      description: WindowAt is the end of the last window.
+                      format: date-time
+                      type: string
+                    windows:
+                      description: |-
+                        Windows are the last five windows, newest last: S slow, s suspect, B busy, e elevated,
+                        H healthy, U unknown.
+                      type: string
+                    writeLogMs:
+                      description: WriteLogMs is the member's own average WRITELOG
+                        wait (informative).
+                      type: string
+                  required:
+                  - name
+                  - since
+                  - verdict
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - name
+                x-kubernetes-list-type: map
               members:
                 items:
                   description: MemberStatus is the observed state of one member.
