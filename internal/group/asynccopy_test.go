@@ -19,8 +19,10 @@ package group
 import (
 	"strings"
 	"testing"
+	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
@@ -171,4 +173,74 @@ func TestEnvAsyncCopyKeepsResyncIncomplete(t *testing.T) {
 	if c := cond(h.group("g"), CondResyncIncomplete); c == nil || c.Status != metav1.ConditionTrue {
 		t.Fatalf("ResyncIncomplete %+v", c)
 	}
+}
+
+// SQLOP-33 (#78) drops a group's update events that only repeat an observation. A copy that changes
+// its availability mode, and what follows from it, must queue the group (and the moves that name it).
+func TestAsyncCopyChangesQueueTheGroup(t *testing.T) {
+	base := &sqlv1alpha1.SQLDatabaseGroup{}
+	base.Status.Replicas = []sqlv1alpha1.GroupReplicaStatus{{Member: "a", AvailabilityMode: modeSync, Promotable: true}}
+	setCond(base, CondProtected, metav1.ConditionTrue, "Synchronized", "x")
+	for name, change := range map[string]func(*sqlv1alpha1.SQLDatabaseGroup){
+		"availabilityMode": func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Status.Replicas[0].AvailabilityMode = modeAsync },
+		"promotable":       func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Status.Replicas[0].Promotable = false },
+		"CommitPathReduced appears": func(g *sqlv1alpha1.SQLDatabaseGroup) {
+			setCond(g, CondCommitPathReduced, metav1.ConditionTrue, "r", "m")
+		},
+		"Protected, reason only": func(g *sqlv1alpha1.SQLDatabaseGroup) {
+			setCond(g, CondProtected, metav1.ConditionTrue, ReasonSynchronizedWithAsyncCopy, "x")
+		},
+		"Protected lost": func(g *sqlv1alpha1.SQLDatabaseGroup) {
+			setCond(g, CondProtected, metav1.ConditionFalse, "NotProtected", "x")
+		},
+	} {
+		g := base.DeepCopy()
+		change(g)
+		if !IgnoreObservationOnly().Update(event.UpdateEvent{ObjectOld: base, ObjectNew: g}) {
+			t.Errorf("%s: dropped, want queued", name)
+		}
+	}
+}
+
+// With an asynchronous copy the passes of a quiet group still queue nothing (no hot loop), each
+// change of a copy queues the group once, and the recheck is 30 s while Healthy, 10 s while the
+// asynchronous copy is cut off.
+func TestEnvAsyncCopyEventsAndRecheck(t *testing.T) {
+	h := newHarness(t, "")
+	h.healthyThree() // primary b
+	h.tick = 5 * time.Second
+	srvA := instanceset.PodName(h.set, "a")
+	ag := AGName(h.group("g"))
+	prev := h.group("g")
+	// pass reconciles once and says whether its own status write queues the group, and the recheck.
+	pass := func() (bool, time.Duration) {
+		t.Helper()
+		h.fake.write(ag, 7)
+		res := h.reconcile("g")
+		cur := h.group("g")
+		queued := IgnoreObservationOnly().Update(event.UpdateEvent{ObjectOld: prev, ObjectNew: cur})
+		prev = cur
+		return queued, res.RequeueAfter
+	}
+	settle := func(what string, recheck time.Duration) {
+		t.Helper()
+		if queued, _ := pass(); !queued {
+			t.Errorf("%s: the group is not queued", what)
+		}
+		pass()
+		for range 4 {
+			if queued, after := pass(); queued || after != recheck {
+				t.Errorf("%s, later passes: queued=%v recheck %s, want false %s", what, queued, after, recheck)
+			}
+		}
+	}
+	pass()
+	h.fake.setAsync(srvA, true)
+	settle("made asynchronous", 30*time.Second)
+	h.fake.disconnect[srvA] = true
+	settle("cut off", 10*time.Second)
+	delete(h.fake.disconnect, srvA)
+	settle("connected again", 30*time.Second)
+	h.fake.setAsync(srvA, false)
+	settle("synchronous again", 30*time.Second)
 }
