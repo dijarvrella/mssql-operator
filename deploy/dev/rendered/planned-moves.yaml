@@ -3475,10 +3475,10 @@ spec:
                     minimum: 3
                     type: integer
                   tierLogWriteMs:
-                    default: 10
+                    default: 5
                     description: |-
                       TierLogWriteMs: when every member needs at least this much per log write, the whole tier is slow
-                      and no member is singled out.
+                      and no member is singled out. SQL Server's own log write latency, not the node's disk latency.
                     format: int32
                     minimum: 1
                     type: integer

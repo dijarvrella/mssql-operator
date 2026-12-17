@@ -37,7 +37,9 @@ type Config struct {
 	// BusyRatio: a member writing more log than this many times the median of the others is busy.
 	BusyRatio float64
 	// TierLogWriteMs: when every member needs at least this much per log write, the tier is slow and
-	// no member is singled out.
+	// no member is singled out. Measured by SQL Server on its log files, not by the node on the disk:
+	// the node's average also holds data files and tempdb and is a different scale. Provisional
+	// (design 2.3): a healthy member had 1.6 ms, b 8.0 ms in the incident.
 	TierLogWriteMs float64
 	// SlowWindows of the last verdictWindows make the verdict Slow.
 	SlowWindows int
@@ -47,7 +49,7 @@ type Config struct {
 
 // DefaultConfig are the starting values of design 2.7.
 func DefaultConfig() Config {
-	return Config{LogWriteFloorMs: 4, PeerRatio: 3, CommitWaitMs: 50, BusyRatio: 2, TierLogWriteMs: 10, SlowWindows: 4, HealthyFor: 30 * time.Minute}
+	return Config{LogWriteFloorMs: 4, PeerRatio: 3, CommitWaitMs: 50, BusyRatio: 2, TierLogWriteMs: 5, SlowWindows: 4, HealthyFor: 30 * time.Minute}
 }
 
 const (
@@ -135,11 +137,6 @@ func median(v []float64) float64 {
 		return (s[n/2-1] + s[n/2]) / 2
 	}
 	return s[len(s)/2]
-}
-
-// known: the member's log write latency of this window can be used.
-func (in Input) known() bool {
-	return in.Missing <= maxMissing && in.Excluded == "" && in.LogWrites >= minLogWrites
 }
 
 // Judge classifies one window of every member of a set, and says whether the whole tier is slow:
@@ -332,10 +329,12 @@ func (t *Track) Add(cfg Config, k Kind, at time.Time) {
 		t.Windows = slices.Clone(t.Windows[n-keptWindows:])
 	}
 	unknown := t.count(func(k Kind) bool { return k == WindowUnknown })
+	if t.Verdict == Unknown {
+		t.leaveUnknown(at)
+		return
+	}
 	if unknown >= 3 {
-		if t.Verdict != Unknown {
-			t.WasSlow = t.Verdict == Slow || t.Verdict == Recovering
-		}
+		t.WasSlow = t.Verdict == Slow || t.Verdict == Recovering
 		t.set(Unknown, at)
 		return
 	}
@@ -347,8 +346,6 @@ func (t *Track) Add(cfg Config, k Kind, at time.Time) {
 		return
 	}
 	switch t.Verdict {
-	case Unknown:
-		t.leaveUnknown(at)
 	case Healthy:
 		if suspicious >= 2 {
 			t.set(Suspect, at)
@@ -397,6 +394,9 @@ type TierTrack struct {
 	Slow    bool
 	Since   time.Time
 	windows []bool
+	// lastBad is the end of the last bad window. The state ends HealthyFor after it, not at the first
+	// good spell: the load of 2026-12-16/17 went over and under the limit some 60 times in 32 hours.
+	lastBad time.Time
 }
 
 // Add records one window of the set. several: two or more members are Slow or Suspect.
@@ -404,6 +404,9 @@ func (t *TierTrack) Add(cfg Config, tier, several bool, at time.Time) {
 	t.windows = append(t.windows, tier || several)
 	if n := len(t.windows); n > verdictWindows {
 		t.windows = slices.Clone(t.windows[n-verdictWindows:])
+	}
+	if tier || several {
+		t.lastBad = at
 	}
 	n := 0
 	for _, w := range t.windows {
@@ -414,7 +417,7 @@ func (t *TierTrack) Add(cfg Config, tier, several bool, at time.Time) {
 	switch {
 	case !t.Slow && n >= cfg.SlowWindows:
 		t.Slow, t.Since = true, at
-	case t.Slow && n == 0:
+	case t.Slow && at.Sub(t.lastBad) >= cfg.HealthyFor:
 		t.Slow, t.Since = false, at
 	}
 }

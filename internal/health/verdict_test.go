@@ -31,7 +31,8 @@ import (
 var t0 = time.Date(2026, 12, 15, 15, 30, 0, 0, time.UTC)
 
 // member is a window of a member with enough of everything to be judged; wait is its commit wait.
-func member(ms float64, writes int64, wait float64, sync ...string) Input {
+func member(ms, wait float64, sync ...string) Input {
+	const writes = 6000
 	return Input{LogWriteMs: ms, LogWrites: writes, WorkWrites: writes, WorkBytes: writes * 4096,
 		CommitWaitMs: wait, CommitWaits: 200, SyncOn: sync, SyncKnown: true}
 }
@@ -61,21 +62,23 @@ func TestJudge(t *testing.T) {
 	}{
 		{"the incident: b is slow although it did 2.2x the work", incident(), "HSH", ReasonOutlierAndCommits, false},
 		{"its work explains its latency", with(incident(), "b", func(i *Input) { i.WorkWrites = 175 * 60 * 6 }), "HBH", ReasonBusy, false},
-		{"nobody waits", map[string]Input{"a": member(1.5, 6000, 5, "b", "c"), "b": member(9, 6000, 5, "a", "c"), "c": member(1.5, 6000, 5, "a", "b")}, "HsH", ReasonOutlier, false},
-		{"b is asynchronous: a's and c's waits do not point at it", map[string]Input{"a": member(1.5, 6000, 400, "c"), "b": member(9, 6000, 5, "a", "c"), "c": member(1.5, 6000, 400, "a")}, "HsH", ReasonAmbiguous, false},
-		{"only a waits, for b or c", map[string]Input{"a": member(1.5, 6000, 400, "b", "c"), "b": member(9, 6000, 5, "a", "c"), "c": member(1.5, 6000, 5, "a", "b")}, "HsH", ReasonAmbiguous, false},
+		{"nobody waits", map[string]Input{"a": member(1.5, 5, "b", "c"), "b": member(9, 5, "a", "c"), "c": member(1.5, 5, "a", "b")}, "HsH", ReasonOutlier, false},
+		{"b is asynchronous: a's and c's waits do not point at it", map[string]Input{"a": member(1.5, 400, "c"), "b": member(9, 5, "a", "c"), "c": member(1.5, 400, "a")}, "HsH", ReasonAmbiguous, false},
+		{"only a waits, for b or c", map[string]Input{"a": member(1.5, 400, "b", "c"), "b": member(9, 5, "a", "c"), "c": member(1.5, 5, "a", "b")}, "HsH", ReasonAmbiguous, false},
 		{"a's copies could not be read", with(incident(), "a", func(i *Input) { i.SyncKnown = false }), "HsH", ReasonAmbiguous, false},
-		{"commits wait for b, its disk is fine", map[string]Input{"a": member(1.5, 6000, 400, "b", "c"), "b": member(1.6, 6000, 5, "a", "c"), "c": member(1.5, 6000, 400, "a", "b")}, "HsH", ReasonCommitsOnly, false},
-		{"below the floor", map[string]Input{"a": member(0.8, 6000, 400, "b", "c"), "b": member(3.9, 6000, 5, "a", "c"), "c": member(0.8, 6000, 5, "a", "b")}, "HHH", "", false},
-		{"between healthy and outlier", map[string]Input{"a": member(3, 6000, 5, "b"), "b": member(6, 6000, 5, "a"), "c": member(3, 6000, 5, "a")}, "HeH", "", false},
-		{"a bursty tenant slows every member", map[string]Input{"a": member(15, 6000, 400, "b", "c"), "b": member(16, 6000, 400, "a", "c"), "c": member(14, 6000, 400, "a", "b")}, "eee", ReasonTier, true},
-		{"all slow, one worst: still the tier", map[string]Input{"a": member(11, 6000, 400, "b", "c"), "b": member(60, 6000, 5, "a", "c"), "c": member(12, 6000, 400, "a", "b")}, "ese", ReasonTier, true},
+		{"commits wait for b, its disk is fine", map[string]Input{"a": member(1.5, 400, "b", "c"), "b": member(1.6, 5, "a", "c"), "c": member(1.5, 400, "a", "b")}, "HsH", ReasonCommitsOnly, false},
+		{"below the floor", map[string]Input{"a": member(0.8, 400, "b", "c"), "b": member(3.9, 5, "a", "c"), "c": member(0.8, 5, "a", "b")}, "HHH", "", false},
+		{"between healthy and outlier", map[string]Input{"a": member(3, 5, "b"), "b": member(6, 5, "a"), "c": member(3, 5, "a")}, "HeH", "", false},
+		{"a bursty tenant slows every member", map[string]Input{"a": member(15, 400, "b", "c"), "b": member(16, 400, "a", "c"), "c": member(14, 400, "a", "b")}, "eee", ReasonTier, true},
+		{"all slow, one worst: still the tier", map[string]Input{"a": member(11, 400, "b", "c"), "b": member(60, 5, "a", "c"), "c": member(12, 400, "a", "b")}, "ese", ReasonTier, true},
 		{"b is being seeded", with(incident(), "b", func(i *Input) { i.Excluded = excludedSeeding }), "UUU", excludedSeeding, false},
 		{"b did not answer twice", with(incident(), "b", func(i *Input) { i.Missing = 2 }), "UUU", ReasonMissing, false},
 		{"one lost reading is not enough to give up", with(incident(), "b", func(i *Input) { i.Missing = 1 }), "HSH", ReasonOutlierAndCommits, false},
+		{"a host that stopped answering is not heard", with(with(incident(), "c", func(i *Input) { i.CommitWaits = 0 }), "a", func(i *Input) { i.Missing, i.SyncOn = 2, []string{"b"} }), "UUU", ReasonNoPeers, false},
+		{"four members, one host without readings is not heard", map[string]Input{"a": func() Input { i := member(1.5, 400, "b"); i.Missing = 2; return i }(), "b": member(9, 5, "c"), "c": member(1.5, 5, "d"), "d": member(1.5, 5, "c")}, "UsHH", ReasonOutlier, false},
 		{"hardly any log writes", with(incident(), "b", func(i *Input) { i.LogWrites = 99 }), "UUU", ReasonTooFew, false},
-		{"two members: no median", map[string]Input{"a": member(1.5, 6000, 400, "b"), "b": member(9, 6000, 5, "a")}, "UU", ReasonNoPeers, false},
-		{"four members, the waits leave one", map[string]Input{"a": member(1.5, 6000, 400, "b", "c"), "b": member(9, 6000, 5, "a"), "c": member(1.5, 6000, 5, "d"), "d": member(1.5, 6000, 400, "a", "b")}, "HSHH", ReasonOutlierAndCommits, false},
+		{"two members: no median", map[string]Input{"a": member(1.5, 400, "b"), "b": member(9, 5, "a")}, "UU", ReasonNoPeers, false},
+		{"four members, the waits leave one", map[string]Input{"a": member(1.5, 400, "b", "c"), "b": member(9, 5, "a"), "c": member(1.5, 5, "d"), "d": member(1.5, 400, "a", "b")}, "HSHH", ReasonOutlierAndCommits, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			got, tier := Judge(DefaultConfig(), c.in)
@@ -92,13 +95,13 @@ func TestJudge(t *testing.T) {
 
 // feed adds windows a minute apart and returns the verdict after each, as initials.
 func feed(tr *Track, at *time.Time, windows string) string {
-	out := ""
+	out := make([]string, 0, len(windows))
 	for _, k := range windows {
 		*at = at.Add(time.Minute)
 		tr.Add(DefaultConfig(), Kind(k), *at)
-		out += string(string(tr.Verdict)[0:2]) + " "
+		out = append(out, string(tr.Verdict)[0:2])
 	}
-	return strings.TrimSpace(out)
+	return strings.Join(out, " ")
 }
 
 func TestTrack(t *testing.T) {
@@ -153,7 +156,7 @@ func load(t *testing.T, file string) []disk {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var out []disk
+	out := make([]disk, 0, len(rows))
 	for _, r := range rows {
 		v := make([]float64, len(r))
 		for i := range r {
@@ -171,6 +174,7 @@ func load(t *testing.T, file string) []disk {
 // says on which members they are assumed to wait; sync gives the copies at that time.
 func replay(rows []disk, sync func(time.Time) map[string][]string, waiting string) (firstSlow map[string]time.Time, tierSlow []string) {
 	cfg := DefaultConfig()
+	cfg.TierLogWriteMs = 10 // node-level data: the default is for SQL Server's own latency
 	tracks := map[string]*Track{"a": NewTrack(t0), "b": NewTrack(t0), "c": NewTrack(t0)}
 	tier, firstSlow := TierTrack{}, map[string]time.Time{}
 	for _, r := range rows {
@@ -233,8 +237,8 @@ func TestReplayBusyDays(t *testing.T) {
 			if len(slow) != 0 {
 				t.Errorf("called Slow: %v", slow)
 			}
-			if len(tier) == 0 {
-				t.Error("the tier was never called slow")
+			if len(tier) == 0 || len(tier) > 10 {
+				t.Errorf("%d tier spells in 32 hours, want a few", len(tier))
 			}
 		})
 	}

@@ -159,11 +159,7 @@ func (r *Runner) Pass(ctx context.Context) {
 			st = restore(set, r.now())
 			r.sets[key] = st
 		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			r.passSet(ctx, set, st)
-		}()
+		wg.Go(func() { r.passSet(ctx, set, st) })
 	}
 	wg.Wait()
 	maps.DeleteFunc(r.sets, func(k [2]string, _ *setState) bool { return !keep[k] })
@@ -202,7 +198,7 @@ func restore(set *sqlv1alpha1.SQLInstanceSet, now time.Time) *setState {
 		st.members[h.Name] = &memberState{track: t}
 	}
 	if c := apimeta.FindStatusCondition(set.Status.Conditions, sqlv1alpha1.ConditionMemberSlow); c != nil && c.Status == metav1.ConditionTrue && c.Reason == ReasonTier {
-		st.tier = TierTrack{Slow: true, Since: c.LastTransitionTime.Time}
+		st.tier = TierTrack{Slow: true, Since: c.LastTransitionTime.Time, lastBad: now}
 	}
 	return st
 }
@@ -280,6 +276,8 @@ func (r *Runner) read(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet, st *
 		c      *Counters
 		copies []Copy
 	}
+	// The time the reads start: a member that hangs must not stretch the others' intervals.
+	now := r.now()
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	got := map[string]result{}
@@ -287,9 +285,7 @@ func (r *Runner) read(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet, st *
 		if ip == "" || st.password == "" {
 			continue
 		}
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			t := instanceset.Target{Host: ip, Port: instanceset.SQLPort, User: "sa", Password: st.password}
 			var res result
 			var err error
@@ -303,10 +299,9 @@ func (r *Runner) read(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet, st *
 			mu.Lock()
 			got[m] = res
 			mu.Unlock()
-		}()
+		})
 	}
 	wg.Wait()
-	now := r.now()
 	cur, late := map[string]Interval{}, map[string]Interval{}
 	for m, ms := range st.members {
 		res := got[m]
@@ -314,9 +309,9 @@ func (r *Runner) read(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet, st *
 			ms.copies, ms.copiesAt = res.copies, now
 		}
 		d, ok := ms.reading(hosts[m], res.c, now, maxGap)
-		sync, known := st.syncOn(set, m, now)
+		on, known := st.syncOn(set, m, now)
 		iv := Interval{Valid: ok && ms.excluded == "" && known, LogWriteMs: d.secondary.ms(), LogWrites: d.secondary.Writes,
-			CommitWaitMs: d.commit.ms(), CommitWaits: d.commit.N, SyncOn: sync}
+			CommitWaitMs: d.commit.ms(), CommitWaits: d.commit.N, SyncOn: on}
 		cur[m] = iv
 		// A wait is counted when it ends, which can be just after the interval of the slow write.
 		l := iv
@@ -501,7 +496,7 @@ func describe(m string, ms *memberState) string {
 	s := fmt.Sprintf("member %s: %s ms per log write, the others %s ms (%sx), %d of the last %d windows slow",
 		m, dec(w.LogWriteMs), dec(w.PeerMedianMs), dec(w.Ratio), ms.track.SlowWindows(), len(ms.track.last()))
 	if len(w.ImplicatedBy) > 0 {
-		var hosts []string
+		hosts := make([]string, 0, len(w.ImplicatedBy))
 		for _, h := range slices.Sorted(maps.Keys(w.ImplicatedBy)) {
 			hosts = append(hosts, fmt.Sprintf("%s %.0f ms", h, w.ImplicatedBy[h]))
 		}
@@ -515,7 +510,7 @@ func dec(v float64) string { return strconv.FormatFloat(v, 'f', 1, 64) }
 
 func healthStatus(set *sqlv1alpha1.SQLInstanceSet, st *setState) []sqlv1alpha1.MemberHealthStatus {
 	async := st.asyncOn()
-	var out []sqlv1alpha1.MemberHealthStatus
+	out := make([]sqlv1alpha1.MemberHealthStatus, 0, len(st.members))
 	for _, m := range slices.Sorted(maps.Keys(st.members)) {
 		ms := st.members[m]
 		w := ms.window

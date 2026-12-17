@@ -340,8 +340,8 @@ type SlowMemberSpec struct {
 	// +optional
 	BusyRatio int32 `json:"busyRatio,omitempty"`
 	// TierLogWriteMs: when every member needs at least this much per log write, the whole tier is slow
-	// and no member is singled out.
-	// +kubebuilder:default=10
+	// and no member is singled out. SQL Server's own log write latency, not the node's disk latency.
+	// +kubebuilder:default=5
 	// +kubebuilder:validation:Minimum=1
 	// +optional
 	TierLogWriteMs int32 `json:"tierLogWriteMs,omitempty"`
