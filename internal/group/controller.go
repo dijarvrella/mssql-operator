@@ -1783,6 +1783,8 @@ func (r *Reconciler) summarize(st *state) {
 	st.observePrimary()
 	reps, allSynced, notSynced := st.replicaStatuses()
 	g.Status.Replicas = reps
+	cp := st.commitPath()
+	st.commitPathCondition(cp)
 	st.watchEpoch(r.now())
 	st.writesBlocked()
 	if g.Status.Phase == PhaseBlocked || g.Status.Phase == PhaseInvalid {
@@ -1799,7 +1801,7 @@ func (r *Reconciler) summarize(st *state) {
 		if g.Status.Phase != PhaseBootstrapping {
 			g.Status.Phase = PhasePending
 		}
-	} else if allSynced && (g.Status.RequiredSynchronizedSecondaries == Required(g) || standard) {
+	} else if (allSynced || cp.healthy()) && (g.Status.RequiredSynchronizedSecondaries == Required(g) || standard) {
 		g.Status.Phase = PhaseHealthy
 	} else {
 		g.Status.Phase = PhaseSeeding
@@ -1813,6 +1815,9 @@ func (r *Reconciler) summarize(st *state) {
 		setCond(g, CondProtected, metav1.ConditionFalse, "EditionStandard", StandardNoGuarantee)
 	} else if g.Status.RequiredSynchronizedSecondaries >= 1 && allSynced {
 		setCond(g, CondProtected, metav1.ConditionTrue, "Synchronized", fmt.Sprintf("REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT=%d, all secondaries SYNCHRONIZED", g.Status.RequiredSynchronizedSecondaries))
+	} else if g.Status.RequiredSynchronizedSecondaries >= 1 && cp.covered() {
+		setCond(g, CondProtected, metav1.ConditionTrue, ReasonSynchronizedWithAsyncCopy, fmt.Sprintf("REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT=%d, all synchronous secondaries SYNCHRONIZED (%s); asynchronous: %s, see condition %s",
+			g.Status.RequiredSynchronizedSecondaries, strings.Join(cp.synced, ", "), strings.Join(cp.async, ", "), CondCommitPathReduced))
 	} else {
 		reason := "NotProtected"
 		if c := findCond(g, CondResyncIncomplete); c != nil && c.Status == metav1.ConditionTrue {
@@ -1839,7 +1844,7 @@ func (st *state) replicaStatuses() ([]sqlv1alpha1.GroupReplicaStatus, bool, []st
 		if snap := st.snaps[m]; snap != nil {
 			if gi := snap.Groups[st.ag]; gi != nil {
 				rs.Role, rs.Joined, rs.SequenceNumber = gi.LocalRole, gi.LocalRole != "", gi.Sequence
-				rs.OwnView = gi.Local().view()
+				rs.OwnView, rs.AvailabilityMode = gi.Local().view(), gi.Local().Mode
 			}
 			if m != g.Status.Primary {
 				if ri, ok := st.followerState(g.Status.Primary, m); ok {
@@ -1866,10 +1871,11 @@ func (st *state) replicaStatuses() ([]sqlv1alpha1.GroupReplicaStatus, bool, []st
 				rs.SynchronizationState = "SUSPENDED"
 			}
 			rs.LastHardenedLSN = ri.LastHardened
-			rs.Promotable = synchronized(ri) && g.Status.RequiredSynchronizedSecondaries >= 1
+			rs.AvailabilityMode = ri.Mode
+			rs.Promotable = promotable(ri) && g.Status.RequiredSynchronizedSecondaries >= 1
 			if !synchronized(ri) {
 				allSynced = false
-				notSynced = append(notSynced, fmt.Sprintf("%s (%s/%s suspended=%v)", m, nz(ri.Connected, "?"), nz(ri.SyncState, "?"), ri.Suspended))
+				notSynced = append(notSynced, fmt.Sprintf("%s (%s/%s suspended=%v%s)", m, nz(ri.Connected, "?"), nz(ri.SyncState, "?"), ri.Suspended, ri.asyncNote()))
 			}
 		} else {
 			allSynced = false

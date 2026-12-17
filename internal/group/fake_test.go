@@ -203,6 +203,9 @@ type fakeCluster struct {
 	// holdSeed: replicas JOINed on these servers stay being seeded (seedPending) whatever seedDone
 	// says, while the other replicas stay SYNCHRONIZED.
 	holdSeed map[string]bool
+	// async: replicas on these servers run in ASYNCHRONOUS_COMMIT (a person's ALTER): the copy
+	// shows SYNCHRONIZING, never SYNCHRONIZED.
+	async map[string]bool
 	// volume answers VolumeSQL per server: total and available bytes (unset: 1 TiB, half free).
 	volume map[string][2]int64
 }
@@ -726,6 +729,32 @@ func (c *fakeCluster) timeout(ag, server string) int32 {
 	return 10
 }
 
+// mode is sys.availability_replicas.availability_mode_desc of a replica.
+func (c *fakeCluster) mode(server string) string {
+	if c.async[server] {
+		return modeAsync
+	}
+	return modeSync
+}
+
+// syncedState is what a caught-up secondary shows.
+func (c *fakeCluster) syncedState(server string) string {
+	if c.async[server] {
+		return stateSYNCING
+	}
+	return stateSYNCED
+}
+
+// setAsync switches a replica's availability mode behind the operator's back (a person's ALTER).
+func (c *fakeCluster) setAsync(server string, on bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.async == nil {
+		c.async = map[string]bool{}
+	}
+	c.async[server] = on
+}
+
 // driftTimeout changes a replica's SESSION_TIMEOUT behind the operator's back (a person's ALTER).
 func (c *fakeCluster) driftTimeout(ag, server string, n int32) {
 	c.mu.Lock()
@@ -856,7 +885,7 @@ func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*Member
 	for name, a := range m.ags {
 		gi := &GroupInfo{Name: name, Sequence: fmt.Sprint(a.seq), Required: a.required, LocalRole: a.role, GroupID: a.groupID, Replicas: map[string]ReplicaInfo{}}
 		local := ReplicaInfo{Server: m.server, IsLocal: true, Role: a.role, Connected: connCONNECTED, LastHardened: fmt.Sprint(a.lsn), EndOfLog: fmt.Sprint(a.lsn), DBState: stateONLINE,
-			SessionTimeout: c.timeout(name, m.server)}
+			SessionTimeout: c.timeout(name, m.server), Mode: c.mode(m.server)}
 		if a.recovering(c.clock()) {
 			local.DBState = stateRECOVERING
 		}
@@ -878,7 +907,7 @@ func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*Member
 		case a.suspended || a.role != roleSECONDARY:
 			local.SyncState = syncNOT
 		default:
-			local.SyncState = stateSYNCED
+			local.SyncState = c.syncedState(m.server)
 		}
 		gi.Replicas[m.server] = local
 		if a.role == rolePRIMARY {
@@ -887,7 +916,7 @@ func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*Member
 					continue
 				}
 				o := c.byServer[s]
-				ri := ReplicaInfo{Server: s, SessionTimeout: c.timeout(name, s)}
+				ri := ReplicaInfo{Server: s, SessionTimeout: c.timeout(name, s), Mode: c.mode(s)}
 				if o != nil && o.ags[name] != nil && !o.down && !c.disconnect[s] {
 					ri.Role, ri.Connected = o.ags[name].role, connCONNECTED
 					ri.SyncState = "SYNCHRONIZING"
@@ -898,7 +927,7 @@ func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*Member
 					} else if o.ags[name].suspended {
 						ri.Suspended, ri.SyncState, ri.SuspendReason = true, syncNOT, nz(o.ags[name].suspendReason, suspendFromPartner)
 					} else if c.seedDone && !o.ags[name].seedPending && o.ags[name].role == roleSECONDARY {
-						ri.SyncState = stateSYNCED
+						ri.SyncState = c.syncedState(s)
 					} else if c.seedTarget(o.ags[name]) {
 						ri.SyncState, ri.LastHardened = syncNOT, "0"
 						at := o.ags[name].joinedAt

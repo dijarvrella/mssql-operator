@@ -639,6 +639,11 @@ spec:
                 items:
                   description: GroupReplicaStatus is the observed state of one replica.
                   properties:
+                    availabilityMode:
+                      description: |-
+                        AvailabilityMode is SYNCHRONOUS_COMMIT or ASYNCHRONOUS_COMMIT, as the primary shows it (the
+                        member's own row when the primary does not answer). An asynchronous copy is never SYNCHRONIZED.
+                      type: string
                     connected:
                       type: boolean
                     joined:
@@ -659,8 +664,8 @@ spec:
                       type: string
                     promotable:
                       description: |-
-                        Promotable: SYNCHRONIZED and connected while REQUIRED >= 1 was in effect at the last
-                        observation (the full continuity rule of the design is SQLOP-6).
+                        Promotable: SYNCHRONIZED and connected in synchronous commit while REQUIRED >= 1 was in effect
+                        at the last observation (the full continuity rule of the design is SQLOP-6).
                       type: boolean
                     role:
                       description: Role as reported by the member itself (PRIMARY,
