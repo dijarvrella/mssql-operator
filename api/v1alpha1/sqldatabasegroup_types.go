@@ -391,8 +391,12 @@ type GroupReplicaStatus struct {
 	// primary shows it suspended (its own row may say otherwise).
 	// +optional
 	SynchronizationState string `json:"synchronizationState,omitempty"`
-	// Promotable: SYNCHRONIZED and connected while REQUIRED >= 1 was in effect at the last
-	// observation (the full continuity rule of the design is SQLOP-6).
+	// AvailabilityMode is SYNCHRONOUS_COMMIT or ASYNCHRONOUS_COMMIT, as the primary shows it (the
+	// member's own row when the primary does not answer). An asynchronous copy is never SYNCHRONIZED.
+	// +optional
+	AvailabilityMode string `json:"availabilityMode,omitempty"`
+	// Promotable: SYNCHRONIZED and connected in synchronous commit while REQUIRED >= 1 was in effect
+	// at the last observation (the full continuity rule of the design is SQLOP-6).
 	// +optional
 	Promotable bool `json:"promotable,omitempty"`
 	// +optional

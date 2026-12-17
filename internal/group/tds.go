@@ -73,7 +73,7 @@ SELECT ag.name, ar.replica_server_name, CAST(ISNULL(ars.is_local, 0) AS bit),
        ISNULL(CAST(drs.last_hardened_lsn AS nvarchar(40)), N''),
        ISNULL(CAST(drs.end_of_log_lsn AS nvarchar(40)), N''),
        ISNULL(drs.suspend_reason_desc, N''), ISNULL(drs.database_state_desc, N''),
-       CAST(ISNULL(ar.session_timeout, 0) AS int)
+       CAST(ISNULL(ar.session_timeout, 0) AS int), ISNULL(ar.availability_mode_desc, N'')
 FROM sys.availability_groups ag
 JOIN sys.availability_replicas ar ON ar.group_id = ag.group_id
 LEFT JOIN sys.dm_hadr_availability_replica_states ars ON ars.replica_id = ar.replica_id
@@ -417,7 +417,7 @@ func readSnapshot(rows *sql.Rows) (*MemberSnapshot, error) {
 	for rows.Next() {
 		var ag string
 		var r ReplicaInfo
-		if err := rows.Scan(&ag, &r.Server, &r.IsLocal, &r.Role, &r.Connected, &r.SyncState, &r.Suspended, &r.LastHardened, &r.EndOfLog, &r.SuspendReason, &r.DBState, &r.SessionTimeout); err != nil {
+		if err := rows.Scan(&ag, &r.Server, &r.IsLocal, &r.Role, &r.Connected, &r.SyncState, &r.Suspended, &r.LastHardened, &r.EndOfLog, &r.SuspendReason, &r.DBState, &r.SessionTimeout, &r.Mode); err != nil {
 			return nil, err
 		}
 		if g, ok := snap.Groups[ag]; ok {

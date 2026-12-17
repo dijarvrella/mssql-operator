@@ -58,6 +58,9 @@ type ReplicaInfo struct {
 	DBState       string
 	// SessionTimeout is sys.availability_replicas.session_timeout (seconds; 0 when not read).
 	SessionTimeout int32
+	// Mode is sys.availability_replicas.availability_mode_desc (modeSync, modeAsync; "" when not
+	// read). Group metadata: the primary's row decides.
+	Mode string
 }
 
 // view is a compact form of one row (both views are recorded in status, SQLOP-6 review).
@@ -65,12 +68,12 @@ func (ri ReplicaInfo) view() string {
 	if ri.Server == "" && ri.Role == "" {
 		return noRow
 	}
-	return fmt.Sprintf("%s/%s/%s suspended=%v%s db=%s", nz(ri.Role, "-"), nz(ri.Connected, "-"), nz(ri.SyncState, "-"), ri.Suspended, func() string {
+	return fmt.Sprintf("%s/%s/%s suspended=%v%s db=%s%s", nz(ri.Role, "-"), nz(ri.Connected, "-"), nz(ri.SyncState, "-"), ri.Suspended, func() string {
 		if ri.SuspendReason != "" && ri.SuspendReason != sqlNULL {
 			return "(" + ri.SuspendReason + ")"
 		}
 		return ""
-	}(), nz(ri.DBState, "-"))
+	}(), nz(ri.DBState, "-"), ri.asyncNote())
 }
 
 const (
