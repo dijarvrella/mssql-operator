@@ -646,46 +646,21 @@ func TestSQLServerOperatorAutomaticFailover(t *testing.T) {
 		if err := old.Kill(); err != nil {
 			k.Stop("kill: " + err.Error())
 		}
-		promoted := waitAll(name+": automatic promotion", 3*time.Minute, func(c *sqlv1alpha1.SQLDatabaseGroup) bool {
-			return c.Status.Generation > gens[c.Name] && c.Status.Primary != "" && c.Status.Primary != oldName
+		// Nothing synchronous is left besides the target: promoting it would leave its database closed
+		// (run 50152671653: 318 s, until the old primary was back), so every group refuses at once.
+		refused := waitAll(name+": failover refused", time.Minute, func(c *sqlv1alpha1.SQLDatabaseGroup) bool {
+			fc := cond(c, CondAutomaticFailover)
+			return fc != nil && fc.Reason == failoverNeedsPerson && strings.Contains(fc.Message, modeAsync)
 		})
+		time.Sleep(5 * time.Second)
 		for _, gr := range groups {
-			p := get(gr).Status.Primary
-			k.Number(fmt.Sprintf("%s: %s failure to new primary recorded (%s -> %s, asynchronous copy on %s)", name, gr.name, oldName, p, async.Member), "%s", promoted[gr.name].Round(100*time.Millisecond))
-			if p != syn.Member {
-				k.Failf("%s: %s promoted %s, want the synchronous copy on %s", name, gr.name, p, syn.Member)
-			}
-			k.Number(name+": "+gr.name+" after the failover, "+syn.Member+" says", "%s", modes(syn, gr))
-			k.Number(name+": "+gr.name+" after the failover, "+async.Member+" says", "%s", modes(async, gr))
+			k.Number(name+": "+gr.name+" failure to the refusal", "%s", refused[gr.name].Round(100*time.Millisecond))
 		}
-		for _, s := range rec.records() {
-			if s.Kind == kForce && s.At.After(t0) && s.Member == async.Member {
-				k.Failf("%s: FORCE_FAILOVER sent to the asynchronous copy on %s", name, async.Member)
-			}
+		if n := forcesSince(t0); n > 0 {
+			k.Failf("%s: %d FORCE_FAILOVER sent with only an asynchronous copy besides the target", name, n)
 		}
-		time.Sleep(20 * time.Second) // let the resynchronization run
-		for i, gr := range groups {
-			w := sqltest.ProbeWrite(syn.Conn(), gr.database, int64(50_000_000+i), 5*time.Second)
-			k.Number(name+": "+gr.name+" write with only the asynchronous copy left, 20 s later", "%s", w.String())
-		}
-		t1 := time.Now()
 		for _, gr := range groups {
-			if err := k.Run(syn, "a person makes the copy on "+async.Member+" synchronous again", fmt.Sprintf(toSync, quoteName(gr.ag))); err != nil {
-				k.Failf("%s: %s", name, sqltest.Describe(err))
-			}
 			gr.w.Start()
-		}
-		for _, gr := range groups {
-			var ack time.Time
-			for ack.IsZero() && time.Since(t1) < time.Minute {
-				time.Sleep(200 * time.Millisecond)
-				ack = firstAckOn(gr.w, t1, hostOf[syn.Member])
-			}
-			if ack.IsZero() {
-				k.Failf("%s: %s: no acknowledged write within 1 min of the copy being synchronous again", name, gr.name)
-				continue
-			}
-			k.Number(name+": "+gr.name+" copy synchronous again to first acknowledged write", "%s", ack.Sub(t1).Round(100*time.Millisecond))
 		}
 		if err := old.Start(); err != nil {
 			k.Stop("start: " + err.Error())
@@ -694,7 +669,39 @@ func TestSQLServerOperatorAutomaticFailover(t *testing.T) {
 			k.Stop("old primary not ready: " + err.Error())
 		}
 		setIP(old.Member, old.Conn().Host)
-		waitAll(name+": old primary back, every group Healthy", 6*time.Minute, healthy)
+		t1 := time.Now()
+		// The old primary answers (RESOLVING): it is the other synchronous copy, so the synchronous
+		// copy is promoted and writes come back.
+		waitAll(name+": promotion after the old primary answered", 2*time.Minute, func(c *sqlv1alpha1.SQLDatabaseGroup) bool {
+			return c.Status.Generation > gens[c.Name] && c.Status.Primary != "" && c.Status.Primary != oldName
+		})
+		for _, gr := range groups {
+			if p := get(gr).Status.Primary; p != syn.Member {
+				k.Failf("%s: %s promoted %s, want the synchronous copy on %s", name, gr.name, p, syn.Member)
+			}
+			var ack time.Time
+			for ack.IsZero() && time.Since(t1) < 90*time.Second {
+				time.Sleep(200 * time.Millisecond)
+				ack = firstAckOn(gr.w, t1, hostOf[syn.Member])
+			}
+			if ack.IsZero() {
+				k.Failf("%s: %s: no acknowledged write within 90 s of the old primary answering", name, gr.name)
+				continue
+			}
+			k.Number(name+": "+gr.name+" old primary answers to first acknowledged write on "+syn.Member, "%s", ack.Sub(t1).Round(100*time.Millisecond))
+			k.Number(name+": "+gr.name+" after the failover, "+async.Member+" says", "%s", modes(async, gr))
+		}
+		for _, s := range rec.records() {
+			if s.Kind == kForce && s.At.After(t0) && s.Member == async.Member {
+				k.Failf("%s: FORCE_FAILOVER sent to the asynchronous copy on %s", name, async.Member)
+			}
+		}
+		for _, gr := range groups {
+			if err := k.Run(syn, "a person makes the copy on "+async.Member+" synchronous again", fmt.Sprintf(toSync, quoteName(gr.ag))); err != nil {
+				k.Failf("%s: %s", name, sqltest.Describe(err))
+			}
+		}
+		waitAll(name+": every copy synchronous again, every group Healthy", 6*time.Minute, healthy)
 	}
 
 	failoverCase("A primary killed, pod deleted", func(old *sqltest.Instance) {

@@ -21,6 +21,8 @@ import (
 	"strings"
 	"testing"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 )
@@ -29,9 +31,25 @@ import (
 // member is ASYNCHRONOUS_COMMIT; design 19 3.3, N2). Group: primary b, copies a and c. Without the
 // mode rule the target is a (equal LSNs, name order).
 
-// A person makes a asynchronous and the primary dies before any pass: status still says a is
-// promotable. The decision reads the mode itself: c is promoted, a never gets FORCE_FAILOVER.
-func TestEnvAutomaticFailoverNeverPicksAsyncCopySwitchedAfterLastPass(t *testing.T) {
+// refusedForAsync: nothing was promoted and the condition names the asynchronous copy.
+func (h *harness) refusedForAsync(g *sqlv1alpha1.SQLDatabaseGroup, want string) {
+	h.t.Helper()
+	if f := h.forces(); len(f) != 0 || g.Status.Primary != "b" {
+		h.t.Fatalf("promoted: %v, primary %q", f, g.Status.Primary)
+	}
+	c := cond(g, CondAutomaticFailover)
+	if c == nil || c.Reason != failoverNeedsPerson || !strings.Contains(c.Message, modeAsync) || !strings.Contains(c.Message, want) {
+		h.t.Fatalf("AutomaticFailover %+v, want %s naming %s and %q", c, failoverNeedsPerson, modeAsync, want)
+	}
+	if b := cond(g, CondBlocked); b == nil || b.Status != metav1.ConditionTrue {
+		h.t.Fatalf("Blocked %+v", b)
+	}
+}
+
+// A person makes a asynchronous and the primary is lost before any pass: status still says a is
+// promotable. The decision reads the mode itself: a is never promoted. Neither is c: without
+// another synchronous copy its database would not open (real-SQL run 50152671653).
+func TestEnvAutomaticFailoverAsyncCopySwitchedAfterLastPass(t *testing.T) {
 	h, _ := failoverHarness(t, true)
 	srvA := instanceset.PodName(h.set, "a")
 	h.setFake(func(c *fakeCluster) {
@@ -41,27 +59,47 @@ func TestEnvAutomaticFailoverNeverPicksAsyncCopySwitchedAfterLastPass(t *testing
 	if p := h.promotable(); !p["a"] {
 		t.Fatalf("setup: the stale status must still say a is promotable: %v", p)
 	}
+	h.refusedForAsync(h.runFor(30, nil), "promoting c would not bring writes back")
+}
+
+// The primary restarted in place and answers: it is the other synchronous copy, so the promotion
+// brings writes back. The synchronous c is promoted, never the asynchronous a.
+func TestEnvAutomaticFailoverPicksSyncCopyWhenOldPrimaryAnswers(t *testing.T) {
+	h, ag := failoverHarness(t, true)
+	srvA := instanceset.PodName(h.set, "a")
+	h.setFake(func(c *fakeCluster) {
+		c.async = map[string]bool{srvA: true}
+		c.byHost[ipB].ags[ag].role = roleRESOLVING
+	})
 	g := h.runFor(60, func(g *sqlv1alpha1.SQLDatabaseGroup) bool { return g.Status.Primary != "b" })
 	if f := h.forces(); !slices.Equal(f, []string{ipC + ":" + kForce}) || g.Status.Primary != "c" {
 		t.Fatalf("want one FORCE_FAILOVER on the synchronous copy c, got %v, primary %q", f, g.Status.Primary)
 	}
 }
 
-// The copy is switched to asynchronous after the target was chosen, before FORCE_FAILOVER: the
-// read right before the statement refuses it.
+// A copy is switched to asynchronous after the target (a, by name) was chosen, before
+// FORCE_FAILOVER: the read right before the statement refuses it, whether the target itself or the
+// only other synchronous copy was switched.
 func TestEnvAutomaticFailoverAsyncSwitchBetweenDecisionAndForce(t *testing.T) {
-	h, _ := failoverHarness(t, true)
-	srvA := instanceset.PodName(h.set, "a")
-	h.r.crashAt = func(at string) bool {
-		if at == "failover:decided" {
-			h.setFake(func(c *fakeCluster) { c.async = map[string]bool{srvA: true} })
-		}
-		return false
-	}
-	h.setFake(func(c *fakeCluster) { c.byHost[ipB].down = true })
-	g := h.runFor(60, func(g *sqlv1alpha1.SQLDatabaseGroup) bool { return g.Status.Primary != "b" })
-	if f := h.forces(); !slices.Equal(f, []string{ipC + ":" + kForce}) || g.Status.Primary != "c" {
-		t.Fatalf("want one FORCE_FAILOVER on c only, got %v, primary %q", f, g.Status.Primary)
+	for name, member := range map[string]string{"the target": "a", "its only synchronous partner": "c"} {
+		t.Run(name, func(t *testing.T) {
+			h, _ := failoverHarness(t, true)
+			srv := instanceset.PodName(h.set, member)
+			decided := 0
+			h.r.crashAt = func(at string) bool {
+				if at == "failover:decided" {
+					decided++
+					h.setFake(func(c *fakeCluster) { c.async = map[string]bool{srv: true} })
+				}
+				return false
+			}
+			h.setFake(func(c *fakeCluster) { c.byHost[ipB].down = true })
+			g := h.runFor(60, nil)
+			if decided == 0 {
+				t.Fatal("no failover was decided")
+			}
+			h.refusedForAsync(g, "would not bring writes back")
+		})
 	}
 }
 

@@ -650,7 +650,8 @@ has its Resource Governor configuration). If a copy that was NOT confirmed is ah
 SYNCHRONOUS_COMMIT, and since a person can switch a copy after the last pass, the mode is read again at the decision's
 fresh reads and before every FORCE_FAILOVER: the copy itself must report SYNCHRONOUS_COMMIT
 (`sys.availability_replicas`) and no other member that answered may show it asynchronous. An asynchronous copy that is
-ahead of the synchronous one is a copy "not confirmed and ahead": `NeedsPerson`.
+ahead of the synchronous one is a copy "not confirmed and ahead": `NeedsPerson`. Nor is anything promoted unless
+another member that answers has a synchronous copy besides the target (checked at the same reads; see "Not built").
 The restarted member of `RestartedInPlace` is not re-promoted (its own LSN
 as a RESOLVING replica is undocumented, 3.5.1); it rejoins the promoted copy.
 
@@ -702,9 +703,14 @@ beyond the fork LSN, else `StaleHoldsBeyondFork` for a person; the two-primaries
 `group_id`.
 
 **Not built (residual risk, stated plainly).**
-- With one copy asynchronous, a failover leaves the new primary with that copy only: it has no synchronous secondary,
-  so with REQUIRED 1 writes stay refused (msg 988) until the old primary is back or a person makes the copy
-  synchronous. Re-protection is design 19 section 5, not built. Nothing is lost; the outage is not ended.
+- **With one copy asynchronous, a lost primary is not failed over while it stays away.** Promoting the synchronous copy
+  would not bring writes back: its database does not open until another synchronous copy connects (14 C25), and the
+  statement that makes the remaining copy synchronous hung for 90 s there. The group is Blocked
+  (`FailoverNeedsPerson`) at once and says so. When the old primary answers again (restarted in place or a new pod,
+  within the 2 min of the confirmation) it counts as the second synchronous copy and the failover runs. Ending the
+  outage without it needs re-protection (design 19 section 5: `REMOVE REPLICA` of the lost copy, which accepts
+  writes on one copy), not built. While a member's copies are asynchronous, its groups have no automatic failover for
+  a server that is lost for good.
 - A primary cut off from its peers but still reachable by the operator is read as PRIMARY: nothing triggers,
   its commits fail (REQUIRED 1) and the outage lasts until the network heals (real-SQL case E records it). A
   follow-up can fence it (OFFLINE, which the operator can reach) and promote.

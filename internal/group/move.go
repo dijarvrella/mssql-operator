@@ -438,6 +438,8 @@ func (r *Reconciler) promote(ctx context.Context, st *state, t *sqlv1alpha1.Grou
 		// asynchronous copy
 		if why := st.notSynchronousCommit(to); why != "" {
 			problems = append(problems, why)
+		} else if why := st.noSynchronousPartner(to); why != "" {
+			problems = append(problems, why)
 		}
 	}
 	for _, c := range t.Candidates {

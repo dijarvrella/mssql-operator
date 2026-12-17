@@ -59,6 +59,7 @@ partial-partition and COPY_ONLY rejoin cases are in the follow-up PR #28 and its
 | C22 | `SET (ROLE = SECONDARY)` on a healthy primary, and on a RESOLVING replica while nobody is PRIMARY, is refused (41104); FORCE_FAILOVER on the replica that went OFFLINE brings it back | RECORDED | TR1, TR3 | H |
 | C23 | Host names longer than 15 characters are kept whole in `@@SERVERNAME` | RECORDED | L1 (part standard-observations) | H, N |
 | C24 | After the operator's SET ROLE the old primary is suspended (SUSPEND_FROM_PARTNER) only at the END of its database recovery, here 4.5 s later; a RESUME sent before that is lost, so a fixed wait is not a sufficient rule (RESUME only when the member is out of recovery and the new primary shows it suspended, verify, repeat) | RECORDED, one run | T01 error logs (14.2 timeline) | R2: one move, 150 MB, writer running |
+| C25 | Three replicas, REQUIRED 1, one copy asynchronous, primary lost: the promoted synchronous copy reads PRIMARY, but its database stays inaccessible (msg 983, then 988 "lacks a quorum of nodes") until the old primary, the only other synchronous copy, connects: "Recovery completed ... in 318 second(s)" 2 s after that connection. `MODIFY REPLICA ... SYNCHRONOUS_COMMIT` for the remaining copy hung (3 of 3 timed out at 90 s). As C12 | RECORDED; the operator refuses this failover (3.6a) | `TestSQLServerOperatorAutomaticFailover` case G as first written | run 50152671653, 3 groups |
 
 ## 14.2 What the evidence contradicts in the design
 

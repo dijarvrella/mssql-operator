@@ -304,6 +304,9 @@ func (r *Reconciler) failoverTarget(st *state) failoverChoice {
 	if p := g.Spec.Placement.PreferredPrimary; slices.Contains(eligible, p) {
 		target = p
 	}
+	if why := st.noSynchronousPartner(target); why != "" {
+		return failoverChoice{evidence: evidence, why: why, blocked: true}
+	}
 	var rest []string
 	for _, m := range others {
 		if m != target {
@@ -332,6 +335,33 @@ func (st *state) notSynchronousCommit(m string) string {
 		}
 	}
 	return ""
+}
+
+// noSynchronousPartner is why promoting target would not bring writes back ("" = it would): no other
+// member that answers now has a synchronous-commit copy. The promoted database then never opens
+// (msg 983/988, "lacks a quorum of nodes") until the lost synchronous replica reconnects or is
+// removed, and the statement that makes the remaining copy synchronous hangs (real-SQL run
+// 50152671653, case G: 318 s; design 14 C12 is the same state with two replicas). The outage is not
+// shortened, and the old primary that returns needs a resynchronization it otherwise would not.
+// A recorded primary that restarted in place and answers counts: it rejoins the promoted copy.
+func (st *state) noSynchronousPartner(target string) string {
+	var seen []string
+	for _, m := range st.members {
+		if m == target {
+			continue
+		}
+		if st.snaps[m] == nil || st.snaps[m].Groups[st.ag] == nil {
+			seen = append(seen, m+" does not answer")
+			continue
+		}
+		why := st.notSynchronousCommit(m)
+		if why == "" {
+			return ""
+		}
+		seen = append(seen, why)
+	}
+	return fmt.Sprintf("promoting %s would not bring writes back: no other synchronous copy answers (%s), and the promoted database does not open without one (design 14 C12, C25). If %s answers again within %s of its last confirmation, this goes on by itself; if it is lost for good, a person decides",
+		target, strings.Join(seen, "; "), st.g.Status.Primary, promotableMaxAge)
 }
 
 // dropNotSynchronous removes the copies that are not synchronous-commit from promotable and returns
