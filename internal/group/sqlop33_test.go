@@ -447,13 +447,13 @@ func (m *movesReader) List(_ context.Context, list client.ObjectList, _ ...clien
 func TestSQLOP33CutoverWaitingReadsMovesFromTheCache(t *testing.T) {
 	mv := sqlv1alpha1.SQLDatabaseMove{}
 	mv.Spec.Group.Name = "g"
-	mv.Status.Phase = "CuttingOver"
+	mv.Spec.Cutover.Requested = true
 	cached, api := &movesReader{moves: []sqlv1alpha1.SQLDatabaseMove{mv}}, &movesReader{}
 	r := &Reconciler{APIReader: api, Moves: cached}
 	g := &sqlv1alpha1.SQLDatabaseGroup{}
 	g.Name = "g"
 	if !r.cutoverWaiting(context.Background(), g) {
-		t.Error("the group's move is cutting over: cutoverWaiting must be true")
+		t.Error("the group's move has a requested cutover: cutoverWaiting must be true")
 	}
 	if cached.lists != 1 || api.lists != 0 {
 		t.Errorf("lists: %d from the cache, %d from the API server; want 1 and 0", cached.lists, api.lists)
