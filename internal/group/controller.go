@@ -163,6 +163,9 @@ type Reconciler struct {
 	beforeDrive func(*state)
 	// APIReader reads the group, its set, Secrets and Leases from the API server (no cache).
 	APIReader client.Reader
+	// Moves lists the SQLDatabaseMoves for cutoverWaiting, in every pass: the manager's cache
+	// (SetupWithManager), so it costs no API call; nil = reader().
+	Moves     client.Reader
 	Snapshots *SnapshotCache
 	Exec      Executor
 	// Query reads rows (database users of the tenant login); the real Pool when nil in production.

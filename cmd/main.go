@@ -123,9 +123,11 @@ func main() {
 	flag.BoolVar(&capacitySampler, "capacity-sampler", false,
 		"If set, every SQLInstanceSet member is sampled once a minute (CPU, memory, workers, copies, "+
 			"data volume) and the set's condition ScaleOutRecommended is written; it only recommends.")
-	flag.IntVar(&groupConcurrency, "group-concurrency", 4,
-		"Reconcile workers of the SQLDatabaseGroup controller (different groups in parallel; one pass per group at a time).")
-	flag.IntVar(&moveConcurrency, "move-concurrency", 4,
+	flag.IntVar(&groupConcurrency, "group-concurrency", 1,
+		"Reconcile workers of the SQLDatabaseGroup controller (different groups in parallel; one pass per group at a time). "+
+			"Above 1, planned moves requested by annotation are not limited per member: several OFFLINE / FORCE_FAILOVER "+
+			"statements can run on one member at once (not tested on real SQL Server).")
+	flag.IntVar(&moveConcurrency, "move-concurrency", 1,
 		"Reconcile workers of the SQLDatabaseMove controller (different moves in parallel; "+
 			"cutovers and rollbacks are queued first).")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,

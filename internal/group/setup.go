@@ -77,7 +77,7 @@ func Workers(n int) int {
 // server. Changes of an SQLInstanceSet requeue its groups.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Snapshots == nil {
-		pool := &Pool{}
+		pool := &Pool{MaxConns: Workers(r.MaxConcurrentReconciles)}
 		r.Snapshots = &SnapshotCache{Observer: pool, TTL: 5 * time.Second, MaxConcurrent: 3, Grace: r.CheckGrace, Slow: r.CheckSlow}
 		if r.Exec == nil {
 			r.Exec = pool
@@ -109,6 +109,9 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	r.Client = cl
 	r.APIReader = mgr.GetAPIReader()
+	if r.Moves == nil {
+		r.Moves = mgr.GetCache() // the move controller watches them anyway: no list from the API server per pass
+	}
 	if r.Recorder == nil {
 		r.Recorder = mgr.GetEventRecorder("sqldatabasegroup-controller")
 	}

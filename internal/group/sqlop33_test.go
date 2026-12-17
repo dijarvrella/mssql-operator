@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
+	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 )
 
 // SQLOP-33 (a): the update events a group's own steady-state passes produce are dropped by the
@@ -410,5 +411,51 @@ func TestEnvSQLOP33ParallelCopyChangesSeedOneAtATime(t *testing.T) {
 	}
 	if seen == 0 {
 		t.Fatalf("no copy ever seeded onto d: g %+v, g2 %+v", c.group("g").Status.Placement, c.group("g2").Status.Placement)
+	}
+}
+
+// SQLOP-33: each worker can have its statement open on one slow member at once; with the fixed
+// two connections the third would wait in the pool and use up its bound without being sent.
+func TestSQLOP33PoolHoldsAConnectionPerWorker(t *testing.T) {
+	for _, tc := range []struct{ workers, want int }{{0, 2}, {1, 2}, {4, 4}} {
+		p := &Pool{MaxConns: tc.workers}
+		db, err := p.db(instanceset.Target{Host: "127.0.0.1", Port: 1433, User: "sa", Password: "p"}, execTimeout)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := db.Stats().MaxOpenConnections; got != tc.want {
+			t.Errorf("%d workers: %d connections per member, want %d", tc.workers, got, tc.want)
+		}
+		_ = db.Close()
+	}
+}
+
+// movesReader answers the move list; any other use is a nil dereference.
+type movesReader struct {
+	client.Reader
+	moves []sqlv1alpha1.SQLDatabaseMove
+	lists int
+}
+
+func (m *movesReader) List(_ context.Context, list client.ObjectList, _ ...client.ListOption) error {
+	m.lists++
+	list.(*sqlv1alpha1.SQLDatabaseMoveList).Items = m.moves
+	return nil
+}
+
+// SQLOP-33: the move list every pass needs comes from the manager's cache, not the API server.
+func TestSQLOP33CutoverWaitingReadsMovesFromTheCache(t *testing.T) {
+	mv := sqlv1alpha1.SQLDatabaseMove{}
+	mv.Spec.Group.Name = "g"
+	mv.Status.Phase = "CuttingOver"
+	cached, api := &movesReader{moves: []sqlv1alpha1.SQLDatabaseMove{mv}}, &movesReader{}
+	r := &Reconciler{APIReader: api, Moves: cached}
+	g := &sqlv1alpha1.SQLDatabaseGroup{}
+	g.Name = "g"
+	if !r.cutoverWaiting(context.Background(), g) {
+		t.Error("the group's move is cutting over: cutoverWaiting must be true")
+	}
+	if cached.lists != 1 || api.lists != 0 {
+		t.Errorf("lists: %d from the cache, %d from the API server; want 1 and 0", cached.lists, api.lists)
 	}
 }

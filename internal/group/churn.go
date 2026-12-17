@@ -118,7 +118,11 @@ const (
 // package, not the other way round). A list error reads as false: the normal requeue applies.
 func (r *Reconciler) cutoverWaiting(ctx context.Context, g *sqlv1alpha1.SQLDatabaseGroup) bool {
 	list := &sqlv1alpha1.SQLDatabaseMoveList{}
-	if err := r.reader().List(ctx, list, client.InNamespace(g.Namespace)); err != nil {
+	rd := r.Moves
+	if rd == nil {
+		rd = r.reader()
+	}
+	if err := rd.List(ctx, list, client.InNamespace(g.Namespace)); err != nil {
 		return false
 	}
 	for i := range list.Items {
