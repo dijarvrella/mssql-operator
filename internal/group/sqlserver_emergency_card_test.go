@@ -53,6 +53,9 @@ func TestSQLServerEmergencyCard(t *testing.T) {
 	set := itestSet(e, ins)
 	server := func(in *sqltest.Instance) string { return instanceset.PodName(set, in.Member) }
 	P, S, A := ins[0], ins[1], ins[2]
+	// statementBound: long enough to see how long a statement on S really takes (run 50168319435
+	// stopped REQUIRED = 0 and REMOVE REPLICA at 60 s).
+	const statementBound = 5 * time.Minute
 	okText := func(err error) string {
 		if err == nil {
 			return "ok"
@@ -83,6 +86,19 @@ func TestSQLServerEmergencyCard(t *testing.T) {
 	}
 	for i, v := range variants {
 		t.Run(v.name, func(t *testing.T) {
+			// A clean start: a statement a previous variant left hanging can keep a member's HADR
+			// worker busy (run 50168319435: CREATE AVAILABILITY GROUP then hung on b).
+			for _, in := range ins {
+				_ = in.Stop()
+				if err := in.Start(); err != nil {
+					t.Fatalf("start %s: %v", in.Member, err)
+				}
+			}
+			for _, in := range ins {
+				if err := in.WaitReady(3 * time.Minute); err != nil {
+					t.Fatalf("%s not ready: %v", in.Member, err)
+				}
+			}
 			database := fmt.Sprintf("OMS_ItestCard%d", i+1)
 			ag := DefaultAGName(database)
 			k := e.NewCase(t, "SQLOP-6 emergency card, "+v.name, ag, database, true)
@@ -129,7 +145,7 @@ func TestSQLServerEmergencyCard(t *testing.T) {
 			tAct := time.Now()
 			for _, s := range v.steps {
 				st := time.Now()
-				err := k.RunWithin(S, s.what, s.sql(ag, database), 60*time.Second)
+				err := k.RunWithin(S, s.what, s.sql(ag, database), statementBound)
 				res := "ok"
 				if err != nil {
 					res = sqltest.Describe(err)
