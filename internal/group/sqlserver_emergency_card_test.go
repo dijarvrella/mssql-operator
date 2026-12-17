@@ -1,0 +1,198 @@
+//go:build sqlserver
+
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package group
+
+import (
+	"fmt"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/dijarvrella/mssql-operator/internal/instanceset"
+	"github.com/dijarvrella/mssql-operator/internal/sqltest"
+)
+
+// TestSQLServerEmergencyCard is an observation (SQLOP-6, design 14 C25) of the manual emergency
+// card for production's layout: three replicas, REQUIRED 1, one copy asynchronous, and a member
+// lost for good. No operator runs. Each variant builds a fresh group, starts a writer, kills one
+// member (it is not started again until the variant ends), and runs one sequence of statements on
+// the survivor S by hand. Recorded per variant: each statement's result and time, the outage from
+// the kill to the first acknowledged write on S, acknowledged writes missing on S, S's error log,
+// and whether the asynchronous copy A follows S (and what it needed).
+//
+//   - card-6: P (primary) lost; on S: FORCE_FAILOVER_ALLOW_DATA_LOSS, then REQUIRED = 0 (the card's step 6)
+//   - force-remove: FORCE, then REMOVE REPLICA of P (design 14 C12's way for two replicas)
+//   - force-remove-required0: FORCE, REMOVE REPLICA of P, then REQUIRED = 0
+//   - required0-then-force: REQUIRED = 0 while S is still SECONDARY, then FORCE
+//   - card-5: S is already PRIMARY and its synchronous secondary P is lost; on S: REQUIRED = 0 (step 5)
+//   - card-5-remove: as card-5, but REMOVE REPLICA of P instead
+func TestSQLServerEmergencyCard(t *testing.T) {
+	e := sqltest.Load(t)
+	if !e.Enterprise() {
+		t.Skip("REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT needs Enterprise")
+	}
+	ins := e.Need(t, 3)[:3]
+	configureEndpoints(t, e.Instances)
+	set := itestSet(e, ins)
+	server := func(in *sqltest.Instance) string { return instanceset.PodName(set, in.Member) }
+	P, S, A := ins[0], ins[1], ins[2]
+	okText := func(err error) string {
+		if err == nil {
+			return "ok"
+		}
+		return sqltest.Describe(err)
+	}
+
+	type step struct {
+		what string
+		sql  func(ag, database string) string
+	}
+	force := step{"FORCE_FAILOVER_ALLOW_DATA_LOSS on S", func(ag, _ string) string { return ForceFailoverSQL(ag) }}
+	req0 := step{"REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT = 0 on S", func(ag, _ string) string { return SetRequiredSQL(ag, 0) }}
+	remove := step{"REMOVE REPLICA of the lost P on S", func(ag, _ string) string { return RemoveReplicaSQL(ag, server(P)) }}
+
+	variants := []struct {
+		name string
+		// primaryIsS: S leads the group and P is its synchronous secondary (step 5); else P leads.
+		primaryIsS bool
+		steps      []step
+	}{
+		{"card-6", false, []step{force, req0}},
+		{"force-remove", false, []step{force, remove}},
+		{"force-remove-required0", false, []step{force, remove, req0}},
+		{"required0-then-force", false, []step{req0, force}},
+		{"card-5", true, []step{req0}},
+		{"card-5-remove", true, []step{remove}},
+	}
+	for i, v := range variants {
+		t.Run(v.name, func(t *testing.T) {
+			database := fmt.Sprintf("OMS_ItestCard%d", i+1)
+			ag := DefaultAGName(database)
+			k := e.NewCase(t, "SQLOP-6 emergency card, "+v.name, ag, database, true)
+			order := []*sqltest.Instance{P, S, A}
+			if v.primaryIsS {
+				order = []*sqltest.Instance{S, P, A}
+			}
+			setupGroup(k, order, 20, 1)
+			lead := order[0]
+			k.Must(lead, "A made asynchronous", externalCluster+fmt.Sprintf(
+				"ALTER AVAILABILITY GROUP %s MODIFY REPLICA ON %s WITH (AVAILABILITY_MODE = ASYNCHRONOUS_COMMIT);", quoteName(ag), quoteString(server(A))))
+			k.WaitFor("A SYNCHRONIZING as asynchronous", time.Minute, func() (bool, string) {
+				r := e.Observe(lead, ag, database).Row(A.Member)
+				return r.Connected == "CONNECTED" && !r.Suspended, r.Connected + "/" + r.SyncState
+			})
+
+			var target atomic.Pointer[sqltest.Instance]
+			target.Store(lead)
+			w := sqltest.NewWriter(database, int64(i+1)*10_000_000, func() (sqltest.Conn, bool) { return target.Load().Conn(), true })
+			w.Start()
+			time.Sleep(5 * time.Second)
+			k.Step("before the loss", ins...)
+
+			t0 := time.Now()
+			if err := P.Kill(); err != nil {
+				k.Stop("kill: " + err.Error())
+			}
+			t.Cleanup(func() {
+				_ = P.Start()
+				_ = P.WaitReady(3 * time.Minute)
+			})
+			target.Store(S)
+			k.WaitFor("S reports itself DISCONNECTED from P (session timeout)", time.Minute, func() (bool, string) {
+				vw := e.Observe(S, ag, database)
+				if v.primaryIsS {
+					r := vw.Row(P.Member)
+					return r.Connected == "DISCONNECTED", r.Connected
+				}
+				return vw.Local().Connected == "DISCONNECTED", vw.Local().Connected
+			})
+			k.Number(v.name+": kill to S reporting DISCONNECTED", "%s", time.Since(t0).Round(100*time.Millisecond))
+			k.Step("after the loss, before any statement", S, A)
+
+			tAct := time.Now()
+			for _, s := range v.steps {
+				st := time.Now()
+				err := k.RunWithin(S, s.what, s.sql(ag, database), 60*time.Second)
+				res := "ok"
+				if err != nil {
+					res = sqltest.Describe(err)
+				}
+				k.Number(fmt.Sprintf("%s: %s", v.name, s.what), "%s after %s", res, time.Since(st).Round(10*time.Millisecond))
+				k.Step("after "+s.what, S, A)
+			}
+
+			var ack time.Time
+			for ack.IsZero() && time.Since(tAct) < 2*time.Minute {
+				time.Sleep(200 * time.Millisecond)
+				for _, a := range w.Acks() {
+					if a.At.After(t0) && a.Host == S.Conn().Host {
+						ack = a.At
+						break
+					}
+				}
+			}
+			if ack.IsZero() {
+				o := w.OutageIn(tAct, time.Now())
+				k.Number(v.name+": writes on S", "NONE within 2 min of the first statement (%d failed attempts, errors %v)", o.Failed, o.ErrorCounts)
+			} else {
+				k.Number(v.name+": first statement to first acknowledged write on S", "%s", ack.Sub(tAct).Round(100*time.Millisecond))
+				k.Number(v.name+": write outage (kill to first acknowledged write on S)", "%s", ack.Sub(t0).Round(100*time.Millisecond))
+			}
+
+			// Does A follow S?
+			follow := func() (bool, string) {
+				r := e.Observe(S, ag, database).Row(A.Member)
+				return r.Connected == "CONNECTED" && !r.Suspended && (r.SyncState == "SYNCHRONIZING" || r.SyncState == "SYNCHRONIZED"),
+					fmt.Sprintf("%s/%s suspended=%v(%s) role %s", r.Connected, r.SyncState, r.Suspended, r.SuspendReason, r.Role)
+			}
+			time.Sleep(10 * time.Second)
+			ok, how := follow()
+			k.Number(v.name+": A as S shows it 10 s after the last statement", "%s", how)
+			if !ok {
+				k.Number(v.name+": SET ROLE = SECONDARY on A", "%s", okText(k.RunWithin(A, "SET ROLE = SECONDARY on A", SetRoleSecondarySQL(ag), 60*time.Second)))
+				time.Sleep(3 * time.Second)
+				k.Number(v.name+": RESUME on A", "%s", okText(k.RunWithin(A, "RESUME on A", ResumeSQL(database), 60*time.Second)))
+				st := time.Now()
+				for ok = false; !ok && time.Since(st) < time.Minute; {
+					time.Sleep(time.Second)
+					ok, how = follow()
+				}
+				k.Number(v.name+": A after SET ROLE and RESUME", "%s (%s)", how, time.Since(st).Round(time.Second))
+			}
+			k.Step("end", S, A)
+
+			w.Stop()
+			missing, unacked, err := sqltest.Missing(S.Conn(), database, w.Acks())
+			if err != nil {
+				k.Number(v.name+": ledger check on S", "%s", sqltest.Describe(err))
+			} else {
+				k.Number(v.name+": acknowledged writes", "%d", len(w.Acks()))
+				k.Number(v.name+": acknowledged writes missing on S", "%d", len(missing))
+				k.Number(v.name+": rows on S never acknowledged", "%d", unacked)
+				if len(missing) > 0 {
+					k.Failf("%s: %d acknowledged writes missing on S, first %v", v.name, len(missing), missing[:min(5, len(missing))])
+				}
+			}
+			lines, lerr := e.ErrorLog(S, t0, "quorum", "Recovery completed", "PRIMARY_", "RESOLVING", "changing roles", "lacks", "required", "REQUIRED", "Error: 41", "Error: 35", "Error: 98")
+			k.Note("%s: S error log since the kill%s:\n%s", v.name, lerr, strings.Join(lines, "\n"))
+			k.Observed(v.name)
+		})
+	}
+}
