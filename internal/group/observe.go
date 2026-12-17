@@ -18,6 +18,7 @@ package group
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -350,15 +351,68 @@ func (c *SnapshotCache) SnapshotMember(ctx context.Context, t instanceset.Target
 			case <-ch:
 				continue // its result, when no Invalidate came during it; else a read of our own
 			case <-ctx.Done():
-				return nil, ctx.Err()
+				return nil, c.leave(ctx, e, ch)
 			}
 		}
 		ch := make(chan struct{})
 		gen := e.gen
 		e.inflight = ch
 		e.mu.Unlock()
-		return c.read(ctx, e, ch, gen, t, member)
+		// The check runs to its own bound (Pool.Snapshot) and records its result; a caller whose
+		// context ends first leaves it: the driver does not end the read of a hung member with the
+		// context.
+		type result struct {
+			snap *MemberSnapshot
+			err  error
+		}
+		done := make(chan result, 1)
+		go func() {
+			snap, err := c.read(context.WithoutCancel(ctx), e, ch, gen, t, member)
+			done <- result{snap, err}
+		}()
+		select {
+		case x := <-done:
+			return x.snap, x.err
+		case <-ctx.Done():
+			return nil, c.leave(ctx, e, ch)
+		}
 	}
+}
+
+// errNotWaitedFor is the cause of a context that ends because its member is the one in question of an
+// automatic failover (readMember), not because the caller gave up for reasons of its own.
+var errNotWaitedFor = errors.New("the member in question of an automatic failover is not waited for")
+
+// leave is what a caller gets whose context ended before the host's check did. With the cause
+// errNotWaitedFor the host counts as failing while that check runs, so the next callers do not
+// wait for it in turn; the check's own result replaces this.
+func (c *SnapshotCache) leave(ctx context.Context, e *cacheEntry, ch chan struct{}) error {
+	err := &CheckError{Reason: CheckTimeout, Phase: "query", Err: ctx.Err()}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.inflight == ch && e.err == nil && errors.Is(context.Cause(ctx), errNotWaitedFor) {
+		e.snap, e.err, e.at = nil, err, time.Time{}
+	}
+	return err
+}
+
+// LastFailed: the host's last check failed, or is still running after a caller stopped waiting.
+func (c *SnapshotCache) LastFailed(host string) bool {
+	e := c.entry(host)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.err != nil && !IsContended(e.err)
+}
+
+// Unfinished: err is not a failed check of the member but a check that has not ended (the caller
+// stopped waiting): its last finished check answered. The pass holds as for a first failed check;
+// the check ends within its bound and is recorded then.
+func (c *SnapshotCache) Unfinished(member, host string, err error) bool {
+	if err == nil || IsContended(err) {
+		return false
+	}
+	failing, _, _, known := c.CheckState(member, host)
+	return known && !failing
 }
 
 // read runs one check of t for SnapshotMember (e.inflight is ch) and stores its result.

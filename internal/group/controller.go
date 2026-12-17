@@ -216,6 +216,8 @@ type Reconciler struct {
 	noPrimaryAt map[string]time.Time
 	budget      map[string]map[string]time.Time
 	passes      map[string]stepPass
+	// failWatch notices a lost primary between passes (failoverwatch.go); nil = passes only.
+	failWatch *failoverWatch
 	// CheckGrace (--member-check-grace) and CheckSlow (--member-check-slow) configure the member
 	// check of the snapshot cache SetupWithManager builds (SQLOP-21).
 	CheckGrace time.Duration
@@ -404,11 +406,13 @@ func (r *Reconciler) reconcileOnce(ctx context.Context, req ctrl.Request) (out c
 	if err := r.reader().Get(ctx, req.NamespacedName, g); err != nil {
 		if apierrors.IsNotFound(err) {
 			r.forgetHashes(req.NamespacedName)
+			r.failWatch.forget(req.NamespacedName)
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if !g.DeletionTimestamp.IsZero() {
 		r.forgetHashes(req.NamespacedName)
+		r.failWatch.forget(req.NamespacedName)
 		return ctrl.Result{}, r.handleDeletion(ctx, g)
 	}
 	if !controllerutil.ContainsFinalizer(g, Finalizer) {
@@ -456,6 +460,8 @@ func (r *Reconciler) reconcileOnce(ctx context.Context, req ctrl.Request) (out c
 	if err := r.observe(ctx, st); err != nil {
 		return ctrl.Result{}, err
 	}
+	r.watchFailover(st)
+	defer r.watchFailover(st) // again with what the pass did (a new primary, a transition)
 	if res, err, held := r.holdPass(ctx, st); held {
 		return res, err
 	}
@@ -527,7 +533,7 @@ func (r *Reconciler) reconcileOnce(ctx context.Context, req ctrl.Request) (out c
 			requeue = 10 * time.Second
 		}
 	}
-	return ctrl.Result{RequeueAfter: requeue}, nil
+	return ctrl.Result{RequeueAfter: requeue, Priority: r.requeuePriority(st)}, nil
 }
 
 func (r *Reconciler) invalid(ctx context.Context, st *state, msg string) (ctrl.Result, error) {
@@ -682,7 +688,7 @@ func (r *Reconciler) observe(ctx context.Context, st *state) error {
 			// last success (review of #57): past it the member is not observed, as after failures,
 			// and the group reports MemberCheckContended.
 			if !extra && !st.unrecorded && !instanceset.IsJoining(st.set, m) {
-				if r.Snapshots.Held(st.memberID(m), t.Host) {
+				if r.Snapshots.Held(st.memberID(m), t.Host) || r.Snapshots.Unfinished(st.memberID(m), t.Host, err) {
 					st.held = append(st.held, m)
 				} else {
 					// past the grace (only a member that could be held can be past it; a Joining
@@ -736,7 +742,7 @@ func (r *Reconciler) holdPass(ctx context.Context, st *state) (res ctrl.Result, 
 			}
 			return ctrl.Result{}, err, true
 		}
-		return ctrl.Result{RequeueAfter: r.heldRecheckAfter(st)}, nil, true
+		return ctrl.Result{RequeueAfter: r.heldRecheckAfter(st), Priority: r.requeuePriority(st)}, nil, true
 	}
 	r.failingCondition(st)
 	return ctrl.Result{}, nil, false
@@ -2218,14 +2224,14 @@ func (st *state) primaryRequired() int32 {
 }
 
 // ownLagging: member m's own row, read now, shows it CONNECTED to a primary but not SYNCHRONIZED
-// or suspended (an empty synchronization state is no evidence either way).
+// or suspended (an empty synchronization state is no evidence either way), or asynchronous.
 func (st *state) ownLagging(m string) bool {
 	s := st.snaps[m]
 	if s == nil || s.Groups[st.ag] == nil {
 		return false
 	}
 	l := s.Groups[st.ag].Local()
-	return l.Connected == connCONNECTED && (l.Suspended || (l.SyncState != "" && l.SyncState != stateSYNCED))
+	return l.Mode == modeAsync || l.Connected == connCONNECTED && (l.Suspended || (l.SyncState != "" && l.SyncState != stateSYNCED))
 }
 
 // watchEpoch checks the recorded primary's sequence number against the last one seen (persisted,

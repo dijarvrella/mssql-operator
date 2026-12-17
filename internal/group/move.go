@@ -433,6 +433,13 @@ func (r *Reconciler) promote(ctx context.Context, st *state, t *sqlv1alpha1.Grou
 	if !toOK || toRow.LastHardened == "" {
 		problems = append(problems, "the target's own last_hardened_lsn cannot be read")
 	}
+	if t.Kind == KindFailover {
+		// SQLOP-6: read again right before the statement; FORCE_FAILOVER is never sent to an
+		// asynchronous copy
+		if why := st.notSynchronousCommit(to); why != "" {
+			problems = append(problems, why)
+		}
+	}
 	for _, c := range t.Candidates {
 		if c == to || c == from {
 			continue

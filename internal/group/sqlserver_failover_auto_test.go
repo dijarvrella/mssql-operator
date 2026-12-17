@@ -93,6 +93,10 @@ func (x *autoExec) records() []stmtRecord {
 //	C. container killed with the pod IP kept (a node lost: no RST, dials time out), started later;
 //	D. a short hang (paused 3 s): no failover;
 //	E. the primary cut from its peers only (the operator still reaches it): no failover; recorded;
+//	G. with the copy that would win the tie switched to ASYNCHRONOUS_COMMIT moments before the
+//	   primary is killed (the status still calls it promotable): the synchronous copy is promoted,
+//	   never the asynchronous one (production since 2026-12-15 has one asynchronous copy per group);
+//	   what that leaves the group with is recorded; run before F;
 //	F. a long hang (paused until every group failed over): failover; the old primary returns still
 //	   believing it is PRIMARY and is demoted (OFFLINE, then SET ROLE only if it holds nothing
 //	   beyond the fork).
@@ -202,6 +206,19 @@ func TestSQLServerOperatorAutomaticFailover(t *testing.T) {
 	}
 	defer loops.Wait()
 	defer stopLoops()
+	// The failover watch runs as in the operator (failoverwatch.go): it queues a group whose primary
+	// looks lost. Without it a Healthy group is looked at every 30 s only.
+	r.failWatch = newFailoverWatch(pool, r.Snapshots.Invalidate)
+	r.failWatch.wake = func(key types.NamespacedName) {
+		for i, gr := range groups {
+			if gr.name == key.Name && kicks[i] != nil {
+				select {
+				case kicks[i] <- struct{}{}:
+				default:
+				}
+			}
+		}
+	}
 	kickAll := func() {
 		for _, c := range kicks {
 			select {
@@ -262,6 +279,11 @@ func TestSQLServerOperatorAutomaticFailover(t *testing.T) {
 		})
 		startLoop(i, gr.key)
 	}
+	loops.Add(1)
+	go func() {
+		defer loops.Done()
+		r.failWatch.run(ctx)
+	}()
 
 	get := func(gr *grp) *sqlv1alpha1.SQLDatabaseGroup {
 		cur := &sqlv1alpha1.SQLDatabaseGroup{}
@@ -576,6 +598,105 @@ func TestSQLServerOperatorAutomaticFailover(t *testing.T) {
 		}
 	}
 
+	// asyncCase is case G. The writers pause around the kill so both copies stand at the same LSN:
+	// the choice is then the tie-break, which prefers the copy that is made asynchronous.
+	asyncCase := func() {
+		const name = "G one copy asynchronous"
+		oldName := primaryMember()
+		old := e.Member(oldName)
+		others := otherThan(ins, oldName)
+		async, syn := others[0], others[1]
+		if syn.Member == ins[0].Member || (async.Member != ins[0].Member && syn.Member < async.Member) {
+			async, syn = syn, async // ins[0] is the preferred primary; else the first name wins
+		}
+		mode := func(m *sqltest.Instance, mode string) string {
+			return externalCluster + fmt.Sprintf("ALTER AVAILABILITY GROUP %%s MODIFY REPLICA ON %s WITH (AVAILABILITY_MODE = %s);", quoteString(e.Observe(m, groups[0].ag, "").Local().Server), mode)
+		}
+		toAsync, toSync := mode(async, modeAsync), mode(async, "SYNCHRONOUS_COMMIT")
+		modes := func(in *sqltest.Instance, gr *grp) string {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			var s string
+			err := sqltest.QueryRow(ctx, in.Conn(), "master", fmt.Sprintf(`SELECT (SELECT STRING_AGG(CONCAT(ar.replica_server_name, N'=', ar.availability_mode_desc), N', ')
+ FROM sys.availability_replicas ar JOIN sys.availability_groups ag ON ag.group_id = ar.group_id WHERE ag.name = %s)
+ + N'; own is_failover_ready=' + ISNULL((SELECT MAX(CAST(cs.is_failover_ready AS nvarchar(5))) FROM sys.dm_hadr_database_replica_cluster_states cs
+ JOIN sys.dm_hadr_availability_replica_states rs ON rs.replica_id = cs.replica_id AND rs.is_local = 1 WHERE cs.database_name = %s), N'NULL')`, quoteString(gr.ag), quoteString(gr.database)), &s)
+			if err != nil {
+				return sqltest.Describe(err)
+			}
+			return s
+		}
+		gens := map[string]int64{}
+		for _, gr := range groups {
+			gr.w.Stop()
+		}
+		time.Sleep(2 * time.Second)
+		for _, gr := range groups {
+			gens[gr.name] = get(gr).Status.Generation
+			k.Must(old, "a person makes the copy on "+async.Member+" asynchronous", fmt.Sprintf(toAsync, quoteName(gr.ag)))
+		}
+		for _, gr := range groups {
+			flag := ""
+			for _, rs := range get(gr).Status.Replicas {
+				flag += fmt.Sprintf(" %s=%v", rs.Member, rs.Promotable)
+			}
+			k.Note("%s: %s promotable in status right before the kill:%s; %s says %s", name, gr.name, flag, async.Member, modes(async, gr))
+		}
+		t0 := time.Now()
+		if err := old.Kill(); err != nil {
+			k.Stop("kill: " + err.Error())
+		}
+		promoted := waitAll(name+": automatic promotion", 3*time.Minute, func(c *sqlv1alpha1.SQLDatabaseGroup) bool {
+			return c.Status.Generation > gens[c.Name] && c.Status.Primary != "" && c.Status.Primary != oldName
+		})
+		for _, gr := range groups {
+			p := get(gr).Status.Primary
+			k.Number(fmt.Sprintf("%s: %s failure to new primary recorded (%s -> %s, asynchronous copy on %s)", name, gr.name, oldName, p, async.Member), "%s", promoted[gr.name].Round(100*time.Millisecond))
+			if p != syn.Member {
+				k.Failf("%s: %s promoted %s, want the synchronous copy on %s", name, gr.name, p, syn.Member)
+			}
+			k.Number(name+": "+gr.name+" after the failover, "+syn.Member+" says", "%s", modes(syn, gr))
+			k.Number(name+": "+gr.name+" after the failover, "+async.Member+" says", "%s", modes(async, gr))
+		}
+		for _, s := range rec.records() {
+			if s.Kind == kForce && s.At.After(t0) && s.Member == async.Member {
+				k.Failf("%s: FORCE_FAILOVER sent to the asynchronous copy on %s", name, async.Member)
+			}
+		}
+		time.Sleep(20 * time.Second) // let the resynchronization run
+		for i, gr := range groups {
+			w := sqltest.ProbeWrite(syn.Conn(), gr.database, int64(50_000_000+i), 5*time.Second)
+			k.Number(name+": "+gr.name+" write with only the asynchronous copy left, 20 s later", "%s", w.String())
+		}
+		t1 := time.Now()
+		for _, gr := range groups {
+			if err := k.Run(syn, "a person makes the copy on "+async.Member+" synchronous again", fmt.Sprintf(toSync, quoteName(gr.ag))); err != nil {
+				k.Failf("%s: %s", name, sqltest.Describe(err))
+			}
+			gr.w.Start()
+		}
+		for _, gr := range groups {
+			var ack time.Time
+			for ack.IsZero() && time.Since(t1) < time.Minute {
+				time.Sleep(200 * time.Millisecond)
+				ack = firstAckOn(gr.w, t1, hostOf[syn.Member])
+			}
+			if ack.IsZero() {
+				k.Failf("%s: %s: no acknowledged write within 1 min of the copy being synchronous again", name, gr.name)
+				continue
+			}
+			k.Number(name+": "+gr.name+" copy synchronous again to first acknowledged write", "%s", ack.Sub(t1).Round(100*time.Millisecond))
+		}
+		if err := old.Start(); err != nil {
+			k.Stop("start: " + err.Error())
+		}
+		if err := old.WaitReady(3 * time.Minute); err != nil {
+			k.Stop("old primary not ready: " + err.Error())
+		}
+		setIP(old.Member, old.Conn().Host)
+		waitAll(name+": old primary back, every group Healthy", 6*time.Minute, healthy)
+	}
+
 	failoverCase("A primary killed, pod deleted", func(old *sqltest.Instance) {
 		if err := old.Kill(); err != nil {
 			k.Stop("kill: " + err.Error())
@@ -644,6 +765,8 @@ func TestSQLServerOperatorAutomaticFailover(t *testing.T) {
 			k.Stop("connect: " + err.Error())
 		}
 	})
+
+	asyncCase()
 
 	failoverCase("F primary hangs until every group failed over, then returns", func(old *sqltest.Instance) {
 		if err := old.Pause(); err != nil {

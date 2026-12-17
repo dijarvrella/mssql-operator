@@ -195,6 +195,9 @@ type fakeCluster struct {
 	// the same sys.availability_replicas.session_timeout). A replica without an entry has SQL
 	// Server's default, 10.
 	timeouts map[string]map[string]int32
+	// hang: reads of these hosts answer only once the channel is closed (a paused server),
+	// whatever their context says.
+	hang map[string]chan struct{}
 	// seedPressureReads counts SeedPressureSQL reads per host (SQLOP-24).
 	seedPressureReads map[string]int
 	// copySeed answers CopySeedingSQL per replica server: the automatic seeding row
@@ -866,7 +869,31 @@ func (c *fakeCluster) primaryOf(ag string) *fakeMember {
 	return nil
 }
 
+// waitHang blocks while the host hangs.
+func (c *fakeCluster) waitHang(host string) {
+	c.mu.Lock()
+	ch := c.hang[host]
+	c.mu.Unlock()
+	if ch != nil {
+		<-ch
+	}
+}
+
+// Roles is the failover watch's probe.
+func (c *fakeCluster) Roles(ctx context.Context, t instanceset.Target) (map[string]LocalRole, error) {
+	snap, err := c.Snapshot(ctx, t)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]LocalRole{}
+	for ag, gi := range snap.Groups {
+		out[ag] = LocalRole{Role: gi.LocalRole, Connected: gi.Local().Connected}
+	}
+	return out, nil
+}
+
 func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*MemberSnapshot, error) {
+	c.waitHang(t.Host)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.snapshots++
@@ -1036,7 +1063,7 @@ func (c *fakeCluster) tryWrite(ag string) error {
 		if o == nil || o == p || o.down || c.disconnect[s] || o.ags[ag] == nil {
 			continue
 		}
-		if a := o.ags[ag]; a.role == roleSECONDARY && !a.suspended && c.seedDone {
+		if a := o.ags[ag]; a.role == roleSECONDARY && !a.suspended && c.seedDone && !c.async[s] {
 			synced++
 		}
 	}

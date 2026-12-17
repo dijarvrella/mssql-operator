@@ -91,6 +91,9 @@ const (
 	// member that does not answer in it counts as not read (a hung primary must not stall the
 	// decision for the 10 s read bound twice; run 47415174159).
 	failoverReadBound = 4 * time.Second
+	// failoverFailingWait: how long a pass waits for the member in question when its last check
+	// failed. Not used by the decision's own fresh reads (refreshFailover).
+	failoverFailingWait = 500 * time.Millisecond
 	// failoverHeldRecheck: a held recorded primary is checked again this soon while automatic
 	// failover is active (heldRecheck is 10 s), so the peers' evidence is seen promptly.
 	failoverHeldRecheck = 2 * time.Second
@@ -218,8 +221,20 @@ func (r *Reconciler) failoverTarget(st *state) failoverChoice {
 			promotable[rs.Member] = true
 		}
 	}
+	// named in every refusal: an asynchronous copy never had its flag, or lost it on an earlier pass
+	var notSync []string
+	for _, m := range st.members {
+		if m == rec || st.snaps[m] == nil || st.snaps[m].Groups[st.ag] == nil {
+			continue
+		}
+		if why := st.notSynchronousCommit(m); why != "" {
+			notSync = append(notSync, why)
+			delete(promotable, m)
+		}
+	}
+	modes := suffix("; ", strings.Join(notSync, "; "))
 	if len(promotable) == 0 {
-		return failoverChoice{why: fmt.Sprintf("no copy was SYNCHRONIZED on %s with REQUIRED >= 1 at its last observation (status.replicas[].promotable), so none provably holds every acknowledged write", rec), blocked: true}
+		return failoverChoice{why: fmt.Sprintf("no copy was SYNCHRONIZED on %s with REQUIRED >= 1 at its last observation (status.replicas[].promotable), so none provably holds every acknowledged write%s", rec, modes), blocked: true}
 	}
 	at := st.orig.Status.PromotableObservedAt
 	if at == nil {
@@ -260,7 +275,7 @@ func (r *Reconciler) failoverTarget(st *state) failoverChoice {
 		parts = append(parts, fmt.Sprintf("%s=%s%s", m, l, mark))
 	}
 	sort.Strings(others)
-	evidence := fmt.Sprintf("own last_hardened_lsn: %s; promotable confirmed by %s at %s", strings.Join(parts, " "), rec, at.UTC().Format(time.RFC3339))
+	evidence := fmt.Sprintf("own last_hardened_lsn: %s; promotable confirmed by %s at %s", strings.Join(parts, " "), rec, at.UTC().Format(time.RFC3339)) + modes
 	best := ""
 	for _, m := range others {
 		if promotable[m] && (best == "" || CompareLSN(lsns[m], lsns[best]) > 0) {
@@ -268,13 +283,13 @@ func (r *Reconciler) failoverTarget(st *state) failoverChoice {
 		}
 	}
 	if best == "" {
-		return failoverChoice{evidence: evidence, why: "no promotable copy is among the members that answered", blocked: true}
+		return failoverChoice{evidence: evidence, why: "no promotable copy is among the members that answered" + modes, blocked: true}
 	}
 	for _, m := range others {
 		if !promotable[m] && CompareLSN(lsns[m], lsns[best]) > 0 {
 			return failoverChoice{evidence: evidence, blocked: true, why: fmt.Sprintf(
-				"copy %s, which %s did not confirm SYNCHRONIZED, is ahead of the most advanced promotable copy %s (%s > %s): the promotable flags are stale and promoting %s could lose acknowledged writes; a person decides",
-				m, rec, best, lsns[m], lsns[best], best)}
+				"copy %s, which %s did not confirm SYNCHRONIZED, is ahead of the most advanced promotable copy %s (%s > %s): the promotable flags are stale and promoting %s could lose acknowledged writes; a person decides%s",
+				m, rec, best, lsns[m], lsns[best], best, modes)}
 		}
 	}
 	// Among the promotable copies at the maximum LSN: the preferred primary, then the name, that
@@ -307,6 +322,34 @@ func (r *Reconciler) failoverTarget(st *state) failoverChoice {
 		}
 	}
 	return failoverChoice{target: target, others: rest, lsn: lsns[target], evidence: evidence}
+}
+
+// notSynchronousCommit is why copy m is not a failover target by its availability mode ("" = it may
+// be one). The mode comes from the members' own reads of this pass (the decision's fresh reads, and
+// again before every FORCE_FAILOVER), never from status: a copy a person just made asynchronous
+// still carries the promotable flag of the pass before, and a primary does not wait for it. The
+// copy itself must say SYNCHRONOUS_COMMIT, and no other member that answered may say otherwise.
+func (st *state) notSynchronousCommit(m string) string {
+	own := ""
+	if s := st.snaps[m]; s != nil && s.Groups[st.ag] != nil {
+		own = s.Groups[st.ag].Local().Mode
+	}
+	if own != modeSync {
+		return fmt.Sprintf("%s reports its own availability mode %s", m, nz(own, "unknown"))
+	}
+	for _, o := range st.members {
+		if ri, ok := st.followerState(o, m); ok && ri.Mode == modeAsync {
+			return fmt.Sprintf("%s shows %s as %s", o, m, modeAsync)
+		}
+	}
+	return ""
+}
+
+func suffix(sep, s string) string {
+	if s == "" {
+		return ""
+	}
+	return sep + s
 }
 
 // setFailoverCond writes a failover condition with the given transition time (zero: the
@@ -343,14 +386,25 @@ func (r *Reconciler) heldRecheckAfter(st *state) time.Duration {
 }
 
 // readMember reads member m's snapshot through the cache. The member in question of an automatic
-// failover (the recorded primary whose last check failed, while automatic failover is active; the
-// old primary of a failover in progress) is read with failoverReadBound instead of the 10 s read
-// bound: a hung primary must not cost 10 s per read and pass while every other step waits
-// (real-SQL run 47425454499, cases C and F).
+// failover is not waited for as long as any other (real-SQL runs 47425454499 and 47500628220, cases
+// C and F: a hung primary cost every pass 10-15 s):
+//   - the old primary of a failover in progress, and the recorded primary once its last check
+//     failed or the failover watch sees it lost: failoverReadBound, or failoverFailingWait when its
+//     last check failed (the check goes on and its result serves the next pass);
+//   - the recorded primary otherwise: until the failover watch sees it lost.
 func (r *Reconciler) readMember(ctx context.Context, st *state, m string, t instanceset.Target) (*MemberSnapshot, error) {
-	if r.failoverShortRead(st, m, t.Host) {
-		rctx, cancel := context.WithTimeout(ctx, failoverReadBound)
+	switch {
+	case r.failoverShortRead(st, m, t.Host):
+		bound := failoverReadBound
+		if r.Snapshots.LastFailed(t.Host) {
+			bound = failoverFailingWait
+		}
+		rctx, cancel := context.WithTimeoutCause(ctx, bound, errNotWaitedFor)
 		defer cancel()
+		return r.Snapshots.SnapshotMember(rctx, t, st.memberID(m))
+	case m == st.g.Status.Primary:
+		rctx, done := r.failWatch.untilLost(ctx, st.key())
+		defer done()
 		return r.Snapshots.SnapshotMember(rctx, t, st.memberID(m))
 	}
 	return r.Snapshots.SnapshotMember(ctx, t, st.memberID(m))
@@ -367,7 +421,11 @@ func (r *Reconciler) failoverShortRead(st *state, m, host string) bool {
 		return false
 	}
 	failing, _, _, _ := r.Snapshots.CheckState(st.memberID(m), host)
-	return failing
+	return failing || r.failWatch.isLost(st.key())
+}
+
+func (st *state) key() types.NamespacedName {
+	return types.NamespacedName{Namespace: st.g.Namespace, Name: st.g.Name}
 }
 
 // groupKey names the group in the operator's in-memory failover state.
@@ -547,7 +605,11 @@ func (r *Reconciler) refreshFailover(ctx context.Context, st *state) {
 		}
 		n++
 		go func(m string, t instanceset.Target) {
-			rctx, cancel := context.WithTimeout(ctx, failoverReadBound)
+			var cause error
+			if m == st.g.Status.Primary {
+				cause = errNotWaitedFor
+			}
+			rctx, cancel := context.WithTimeoutCause(ctx, failoverReadBound, cause)
 			defer cancel()
 			r.Snapshots.Invalidate(t.Host)
 			snap, err := r.Snapshots.SnapshotMember(rctx, t, st.memberID(m))

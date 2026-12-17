@@ -86,6 +86,9 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 			r.Query = pool
 		}
 	}
+	if p, ok := r.Query.(RoleProber); ok && r.AllowAutomaticFailover {
+		r.failWatch = newFailoverWatch(p, r.Snapshots.Invalidate)
+	}
 	req, err := labels.NewRequirement(LabelGroup, selection.Exists, nil)
 	if err != nil {
 		return err
@@ -135,7 +138,11 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		}
 		return nil
 	})
-	return ctrl.NewControllerManagedBy(mgr).
+	b := ctrl.NewControllerManagedBy(mgr)
+	if r.failWatch != nil {
+		b = b.WatchesRawSource(source.Func(r.startFailoverWatch))
+	}
+	return b.
 		// SQLOP-33: the pass's own status patch (lastObserved, lastHardenedLSN) does not queue the
 		// group again; the periodic requeue (30 s healthy, 10 s otherwise) reads them.
 		For(&sqlv1alpha1.SQLDatabaseGroup{}, builder.WithPredicates(IgnoreObservationOnly())).
