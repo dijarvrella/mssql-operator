@@ -64,7 +64,10 @@ func TestSQLOP33ObservationOnly(t *testing.T) {
 			g.ManagedFields = []metav1.ManagedFieldsEntry{{Manager: "x"}}
 			g.Status.LastObserved = &t1
 		},
-		"lastObserved cleared":    func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Status.LastObserved = nil },
+		"lastObserved cleared": func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Status.LastObserved = nil },
+		"promotableObservedAt": func(g *sqlv1alpha1.SQLDatabaseGroup) {
+			g.Status.LastObserved, g.Status.PromotableObservedAt = &t1, &t1
+		},
 		"hardened of one replica": func(g *sqlv1alpha1.SQLDatabaseGroup) { g.Status.Replicas[0].LastHardenedLSN = "" },
 	}
 	for name, mut := range dropped {

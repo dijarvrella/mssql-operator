@@ -52,6 +52,7 @@ func withoutObservation(g *sqlv1alpha1.SQLDatabaseGroup) *sqlv1alpha1.SQLDatabas
 	c.ResourceVersion = ""
 	c.ManagedFields = nil
 	c.Status.LastObserved = nil
+	c.Status.PromotableObservedAt = nil // SQLOP-6: written by every pass that reads the primary as PRIMARY
 	for i := range c.Status.Replicas {
 		c.Status.Replicas[i].LastHardenedLSN = ""
 	}
