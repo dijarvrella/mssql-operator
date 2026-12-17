@@ -709,7 +709,8 @@ beyond the fork LSN, else `StaleHoldsBeyondFork` for a person; the two-primaries
   (`FailoverNeedsPerson`) at once and says so. When the old primary answers again (restarted in place or a new pod,
   within the 2 min of the confirmation) it counts as the second synchronous copy and the failover runs. Ending the
   outage without it needs re-protection (design 19 section 5: `REMOVE REPLICA` of the lost copy, which accepts
-  writes on one copy), not built. While a member's copies are asynchronous, its groups have no automatic failover for
+  writes on one copy), not built. The manual sequence that ends such an outage without losing an acknowledged write
+  is recorded in 14 C26: the lost replica out of the synchronous set first, then REQUIRED = 0. While a member's copies are asynchronous, its groups have no automatic failover for
   a server that is lost for good.
 - A primary cut off from its peers but still reachable by the operator is read as PRIMARY: nothing triggers,
   its commits fail (REQUIRED 1) and the outage lasts until the network heals (real-SQL case E records it). A
