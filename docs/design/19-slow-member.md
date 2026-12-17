@@ -194,8 +194,8 @@ The **tier** is slow in a window when at least two members could be judged and L
 3. **Short stalls: a second signal, report only. PROVISIONAL.** 4 of 5 one-minute windows cannot see a disk that stops
    for seconds. On 2026-12-17, with b synchronous again from 19:09Z to 19:57Z, commits waited on average 109 ms on a and
    155 ms on c in the 8 s sample of 19:22:14Z, and 238 ms on a (longest wait 1257 ms) in the one of 19:56:18Z; the
-   samples of that hour were mostly at 10-40 ms. b's own `WRITELOG` averaged 11.9 and 11.2 ms then, 1-2 ms otherwise, because
-   thousands of fast writes hide the stop in the average. The rule: a 10 s interval in which m's secondary-log latency is
+   samples of that hour were mostly at 10-40 ms. b's own `WRITELOG` averaged 11.9 and 11.2 ms then
+   (median by the minute that evening: 1.3 ms), because thousands of fast writes hide the stop in the average. The rule: a 10 s interval in which m's secondary-log latency is
    at least 10 ms and 4 x the peers' median, and a host with synchronous copies on m waited at least 100 ms per commit in
    the same or the next interval. Intervals within 60 s are one stall; two stalls in an hour give the event
    `MemberStalls` and `memberHealth[].stalls`. It never changes the verdict. Missing readings, the interval after one,
