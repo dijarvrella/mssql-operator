@@ -47,12 +47,13 @@ func TestCommitPathVerdicts(t *testing.T) {
 		cp               commitPath
 		covered, healthy bool
 	}{
-		"no async copy":               {commitPath{synced: []string{"a", "c"}, required: 1}, false, false},
-		"async, standby synchronized": {commitPath{async: []string{"b"}, synced: []string{"c"}, required: 1}, true, true},
-		"async suspended":             {commitPath{async: []string{"b"}, lagging: []string{"b"}, synced: []string{"c"}, required: 1}, true, false},
-		"async, standby behind":       {commitPath{async: []string{"b"}, behind: 1, required: 1}, false, false},
-		"all async, REQUIRED 0":       {commitPath{async: []string{"b", "c"}}, false, false},
-		"fewer than REQUIRED":         {commitPath{async: []string{"b"}, synced: []string{"c"}, required: 2}, false, false},
+		"no async copy":                    {commitPath{synced: []string{"a", "c"}, required: 1}, false, false},
+		"async, standby synchronized":      {commitPath{async: []string{"b"}, synced: []string{"c"}, required: 1}, true, true},
+		"async suspended":                  {commitPath{async: []string{"b"}, lagging: []string{"b"}, synced: []string{"c"}, required: 1}, true, false},
+		"async, standby behind":            {commitPath{async: []string{"b"}, behind: 1, required: 1}, false, false},
+		"async, one standby of two behind": {commitPath{async: []string{"b"}, synced: []string{"c"}, behind: 1, required: 1}, false, false},
+		"all async, REQUIRED 0":            {commitPath{async: []string{"b", "c"}}, false, false},
+		"fewer than REQUIRED":              {commitPath{async: []string{"b"}, synced: []string{"c"}, required: 2}, false, false},
 	} {
 		if c.cp.covered() != c.covered || c.cp.healthy() != c.healthy {
 			t.Errorf("%s: covered=%v healthy=%v", name, c.cp.covered(), c.cp.healthy())
