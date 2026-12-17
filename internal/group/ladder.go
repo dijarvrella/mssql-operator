@@ -1491,7 +1491,7 @@ func (r *Reconciler) resync(ctx context.Context, st *state, t *sqlv1alpha1.Group
 			}
 		}
 		if held := r.now().Sub(t.SettledSince.Time); held < r.resyncSettle() {
-			setCond(g, CondMove, metav1.ConditionTrue, "Settling", fmt.Sprintf("%s -> %s: every replica SYNCHRONIZED on %s for %s; Done after %s", from, to, to, held.Round(time.Second), r.resyncSettle()))
+			setCond(g, CondMove, metav1.ConditionTrue, "Settling", fmt.Sprintf("%s -> %s: every replica SYNCHRONIZED on %s since %s; Done after %s", from, to, to, t.SettledSince.UTC().Format(time.RFC3339), r.resyncSettle()))
 			return min(5*time.Second, r.resyncSettle()-held), nil
 		}
 		st.observe(t, "Done", r.now())

@@ -131,6 +131,7 @@ const (
 const (
 	reasonTwoPrimaries = "TwoPrimaries"
 	reasonRefused      = "Refused"
+	reasonMoveWaiting  = "Waiting"
 	syncNOT            = "NOT SYNCHRONIZING"
 	syncINITIALIZING   = "INITIALIZING"
 	stateRESTORING     = "RESTORING"
@@ -221,6 +222,15 @@ type Reconciler struct {
 	// MaxConcurrentReconciles is --group-concurrency: how many groups are reconciled at once (one
 	// pass per group at a time; 0 = 1). SQLOP-33.
 	MaxConcurrentReconciles int
+	// MovePriority is --group-move-priority (SQLOP-33, priority.go): requested and running planned
+	// moves and groups without an address are reconciled before the others, and a move's steps read
+	// only the members they decide on.
+	MovePriority bool
+	// MaxMovesPerMember is --max-moves-per-member (0 = movesPerMember's default).
+	MaxMovesPerMember int
+	// Groups reads groups and sets from the manager's cache for the priorities; nil = reader().
+	Groups client.Reader
+	passes passLog
 	// sets serialises the cross-group sections of a pass per instance set (churn.go).
 	sets setLocks
 }
@@ -320,7 +330,7 @@ func setCond(g *sqlv1alpha1.SQLDatabaseGroup, typ string, s metav1.ConditionStat
 func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (out ctrl.Result, retErr error) {
 	g := &sqlv1alpha1.SQLDatabaseGroup{}
 	var st *state
-	defer func() { out = cutoverRequeue(st, out, retErr) }()
+	defer func() { out = r.withPriority(ctx, g, cutoverRequeue(st, out, retErr)) }()
 	if err := r.reader().Get(ctx, req.NamespacedName, g); err != nil {
 		if apierrors.IsNotFound(err) {
 			r.forgetHashes(req.NamespacedName)

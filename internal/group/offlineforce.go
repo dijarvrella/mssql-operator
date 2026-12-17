@@ -98,6 +98,10 @@ func offlineForceStep(ctx context.Context, mv *moveRun) (time.Duration, bool, er
 				d, err := mv.abort("check before OFFLINE failed: " + msg + "; " + from + " is still PRIMARY, nothing was promoted")
 				return d, true, err
 			}
+			if msg := st.unreadCandidate(from, to); msg != "" {
+				d, err := mv.abort("check before OFFLINE failed: " + msg + "; " + from + " is still PRIMARY, nothing was promoted")
+				return d, true, err
+			}
 			t.Candidates = st.candidates(from, to)
 			_ = r.exec(ctx, st, from, OfflineSQL(st.ag))
 			return 2 * time.Second, true, nil
