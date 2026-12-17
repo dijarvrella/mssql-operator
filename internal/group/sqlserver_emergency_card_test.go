@@ -19,6 +19,7 @@ limitations under the License.
 package group
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"sync/atomic"
@@ -152,6 +153,7 @@ func TestSQLServerEmergencyCard(t *testing.T) {
 				}
 				k.Number(fmt.Sprintf("%s: %s", v.name, s.what), "%s after %s", res, time.Since(st).Round(10*time.Millisecond))
 				k.Step("after "+s.what, S, A)
+				k.Note("%s: S after %s: %s", v.name, s.what, cardWaits(S, database))
 			}
 
 			var ack time.Time
@@ -193,6 +195,7 @@ func TestSQLServerEmergencyCard(t *testing.T) {
 				k.Number(v.name+": A after SET ROLE and RESUME", "%s (%s)", how, time.Since(st).Round(time.Second))
 			}
 			k.Step("end", S, A)
+			k.Note("%s: S at the end: %s", v.name, cardWaits(S, database))
 
 			w.Stop()
 			missing, unacked, err := sqltest.Missing(S.Conn(), database, w.Acks())
@@ -211,4 +214,35 @@ func TestSQLServerEmergencyCard(t *testing.T) {
 			k.Observed(v.name)
 		})
 	}
+}
+
+// cardWaits is what S is doing, read from master only with a short bound: the state of the
+// database, its own replica row, and every request with its wait and blocker.
+func cardWaits(in *sqltest.Instance, database string) string {
+	db, err := sqltest.OpenCap(in.Conn(), "master", 10*time.Second)
+	if err != nil {
+		return "open: " + sqltest.Describe(err)
+	}
+	defer func() { _ = db.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	q := `SET LOCK_TIMEOUT 3000;
+SELECT N'db ' + d.state_desc + N' ' + d.user_access_desc + ISNULL(N' hadr ' + drs.synchronization_state_desc + N' ' + drs.database_state_desc, N'')
+FROM sys.databases d LEFT JOIN sys.dm_hadr_database_replica_states drs ON drs.database_id = d.database_id AND drs.is_local = 1 WHERE d.name = @p1
+UNION ALL
+SELECT CONCAT(N'req ', r.session_id, N' ', r.status, N' ', r.command, N' wait ', r.wait_type, N' ', r.wait_time, N'ms blocked by ', r.blocking_session_id, N' db ', DB_NAME(r.database_id))
+FROM sys.dm_exec_requests r WHERE r.session_id <> @@SPID AND (r.session_id > 50 OR r.blocking_session_id <> 0 OR r.wait_type LIKE N'HADR%')`
+	rows, err := db.QueryContext(ctx, q, database)
+	if err != nil {
+		return "query: " + sqltest.Describe(err)
+	}
+	defer func() { _ = rows.Close() }()
+	var out []string
+	for rows.Next() {
+		var s string
+		if rows.Scan(&s) == nil {
+			out = append(out, s)
+		}
+	}
+	return strings.Join(out, "; ")
 }
