@@ -30,6 +30,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
@@ -66,12 +67,17 @@ func setChangeConcernsGroups() predicate.Predicate {
 	}
 }
 
+// Workers is the number of reconcile workers for a --*-concurrency value: at least 1.
+func Workers(n int) int {
+	return max(n, 1)
+}
+
 // SetupWithManager registers the controller with its own cache holding only Services and
 // EndpointSlices labelled with a group; groups, sets, Secrets and Leases are read from the API
 // server. Changes of an SQLInstanceSet requeue its groups.
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Snapshots == nil {
-		pool := &Pool{}
+		pool := &Pool{MaxConns: Workers(r.MaxConcurrentReconciles)}
 		r.Snapshots = &SnapshotCache{Observer: pool, TTL: 5 * time.Second, MaxConcurrent: 3, Grace: r.CheckGrace, Slow: r.CheckSlow}
 		if r.Exec == nil {
 			r.Exec = pool
@@ -103,6 +109,9 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	r.Client = cl
 	r.APIReader = mgr.GetAPIReader()
+	if r.Moves == nil {
+		r.Moves = mgr.GetCache() // the move controller watches them anyway: no list from the API server per pass
+	}
 	if r.Recorder == nil {
 		r.Recorder = mgr.GetEventRecorder("sqldatabasegroup-controller")
 	}
@@ -127,8 +136,11 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return nil
 	})
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&sqlv1alpha1.SQLDatabaseGroup{}).
+		// SQLOP-33: the pass's own status patch (lastObserved, lastHardenedLSN) does not queue the
+		// group again; the periodic requeue (30 s healthy, 10 s otherwise) reads them.
+		For(&sqlv1alpha1.SQLDatabaseGroup{}, builder.WithPredicates(IgnoreObservationOnly())).
 		Named("sqldatabasegroup").
+		WithOptions(controller.Options{MaxConcurrentReconciles: Workers(r.MaxConcurrentReconciles)}).
 		Watches(&sqlv1alpha1.SQLInstanceSet{}, setToGroups, builder.WithPredicates(setChangeConcernsGroups())).
 		WatchesRawSource(source.Kind(c, client.Object(&discoveryv1.EndpointSlice{}), byLabel)).
 		Complete(r)

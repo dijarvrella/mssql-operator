@@ -163,6 +163,9 @@ type Reconciler struct {
 	beforeDrive func(*state)
 	// APIReader reads the group, its set, Secrets and Leases from the API server (no cache).
 	APIReader client.Reader
+	// Moves lists the SQLDatabaseMoves for cutoverWaiting, in every pass: the manager's cache
+	// (SetupWithManager), so it costs no API call; nil = reader().
+	Moves     client.Reader
 	Snapshots *SnapshotCache
 	Exec      Executor
 	// Query reads rows (database users of the tenant login); the real Pool when nil in production.
@@ -215,6 +218,11 @@ type Reconciler struct {
 	// StepsPerReconcile bounds the consecutive planned-move steps of one reconcile (0 = the default;
 	// tests set 1 to observe each step).
 	StepsPerReconcile int
+	// MaxConcurrentReconciles is --group-concurrency: how many groups are reconciled at once (one
+	// pass per group at a time; 0 = 1). SQLOP-33.
+	MaxConcurrentReconciles int
+	// sets serialises the cross-group sections of a pass per instance set (churn.go).
+	sets setLocks
 }
 
 // +kubebuilder:rbac:groups=sqlop.digitaldisruptors.tech,resources=sqldatabasegroups,verbs=get;list;watch;update;patch
@@ -240,6 +248,12 @@ type state struct {
 	unclearWhy map[string]string
 	set        *sqlv1alpha1.SQLInstanceSet
 	members    []string
+	// setLocked: this pass holds its instance set's lock (lockSet).
+	setLocked bool
+	// cutover: a move's cutover or rollback waits on this group (cutoverWaiting).
+	cutover bool
+	// statements: how many statements this pass sent (exec).
+	statements int
 	// unrecorded: the group has no placement yet (status.placement and spec list empty); members
 	// are then every member the set lists, read only (placement.go)
 	unrecorded bool
@@ -303,8 +317,10 @@ func setCond(g *sqlv1alpha1.SQLDatabaseGroup, typ string, s metav1.ConditionStat
 }
 
 // Reconcile drives one group.
-func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (out ctrl.Result, retErr error) {
 	g := &sqlv1alpha1.SQLDatabaseGroup{}
+	var st *state
+	defer func() { out = cutoverRequeue(st, out, retErr) }()
 	if err := r.reader().Get(ctx, req.NamespacedName, g); err != nil {
 		if apierrors.IsNotFound(err) {
 			r.forgetHashes(req.NamespacedName)
@@ -321,7 +337,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 			return ctrl.Result{}, err
 		}
 	}
-	st := &state{orig: g.DeepCopy(), g: g, ag: AGName(g), startTransition: g.Status.Transition.DeepCopy()}
+	st = &state{orig: g.DeepCopy(), g: g, ag: AGName(g), startTransition: g.Status.Transition.DeepCopy(), cutover: r.cutoverWaiting(ctx, g)}
 
 	set := &sqlv1alpha1.SQLInstanceSet{}
 	if err := r.reader().Get(ctx, types.NamespacedName{Name: g.Spec.InstanceSet, Namespace: g.Namespace}, set); err != nil {
@@ -561,6 +577,9 @@ func (r *Reconciler) observe(ctx context.Context, st *state) error {
 		}
 		t := instanceset.Target{Host: ms.PodIP, Port: SQLPort, User: "sa", Password: pw}
 		st.targets[m] = t
+		if st.cutover {
+			r.Snapshots.Invalidate(t.Host) // a cutover waits on this read: never a cached one
+		}
 		snap, err := r.Snapshots.SnapshotMember(ctx, t, st.memberID(m))
 		if err != nil {
 			// The failure is logged and counted by the cache. Within the grace a member of the
@@ -741,6 +760,7 @@ func (r *Reconciler) exec(ctx context.Context, st *state, member, batch string) 
 	}
 	err := r.Exec.Exec(ctx, t, batch)
 	r.Snapshots.Invalidate(t.Host)
+	st.statements++
 	return err
 }
 
@@ -912,6 +932,10 @@ func (r *Reconciler) membership(ctx context.Context, st *state) (time.Duration, 
 	if msg := st.membershipDrift(); msg != "" {
 		d, err := r.block(st, reasonMembershipDrift, msg)
 		return d, true, err
+	}
+	if _, asked := st.g.Annotations[sqlv1alpha1.AnnotationPlacementRequest]; asked || st.copyChange() != nil {
+		// admission and seeding of a copy read the other groups of the set (SQLOP-33, churn.go)
+		defer r.lockSet(st)()
 	}
 	return r.runCopyChange(ctx, st)
 }

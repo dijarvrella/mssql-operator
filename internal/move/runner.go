@@ -42,6 +42,8 @@ type Job struct {
 	Err      error
 	Bytes    int64 // size of the backup being restored (for the restore rate)
 	done     bool
+	// reserved: a place held by Reserve for a statement about to start (counts as running).
+	reserved bool
 }
 
 // Running reports whether a job is in flight.
@@ -53,7 +55,7 @@ func (r *Runner) Start(key, desc string, bytes int64, now time.Time, fn func(ctx
 	if r.jobs == nil {
 		r.jobs = map[string]*Job{}
 	}
-	if _, ok := r.jobs[key]; ok {
+	if old, ok := r.jobs[key]; ok && !old.reserved {
 		r.mu.Unlock()
 		return false
 	}
@@ -118,4 +120,39 @@ func (r *Runner) Count(suffix string) int {
 		}
 	}
 	return n
+}
+
+// Reserve holds a place for the job key among the jobs in flight whose key ends with suffix, when
+// fewer than n are (SQLOP-33: with several move workers, two passes that both counted 3 of 4
+// restores on a member must not both start). The place counts as a running job until Start
+// replaces it or Unreserve drops it. false: n are in flight (or key already runs).
+func (r *Runner) Reserve(key, suffix string, n int) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.jobs[key]; ok {
+		return false
+	}
+	c := 0
+	for k, j := range r.jobs {
+		if !j.done && len(k) >= len(suffix) && k[len(k)-len(suffix):] == suffix {
+			c++
+		}
+	}
+	if c >= n {
+		return false
+	}
+	if r.jobs == nil {
+		r.jobs = map[string]*Job{}
+	}
+	r.jobs[key] = &Job{reserved: true}
+	return true
+}
+
+// Unreserve drops key's place if no statement was started on it.
+func (r *Runner) Unreserve(key string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if j, ok := r.jobs[key]; ok && j.reserved {
+		delete(r.jobs, key)
+	}
 }

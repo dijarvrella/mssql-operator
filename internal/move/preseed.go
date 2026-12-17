@@ -390,16 +390,17 @@ func (r *Reconciler) startNext(ctx context.Context, st *state, m string, ms *sql
 		return nil
 	}
 	next := pending[0]
-	if r.Runner.Count("@"+st.set.Name+"/"+m) >= maxJobsPerMember {
+	if !r.Runner.Reserve(key, "@"+st.set.Name+"/"+m, maxJobsPerMember) {
 		ms.Message = fmt.Sprintf("waiting: %d restores already run on %s", maxJobsPerMember, m)
 		st.want(30 * time.Second)
 		return nil
 	}
+	defer r.Runner.Unreserve(key) // a no-op once the statement started
 	disk := IsDisk(mv.Spec.Backup.URLPrefix)
 	var stmt, desc string
 	switch next.Type {
 	case TypeDiff:
-		ok, why, err := r.takeSlot(ctx, st, m, next.Bytes)
+		ok, why, err := r.takeSlotLocked(ctx, st, m, next.Bytes)
 		if err != nil {
 			return err
 		}
@@ -597,6 +598,24 @@ func (r *Reconciler) autoReset(st *state, m string, ms *sqlv1alpha1.MoveMemberSt
 	return true
 }
 
+// reserveFull reads the files of the move's own copy that a restore WITH REPLACE overwrites, then
+// checks the disk budget and takes the slot (reserveRestore). The copy is read BEFORE the member
+// lock is taken: no SQL round trip while it is held (SQLOP-33).
+func (r *Reconciler) reserveFull(ctx context.Context, st *state, m string, t Target, sp *Space, files []FileInfo, moves []FileMove, replace bool) (why string, ok bool, busy string, err error) {
+	var existing map[string]int64
+	if replace {
+		// REPLACE overwrites the move's own copy at the same MOVE paths: only growth needs space.
+		// Unreadable: the whole size is counted (conservative).
+		if cur, err := r.SQL.CopyFiles(ctx, t, st.mv.Spec.DatabaseName); err == nil {
+			existing = map[string]int64{}
+			for _, f := range cur {
+				existing[strings.ToLower(f.PhysicalName)] += f.Size
+			}
+		}
+	}
+	return r.reserveRestore(ctx, st, m, sp, files, moves, existing)
+}
+
 // startFull restores the newest full on a member: file list, disk budget, slot, then the statement.
 // The member's own clock is recorded before the statement is sent, so a copy created afterwards is
 // provably the move's own.
@@ -623,11 +642,12 @@ func (r *Reconciler) startFull(ctx context.Context, st *state, m string, ms *sql
 		ms.Message = err.Error()
 		return nil
 	}
-	if r.Runner.Count("@"+st.set.Name+"/"+m) >= maxJobsPerMember {
+	if !r.Runner.Reserve(memberKey(mv, m), "@"+st.set.Name+"/"+m, maxJobsPerMember) {
 		ms.Message = fmt.Sprintf("waiting: %d restores already run on %s", maxJobsPerMember, m)
 		st.want(30 * time.Second)
 		return nil
 	}
+	defer r.Runner.Unreserve(memberKey(mv, m)) // a no-op once the statement started
 	disk := IsDisk(mv.Spec.Backup.URLPrefix)
 	files, err := r.SQL.FileList(ctx, t, full.Devices, disk)
 	if err != nil {
@@ -648,30 +668,14 @@ func (r *Reconciler) startFull(ctx context.Context, st *state, m string, ms *sql
 		ms.State, ms.Message = MemberBlocked, err.Error()
 		return nil
 	}
-	_, reserved, err := r.slotState(ctx, st, m)
+	why, ok, busy, err := r.reserveFull(ctx, st, m, t, sp, files, moves, replace)
 	if err != nil {
 		return err
 	}
-	var existing map[string]int64
-	if replace {
-		// REPLACE overwrites the move's own copy at the same MOVE paths: only growth needs space.
-		// Unreadable: the whole size is counted (conservative).
-		if cur, err := r.SQL.CopyFiles(ctx, t, mv.Spec.DatabaseName); err == nil {
-			existing = map[string]int64{}
-			for _, f := range cur {
-				existing[strings.ToLower(f.PhysicalName)] += f.Size
-			}
-		}
-	}
-	need, why := budget(sp, files, moves, existing, reserved, mv.Spec.MinFreeGiB)
 	if why != "" {
 		ms.State, ms.Message = MemberBlocked, "InsufficientSpace: "+why
 		st.want(5 * time.Minute)
 		return nil
-	}
-	ok, busy, err := r.takeSlot(ctx, st, m, need)
-	if err != nil {
-		return err
 	}
 	if !ok {
 		if ms.State != MemberReset {

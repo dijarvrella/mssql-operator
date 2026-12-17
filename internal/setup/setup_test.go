@@ -45,6 +45,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	ctrlmetrics "sigs.k8s.io/controller-runtime/pkg/metrics"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/yaml"
 
@@ -255,6 +256,11 @@ func (noDNS) LookupIPAddr(context.Context, string) ([]net.IPAddr, error) {
 
 func startManager(t *testing.T, legacy bool) (*recorder, client.Client) {
 	t.Helper()
+	return startManagerWith(t, Options{EnableLegacyControllers: legacy})
+}
+
+func startManagerWith(t *testing.T, opts Options) (*recorder, client.Client) {
+	t.Helper()
 	if os.Getenv("KUBEBUILDER_ASSETS") == "" {
 		t.Skip("KUBEBUILDER_ASSETS not set; run via make test")
 	}
@@ -277,8 +283,9 @@ func startManager(t *testing.T, legacy bool) (*recorder, client.Client) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := Controllers(mgr, Options{OperatorNamespace: "sqlop-system", EnableLegacyControllers: legacy,
-		InstanceSet: &instanceset.Reconciler{SQL: noSQL{}, Resolver: noDNS{}}}); err != nil {
+	opts.OperatorNamespace = "sqlop-system"
+	opts.InstanceSet = &instanceset.Reconciler{SQL: noSQL{}, Resolver: noDNS{}}
+	if err := Controllers(mgr, opts); err != nil {
 		t.Fatal(err)
 	}
 	ctx := t.Context()
@@ -509,5 +516,45 @@ func TestMoveSourceSecretRoleIsNarrow(t *testing.T) {
 		if slices.Contains(rule.Resources, "sqldatabasegroups") && slices.Contains(rule.Verbs, "delete") {
 			t.Errorf("the operator must not delete groups: %+v", rule)
 		}
+	}
+}
+
+// SQLOP-33: --group-concurrency and --move-concurrency reach the controllers (the gauge
+// controller-runtime exports per controller); the other controllers keep one worker.
+func TestConcurrencyOptionsReachTheControllers(t *testing.T) {
+	startManagerWith(t, Options{GroupConcurrency: 4, MoveConcurrency: 6})
+	want := map[string]float64{"sqldatabasegroup": 4, "sqldatabasemove": 6, "sqlinstanceset": 1}
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		got := map[string]float64{}
+		mfs, err := ctrlmetrics.Registry.Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, mf := range mfs {
+			if mf.GetName() != "controller_runtime_max_concurrent_reconciles" {
+				continue
+			}
+			for _, m := range mf.GetMetric() {
+				for _, l := range m.GetLabel() {
+					if l.GetName() == "controller" {
+						got[l.GetValue()] = m.GetGauge().GetValue()
+					}
+				}
+			}
+		}
+		ok := true
+		for c, v := range want {
+			if got[c] != v {
+				ok = false
+			}
+		}
+		if ok {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("max_concurrent_reconciles %v, want %v", got, want)
+		}
+		time.Sleep(200 * time.Millisecond)
 	}
 }

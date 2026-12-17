@@ -114,6 +114,11 @@ const MaxSeedHold = 2 * time.Hour
 // Pool keeps one small connection pool per member (at most 2 open connections each), shared by
 // the statements of every group, and one connection per member for the member check (Snapshot).
 type Pool struct {
+	// MaxConns bounds the connections per member, login and bound (0 = 2). With more than two
+	// reconcile workers it is their number: a statement never waits for another group's slow one in
+	// the pool, where it would use up its own bound (execTimeout) unsent (SQLOP-33).
+	MaxConns int
+
 	mu     sync.Mutex
 	dbs    map[string]*sql.DB
 	checks map[string]*checkDB
@@ -175,7 +180,7 @@ func (p *Pool) db(t instanceset.Target, bound time.Duration) (*sql.DB, error) {
 	if err != nil {
 		return nil, err
 	}
-	db.SetMaxOpenConns(2)
+	db.SetMaxOpenConns(max(p.MaxConns, 2))
 	db.SetMaxIdleConns(1)
 	db.SetConnMaxIdleTime(2 * time.Minute)
 	p.dbs[k] = db

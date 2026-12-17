@@ -66,6 +66,7 @@ func (r *Reconciler) leaseValid(l *coordinationv1.Lease) bool {
 // (create, or take over an expired one with the resourceVersion lock) before it JOINs; the API
 // server serialises concurrent takers. No seed starts while the backup job holds its Lease.
 func (r *Reconciler) seedingSlot(ctx context.Context, st *state, member string) (bool, string, error) {
+	defer r.lockSet(st)() // the copy-change check reads other holders, then takes a slot (SQLOP-33)
 	held, err := r.leaseHeld(ctx, st.g.Namespace, BackupLeaseName(st.g))
 	if err != nil {
 		return false, "", err

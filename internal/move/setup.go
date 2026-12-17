@@ -17,19 +17,20 @@ limitations under the License.
 package move
 
 import (
-	"context"
 	"strings"
 
+	"github.com/go-logr/logr"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
-	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	"sigs.k8s.io/controller-runtime/pkg/event"
-	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
+	"github.com/dijarvrella/mssql-operator/internal/group"
 )
 
 // SetupWithManager registers the controller. Moves are watched through the manager's cache; the
@@ -68,23 +69,23 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		default: // the periodic requeue picks it up
 		}
 	}
-	groupToMove := handler.EnqueueRequestsFromMapFunc(func(ctx context.Context, obj client.Object) []reconcile.Request {
-		list := &sqlv1alpha1.SQLDatabaseMoveList{}
-		if err := mgr.GetClient().List(ctx, list, client.InNamespace(obj.GetNamespace())); err != nil {
-			return nil
-		}
-		var out []reconcile.Request
-		for _, m := range list.Items {
-			if m.Spec.Group.Name == obj.GetName() {
-				out = append(out, reconcile.Request{NamespacedName: types.NamespacedName{Name: m.Name, Namespace: m.Namespace}})
-			}
-		}
-		return out
-	})
+	log := mgr.GetLogger().WithValues("controller", "sqldatabasemove", "controllerGroup", sqlv1alpha1.GroupVersion.Group, "controllerKind", "SQLDatabaseMove")
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&sqlv1alpha1.SQLDatabaseMove{}).
 		Named("sqldatabasemove").
-		Watches(&sqlv1alpha1.SQLDatabaseGroup{}, groupToMove).
-		WatchesRawSource(source.Channel(done, &handler.EnqueueRequestForObject{})).
+		// SQLOP-33: the moves are watched with Watches, not For, so that every path that queues a move
+		// sets its priority (priority.go): a cutover or rollback is handed to the next free worker
+		// before the Following moves' polls.
+		Watches(&sqlv1alpha1.SQLDatabaseMove{}, moveEvents()).
+		// A group's own observation (lastObserved, lastHardenedLSN), rewritten by every group pass,
+		// does not queue its moves; any other change of the group does.
+		Watches(&sqlv1alpha1.SQLDatabaseGroup{}, groupEvents(mgr.GetClient()), builder.WithPredicates(group.IgnoreObservationOnly())).
+		WatchesRawSource(source.Channel(done, byKeyEvents(mgr.GetClient()))).
+		WithOptions(controller.Options{MaxConcurrentReconciles: group.Workers(r.MaxConcurrentReconciles)}).
+		WithLogConstructor(func(req *reconcile.Request) logr.Logger {
+			if req == nil {
+				return log
+			}
+			return log.WithValues("SQLDatabaseMove", klog.KRef(req.Namespace, req.Name), "namespace", req.Namespace, "name", req.Name)
+		}).
 		Complete(r)
 }

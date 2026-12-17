@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -38,6 +39,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -51,6 +53,8 @@ var (
 	k8sClient      client.Client
 	k8sWatchClient client.WithWatch
 	nsCounter      atomic.Int32
+	// testCfg is the envtest API server's config (tests that run the controller in a manager).
+	testCfg *rest.Config
 )
 
 func TestMain(m *testing.M) {
@@ -65,6 +69,7 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, "envtest:", err)
 		os.Exit(1)
 	}
+	testCfg = cfg
 	scheme := runtime.NewScheme()
 	_ = clientgoscheme.AddToScheme(scheme)
 	_ = sqlv1alpha1.AddToScheme(scheme)
@@ -93,6 +98,7 @@ type harness struct {
 	r     *Reconciler
 	set   *sqlv1alpha1.SQLInstanceSet
 	now   time.Time
+	nowMu sync.Mutex // a background job (jobs.go) reads the clock through the fake while reconcile advances it
 	cache *SnapshotCache
 	rec   *recordingRecorder
 	// tick advances the clock after every reconcile (0 = a frozen clock); tests of the
@@ -145,7 +151,11 @@ func newHarness(t *testing.T, edition sqlv1alpha1.SQLEdition) *harness {
 	h.fake.add(ipA, instanceset.PodName(set, "a"))
 	h.fake.add(ipB, instanceset.PodName(set, "b"))
 	h.fake.add(ipC, instanceset.PodName(set, "c"))
-	h.fake.now = func() time.Time { return h.now }
+	h.fake.now = func() time.Time {
+		h.nowMu.Lock()
+		defer h.nowMu.Unlock()
+		return h.now
+	}
 	h.cache = &SnapshotCache{Observer: h.fake, TTL: time.Nanosecond, Now: func() time.Time { return time.Now() }}
 	h.rec = &recordingRecorder{}
 	h.r = &Reconciler{Client: k8sClient, Snapshots: h.cache, Exec: h.fake, Query: h.fake, Recorder: h.rec, Now: func() time.Time { return h.now }}
@@ -173,7 +183,9 @@ func (h *harness) newGroup(name, preferred string, mutate func(*sqlv1alpha1.SQLD
 func (h *harness) reconcile(name string) ctrl.Result {
 	h.t.Helper()
 	res, err := h.r.Reconcile(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Name: name, Namespace: h.ns}})
+	h.nowMu.Lock()
 	h.now = h.now.Add(h.tick)
+	h.nowMu.Unlock()
 	if err != nil {
 		h.t.Fatalf("reconcile: %v", err)
 	}
