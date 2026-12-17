@@ -367,9 +367,15 @@ func TestRunnerFreezeIsNotSlowness(t *testing.T) {
 	}
 }
 
-// Copies on b are asynchronous: its slow disk holds nobody up.
+// Copies on b are asynchronous: its slow disk holds nobody up. The detector reads the modes from SQL
+// Server itself: the group's status, which its controller refreshes only every 30 s when Healthy
+// (#78), still says synchronous here and does not matter.
 func TestRunnerAsynchronousCopies(t *testing.T) {
-	h := newHarness(t, nil)
+	stale := &sqlv1alpha1.SQLDatabaseGroup{ObjectMeta: metav1.ObjectMeta{Name: "ga", Namespace: "sqlop"},
+		Spec: sqlv1alpha1.SQLDatabaseGroupSpec{InstanceSet: "tier1"},
+		Status: sqlv1alpha1.SQLDatabaseGroupStatus{Phase: "Healthy", Replicas: []sqlv1alpha1.GroupReplicaStatus{
+			{Member: "b", AvailabilityMode: modeSync, Promotable: true, SynchronizationState: "SYNCHRONIZED"}}}}
+	h := newHarness(t, nil, stale)
 	h.sql.asyncOn["b"] = true
 	h.slow()
 	h.windows(6)
