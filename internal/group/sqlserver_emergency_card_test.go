@@ -44,6 +44,9 @@ import (
 //   - required0-then-force: REQUIRED = 0 while S is still SECONDARY, then FORCE
 //   - card-5: S is already PRIMARY and its synchronous secondary P is lost; on S: REQUIRED = 0 (step 5)
 //   - card-5-remove: as card-5, but REMOVE REPLICA of P instead
+//   - card-5-remove-required0, card-5-async-required0: step 5 with P removed, or made
+//     asynchronous, before REQUIRED = 0
+//   - force-async-required0: FORCE, P made asynchronous (kept in the group), REQUIRED = 0
 func TestSQLServerEmergencyCard(t *testing.T) {
 	e := sqltest.Load(t)
 	if !e.Enterprise() {
@@ -71,6 +74,9 @@ func TestSQLServerEmergencyCard(t *testing.T) {
 	force := step{"FORCE_FAILOVER_ALLOW_DATA_LOSS on S", func(ag, _ string) string { return ForceFailoverSQL(ag) }}
 	req0 := step{"REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT = 0 on S", func(ag, _ string) string { return SetRequiredSQL(ag, 0) }}
 	remove := step{"REMOVE REPLICA of the lost P on S", func(ag, _ string) string { return RemoveReplicaSQL(ag, server(P)) }}
+	pAsync := step{"MODIFY REPLICA of the lost P to ASYNCHRONOUS_COMMIT on S", func(ag, _ string) string {
+		return externalCluster + fmt.Sprintf("ALTER AVAILABILITY GROUP %s MODIFY REPLICA ON %s WITH (AVAILABILITY_MODE = ASYNCHRONOUS_COMMIT);", quoteName(ag), quoteString(server(P)))
+	}}
 
 	variants := []struct {
 		name string
@@ -84,6 +90,10 @@ func TestSQLServerEmergencyCard(t *testing.T) {
 		{"required0-then-force", false, []step{req0, force}},
 		{"card-5", true, []step{req0}},
 		{"card-5-remove", true, []step{remove}},
+		// after run 50180440504: commits on S wait HADR_SYNC_COMMIT for the lost P with REQUIRED 0
+		{"card-5-remove-required0", true, []step{remove, req0}},
+		{"card-5-async-required0", true, []step{pAsync, req0}},
+		{"force-async-required0", false, []step{force, pAsync, req0}},
 	}
 	for i, v := range variants {
 		t.Run(v.name, func(t *testing.T) {
