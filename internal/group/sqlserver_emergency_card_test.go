@@ -160,7 +160,7 @@ func TestSQLServerEmergencyCard(t *testing.T) {
 			for ack.IsZero() && time.Since(tAct) < 2*time.Minute {
 				time.Sleep(200 * time.Millisecond)
 				for _, a := range w.Acks() {
-					if a.At.After(t0) && a.Host == S.Conn().Host {
+					if a.At.After(tAct) && a.Host == S.Conn().Host {
 						ack = a.At
 						break
 					}
@@ -171,7 +171,9 @@ func TestSQLServerEmergencyCard(t *testing.T) {
 				k.Number(v.name+": writes on S", "NONE within 2 min of the first statement (%d failed attempts, errors %v)", o.Failed, o.ErrorCounts)
 			} else {
 				k.Number(v.name+": first statement to first acknowledged write on S", "%s", ack.Sub(tAct).Round(100*time.Millisecond))
-				k.Number(v.name+": write outage (kill to first acknowledged write on S)", "%s", ack.Sub(t0).Round(100*time.Millisecond))
+				o := w.OutageIn(t0.Add(-time.Second), ack)
+				k.Number(v.name+": write outage (longest gap between acknowledged writes from the kill on)", "%s (%s .. %s, %d failed attempts)",
+					o.MaxGap.Round(100*time.Millisecond), o.GapFrom.Sub(t0).Round(100*time.Millisecond), o.GapTo.Sub(t0).Round(100*time.Millisecond), o.Failed)
 			}
 
 			// Does A follow S?
@@ -227,10 +229,10 @@ func cardWaits(in *sqltest.Instance, database string) string {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	q := `SET LOCK_TIMEOUT 3000;
-SELECT N'db ' + d.state_desc + N' ' + d.user_access_desc + ISNULL(N' hadr ' + drs.synchronization_state_desc + N' ' + drs.database_state_desc, N'')
+SELECT CONCAT(N'db ', d.state_desc COLLATE DATABASE_DEFAULT, N' ', d.user_access_desc COLLATE DATABASE_DEFAULT, N' hadr ', drs.synchronization_state_desc COLLATE DATABASE_DEFAULT, N' ', drs.database_state_desc COLLATE DATABASE_DEFAULT)
 FROM sys.databases d LEFT JOIN sys.dm_hadr_database_replica_states drs ON drs.database_id = d.database_id AND drs.is_local = 1 WHERE d.name = @p1
 UNION ALL
-SELECT CONCAT(N'req ', r.session_id, N' ', r.status, N' ', r.command, N' wait ', r.wait_type, N' ', r.wait_time, N'ms blocked by ', r.blocking_session_id, N' db ', DB_NAME(r.database_id))
+SELECT CONCAT(N'req ', r.session_id, N' ', r.status COLLATE DATABASE_DEFAULT, N' ', r.command COLLATE DATABASE_DEFAULT, N' wait ', r.wait_type COLLATE DATABASE_DEFAULT, N' ', r.wait_time, N'ms blocked by ', r.blocking_session_id, N' db ', DB_NAME(r.database_id) COLLATE DATABASE_DEFAULT)
 FROM sys.dm_exec_requests r WHERE r.session_id <> @@SPID AND (r.session_id > 50 OR r.blocking_session_id <> 0 OR r.wait_type LIKE N'HADR%')`
 	rows, err := db.QueryContext(ctx, q, database)
 	if err != nil {
