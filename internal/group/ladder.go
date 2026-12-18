@@ -1457,7 +1457,15 @@ func (r *Reconciler) resync(ctx context.Context, st *state, t *sqlv1alpha1.Group
 	g := st.g
 	from, to := t.From, t.To
 	if st.localRoles()[to] != rolePRIMARY {
-		return 2 * time.Second, nil // not observed this pass; moveStep's guards handle another primary
+		// Not observed PRIMARY this pass; moveStep's guards handle another primary. The resync bound
+		// is evaluated here as well (SQLOP-50 SC-41, SC-73): a promoted primary that stops answering,
+		// or comes back RESOLVING after its pod was replaced, left the move in Resynchronize with no
+		// end, no Blocked condition and no recovery text. Nothing is sent and the old primary is
+		// never promoted again by the operator.
+		if age > resyncTimeout {
+			return r.block(st, reasonPromotedPrimaryLost, promotedPrimaryLostText(st, t))
+		}
+		return 2 * time.Second, nil
 	}
 	lr := &ladderResult{}
 	if st.resyncExit(to) != "" {

@@ -206,20 +206,9 @@ func (st *state) primaryViewLSNs(from string) string {
 
 // refresh re-reads the members' snapshots, bypassing the 5 s cache: the move decides on what the
 // members say now.
+// The members are read in parallel (SQLOP-50, queue_resync.go).
 func (r *Reconciler) refresh(ctx context.Context, st *state) {
-	for _, m := range st.members {
-		t, ok := st.targets[m]
-		if !ok {
-			continue
-		}
-		r.Snapshots.Invalidate(t.Host)
-		snap, err := r.Snapshots.SnapshotMember(ctx, t, st.memberID(m))
-		if err != nil {
-			delete(st.snaps, m)
-			continue
-		}
-		st.snaps[m] = snap
-	}
+	r.refreshMembers(ctx, st, st.members)
 }
 
 // maybeStartMove starts a planned move when one is requested and allowed.
@@ -282,8 +271,10 @@ func (r *Reconciler) checksFailing(st *state, ms ...string) string {
 		if r.Snapshots == nil {
 			continue
 		}
-		if failing, d, _, known := r.Snapshots.CheckState(st.memberID(m), st.podIP[m]); known && failing {
-			out = append(out, fmt.Sprintf("the member checks of %s are failing (for %s)", m, d.Round(time.Second)))
+		if failing, _, _, known := r.Snapshots.CheckState(st.memberID(m), st.podIP[m]); known && failing {
+			// no duration in the text: a refusal repeated every pass writes its condition once
+			// (SQLOP-50 SC-22: the changing "for 37s" rewrote the status, and queued the group, each pass)
+			out = append(out, fmt.Sprintf("the member checks of %s are failing", m))
 		}
 	}
 	return strings.Join(out, "; ")
