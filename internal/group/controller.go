@@ -758,9 +758,15 @@ func (r *Reconciler) failingCondition(st *state) {
 	r.notWrittenMu.Lock()
 	last, seen := r.failingAt[key]
 	if !seen {
-		// none recorded by this process (a restart, a new leader): count from the condition's
-		// own transition, so a True condition is not cleared by the first pass after a restart
-		last = c.LastTransitionTime.Time
+		// none recorded by this process (a restart, a new leader): the clear waits
+		// failingClearAfter from now, so a True condition is not cleared by the first pass after a
+		// restart (its own transition time may be hours old for a flaky member)
+		if r.failingAt == nil {
+			r.failingAt = map[string]time.Time{}
+		}
+		r.failingAt[key] = r.now()
+		r.notWrittenMu.Unlock()
+		return
 	}
 	if r.now().Sub(last) < failingClearAfter {
 		r.notWrittenMu.Unlock()
