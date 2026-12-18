@@ -52,8 +52,8 @@ var (
 	k8sClient      client.Client
 	k8sWatchClient client.WithWatch
 	// testCfg is the envtest API server, for tests that run the controller under a manager.
-	testCfg *rest.Config
-	nsCounter      atomic.Int32
+	testCfg   *rest.Config
+	nsCounter atomic.Int32
 )
 
 func TestMain(m *testing.M) {
