@@ -129,19 +129,16 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		}
 		return out
 	})
-	byLabel := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, obj client.Object) []reconcile.Request {
-		if n := obj.GetLabels()[LabelGroup]; n != "" {
-			return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: n, Namespace: obj.GetNamespace()}}}
-		}
-		return nil
-	})
 	return ctrl.NewControllerManagedBy(mgr).
 		// SQLOP-33: the pass's own status patch (lastObserved, lastHardenedLSN) does not queue the
 		// group again; the periodic requeue (30 s healthy, 10 s otherwise) reads them.
-		For(&sqlv1alpha1.SQLDatabaseGroup{}, builder.WithPredicates(IgnoreObservationOnly())).
+		// SQLOP-50: the group's own status writes (every pass returns its own requeue) do not queue
+		// it again, and a move request or an open transition is queued at PriorityUrgent
+		// (groupEvents, queue_resync.go); the pass's own requeue carries its priority as well.
 		Named("sqldatabasegroup").
+		Watches(&sqlv1alpha1.SQLDatabaseGroup{}, groupEvents()).
 		WithOptions(controller.Options{MaxConcurrentReconciles: Workers(r.MaxConcurrentReconciles)}).
 		Watches(&sqlv1alpha1.SQLInstanceSet{}, setToGroups, builder.WithPredicates(setChangeConcernsGroups())).
-		WatchesRawSource(source.Kind(c, client.Object(&discoveryv1.EndpointSlice{}), byLabel)).
+		WatchesRawSource(source.Kind(c, client.Object(&discoveryv1.EndpointSlice{}), sliceEvents())).
 		Complete(r)
 }

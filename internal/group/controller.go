@@ -127,6 +127,8 @@ var stickyReasons = map[string]bool{
 	"OldPrimaryUnobserved": true,
 	"TargetBehind":         true,
 	"NoPrimary":            true,
+	// SQLOP-50: the new primary of a planned move is not observed PRIMARY past the resync bound
+	reasonPromotedPrimaryLost: true,
 }
 
 // Transition kinds.
@@ -383,7 +385,14 @@ func (r *Reconciler) reconcileAllowingStale(ctx context.Context, req ctrl.Reques
 func (r *Reconciler) reconcileOnce(ctx context.Context, req ctrl.Request) (out ctrl.Result, retErr error) {
 	g := &sqlv1alpha1.SQLDatabaseGroup{}
 	var st *state
-	defer func() { out = cutoverRequeue(st, out, retErr) }()
+	defer func() {
+		out = cutoverRequeue(st, out, retErr)
+		if st != nil {
+			out = withPriority(out, st.g, st.cutover) // SQLOP-50: never left at the initial list's -100
+		} else {
+			out = withPriority(out, nil, false)
+		}
+	}()
 	if err := r.reader().Get(ctx, req.NamespacedName, g); err != nil {
 		if apierrors.IsNotFound(err) {
 			r.forgetHashes(req.NamespacedName)
@@ -707,6 +716,9 @@ func (r *Reconciler) holdPass(ctx context.Context, st *state) (res ctrl.Result, 
 		// The pass reports that it was held (MemberCheckFailing) and writes nothing else (SQLOP-33).
 		r.markFailing(st)
 		r.statusNotWritten(st, "held")
+		if err := r.repairHeldEndpoint(ctx, st); err != nil {
+			return ctrl.Result{}, err, true
+		}
 		if err := r.reportHeld(ctx, st); err != nil {
 			if apierrors.IsConflict(err) {
 				return ctrl.Result{RequeueAfter: 2 * time.Second}, nil, true
@@ -836,6 +848,7 @@ func (r *Reconciler) statusNotWritten(st *state, outcome string) {
 // time, so a run of held passes patches once; the condition's lastTransitionTime is the start.
 func (r *Reconciler) reportHeld(ctx context.Context, st *state) error {
 	g := st.orig.DeepCopy()
+	g.Status.EndpointTarget = st.g.Status.EndpointTarget // a repair of the address in this pass (repairHeldEndpoint)
 	held := slices.Clone(st.held)
 	slices.Sort(held)
 	setCond(g, CondMemberCheckFailing, metav1.ConditionTrue, "HeldWithinGrace", fmt.Sprintf(
@@ -1018,6 +1031,12 @@ func (r *Reconciler) block(st *state, reason, msg string) (time.Duration, error)
 		r.event(st.g, corev1.EventTypeWarning, reason, msg)
 	}
 	setCond(st.g, CondBlocked, metav1.ConditionTrue, reason, msg)
+	if reason == "NoPrimary" || reason == reasonPromotedPrimaryLost {
+		// nobody is primary: a person's recovery (or the member coming back) is acted on, and the
+		// address republished, within blockedNoPrimaryRecheck instead of a minute (SQLOP-50 SC-50,
+		// SC-52, SC-73). These passes send nothing.
+		return blockedNoPrimaryRecheck, nil
+	}
 	return time.Minute, nil
 }
 
@@ -1879,6 +1898,9 @@ func (st *state) desiredEndpoint() (ip string, keep bool, reason, unobserved str
 			st.endpointPod = instanceset.PodName(st.set, t.To)
 			return st.targets[t.To].Host, false, "", ""
 		}
+		if ip, why := st.keepPromotedAddress(t); why != "" {
+			return ip, true, reasonNotObserved, why
+		}
 		return "", false, "", ""
 	}
 	prims := st.primaries()
@@ -1921,6 +1943,27 @@ func (st *state) desiredEndpoint() (ip string, keep bool, reason, unobserved str
 		return "", false, "", ""
 	}
 	return st.targets[rec].Host, false, "", ""
+}
+
+// keepPromotedAddress applies the steady-state keep rule to the new primary of a planned move that
+// is past its promotion (SQLOP-50 SC-41, SC-71): once the target was published (status records its
+// current pod IP as the address) a pass in which the target does not answer is not evidence that
+// it stopped being primary, so the address is kept as it is. It is withdrawn only on positive
+// evidence: the target answers and is not PRIMARY (or its database is not writable), another member
+// reports PRIMARY, or the target's pod no longer has the published IP. why == "" means the rule does
+// not apply.
+func (st *state) keepPromotedAddress(t *sqlv1alpha1.GroupTransition) (ip, why string) {
+	if t.Step != StepOldSecondary && t.Step != StepResync && t.Step != StepResume {
+		return "", ""
+	}
+	if _, observed := st.snaps[t.To]; observed || len(st.primaries()) > 0 {
+		return "", ""
+	}
+	cur, pub := st.podIP[t.To], st.g.Status.EndpointTarget
+	if cur == "" || pub != cur {
+		return "", ""
+	}
+	return pub, fmt.Sprintf("recorded primary %s (promoted by the planned move %s -> %s) does not answer; it still has the published IP %s, which is kept (no evidence that it changed)", t.To, t.From, t.To, pub)
 }
 
 // acceptsWrites: m is observed PRIMARY, its database ONLINE and READ_WRITE, and the commit rule can
