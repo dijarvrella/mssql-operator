@@ -1,5 +1,8 @@
-# Build the operator image and push it to GHCR on push to main and on version tags.
-# Never runs on pull requests. Uses only GITHUB_TOKEN.
+# Build the operator image and push it to GHCR on push to main, on version tags, and on demand
+# (workflow_dispatch) for any branch, so a branch build can be tested on the dev cluster:
+#   gh workflow run image.yml --repo squiderp/mssql-operator --ref <branch>
+# A dispatched build is tagged sha-<full commit sha> and with the branch name (slashes become dashes);
+# dispatched on main it also moves the main tag. Never runs on pull requests. Uses only GITHUB_TOKEN.
 # The image name is ghcr.io/<owner>/<repo> of the repository that runs the workflow (lower-cased),
 # so a fork publishes into its own namespace: the fork squiderp/mssql-operator pushes
 # ghcr.io/squiderp/mssql-operator with the tags main (on every sync of its main), sha-<commit> and,
@@ -10,6 +13,7 @@ on:
   push:
     branches: [main]
     tags: ['v*']
+  workflow_dispatch:
 
 permissions:
   contents: read
