@@ -370,6 +370,25 @@ func (r *Reconciler) moveStep(ctx context.Context, st *state) (time.Duration, er
 	// Someone (a person) made another member primary while the move was past its promoting
 	// statement: the move ends with that primary; RESOLVING members are handled by the join path.
 	if prims := st.primaries(); (t.Step == StepPromote || t.Step == StepOldSecondary || t.Step == StepResync || t.Step == StepResume) && len(prims) == 1 && prims[0] != to {
+		if t.Kind == KindFailover {
+			// Review of 54340ff, finding 2: FORCE may have taken effect on the target (it cannot be
+			// read, or is read before FORCE completes) while the old primary, only paused, comes back
+			// still PRIMARY. Ending the failover with that member would throw away the record that
+			// proves the target legitimate; the stale-primary recovery needs it once the target is
+			// read PRIMARY again. So the transition stays: at Promote the step itself waits (no
+			// resend while the evidence does not hold) and blocks after offlineTimeout; later steps
+			// wait the same time and then block. A person decides.
+			if t.Step == StepPromote {
+				d, _, err := offlineForceStep(ctx, mv)
+				return d, err
+			}
+			msg := fmt.Sprintf("member %s is PRIMARY instead of the target %s of the automatic failover %s -> %s (FORCE_FAILOVER_ALLOW_DATA_LOSS was sent to %s); the failover is kept, nothing is sent", prims[0], to, from, to, to)
+			if mv.age <= offlineTimeout {
+				r.setFailoverCond(st.g, CondAutomaticFailover, metav1.ConditionTrue, "FailingOver", msg, time.Time{})
+				return 2 * time.Second, nil
+			}
+			return r.block(st, "PlannedMoveStalled", msg+"; "+manualRecovery(st, to))
+		}
 		return r.endMove(ctx, st, prims[0], ReasonMoveAborted,
 			fmt.Sprintf("member %s is PRIMARY instead of the target %s; the move %s -> %s ended without completing", prims[0], to, from, to), true)
 	}
