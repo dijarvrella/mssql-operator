@@ -285,9 +285,21 @@ func (r *Reconciler) staleSetRole(ctx context.Context, st *state, tp *sqlv1alpha
 		setCond(g, CondJoinWaiting, metav1.ConditionTrue, "StaleSetRoleWait", fmt.Sprintf("waiting for %s to show %s CONNECTED before SET ROLE (at most %s)", prim, stale, staleConnectGrace))
 		return 2 * time.Second, nil
 	}
+	if last := lastObservation(t, staleStalledLabel); age > staleSetRoleTimeout && !last.IsZero() && r.now().Sub(last) < staleStalledRetryEvery {
+		// the retries are used up: SET ROLE is tried again at most once per staleStalledRetryEvery
+		// (SQLOP-50 SC-58: the Blocked condition was cleared by the next pass, which sent SET ROLE
+		// again, about one 41104 a minute for as long as it lasted)
+		return r.block(st, "StaleDemotionStalled", fmt.Sprintf(
+			"SET ROLE = SECONDARY on %s was refused for %s after OFFLINE took effect (last refusal at %s); it is tried again at most once every %s. %s. %s",
+			stale, staleSetRoleTimeout, last.UTC().Format(time.RFC3339), staleStalledRetryEvery, sequenceText(st, []string{stale, prim}), manualRecovery(st, prim)))
+	}
 	if err := r.exec(ctx, st, stale, SetRoleSecondarySQL(st.ag)); err != nil {
 		if age > staleSetRoleTimeout {
-			return r.block(st, "StaleDemotionStalled", fmt.Sprintf("SET ROLE = SECONDARY on %s still refused %s after OFFLINE took effect (%s). %s", stale, staleSetRoleTimeout, err, manualRecovery(st, prim)))
+			if err := r.resendWrite(ctx, st, t, staleStalledLabel+" ("+err.Error()+")"); err != nil {
+				return 0, err
+			}
+			return r.block(st, "StaleDemotionStalled", fmt.Sprintf("SET ROLE = SECONDARY on %s still refused %s after OFFLINE took effect (%s); it is tried again at most once every %s. %s. %s",
+				stale, staleSetRoleTimeout, err, staleStalledRetryEvery, sequenceText(st, []string{stale, prim}), manualRecovery(st, prim)))
 		}
 		setCond(g, CondJoinWaiting, metav1.ConditionTrue, "StaleSetRoleRetry", fmt.Sprintf("SET ROLE = SECONDARY on %s refused for now (%s); retried with backoff for %s", stale, err, staleSetRoleTimeout))
 		return staleBackoff(age), nil
@@ -313,18 +325,35 @@ func (r *Reconciler) staleSetRole(ctx context.Context, st *state, tp *sqlv1alpha
 	return time.Second, nil
 }
 
+// staleStalledLabel marks, in the DemoteStale transition's observations, a SET ROLE whose
+// retries were used up.
+const staleStalledLabel = "SET ROLE stalled"
+
+// sequenceText reads, for each member, its epoch, its full sequence_number and its own
+// last_hardened_lsn / end_of_log_lsn: which copy holds more log (SQLOP-50 SC-26, SC-44, SC-58).
+func sequenceText(st *state, ms []string) string {
+	parts := make([]string, 0, len(ms))
+	for _, p := range ms {
+		s := st.snaps[p]
+		if s == nil || s.Groups[st.ag] == nil {
+			parts = append(parts, p+" unreadable")
+			continue
+		}
+		gi := s.Groups[st.ag]
+		e := "unreadable"
+		if n, ok := epoch(gi.Sequence); ok {
+			e = strconv.FormatUint(n, 10)
+		}
+		l := gi.Local()
+		parts = append(parts, fmt.Sprintf("%s epoch %s (sequence_number %s, last_hardened_lsn %s, end_of_log_lsn %s)",
+			p, e, nz(gi.Sequence, sqlNULL), nz(l.LastHardened, sqlNULL), nz(l.EndOfLog, sqlNULL)))
+	}
+	return strings.Join(parts, "; ")
+}
+
 // stalePrimaryText is the part of the TwoPrimaries message that says what a person does.
 func stalePrimaryText(st *state, prims []string) string {
-	epochs := make([]string, 0, len(prims))
-	for _, p := range prims {
-		e := "unreadable"
-		if s := st.snaps[p]; s != nil && s.Groups[st.ag] != nil {
-			if n, ok := epoch(s.Groups[st.ag].Sequence); ok {
-				e = strconv.FormatUint(n, 10)
-			}
-		}
-		epochs = append(epochs, p+" epoch "+e)
-	}
+	epochs := []string{sequenceText(st, prims)}
 	return fmt.Sprintf("Members %s all report PRIMARY (%s) and the recorded generation does not prove which one is legitimate "+
 		"(a non-forced FAILOVER run by hand can leave two PRIMARY replicas: SQLOP-8 run 44233465469). "+
 		"A person decides which one keeps the writes (normally the higher epoch); on the other: %sALTER AVAILABILITY GROUP %s OFFLINE; wait about 16 s "+

@@ -19,6 +19,7 @@ limitations under the License.
 package setup
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"time"
@@ -93,6 +94,9 @@ type Options struct {
 	EnableSlowMemberDetection bool
 	// Health lets tests replace the detector; nil uses the real one.
 	Health *health.Runner
+	// StatementFence is asked before every SQL statement of the group controller (SQLOP-50:
+	// group.LeaseFence while leader election is on); nil sends without asking.
+	StatementFence func(context.Context) error
 }
 
 // Controllers registers the controllers selected by opts.
@@ -125,6 +129,9 @@ func Controllers(mgr ctrl.Manager, opts Options) error {
 	gr.CheckGrace, gr.CheckSlow, gr.CheckBackground = opts.MemberCheckGrace, opts.MemberCheckSlow, opts.MemberCheckBackground
 	gr.AllowCopyMoves = opts.AllowCopyMoves
 	gr.FaultAt = opts.CopyMoveFaultAt
+	if opts.StatementFence != nil {
+		gr.Fence = opts.StatementFence
+	}
 	if opts.GroupConcurrency > 0 {
 		gr.MaxConcurrentReconciles = opts.GroupConcurrency
 	}

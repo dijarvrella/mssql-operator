@@ -18,6 +18,7 @@ package group
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -341,18 +342,33 @@ func (r *Reconciler) endMove(ctx context.Context, st *state, primary, reason, ms
 	g := st.g
 	g.Status.Primary, g.Status.PrimaryPod = primary, instanceset.PodName(st.set, primary)
 	c := metav1.Condition{Type: CondMove, Status: metav1.ConditionFalse, Reason: reason, Message: msg}
-	if err := r.persistTransition(ctx, st, nil, c); err != nil {
-		return 0, err
-	}
 	if aborted {
-		r.event(g, corev1.EventTypeWarning, "PlannedMove"+reason, msg)
+		// The request annotations go first, then the cleared transition (SQLOP-50 SC-76): a stop
+		// between the two used to leave no transition with the request still annotated, and the
+		// next leader started the aborted move again. Now a stop between them leaves the move
+		// recorded with no request, and the next pass judges (and ends) it again from what the
+		// members report.
 		var keys []string
 		for _, k := range []string{AnnotationMovePrimaryTo, AnnotationMovePrimaryOff} {
 			if _, ok := g.Annotations[k]; ok {
 				keys = append(keys, k)
 			}
 		}
-		return time.Second, r.dropAnnotations(ctx, st, keys...)
+		if err := r.dropAnnotations(ctx, st, keys...); err != nil {
+			return 0, err
+		}
+		if r.crashAt != nil && r.crashAt("move:abortAnnotationsDropped") {
+			st.crashed = true
+			return 0, nil
+		}
+		if err := r.persistTransition(ctx, st, nil, c); err != nil {
+			return 0, err
+		}
+		r.event(g, corev1.EventTypeWarning, "PlannedMove"+reason, msg)
+		return time.Second, nil
+	}
+	if err := r.persistTransition(ctx, st, nil, c); err != nil {
+		return 0, err
 	}
 	r.event(g, corev1.EventTypeNormal, "PlannedMove"+reason, msg)
 	return time.Second, r.clearMoveAnnotations(ctx, st)
@@ -397,7 +413,7 @@ func (r *Reconciler) moveStep(ctx context.Context, st *state) (time.Duration, er
 	t := *g.Status.Transition
 	from, to := t.From, t.To
 	r.refresh(ctx, st)
-	mv := &moveRun{ctx: ctx, r: r, st: st, t: &t, age: r.stepAge(&t), roles: st.localRoles()}
+	mv := &moveRun{ctx: ctx, r: r, st: st, t: &t, age: r.stepAge(&t), wait: r.waitAge(st, &t), roles: st.localRoles()}
 	mv.allowed, mv.gateMsg = r.plannedMovesAllowed(st.set)
 
 	// Two members report PRIMARY: nothing is sent here; the next pass of drive withdraws the
@@ -405,11 +421,15 @@ func (r *Reconciler) moveStep(ctx context.Context, st *state) (time.Duration, er
 	if len(st.primaries()) > 1 {
 		return time.Second, nil
 	}
-	// Someone (a person) made another member primary while the move was past its promoting
-	// statement: the move ends with that primary; RESOLVING members are handled by the join path.
-	if prims := st.primaries(); (t.Step == StepPromote || t.Step == StepOldSecondary || t.Step == StepResync || t.Step == StepResume) && len(prims) == 1 && prims[0] != to {
-		return r.endMove(ctx, st, prims[0], ReasonMoveAborted,
-			fmt.Sprintf("member %s is PRIMARY instead of the target %s; the move %s -> %s ended without completing", prims[0], to, from, to), true)
+	// Someone (a person) made another member primary: the move ends with that primary and sends
+	// nothing more; RESOLVING members are handled by the join path. Before the promoting statement
+	// that is any member other than the source and the target (SQLOP-50 SC-43: a person forced d
+	// while OFFLINE was in effect, and the move then forced b too); from it on, any member other
+	// than the target. The member that may hold the other claim must answer and not be PRIMARY
+	// first (SC-42: the target of a sent FORCE did not answer, and the old primary was published
+	// while the target may have been PRIMARY): until then the address stays withdrawn.
+	if d, ok, err := r.otherPrimary(ctx, st, &t); ok {
+		return d, err
 	}
 
 	switch t.Step {
@@ -418,6 +438,11 @@ func (r *Reconciler) moveStep(ctx context.Context, st *state) (time.Duration, er
 		// 2026-12-18 withdrew it, then found the source unobserved and aborted with no address).
 		if !mv.allowed {
 			return mv.abort(mv.gateMsg)
+		}
+		if g.Annotations[AnnotationMovePrimaryTo] == "" && g.Annotations[AnnotationMovePrimaryOff] == "" {
+			// nothing was sent yet and the request is gone (removed by a person, or by an abort
+			// that stopped before it recorded the cleared transition: SQLOP-50 SC-76)
+			return mv.abort("the move request annotation was removed before OFFLINE; nothing was sent, the address stays on " + from)
 		}
 		if msg := st.targetReady(from, to); msg != "" {
 			return mv.abort("check before OFFLINE failed: " + msg + "; nothing was sent, the address stays on " + from)
@@ -490,6 +515,10 @@ func (r *Reconciler) promote(ctx context.Context, st *state, t *sqlv1alpha1.Grou
 			problems = append(problems, fmt.Sprintf("candidate %s is ahead (%s > %s)", c, row.LastHardened, toRow.LastHardened))
 		}
 	}
+	if ps := st.primaries(); len(ps) > 1 || (len(ps) == 1 && ps[0] != to) {
+		// never a FORCE while another member is PRIMARY (SQLOP-50 SC-43); moveStep ends the move
+		return 2 * time.Second, nil
+	}
 	if len(problems) > 0 {
 		if age <= offlineTimeout {
 			return 2 * time.Second, nil // the target may still receive the last log blocks
@@ -507,11 +536,25 @@ func (r *Reconciler) promote(ctx context.Context, st *state, t *sqlv1alpha1.Grou
 		if err := next(StepPromote); err != nil {
 			return 0, err
 		}
+	} else {
+		// a resend: not twice within moveResendEvery from this process, and after a locked write
+		// (SQLOP-50 SC-34, SC-78)
+		if r.sentRecently(st, t, "FORCE", to) {
+			return 2 * time.Second, nil
+		}
+		if err := r.resendWrite(ctx, st, t, "FORCE_FAILOVER_ALLOW_DATA_LOSS resent to "+to+" (not PRIMARY yet)"); err != nil {
+			return 0, err
+		}
 	}
 	r.event(st.g, corev1.EventTypeNormal, "PlannedMovePromote", after)
-	if err := r.exec(ctx, st, to, ForceFailoverSQL(st.ag)); err == nil {
-		st.promoteSent(to)
+	if err := r.exec(ctx, st, to, ForceFailoverSQL(st.ag)); errors.Is(err, errNotSent) {
+		return time.Second, nil
 	}
+	r.noteSent(st, t, "FORCE", to)
+	// recorded whether or not the statement returned an error once it was sent: a FORCE that took
+	// effect after its client timed out is still the operator's own promotion (SQLOP-50 SC-69);
+	// the epoch rule (exactly one epoch, the target PRIMARY under it) still decides
+	st.promoteSent(to)
 	return time.Second, nil
 }
 
