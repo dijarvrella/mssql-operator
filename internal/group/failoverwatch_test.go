@@ -187,3 +187,28 @@ func TestSnapshotCacheLeftReadIsUnfinishedNotFailed(t *testing.T) {
 		})
 	}
 }
+
+// Review of a895bdf, finding 2: during a copy change a replica outside the recorded three (its
+// source or target) may still be connected to the primary and is not in the trigger's view, so
+// the gate refuses; with neither, the gate is open.
+func TestFailoverGateRefusesDuringCopyChange(t *testing.T) {
+	set := &sqlv1alpha1.SQLInstanceSet{Spec: sqlv1alpha1.SQLInstanceSetSpec{Edition: sqlv1alpha1.EditionEnterpriseDeveloper}}
+	set.Spec.Failover.AutomaticOptIn = true
+	r := &Reconciler{AllowAutomaticFailover: true}
+	g := &sqlv1alpha1.SQLDatabaseGroup{}
+	g.Name = "g"
+	open := &state{set: set, g: g, members: []string{"a", "b", "c"}}
+	if reason, msg := r.failoverGate(open); reason != "" {
+		t.Fatalf("gate closed without a copy change: %s %s", reason, msg)
+	}
+	withExtra := &state{set: set, g: g, members: []string{"a", "b", "c"}, extra: []string{"d"}}
+	if reason, _ := r.failoverGate(withExtra); reason != failoverCopyChange {
+		t.Fatalf("extra replica d: gate reason %q", reason)
+	}
+	gc := g.DeepCopy()
+	gc.Status.Placement = &sqlv1alpha1.GroupPlacementStatus{Change: &sqlv1alpha1.GroupCopyChange{}}
+	withChange := &state{set: set, g: gc, members: []string{"a", "b", "c"}}
+	if reason, _ := r.failoverGate(withChange); reason != failoverCopyChange {
+		t.Fatalf("recorded copy change: gate reason %q", reason)
+	}
+}

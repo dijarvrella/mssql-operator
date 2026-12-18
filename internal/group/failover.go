@@ -147,6 +147,10 @@ func (r *Reconciler) failoverGate(st *state) (string, string) {
 		return "NotInAutomaticGroups", fmt.Sprintf("the set's spec.failover.automaticGroups does not list %s: a lost primary waits for a person (the printed steps)", st.g.Name)
 	case instanceset.Edition(set).IsStandard():
 		return "NotSupported", "Standard edition: no REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT (msg 41199), so no promotion can be proven lossless; a person decides"
+	case st.copyChange() != nil || len(st.extra) > 0:
+		// a copy change's source or target is a replica outside the recorded three: the trigger
+		// cannot see whether it is still connected to the primary (review of a895bdf, finding 2)
+		return failoverCopyChange, "a copy change is in progress (a replica outside the recorded members may still be connected to the primary): a lost primary waits for a person"
 	case len(st.members) != 3:
 		return "NotSupported", fmt.Sprintf("automatic failover is built for three replicas; this group has %d (two replicas need REMOVE REPLICA after a forced failover, design 14 C12); a person decides", len(st.members))
 	}
@@ -675,6 +679,9 @@ func (r *Reconciler) refreshFailover(ctx context.Context, st *state) {
 		}
 	}
 }
+
+// failoverCopyChange is the AutomaticFailover reason while a copy change is open.
+const failoverCopyChange = "CopyChangeInProgress"
 
 // failoverResendHold is why a failover's FORCE must not be sent again ("" = it may): the evidence
 // of the first FORCE no longer holds on a fresh read (a member is PRIMARY, or a member other than
