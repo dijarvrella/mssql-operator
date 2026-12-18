@@ -310,6 +310,7 @@ func TestSQLServerSingleReplicaGroup(t *testing.T) {
 	}
 	k.Step("after CREATE", a)
 	k.Number("role after CREATE", "%s seq %s required %d", gi.LocalRole, gi.Sequence, gi.Required)
+	compareCheckBatches(k, a, "after CREATE") // SQLOP-33: the table-variable check reads what the joins read
 
 	// SESSION_TIMEOUT (spec.failover.sessionTimeoutSeconds): CREATE sets it, the snapshot reads it
 	// back from sys.availability_replicas, MODIFY REPLICA on the primary changes it (drift

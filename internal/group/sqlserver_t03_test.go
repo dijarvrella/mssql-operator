@@ -154,6 +154,9 @@ func t03Variant(t *testing.T, e *sqltest.Env, id, ag, database, mode string, p *
 	defer w.Stop()
 	time.Sleep(2 * time.Second)
 	k.Step("before the fault", all...)
+	for _, in := range all { // SQLOP-33: on a synchronized group, every member's check reads what the joins read
+		compareCheckBatches(k, in, "before the fault on "+in.Member)
+	}
 
 	faultAt := time.Now()
 	switch mode {
