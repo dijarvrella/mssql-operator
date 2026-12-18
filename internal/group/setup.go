@@ -143,5 +143,8 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		WithOptions(controller.Options{MaxConcurrentReconciles: Workers(r.MaxConcurrentReconciles)}).
 		Watches(&sqlv1alpha1.SQLInstanceSet{}, setToGroups, builder.WithPredicates(setChangeConcernsGroups())).
 		WatchesRawSource(source.Kind(c, client.Object(&discoveryv1.EndpointSlice{}), byLabel)).
+		// SQLOP-50 (SC-84): a deleted or edited client Service is seen at once, not at the next
+		// periodic pass (up to 30 s)
+		WatchesRawSource(source.Kind(c, client.Object(&corev1.Service{}), byLabel)).
 		Complete(r)
 }
