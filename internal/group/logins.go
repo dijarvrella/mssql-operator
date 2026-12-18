@@ -670,6 +670,7 @@ func (r *Reconciler) forgetHashes(key types.NamespacedName) {
 	r.hashMu.Lock()
 	delete(r.hashSeen, key.Namespace+"/"+key.Name)
 	r.hashMu.Unlock()
+	r.forgetPassState(key)
 }
 
 // hashCheck is a hash answer for one stored hash (sum: HMAC of password and hash under

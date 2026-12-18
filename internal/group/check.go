@@ -144,6 +144,13 @@ var (
 		Name: "sqlop_group_stale_view_reruns_total",
 		Help: "Group passes run again on fresh member checks because they reached a decision on a check older than the cache TTL.",
 	})
+	// passOutcomes counts how group passes end for the status: written (status patched with a
+	// change), or not: held (SQLOP-21: decided nothing, wrote only MemberCheckFailing), unchanged (nothing new, a member not observed), conflict_<where>
+	// (SQLOP-33).
+	passOutcomes = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Name: "sqlop_group_pass_outcomes_total",
+		Help: "Group passes by how they ended for the status: written, held, unchanged, conflict_placement, conflict_drive, conflict_logins, conflict_status.",
+	}, []string{"outcome"})
 	checkLogins = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "sqlop_member_check_logins_total",
 		Help: "New logins of the member check's connection (one at start, then one after each failure that closed it).",
@@ -160,7 +167,7 @@ var (
 )
 
 func init() {
-	metrics.Registry.MustRegister(checkFailures, checkSlow, checkLogins, checkContended, checkDuration, staleReruns)
+	metrics.Registry.MustRegister(checkFailures, checkSlow, checkLogins, checkContended, checkDuration, staleReruns, passOutcomes)
 }
 
 var checkLog = ctrl.Log.WithName("member-check")

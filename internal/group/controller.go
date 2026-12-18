@@ -106,6 +106,14 @@ const (
 	// 1222) for the member-check grace or longer; the member is treated as not observed (#49, review
 	// of #57). Set False once no member of the group is past its grace while contended.
 	CondMemberCheckContended = "MemberCheckContended"
+	// CondMemberCheckFailing: a member's check is failing. Reason HeldWithinGrace: the last pass was
+	// held (SQLOP-21): the check of a member named in the message failed or lost a lock within the
+	// member-check grace, so the pass decided nothing and the rest of the status (phase, REQUIRED,
+	// lastObserved, ...) is as last observed. Reason PastGrace: the named members' checks have failed
+	// for the grace or longer and they are not observed. Set False once no check of the group has
+	// failed for failingClearAfter (SQLOP-33, prod 2026-12-18: held passes wrote nothing, and 55
+	// groups showed a status up to 3 h old with nothing saying so).
+	CondMemberCheckFailing = "MemberCheckFailing"
 )
 
 // reasonNotObserved: the recorded primary does not answer and still has the published IP.
@@ -160,6 +168,13 @@ const heldRecheck = 10 * time.Second
 // Reconciler reconciles SQLDatabaseGroup objects.
 type Reconciler struct {
 	client.Client
+	// notWrittenAt: when "Group status not written" was last logged per group (statusNotWritten)
+	notWrittenMu sync.Mutex
+	notWrittenAt map[string]time.Time
+	// failingAt: when a pass of the group last found a member check failing (held, or past the
+	// grace), on the reconciler's clock; MemberCheckFailing is cleared only failingClearAfter
+	// later, so a member that answers every other check does not flip it (guarded by notWrittenMu)
+	failingAt map[string]time.Time
 	// beforeDrive, when set (tests only), is called with the pass state right before drive.
 	beforeDrive func(*state)
 	// APIReader reads the group, its set, Secrets and Leases from the API server (no cache).
@@ -242,6 +257,15 @@ type Reconciler struct {
 
 type state struct {
 	orig, g *sqlv1alpha1.SQLDatabaseGroup
+	// notObserved: members of the group whose check failed past the grace or that have no pod IP,
+	// with the reason (the "Group status not written" log; SQLOP-33)
+	notObserved []string
+	// failingPast: members of the group whose check failed past the grace (not held, not observed);
+	// MemberCheckFailing names them (reason PastGrace)
+	failingPast []string
+	// startStatus is the status this pass started from: bump and persistPlacement write status
+	// during the pass and move st.orig forward, so the pass outcome is counted against this
+	startStatus *sqlv1alpha1.SQLDatabaseGroupStatus
 	// startTransition is status.transition when this reconcile started (a move that ends Done in
 	// this pass still explains its own promotion).
 	startTransition *sqlv1alpha1.GroupTransition
@@ -373,7 +397,7 @@ func (r *Reconciler) reconcileOnce(ctx context.Context, req ctrl.Request) (out c
 			return ctrl.Result{}, err
 		}
 	}
-	st = &state{orig: g.DeepCopy(), g: g, ag: AGName(g), startTransition: g.Status.Transition.DeepCopy(), cutover: r.cutoverWaiting(ctx, g), view: passViewOf(ctx)}
+	st = &state{orig: g.DeepCopy(), startStatus: g.Status.DeepCopy(), g: g, ag: AGName(g), startTransition: g.Status.Transition.DeepCopy(), cutover: r.cutoverWaiting(ctx, g), view: passViewOf(ctx)}
 
 	set := &sqlv1alpha1.SQLInstanceSet{}
 	if err := r.reader().Get(ctx, types.NamespacedName{Name: g.Spec.InstanceSet, Namespace: g.Namespace}, set); err != nil {
@@ -412,21 +436,13 @@ func (r *Reconciler) reconcileOnce(ctx context.Context, req ctrl.Request) (out c
 	if err := r.observe(ctx, st); err != nil {
 		return ctrl.Result{}, err
 	}
-	if len(st.held) > 0 && g.Status.Transition == nil && st.holdSafe() && !r.heldSeedTargetSilent(st) {
-		// SQLOP-21: a member that answered before failed its check, for less than the grace
-		// (--member-check-grace). One failed check is not evidence (a CPU-throttled member answers
-		// late now and then while every copy stays SYNCHRONIZED): this pass decides nothing and
-		// changes no condition (nor the recorded placement), so PrimaryUnobserved / Protected=False
-		// appear only once the checks have failed for the whole grace. A transition in progress is
-		// not held: its steps judge a missing reading themselves. Nor is a pass in which the members
-		// that answered already show a primary question (holdSafe): drive and the endpoint act on
-		// it at once. Nor is a pass whose only held member is the target of the group's seed and
-		// has not answered for seedTargetSilent (SQLOP-24): the way back cancels the seed now.
-		return ctrl.Result{RequeueAfter: heldRecheck}, nil
+	if res, err, held := r.holdPass(ctx, st); held {
+		return res, err
 	}
 	r.contendedCondition(st)
 	if err := r.recordObservedPlacement(ctx, st); err != nil {
 		if apierrors.IsConflict(err) {
+			r.statusNotWritten(st, "conflict_placement")
 			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 		}
 		return ctrl.Result{}, err
@@ -443,6 +459,7 @@ func (r *Reconciler) reconcileOnce(ctx context.Context, req ctrl.Request) (out c
 	}
 	if err != nil {
 		if apierrors.IsConflict(err) {
+			r.statusNotWritten(st, "conflict_drive")
 			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 		}
 		return ctrl.Result{}, err
@@ -452,6 +469,7 @@ func (r *Reconciler) reconcileOnce(ctx context.Context, req ctrl.Request) (out c
 	}
 	if err := r.reconcileLogins(ctx, st); err != nil {
 		if apierrors.IsConflict(err) {
+			r.statusNotWritten(st, "conflict_logins")
 			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 		}
 		return ctrl.Result{}, err
@@ -469,11 +487,19 @@ func (r *Reconciler) reconcileOnce(ctx context.Context, req ctrl.Request) (out c
 	if decisionFieldsChanged(st.orig, g) {
 		decide(ctx) // primary, address, phase, transition or REQUIRED from a stale view: read again first
 	}
+	changed := st.statusChanged()
 	if err := r.Status().Patch(ctx, g, client.MergeFromWithOptions(st.orig, client.MergeFromWithOptimisticLock{})); err != nil {
 		if apierrors.IsConflict(err) {
+			r.statusNotWritten(st, "conflict_status")
 			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 		}
 		return ctrl.Result{}, err
+	}
+	// counted once the patch is accepted: a refused patch is counted conflict_status only
+	if changed {
+		passOutcomes.WithLabelValues("written").Inc()
+	} else {
+		r.statusNotWritten(st, "unchanged")
 	}
 	if requeue == 0 {
 		requeue = 30 * time.Second
@@ -611,6 +637,9 @@ func (r *Reconciler) observe(ctx context.Context, st *state) error {
 		st.configured[m] = ms.Reachable && ms.Configured
 		st.podIP[m] = ms.PodIP
 		if ms.PodIP == "" {
+			if !extra {
+				st.notObserved = append(st.notObserved, m+": no pod IP")
+			}
 			all = all && (extra || st.unrecorded)
 			continue
 		}
@@ -631,9 +660,17 @@ func (r *Reconciler) observe(ctx context.Context, st *state) error {
 			if !extra && !st.unrecorded && !instanceset.IsJoining(st.set, m) {
 				if r.Snapshots.Held(st.memberID(m), t.Host) {
 					st.held = append(st.held, m)
-				} else if IsContended(err) {
-					st.contendedPast = append(st.contendedPast, m)
+				} else {
+					// past the grace (only a member that could be held can be past it; a Joining
+					// member or an unrecorded group's list never holds: review of #85)
+					st.failingPast = append(st.failingPast, m)
+					if IsContended(err) {
+						st.contendedPast = append(st.contendedPast, m)
+					}
 				}
+			}
+			if !extra && !slices.Contains(st.held, m) {
+				st.notObserved = append(st.notObserved, m+": "+err.Error())
 			}
 			all = all && (extra || st.unrecorded)
 			continue
@@ -649,6 +686,162 @@ func (r *Reconciler) observe(ctx context.Context, st *state) error {
 		st.g.Status.LastObserved = &now
 	}
 	return nil
+}
+
+// holdPass: held=true when the pass is held (SQLOP-21) and must end with res, err; otherwise it
+// clears MemberCheckFailing and the pass goes on.
+func (r *Reconciler) holdPass(ctx context.Context, st *state) (res ctrl.Result, err error, held bool) {
+	if len(st.held) > 0 && st.g.Status.Transition == nil && st.holdSafe() && !r.heldSeedTargetSilent(st) {
+		// SQLOP-21: a member that answered before failed its check, for less than the grace
+		// (--member-check-grace). One failed check is not evidence (a CPU-throttled member answers
+		// late now and then while every copy stays SYNCHRONIZED): this pass decides nothing and
+		// changes no other condition (nor the recorded placement), so PrimaryUnobserved / Protected=False
+		// appear only once the checks have failed for the whole grace. A transition in progress is
+		// not held: its steps judge a missing reading themselves. Nor is a pass in which the members
+		// that answered already show a primary question (holdSafe): drive and the endpoint act on
+		// it at once. Nor is a pass whose only held member is the target of the group's seed and
+		// has not answered for seedTargetSilent (SQLOP-24): the way back cancels the seed now.
+		// The pass reports that it was held (MemberCheckFailing) and writes nothing else (SQLOP-33).
+		r.markFailing(st)
+		r.statusNotWritten(st, "held")
+		if err := r.reportHeld(ctx, st); err != nil {
+			if apierrors.IsConflict(err) {
+				return ctrl.Result{RequeueAfter: 2 * time.Second}, nil, true
+			}
+			return ctrl.Result{}, err, true
+		}
+		return ctrl.Result{RequeueAfter: heldRecheck}, nil, true
+	}
+	r.failingCondition(st)
+	return ctrl.Result{}, nil, false
+}
+
+// failingClearAfter is how long after the last failing check MemberCheckFailing stays True: a member
+// whose checks fail and answer by turns (prod 2026-12-18: half of a's checks timed out) keeps one
+// True condition with its first lastTransitionTime instead of a status write, a requeue of the
+// group and of its moves on every flip (review of #85).
+const failingClearAfter = time.Minute
+
+func (r *Reconciler) markFailing(st *state) {
+	key := st.g.Namespace + "/" + st.g.Name
+	r.notWrittenMu.Lock()
+	if r.failingAt == nil {
+		r.failingAt = map[string]time.Time{}
+	}
+	r.failingAt[key] = r.now()
+	r.notWrittenMu.Unlock()
+}
+
+// failingCondition sets MemberCheckFailing for a pass that is not held: True (PastGrace) while a
+// member's checks have failed past the grace (the member is not observed: PrimaryUnobserved,
+// ReplicaDisconnected or MemberCheckContended say what that means for the group); False once no
+// check has failed for failingClearAfter; otherwise unchanged.
+func (r *Reconciler) failingCondition(st *state) {
+	if len(st.held) > 0 || len(st.failingPast) > 0 {
+		// held members in a pass that goes on (a transition, holdSafe, the seed target) have
+		// checks failing within the grace: the condition is not cleared meanwhile
+		r.markFailing(st)
+	}
+	if len(st.failingPast) > 0 {
+		past := slices.Clone(st.failingPast)
+		slices.Sort(past)
+		setCond(st.g, CondMemberCheckFailing, metav1.ConditionTrue, "PastGrace", fmt.Sprintf(
+			"the member checks of %s have failed for the member-check grace (%s) or longer; the member is not observed (lastObserved stays as it was)",
+			strings.Join(past, ", "), r.Snapshots.Grace))
+		return
+	}
+	c := apimeta.FindStatusCondition(st.g.Status.Conditions, CondMemberCheckFailing)
+	if c == nil || c.Status == metav1.ConditionFalse {
+		return
+	}
+	key := st.g.Namespace + "/" + st.g.Name
+	r.notWrittenMu.Lock()
+	last, seen := r.failingAt[key]
+	if !seen {
+		// none recorded by this process (a restart, a new leader): the clear waits
+		// failingClearAfter from now, so a True condition is not cleared by the first pass after a
+		// restart (its own transition time may be hours old for a flaky member)
+		if r.failingAt == nil {
+			r.failingAt = map[string]time.Time{}
+		}
+		r.failingAt[key] = r.now()
+		r.notWrittenMu.Unlock()
+		return
+	}
+	if r.now().Sub(last) < failingClearAfter {
+		r.notWrittenMu.Unlock()
+		return
+	}
+	delete(r.failingAt, key)
+	r.notWrittenMu.Unlock()
+	setCond(st.g, CondMemberCheckFailing, metav1.ConditionFalse, "None", "")
+}
+
+// forgetPassState drops the per-group log and failing times of a deleted group.
+func (r *Reconciler) forgetPassState(key types.NamespacedName) {
+	k := key.Namespace + "/" + key.Name
+	r.notWrittenMu.Lock()
+	delete(r.notWrittenAt, k)
+	delete(r.failingAt, k)
+	r.notWrittenMu.Unlock()
+}
+
+// statusChanged reports whether the pass changed the status against the status it started from
+// (unchanged: nothing new, not even lastObserved: a member was not observed). A status written
+// during the pass (bump, persistPlacement) counts as a change. The caller counts written or
+// unchanged once the final patch is accepted.
+func (st *state) statusChanged() bool {
+	start := st.startStatus
+	if start == nil {
+		start = &st.orig.Status
+	}
+	return !equality.Semantic.DeepEqual(*start, st.g.Status)
+}
+
+// notWrittenLogEvery bounds the "Group status not written" log to one line per group and interval.
+const notWrittenLogEvery = 5 * time.Minute
+
+// statusNotWritten counts a pass that ends without new status (outcome: held, conflict_<where>,
+// unchanged) and logs it at most once per group per notWrittenLogEvery, with the members the pass
+// did not observe (SQLOP-33: in prod 55 groups kept a status hours old and nothing said why).
+func (r *Reconciler) statusNotWritten(st *state, outcome string) {
+	passOutcomes.WithLabelValues(outcome).Inc()
+	key := st.g.Namespace + "/" + st.g.Name
+	now := time.Now()
+	r.notWrittenMu.Lock()
+	if r.notWrittenAt == nil {
+		r.notWrittenAt = map[string]time.Time{}
+	}
+	last, seen := r.notWrittenAt[key]
+	if seen && now.Sub(last) < notWrittenLogEvery {
+		r.notWrittenMu.Unlock()
+		return
+	}
+	r.notWrittenAt[key] = now
+	r.notWrittenMu.Unlock()
+	var lastObserved string
+	if st.orig.Status.LastObserved != nil {
+		lastObserved = st.orig.Status.LastObserved.UTC().Format(time.RFC3339)
+	}
+	checkLog.Info("Group status not written", "group", key, "outcome", outcome, "held", st.held,
+		"notObserved", st.notObserved, "lastObserved", lastObserved, "phase", st.orig.Status.Phase)
+}
+
+// reportHeld writes, for a held pass, only the MemberCheckFailing condition onto the status the
+// pass read (st.orig): no decision field, no lastObserved (it says when every member was last
+// observed, and the move controller's cutover waits on it). The message names the members and no
+// time, so a run of held passes patches once; the condition's lastTransitionTime is the start.
+func (r *Reconciler) reportHeld(ctx context.Context, st *state) error {
+	g := st.orig.DeepCopy()
+	held := slices.Clone(st.held)
+	slices.Sort(held)
+	setCond(g, CondMemberCheckFailing, metav1.ConditionTrue, "HeldWithinGrace", fmt.Sprintf(
+		"the member checks of %s failed or lost a lock within the member-check grace (%s); this pass decided nothing, and the rest of the status is as last observed (lastObserved)",
+		strings.Join(held, ", "), r.Snapshots.Grace))
+	if equality.Semantic.DeepEqual(g.Status, st.orig.Status) {
+		return nil
+	}
+	return r.Status().Patch(ctx, g, client.MergeFromWithOptions(st.orig, client.MergeFromWithOptimisticLock{}))
 }
 
 // contendedCondition reports the members whose checks were contended for the grace or longer
