@@ -608,7 +608,9 @@ M6: `spec.failover.automatic` defaulted to true and is stored true on every exis
 would have armed every set). `automatic: false` still switches it off (`DisabledBySpec`). The set and every
 group in question show condition `AutomaticFailover`: `NotOptedIn` (informational), `RefusedWithoutFlag`
 (opted in, flag missing: "NOT active"), `NotSupported` (Standard, C13; two replicas, C12), or `Active`.
-Monitors must not alert on `AutomaticFailover=False`; they alert on `Blocked` (below).
+`spec.failover.automaticGroups`, when not empty, narrows the opt-in to the listed groups; the others show
+`NotInAutomaticGroups` and a lost primary waits for a person (staged rollout; failure tests on a set that also holds
+other groups, as on dev). Monitors must not alert on `AutomaticFailover=False`; they alert on `Blocked` (below).
 
 **Triggers** (no open transition, no member reports PRIMARY), review B3: BOTH other members must be read and
 each must report, in its own row, role RESOLVING or connected state DISCONNECTED. A member that cannot be

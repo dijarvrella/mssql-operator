@@ -2575,6 +2575,16 @@ spec:
                       Automatic set to false switches automatic failover off for the set. Its default (true) arms
                       nothing by itself: automaticOptIn must also be true (SQLOP-6).
                     type: boolean
+                  automaticGroups:
+                    description: |-
+                      AutomaticGroups, when not empty, narrows the opt-in to these SQLDatabaseGroups (names in the
+                      set's namespace): the other groups of the set report AutomaticFailover=False
+                      NotInAutomaticGroups and a lost primary waits for a person. Empty: every group of an opted-in
+                      set. For a staged rollout and for failure tests on a set shared with other groups (SQLOP-6).
+                    items:
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: set
                   automaticOptIn:
                     description: |-
                       AutomaticOptIn is the explicit per-set opt-in to automatic failover (SQLOP-6): the operator

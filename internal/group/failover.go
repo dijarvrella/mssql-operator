@@ -143,6 +143,8 @@ func (r *Reconciler) failoverGate(st *state) (string, string) {
 		return "NotOptedIn", instanceset.AutomaticFailoverNotOptedInMessage
 	case !r.AllowAutomaticFailover:
 		return "RefusedWithoutFlag", AutomaticFailoverRefusedMessage
+	case len(set.Spec.Failover.AutomaticGroups) > 0 && !slices.Contains(set.Spec.Failover.AutomaticGroups, st.g.Name):
+		return "NotInAutomaticGroups", fmt.Sprintf("the set's spec.failover.automaticGroups does not list %s: a lost primary waits for a person (the printed steps)", st.g.Name)
 	case instanceset.Edition(set).IsStandard():
 		return "NotSupported", "Standard edition: no REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT (msg 41199), so no promotion can be proven lossless; a person decides"
 	case len(st.members) != 3:

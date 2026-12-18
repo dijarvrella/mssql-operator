@@ -163,6 +163,13 @@ type FailoverSpec struct {
 	// the operator flag --allow-automatic-failover. Off by default, so the flag alone arms no set.
 	// +optional
 	AutomaticOptIn bool `json:"automaticOptIn,omitempty"`
+	// AutomaticGroups, when not empty, narrows the opt-in to these SQLDatabaseGroups (names in the
+	// set's namespace): the other groups of the set report AutomaticFailover=False
+	// NotInAutomaticGroups and a lost primary waits for a person. Empty: every group of an opted-in
+	// set. For a staged rollout and for failure tests on a set shared with other groups (SQLOP-6).
+	// +optional
+	// +listType=set
+	AutomaticGroups []string `json:"automaticGroups,omitempty"`
 	// +kubebuilder:default=2
 	// +optional
 	ProbeIntervalSeconds int32 `json:"probeIntervalSeconds,omitempty"`

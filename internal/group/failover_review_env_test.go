@@ -225,6 +225,26 @@ func TestEnvAutomaticFailoverNeedsOptIn(t *testing.T) {
 	}
 }
 
+// spec.failover.automaticGroups narrows the opt-in: a group it does not list is not promoted
+// (NotInAutomaticGroups); once listed, the same loss is failed over.
+func TestEnvAutomaticFailoverOnlyListedGroups(t *testing.T) {
+	h, _ := failoverHarness(t, true)
+	h.updateSet(func(set *sqlv1alpha1.SQLInstanceSet) { set.Spec.Failover.AutomaticGroups = []string{"other"} })
+	h.setFake(func(c *fakeCluster) { c.byHost[ipB].down = true })
+	g := h.runFor(30, nil)
+	if f := h.forces(); len(f) != 0 {
+		t.Fatalf("promoted a group automaticGroups does not list: %v", f)
+	}
+	if c := cond(g, CondAutomaticFailover); c == nil || c.Status != metav1.ConditionFalse || c.Reason != "NotInAutomaticGroups" {
+		t.Fatalf("AutomaticFailover %+v", c)
+	}
+	h.updateSet(func(set *sqlv1alpha1.SQLInstanceSet) { set.Spec.Failover.AutomaticGroups = []string{"other", "g"} })
+	g = h.runFor(60, func(g *sqlv1alpha1.SQLDatabaseGroup) bool { return g.Status.Primary != "b" && g.Status.Primary != "" })
+	if g.Status.Primary == "b" || len(h.forces()) != 1 {
+		t.Fatalf("listed group not failed over: primary %q forces %v", g.Status.Primary, h.forces())
+	}
+}
+
 // Follow-up: a decision recorded but no FORCE sent (process stop between them) ends at the next
 // pass and is re-planned; exactly one FORCE in the end.
 func TestEnvAutomaticFailoverDecidedNotSentIsReplanned(t *testing.T) {
