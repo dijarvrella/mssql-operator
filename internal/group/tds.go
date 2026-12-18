@@ -53,7 +53,16 @@ const checkSessionSQL = `SET NOCOUNT ON; SET XACT_ABORT ON; SET DEADLOCK_PRIORIT
 // (LOGINPROPERTY) held a key lock on master.sys.sysxlgns while it waited for the login's metadata
 // lock, which a tenant login upgrading its password hash held (Sch-M, "upgrade Sphinx hash") while
 // it waited for that key. Those reads are LoginsSQL, a second batch.
-const SnapshotSQL = checkSessionSQL + `SELECT d.name, d.state_desc, d.recovery_model_desc,
+//
+// The availability group views are read once each into table variables (snapshotHADRSQL) and the
+// result sets join those (SQLOP-33, prod 2026-12-18). The views are built on internal table-valued
+// functions (DM_HADR_INTERNAL_WSFC_AGS, _WSFC_AG_REPLICAS, ...) that the optimizer costs at fixed
+// guesses (1 or 100 rows), and a join of the views put them on the inner side of nested loops: with
+// 86 groups and 258 replicas each one was run once per outer row. The plan flipped with the text:
+// adding ar.availability_mode_desc (#81) took the replica statement from 12.5 k to 1.58 M logical
+// reads and 0.2 s to 7.8 s of CPU on a (dm_exec_query_stats), the main part of the 10 s bound.
+// Read one at a time the views cannot be joined against each other, whatever the plan.
+const SnapshotSQL = checkSessionSQL + snapshotHADRSQL + `SELECT d.name, d.state_desc, d.recovery_model_desc,
        CAST(CASE WHEN d.group_database_id IS NULL THEN 0 ELSE 1 END AS bit),
        ISNULL(CAST(DATABASEPROPERTYEX(d.name, 'Updateability') AS nvarchar(20)), N''),
        CAST(CASE WHEN rs.last_log_backup_lsn IS NULL THEN 0 ELSE 1 END AS bit),
@@ -65,8 +74,8 @@ WHERE d.database_id > 4;
 SELECT ag.name, CAST(ag.sequence_number AS nvarchar(30)),
        CAST(ISNULL(ag.required_synchronized_secondaries_to_commit, 0) AS int),
        ISNULL(rs.role_desc, N''), CONVERT(nvarchar(40), ag.group_id)
-FROM sys.availability_groups ag
-LEFT JOIN sys.dm_hadr_availability_replica_states rs ON rs.group_id = ag.group_id AND rs.is_local = 1;
+FROM @ag ag
+LEFT JOIN @ars rs ON rs.group_id = ag.group_id AND rs.is_local = 1;
 SELECT ag.name, ar.replica_server_name, CAST(ISNULL(ars.is_local, 0) AS bit),
        ISNULL(ars.role_desc, N''), ISNULL(ars.connected_state_desc, N''),
        ISNULL(drs.synchronization_state_desc, N''), CAST(ISNULL(drs.is_suspended, 0) AS bit),
@@ -74,15 +83,15 @@ SELECT ag.name, ar.replica_server_name, CAST(ISNULL(ars.is_local, 0) AS bit),
        ISNULL(CAST(drs.end_of_log_lsn AS nvarchar(40)), N''),
        ISNULL(drs.suspend_reason_desc, N''), ISNULL(drs.database_state_desc, N''),
        CAST(ISNULL(ar.session_timeout, 0) AS int), ISNULL(ar.availability_mode_desc, N'')
-FROM sys.availability_groups ag
-JOIN sys.availability_replicas ar ON ar.group_id = ag.group_id
-LEFT JOIN sys.dm_hadr_availability_replica_states ars ON ars.replica_id = ar.replica_id
-LEFT JOIN sys.dm_hadr_database_replica_states drs ON drs.replica_id = ar.replica_id;
+FROM @ag ag
+JOIN @ar ar ON ar.group_id = ag.group_id
+LEFT JOIN @ars ars ON ars.replica_id = ar.replica_id
+LEFT JOIN @drs drs ON drs.replica_id = ar.replica_id;
 SELECT ag.name, ar.replica_server_name, ISNULL(s.current_state, N''),
        CONVERT(nvarchar(30), DATEADD(minute, -DATEPART(TZOFFSET, SYSDATETIMEOFFSET()), s.start_time), 126)
 FROM sys.dm_hadr_automatic_seeding s
-JOIN sys.availability_groups ag ON ag.group_id = s.ag_id
-JOIN sys.availability_replicas ar ON ar.replica_id = s.ag_remote_replica_id
+JOIN @ag ag ON ag.group_id = s.ag_id
+JOIN @ar ar ON ar.replica_id = s.ag_remote_replica_id
 WHERE s.is_source = 1 AND s.completion_time IS NULL AND s.start_time > DATEADD(minute, -120, SYSDATETIME());
 SELECT login_name, COUNT(*) FROM sys.dm_exec_sessions WHERE is_user_process = 1 GROUP BY login_name;
 SELECT CONVERT(int, c.is_enabled),
@@ -93,6 +102,33 @@ FROM sys.resource_governor_configuration AS c CROSS JOIN sys.dm_resource_governo
 SELECT g.name, p.name FROM sys.dm_resource_governor_workload_groups AS g
 JOIN sys.dm_resource_governor_resource_pools AS p ON p.pool_id = g.pool_id WHERE g.group_id > 2;
 SELECT CONVERT(nvarchar(30), SYSUTCDATETIME(), 126);`
+
+// snapshotHADRSQL reads each availability group view once, on its own, into a table variable
+// (no result set: NOCOUNT ON); SnapshotSQL joins the copies (SQLOP-33). Column names are the
+// views' own, so the result sets read as before. No key or NOT NULL constraint (review of #86):
+// a NULL or a repeated id in a view must not fail the whole check (msg 515 / 2627 under
+// XACT_ABORT); every row is copied as the view shows it and the joins treat it as the old joins of
+// the views did. The clustered indexes are not unique.
+const snapshotHADRSQL = `DECLARE @ag TABLE (group_id uniqueidentifier NULL, name sysname NULL,
+       sequence_number bigint NULL, required_synchronized_secondaries_to_commit int NULL, INDEX ix CLUSTERED (group_id));
+DECLARE @ar TABLE (replica_id uniqueidentifier NULL, group_id uniqueidentifier NULL,
+       replica_server_name nvarchar(256) NULL, session_timeout int NULL, availability_mode_desc nvarchar(60) NULL,
+       INDEX ix CLUSTERED (replica_id));
+DECLARE @ars TABLE (replica_id uniqueidentifier NULL, group_id uniqueidentifier NULL,
+       is_local bit NULL, role_desc nvarchar(60) NULL, connected_state_desc nvarchar(60) NULL, INDEX ix CLUSTERED (replica_id));
+DECLARE @drs TABLE (replica_id uniqueidentifier NULL, synchronization_state_desc nvarchar(60) NULL,
+       is_suspended bit NULL, last_hardened_lsn numeric(25,0) NULL, end_of_log_lsn numeric(25,0) NULL,
+       suspend_reason_desc nvarchar(60) NULL, database_state_desc nvarchar(60) NULL);
+INSERT @ag SELECT ag.group_id, ag.name, ag.sequence_number, ag.required_synchronized_secondaries_to_commit
+FROM sys.availability_groups ag;
+INSERT @ar SELECT ar.replica_id, ar.group_id, ar.replica_server_name, ar.session_timeout, ar.availability_mode_desc
+FROM sys.availability_replicas ar;
+INSERT @ars SELECT rs.replica_id, rs.group_id, rs.is_local, rs.role_desc, rs.connected_state_desc
+FROM sys.dm_hadr_availability_replica_states rs;
+INSERT @drs SELECT drs.replica_id, drs.synchronization_state_desc, drs.is_suspended, drs.last_hardened_lsn,
+       drs.end_of_log_lsn, drs.suspend_reason_desc, drs.database_state_desc
+FROM sys.dm_hadr_database_replica_states drs;
+`
 
 // LoginsSQL reads the SQL logins (password hashes: held in memory only, never logged) and the
 // database owners' names, after SnapshotSQL answered. Contended (1205, 1222), it leaves the

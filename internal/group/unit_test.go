@@ -155,6 +155,30 @@ func TestSnapshotSQLIsOneBatchWithThreeResultSets(t *testing.T) {
 	}
 }
 
+// SQLOP-33: the availability group views are each read once, alone, into a table variable; no
+// result set of the member check joins a view (joined, their internal table-valued functions ran
+// once per outer row: 1.58 M logical reads and ~8 s per check on a member with 86 groups).
+func TestSnapshotSQLReadsEachGroupViewOnceAlone(t *testing.T) {
+	views := []string{"sys.availability_groups", "sys.availability_replicas", "sys.dm_hadr_availability_replica_states", "sys.dm_hadr_database_replica_states"}
+	if !strings.HasPrefix(SnapshotSQL, checkSessionSQL+snapshotHADRSQL) {
+		t.Fatal("the member check does not start with the view reads")
+	}
+	rest := strings.TrimPrefix(SnapshotSQL, checkSessionSQL+snapshotHADRSQL)
+	for _, v := range views {
+		if strings.Count(snapshotHADRSQL, v) != 1 {
+			t.Errorf("%s read %d times in the view reads, want 1", v, strings.Count(snapshotHADRSQL, v))
+		}
+		if strings.Contains(rest, v) {
+			t.Errorf("a result set reads %s directly; it must join the table variable", v)
+		}
+	}
+	for stmt := range strings.SplitSeq(snapshotHADRSQL, ";") {
+		if (strings.Contains(stmt, "INSERT") && strings.Count(stmt, "FROM ") != 1) || strings.Contains(stmt, "JOIN") {
+			t.Errorf("a view read is not a single-table SELECT: %s", strings.TrimSpace(stmt))
+		}
+	}
+}
+
 func TestPoolKeySeparatesCredentials(t *testing.T) {
 	a := poolKey(instanceset.Target{Host: "h", Port: 1433, User: "sa", Password: "one"})
 	b := poolKey(instanceset.Target{Host: "h", Port: 1433, User: "sa", Password: "two"})
