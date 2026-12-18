@@ -22,6 +22,7 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 )
@@ -128,6 +129,16 @@ func offlineForceStep(ctx context.Context, mv *moveRun) (time.Duration, bool, er
 			return d, true, err
 		}
 		// Not PRIMARY yet: check the LSNs again and resend (FORCE on a non-primary replica).
+		if t.Kind == KindFailover {
+			// Nothing fenced the old primary (no OFFLINE): every resend, and a resume after an
+			// operator restart, needs the same evidence as the first FORCE, read fresh: both other
+			// members read and disconnected, nobody PRIMARY (review of a895bdf, finding 1).
+			if why := r.failoverResendHold(ctx, st); why != "" {
+				r.setFailoverCond(st.g, CondAutomaticFailover, metav1.ConditionTrue, "FailingOver", fmt.Sprintf(
+					"FORCE_FAILOVER_ALLOW_DATA_LOSS was sent to %s %s ago and %s is not PRIMARY; not sent again: %s", to, mv.age.Round(time.Second), to, why), time.Time{})
+				return 2 * time.Second, true, nil
+			}
+		}
 		d, err := r.promote(ctx, st, t, mv.age, nil)
 		return d, true, err
 	case StepOldSecondary:

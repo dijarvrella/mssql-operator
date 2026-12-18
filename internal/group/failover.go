@@ -676,6 +676,20 @@ func (r *Reconciler) refreshFailover(ctx context.Context, st *state) {
 	}
 }
 
+// failoverResendHold is why a failover's FORCE must not be sent again ("" = it may): the evidence
+// of the first FORCE no longer holds on a fresh read (a member is PRIMARY, or a member other than
+// the old primary cannot be read or reports itself connected to a primary).
+func (r *Reconciler) failoverResendHold(ctx context.Context, st *state) string {
+	r.refreshFailover(ctx, st)
+	if msg := st.failoverStillLost(); msg != "" {
+		return msg
+	}
+	if trig, why := st.failoverTrigger(); trig == "" {
+		return nz(why, "the trigger no longer holds")
+	}
+	return ""
+}
+
 // failoverStillLost re-checks a fresh read right before FORCE (review M1): "" when no member is
 // PRIMARY and no member other than the recorded primary reports itself CONNECTED.
 func (st *state) failoverStillLost() string {
