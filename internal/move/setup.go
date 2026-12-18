@@ -23,6 +23,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
@@ -30,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/source"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
+	"github.com/dijarvrella/mssql-operator/internal/group"
 )
 
 // SetupWithManager registers the controller. Moves are watched through the manager's cache; the
@@ -84,7 +86,10 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&sqlv1alpha1.SQLDatabaseMove{}).
 		Named("sqldatabasemove").
-		Watches(&sqlv1alpha1.SQLDatabaseGroup{}, groupToMove).
+		// SQLOP-33: a group's own observation (lastObserved, lastHardenedLSN), rewritten by every group
+		// pass, does not queue its moves; any other change of the group does. A cutover waiting on
+		// its group polls by its own requeue (stepGroup: 5 s), not by group events.
+		Watches(&sqlv1alpha1.SQLDatabaseGroup{}, groupToMove, builder.WithPredicates(group.IgnoreObservationOnly())).
 		WatchesRawSource(source.Channel(done, &handler.EnqueueRequestForObject{})).
 		Complete(r)
 }

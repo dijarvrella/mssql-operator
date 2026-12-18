@@ -127,7 +127,9 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		return nil
 	})
 	return ctrl.NewControllerManagedBy(mgr).
-		For(&sqlv1alpha1.SQLDatabaseGroup{}).
+		// SQLOP-33: the pass's own status patch (lastObserved, lastHardenedLSN) does not queue the
+		// group again; the periodic requeue (30 s healthy, 10 s otherwise) reads them.
+		For(&sqlv1alpha1.SQLDatabaseGroup{}, builder.WithPredicates(IgnoreObservationOnly())).
 		Named("sqldatabasegroup").
 		Watches(&sqlv1alpha1.SQLInstanceSet{}, setToGroups, builder.WithPredicates(setChangeConcernsGroups())).
 		WatchesRawSource(source.Kind(c, client.Object(&discoveryv1.EndpointSlice{}), byLabel)).
