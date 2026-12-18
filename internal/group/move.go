@@ -259,6 +259,9 @@ func (r *Reconciler) maybeStartMove(ctx context.Context, st *state) (time.Durati
 	if msg := r.checksFailing(st, old, to); msg != "" {
 		return refuse(msg + "; not moving")
 	}
+	if msg := st.addressNotOurs(); msg != "" {
+		return refuse(msg + "; not moving")
+	}
 	if err := r.bump(ctx, st, sqlv1alpha1.GroupTransition{Kind: KindPlannedMove, From: old, To: to, Step: StepEmptyEndpoint, Reason: why}); err != nil {
 		return 0, err
 	}

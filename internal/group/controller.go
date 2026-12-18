@@ -32,6 +32,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/events"
@@ -175,6 +176,10 @@ type Reconciler struct {
 	// grace), on the reconciler's clock; MemberCheckFailing is cleared only failingClearAfter
 	// later, so a member that answers every other check does not flip it (guarded by notWrittenMu)
 	failingAt map[string]time.Time
+	// foreignAt, foreignMsgs: when the group's Service's EndpointSlices were last listed and the
+	// foreign ones found (foreignSlices, SQLOP-50; guarded by notWrittenMu)
+	foreignAt   map[string]time.Time
+	foreignMsgs map[string][]string
 	// beforeDrive, when set (tests only), is called with the pass state right before drive.
 	beforeDrive func(*state)
 	// APIReader reads the group, its set, Secrets and Leases from the API server (no cache).
@@ -307,6 +312,11 @@ type state struct {
 	// withdrawnMember, withdrawnIP: the slice's AnnotationWithdrawnForMove, read by syncEndpoint
 	// when no address is recorded after an aborted move (SQLOP-49).
 	withdrawnMember, withdrawnIP string
+	// slice is the group's own EndpointSlice as last read in this pass (readSlice, SQLOP-50).
+	slice sliceState
+	// addressReason, addressWhy: why the address is not (or not as recorded) on the slice, for
+	// Ready (syncEndpoint, SQLOP-50); "" when nothing more than the usual text applies.
+	addressReason, addressWhy string
 	// held are the members whose check failed in this pass but which are within the member check
 	// grace (SnapshotCache.Held): the pass decides nothing and changes no condition (SQLOP-21).
 	held []string
@@ -436,6 +446,11 @@ func (r *Reconciler) reconcileOnce(ctx context.Context, req ctrl.Request) (out c
 		return ctrl.Result{}, err
 	}
 	st.serviceOurs = ours
+	// the slice is read before drive too: a planned move is not started while it is not ours
+	// (SQLOP-50 SC-85)
+	if err := r.readSlice(ctx, st); err != nil {
+		return ctrl.Result{}, err
+	}
 	if err := r.observe(ctx, st); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -468,8 +483,14 @@ func (r *Reconciler) reconcileOnce(ctx context.Context, req ctrl.Request) (out c
 		return ctrl.Result{}, err
 	}
 	if err := r.syncEndpoint(ctx, st); err != nil {
+		if apierrors.IsConflict(err) {
+			// the slice changed since it was read (a person's repair, SQLOP-50 SC-04): decide again
+			r.statusNotWritten(st, "conflict_slice")
+			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+		}
 		return ctrl.Result{}, err
 	}
+	r.foreignSlices(ctx, st)
 	if err := r.reconcileLogins(ctx, st); err != nil {
 		if apierrors.IsConflict(err) {
 			r.statusNotWritten(st, "conflict_logins")
@@ -707,6 +728,14 @@ func (r *Reconciler) holdPass(ctx context.Context, st *state) (res ctrl.Result, 
 		// The pass reports that it was held (MemberCheckFailing) and writes nothing else (SQLOP-33).
 		r.markFailing(st)
 		r.statusNotWritten(st, "held")
+		// SQLOP-50 (SC-05): the address of a recorded primary that did not answer and still has
+		// its IP is kept or put back even in a held pass; nothing is withdrawn here.
+		if err := r.heldAddress(ctx, st); err != nil {
+			if apierrors.IsConflict(err) {
+				return ctrl.Result{RequeueAfter: 2 * time.Second}, nil, true
+			}
+			return ctrl.Result{}, err, true
+		}
 		if err := r.reportHeld(ctx, st); err != nil {
 			if apierrors.IsConflict(err) {
 				return ctrl.Result{RequeueAfter: 2 * time.Second}, nil, true
@@ -786,6 +815,8 @@ func (r *Reconciler) forgetPassState(key types.NamespacedName) {
 	r.notWrittenMu.Lock()
 	delete(r.notWrittenAt, k)
 	delete(r.failingAt, k)
+	delete(r.foreignAt, k)
+	delete(r.foreignMsgs, k)
 	r.notWrittenMu.Unlock()
 }
 
@@ -836,6 +867,7 @@ func (r *Reconciler) statusNotWritten(st *state, outcome string) {
 // time, so a run of held passes patches once; the condition's lastTransitionTime is the start.
 func (r *Reconciler) reportHeld(ctx context.Context, st *state) error {
 	g := st.orig.DeepCopy()
+	g.Status.EndpointTarget = st.g.Status.EndpointTarget // what heldAddress wrote to the slice (SQLOP-50)
 	held := slices.Clone(st.held)
 	slices.Sort(held)
 	setCond(g, CondMemberCheckFailing, metav1.ConditionTrue, "HeldWithinGrace", fmt.Sprintf(
@@ -1791,14 +1823,14 @@ func (r *Reconciler) ensureService(ctx context.Context, st *state) (bool, error)
 	g := st.g
 	svc := &corev1.Service{}
 	err := r.Get(ctx, types.NamespacedName{Name: ServiceName(g), Namespace: g.Namespace}, svc)
-	if err == nil {
-		ours := svc.Labels[LabelGroup] == g.Name && (g.Status.ServiceUID == "" || string(svc.UID) == g.Status.ServiceUID)
-		if !ours {
-			st.adoption = append(st.adoption, "Service "+svc.Name+" exists and is not this group's (label "+LabelGroup+" or recorded UID differs)")
-			return false, nil
+	if apierrors.IsNotFound(err) && r.APIReader != nil {
+		// a Service stripped of the group label is not in the label-filtered cache (SQLOP-50 SC-85)
+		if e := r.APIReader.Get(ctx, types.NamespacedName{Name: ServiceName(g), Namespace: g.Namespace}, svc); e == nil || !apierrors.IsNotFound(e) {
+			err = e
 		}
-		g.Status.ServiceUID = string(svc.UID)
-		return true, nil
+	}
+	if err == nil {
+		return st.serviceIsOurs(svc), nil
 	}
 	if !apierrors.IsNotFound(err) {
 		return false, err
@@ -1816,6 +1848,24 @@ func (r *Reconciler) ensureService(ctx context.Context, st *state) (bool, error)
 	}
 	g.Status.ServiceUID = string(svc.UID)
 	return true, nil
+}
+
+// serviceIsOurs: the client Service carries the group label and, once recorded, the group's UID,
+// and has no selector (SQLOP-50 SC-84: with a selector Kubernetes publishes every matching pod,
+// secondaries included, beside the operator's address). A foreign one is reported and recorded.
+func (st *state) serviceIsOurs(svc *corev1.Service) bool {
+	g := st.g
+	if svc.Labels[LabelGroup] != g.Name || (g.Status.ServiceUID != "" && string(svc.UID) != g.Status.ServiceUID) {
+		st.addAdoption("Service " + svc.Name + " exists and is not this group's (label " + LabelGroup + " or recorded UID differs)")
+		return false
+	}
+	if len(svc.Spec.Selector) > 0 {
+		st.addAdoption("Service " + svc.Name + " has a selector (" + labels.SelectorFromSet(svc.Spec.Selector).String() +
+			"): Kubernetes publishes every pod it matches, not only the primary. Remove the selector")
+		return false
+	}
+	g.Status.ServiceUID = string(svc.UID)
+	return true
 }
 
 // groupBefore orders groups for conflicts: a bootstrapped group wins over one that is not, then the
@@ -1866,6 +1916,7 @@ func (r *Reconciler) conflict(ctx context.Context, g *sqlv1alpha1.SQLDatabaseGro
 // to observe the recorded primary while it still has the published IP is not evidence: keep=true
 // leaves the address as it is (until SQLOP-6 a dead primary keeps its address; clients fail fast
 // against it and a person acts). unobserved explains a recorded primary that did not answer.
+// With keep=true, ip is the address kept (the published one, or one adopted from the slice).
 func (st *state) desiredEndpoint() (ip string, keep bool, reason, unobserved string) {
 	g := st.g
 	// A planned move recorded at its first step has not withdrawn the address yet: the step does
@@ -1894,7 +1945,7 @@ func (st *state) desiredEndpoint() (ip string, keep bool, reason, unobserved str
 		cur, pub := st.podIP[rec], g.Status.EndpointTarget
 		switch {
 		case cur == "":
-			return "", false, "NoPodIP", fmt.Sprintf("recorded primary %s has no pod IP (no pod); no address is published", rec)
+			return "", false, reasonNoPodIP, fmt.Sprintf("recorded primary %s has no pod IP (no pod); no address is published", rec)
 		case pub != "" && cur != pub:
 			return "", false, "PodIPChanged", fmt.Sprintf("recorded primary %s now has pod IP %s, not the published %s, and does not answer yet; the address is withdrawn until %s answers as PRIMARY", rec, cur, pub, rec)
 		case pub == "" && st.withdrawnMember == rec && st.withdrawnIP == cur && moveAborted(g):
@@ -1903,6 +1954,12 @@ func (st *state) desiredEndpoint() (ip string, keep bool, reason, unobserved str
 			// published address, kept as when it does not answer (prod 2026-12-18: the address
 			// stayed empty because the abort recorded no address).
 			return cur, false, reasonNotObserved, fmt.Sprintf("recorded primary %s does not answer; its address %s was withdrawn for a planned move that was aborted and it still has that IP, so the address is put back (no evidence that it changed)", rec, cur)
+		case pub == "" && st.slice.holdsOnly(cur):
+			// SQLOP-50 (SC-02, SC-79): the slice holds the recorded primary's current pod IP while
+			// no address is recorded: a person's repair (prod 2026-12-18, reverted within seconds),
+			// or a pass that wrote the slice and then lost its status write. Withdrawing it needs
+			// evidence, and there is none: it is adopted and kept.
+			return cur, true, reasonAddressAdopted, fmt.Sprintf("recorded primary %s does not answer; the client EndpointSlice holds its current pod IP %s while none was recorded (a person's repair, or an earlier pass whose status write failed); it is adopted and kept (no evidence that it changed)", rec, cur)
 		case pub == "":
 			reason := reasonNotObserved
 			if c := findCond(g, CondPrimaryUnobserved); c != nil && c.Status == metav1.ConditionTrue && c.Reason != reasonNotObserved {
@@ -1910,7 +1967,7 @@ func (st *state) desiredEndpoint() (ip string, keep bool, reason, unobserved str
 			}
 			return "", false, reason, fmt.Sprintf("recorded primary %s (pod IP %s) does not answer; no address is published until it answers as PRIMARY", rec, cur)
 		}
-		return "", true, reasonNotObserved, fmt.Sprintf("recorded primary %s does not answer; it still has the published IP %s, which is kept (no evidence that it changed)", rec, pub)
+		return pub, true, reasonNotObserved, fmt.Sprintf("recorded primary %s does not answer; it still has the published IP %s, which is kept (no evidence that it changed)", rec, pub)
 	}
 	gi := snap.Groups[st.ag]
 	if gi == nil || gi.LocalRole != rolePRIMARY {
@@ -1918,6 +1975,13 @@ func (st *state) desiredEndpoint() (ip string, keep bool, reason, unobserved str
 	}
 	db, ok := snap.Databases[g.Spec.DatabaseName]
 	if !ok || db.State != stateONLINE || db.Updateability != updRW {
+		// SQLOP-50 (SC-106): withheld, and Ready names the database state.
+		st.addressReason = reasonDatabaseNotWritable
+		if !ok {
+			st.addressWhy = fmt.Sprintf("recorded primary %s answers PRIMARY but does not list database %s; no address is published until it is ONLINE and READ_WRITE", rec, g.Spec.DatabaseName)
+		} else {
+			st.addressWhy = fmt.Sprintf("recorded primary %s answers PRIMARY but database %s is %s/%s; no address is published until it is ONLINE and READ_WRITE", rec, g.Spec.DatabaseName, nz(db.State, "?"), nz(db.Updateability, "?"))
+		}
 		return "", false, "", ""
 	}
 	return st.targets[rec].Host, false, "", ""
@@ -1955,7 +2019,35 @@ func (r *Reconciler) syncEndpoint(ctx context.Context, st *state) error {
 	if err := r.readWithdrawn(ctx, st); err != nil {
 		return err
 	}
+	// SQLOP-50: the slice is read on every pass (SC-03: the keep path trusted status and never
+	// looked; SC-02: a person's correct repair was reverted).
+	if err := r.readSlice(ctx, st); err != nil {
+		return err
+	}
+	st.addressReason, st.addressWhy = "", ""
 	ip, keep, reason, why := st.desiredEndpoint()
+	if keep {
+		again, err := r.keepEndpoint(ctx, st, ip)
+		if err != nil {
+			return err
+		}
+		if again {
+			// status recorded an address the operator itself withdrew (the slice's note says
+			// so): decide again from the slice
+			if err := r.readWithdrawn(ctx, st); err != nil {
+				return err
+			}
+			ip, keep, reason, why = st.desiredEndpoint()
+			if keep { // cannot happen: no address is recorded now and the slice is empty
+				keep, ip = false, ""
+			}
+		}
+	}
+	if reason == reasonNoPodIP && g.Status.Primary != "" {
+		if d := r.noPodIPDetail(ctx, st, g.Status.Primary); d != "" {
+			why += " (" + d + ")"
+		}
+	}
 	if why != "" {
 		since := r.now()
 		if c := findCond(g, CondPrimaryUnobserved); c != nil && c.Status == metav1.ConditionTrue {
@@ -1967,8 +2059,14 @@ func (r *Reconciler) syncEndpoint(ctx context.Context, st *state) error {
 	} else {
 		setCond(g, CondPrimaryUnobserved, metav1.ConditionFalse, "Observed", "")
 	}
-	if keep {
-		return nil
+	if ip == "" && !keep && st.addressReason == "" && why != "" {
+		st.addressReason, st.addressWhy = reason, why
+	}
+	switch {
+	case keep:
+		return nil // keepEndpoint wrote what was needed
+	case ip == "":
+		return r.withdrawEndpoint(ctx, st)
 	}
 	return r.setEndpoint(ctx, st, ip)
 }
@@ -2014,15 +2112,21 @@ func (r *Reconciler) withdrawForMove(ctx context.Context, st *state, from string
 	if ip != "" {
 		note = from + "=" + ip
 	}
-	return r.writeEndpoint(ctx, st, "", note)
+	notes := map[string]string{}
+	if note != "" {
+		notes[AnnotationWithdrawnForMove] = note
+	}
+	return r.writeEndpoint(ctx, st, "", notes)
 }
 
-// setEndpoint writes the slice with one address (or none) and removes a withdrawal note.
+// setEndpoint writes the slice with one address (or none) and removes the withdrawal notes.
 func (r *Reconciler) setEndpoint(ctx context.Context, st *state, ip string) error {
-	return r.writeEndpoint(ctx, st, ip, "")
+	return r.writeEndpoint(ctx, st, ip, nil)
 }
 
-func (r *Reconciler) writeEndpoint(ctx context.Context, st *state, ip, note string) error {
+// writeEndpoint writes the slice with one address (or none) and exactly the withdrawal notes given
+// (AnnotationWithdrawnForMove, AnnotationWithdrawn; the others are removed).
+func (r *Reconciler) writeEndpoint(ctx context.Context, st *state, ip string, notes map[string]string) error {
 	g := st.g
 	if !st.serviceOurs {
 		return nil // never publish an address for a Service that is not ours
@@ -2034,8 +2138,16 @@ func (r *Reconciler) writeEndpoint(ctx context.Context, st *state, ip, note stri
 	if err != nil && !create {
 		return err
 	}
+	if create && r.APIReader != nil {
+		// a slice stripped of the group label is not in the label-filtered cache (SQLOP-50 SC-85)
+		if err := r.APIReader.Get(ctx, key, es); err == nil {
+			create = false
+		} else if !apierrors.IsNotFound(err) {
+			return err
+		}
+	}
 	if !create && (es.Labels[LabelGroup] != g.Name || es.Labels[discoveryv1.LabelManagedBy] != EndpointSliceManager) {
-		st.adoption = append(st.adoption, "EndpointSlice "+es.Name+" exists and is not this group's")
+		st.addAdoption(sliceForeignMsg(es.Name))
 		return nil
 	}
 	port := int32(SQLPort)
@@ -2054,19 +2166,26 @@ func (r *Reconciler) writeEndpoint(ctx context.Context, st *state, ip, note stri
 			TargetRef:  &corev1.ObjectReference{Kind: "Pod", Namespace: g.Namespace, Name: podName},
 		})
 	}
-	if !create && len(es.Endpoints) == len(desired) && (len(desired) == 0 || es.Endpoints[0].Addresses[0] == ip) &&
-		es.Annotations[AnnotationWithdrawnForMove] == note {
+	notesMatch := true
+	for _, k := range []string{AnnotationWithdrawnForMove, AnnotationWithdrawn} {
+		if es.Annotations[k] != notes[k] {
+			notesMatch = false
+		}
+	}
+	if !create && notesMatch && endpointMatches(es, desired) {
 		g.Status.EndpointTarget = ip
 		return nil
 	}
 	es.Name, es.Namespace = key.Name, key.Namespace
-	if note != "" {
-		if es.Annotations == nil {
-			es.Annotations = map[string]string{}
+	for _, k := range []string{AnnotationWithdrawnForMove, AnnotationWithdrawn} {
+		if v := notes[k]; v != "" {
+			if es.Annotations == nil {
+				es.Annotations = map[string]string{}
+			}
+			es.Annotations[k] = v
+		} else {
+			delete(es.Annotations, k)
 		}
-		es.Annotations[AnnotationWithdrawnForMove] = note
-	} else {
-		delete(es.Annotations, AnnotationWithdrawnForMove)
 	}
 	es.Labels = map[string]string{
 		discoveryv1.LabelServiceName: ServiceName(g),
@@ -2123,9 +2242,21 @@ func (r *Reconciler) summarize(st *state) {
 	} else {
 		g.Status.Phase = PhaseSeeding
 	}
-	if g.Status.EndpointTarget != "" {
+	switch {
+	case st.addressReason == reasonAddressMismatch:
+		// SQLOP-50 (SC-03): Ready follows the slice clients use, not status alone
+		setCond(g, CondReady, metav1.ConditionFalse, reasonAddressMismatch, st.addressWhy)
+	case g.Status.EndpointTarget != "":
 		setCond(g, CondReady, metav1.ConditionTrue, "PrimaryServing", "primary "+g.Status.Primary+" serves "+ServiceName(g))
-	} else if apimeta.FindStatusCondition(g.Status.Conditions, CondReady) == nil || g.Status.Phase != PhasePending {
+	case st.addressReason != "" && st.addressWhy != "":
+		// SQLOP-50 (SC-06, SC-106): no address, and the text says why (it never says "kept")
+		if c := apimeta.FindStatusCondition(g.Status.Conditions, CondReady); c != nil && c.Reason == "PrimaryUnobserved" && g.Status.Phase == PhasePending {
+			setCond(g, CondReady, metav1.ConditionUnknown, "PrimaryUnobserved", "the recorded primary "+g.Status.Primary+
+				" cannot be read; nothing is changed; the client Service has no address: "+st.addressWhy)
+		} else {
+			setCond(g, CondReady, metav1.ConditionFalse, "NoPrimaryAddress", "the client Service has no address: "+st.addressWhy)
+		}
+	case apimeta.FindStatusCondition(g.Status.Conditions, CondReady) == nil || g.Status.Phase != PhasePending:
 		setCond(g, CondReady, metav1.ConditionFalse, "NoPrimaryAddress", "the client Service has no address")
 	}
 	if standard {
