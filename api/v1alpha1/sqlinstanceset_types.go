@@ -341,6 +341,9 @@ type SlowMemberSpec struct {
 	BusyRatio int32 `json:"busyRatio,omitempty"`
 	// TierLogWriteMs: when every member needs at least this much per log write, the whole tier is slow
 	// and no member is singled out. SQL Server's own log write latency, not the node's disk latency.
+	// The stall rule uses it too: a member's short stall is not recorded while every other member is
+	// at or above it. A value at or below ordinary latency (about 1.5 ms) therefore turns stall
+	// reports off.
 	// +kubebuilder:default=5
 	// +kubebuilder:validation:Minimum=1
 	// +optional

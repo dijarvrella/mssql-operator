@@ -16,7 +16,10 @@ limitations under the License.
 
 package health
 
-import "time"
+import (
+	"slices"
+	"time"
+)
 
 // Short stalls (SQLOP-48, not in design 19 yet: proposed, reported only). A disk that stops for
 // seconds twice an hour never fills 4 of 5 one-minute windows, yet every stall holds the commits of
@@ -59,8 +62,9 @@ type Interval struct {
 	SyncOn       []string
 }
 
-// stalled returns the members that stalled in an interval. fastMs is the tier limit: the others'
-// median must stay below it.
+// stalled returns the members that stalled in an interval. fastMs is the tier limit: when every
+// other member is at or above it the tier is slow, not one member, and nothing is recorded. One
+// busy peer does not hide a stall.
 func stalled(iv map[string]Interval, fastMs float64) []string {
 	var out []string
 	for m, i := range iv {
@@ -82,7 +86,7 @@ func stalled(iv map[string]Interval, fastMs float64) []string {
 				}
 			}
 		}
-		if waited && len(peers) >= 2 && median(peers) < fastMs && i.LogWriteMs >= stallPeerRatio*median(peers) {
+		if waited && len(peers) >= 2 && slices.Min(peers) < fastMs && i.LogWriteMs >= stallPeerRatio*median(peers) {
 			out = append(out, m)
 		}
 	}

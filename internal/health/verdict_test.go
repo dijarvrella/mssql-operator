@@ -265,6 +265,7 @@ func TestStalled(t *testing.T) {
 		{"nobody waits", map[string]Interval{"a": iv(1.5, 20, "b", "c"), "b": stall["b"], "c": iv(1.5, 20, "a", "b")}, ""},
 		{"all slow at once", map[string]Interval{"a": iv(14, 109, "b", "c"), "b": iv(16, 120, "a", "c"), "c": iv(15, 155, "a", "b")}, ""},
 		// Dev T47: the whole set throttled; in this interval b is 4 x the others, who are slow too.
+		{"one other is busy, the other fast", map[string]Interval{"a": iv(1.5, 150, "b", "c"), "b": iv(40, 120, "a", "c"), "c": iv(9, 155, "a", "b")}, "b"},
 		{"the others are slow too", map[string]Interval{"a": iv(8, 109, "b", "c"), "b": iv(40, 120, "a", "c"), "c": iv(9, 155, "a", "b")}, ""},
 		{"frozen node: no reading", map[string]Interval{"a": stall["a"], "b": lost, "c": stall["c"]}, ""},
 	} {
