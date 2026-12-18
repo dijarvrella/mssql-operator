@@ -185,6 +185,8 @@ type Reconciler struct {
 	// check of the snapshot cache SetupWithManager builds (SQLOP-21).
 	CheckGrace time.Duration
 	CheckSlow  time.Duration
+	// CheckBackground (--member-check-background): SnapshotCache.Background (SQLOP-33).
+	CheckBackground bool
 	// FlapLimit / FlapWindow: more than FlapLimit remedy cycles of one replica within FlapWindow stop
 	// automatic action for it (0 = 3 in an hour).
 	FlapLimit  int

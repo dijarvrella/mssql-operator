@@ -59,6 +59,9 @@ type Options struct {
 	// --member-check-slow (default 2 s): a check answered after more than this is reported slow.
 	MemberCheckGrace time.Duration
 	MemberCheckSlow  time.Duration
+	// MemberCheckBackground is --member-check-background (default true): passes do not wait for a
+	// member check older than the cache TTL (group.SnapshotCache.Background, SQLOP-33).
+	MemberCheckBackground bool
 	// AllowCopyMoves is --allow-copy-moves (default false): copy changes and the rebalance planner.
 	AllowCopyMoves bool
 	// CopyMoveFaultAt is SQLOP_FAULT_AT (dev failure test T32 only): stop after recording that step.
@@ -113,7 +116,7 @@ func Controllers(mgr ctrl.Manager, opts Options) error {
 	gr.AllowPlannedMoves = opts.AllowPlannedMoves
 	gr.AllowAutomaticResync = opts.AllowAutomaticResync
 	gr.AllowAutomaticRejoin = opts.AllowAutomaticRejoin
-	gr.CheckGrace, gr.CheckSlow = opts.MemberCheckGrace, opts.MemberCheckSlow
+	gr.CheckGrace, gr.CheckSlow, gr.CheckBackground = opts.MemberCheckGrace, opts.MemberCheckSlow, opts.MemberCheckBackground
 	gr.AllowCopyMoves = opts.AllowCopyMoves
 	gr.FaultAt = opts.CopyMoveFaultAt
 	if opts.GroupConcurrency > 0 {
