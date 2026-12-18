@@ -18,6 +18,7 @@ package group
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -151,33 +152,38 @@ func TestEnvAutomaticFailoverHungPrimaryDoesNotHoldPasses(t *testing.T) {
 // A read a caller left is not a failed check: nothing is recorded until the check itself ends, the
 // next callers get an answer at once, and the check's result then counts.
 func TestSnapshotCacheLeftReadIsUnfinishedNotFailed(t *testing.T) {
-	obs := &hangObserver{}
-	c := &SnapshotCache{Observer: obs, TTL: time.Nanosecond, Grace: time.Minute}
-	tgt := instanceset.Target{Host: "10.0.0.3"}
-	if _, err := c.SnapshotMember(context.Background(), tgt, "m"); err != nil {
-		t.Fatal(err)
-	}
-	gate := make(chan struct{})
-	obs.mu.Lock()
-	obs.gate = gate
-	obs.mu.Unlock()
-	ctx, cancel := context.WithTimeoutCause(context.Background(), 20*time.Millisecond, errNotWaitedFor)
-	defer cancel()
-	_, err := c.SnapshotMember(ctx, tgt, "m")
-	if err == nil || !c.Unfinished("m", tgt.Host, err) || !c.LastFailed(tgt.Host) {
-		t.Fatalf("left read: err %v unfinished %v lastFailed %v", err, c.Unfinished("m", tgt.Host, err), c.LastFailed(tgt.Host))
-	}
-	if failing, _, _, _ := c.CheckState("m", tgt.Host); failing {
-		t.Fatal("a check that has not ended was recorded as failed")
-	}
-	start := time.Now()
-	if _, err := c.SnapshotMember(context.Background(), tgt, "m"); err == nil || time.Since(start) > time.Second {
-		t.Fatalf("a caller during the open check waited %s (err %v)", time.Since(start), err)
-	}
-	close(gate)
-	for deadline := time.Now().Add(5 * time.Second); c.LastFailed(tgt.Host); time.Sleep(time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("the check's own answer did not replace the left read")
-		}
+	// Both check modes: waiting checks and #84's background checks (the default since SQLOP-33).
+	for _, background := range []bool{false, true} {
+		t.Run(fmt.Sprintf("background=%v", background), func(t *testing.T) {
+			obs := &hangObserver{}
+			c := &SnapshotCache{Observer: obs, TTL: time.Nanosecond, Grace: time.Minute, Background: background}
+			tgt := instanceset.Target{Host: "10.0.0.3"}
+			if _, err := c.SnapshotMember(context.Background(), tgt, "m"); err != nil {
+				t.Fatal(err)
+			}
+			gate := make(chan struct{})
+			obs.mu.Lock()
+			obs.gate = gate
+			obs.mu.Unlock()
+			ctx, cancel := context.WithTimeoutCause(context.Background(), 20*time.Millisecond, errNotWaitedFor)
+			defer cancel()
+			_, err := c.SnapshotMember(ctx, tgt, "m")
+			if err == nil || !c.Unfinished("m", tgt.Host, err) || !c.LastFailed(tgt.Host) {
+				t.Fatalf("left read: err %v unfinished %v lastFailed %v", err, c.Unfinished("m", tgt.Host, err), c.LastFailed(tgt.Host))
+			}
+			if failing, _, _, _ := c.CheckState("m", tgt.Host); failing {
+				t.Fatal("a check that has not ended was recorded as failed")
+			}
+			start := time.Now()
+			if _, err := c.SnapshotMember(context.Background(), tgt, "m"); err == nil || time.Since(start) > time.Second {
+				t.Fatalf("a caller during the open check waited %s (err %v)", time.Since(start), err)
+			}
+			close(gate)
+			for deadline := time.Now().Add(5 * time.Second); c.LastFailed(tgt.Host); time.Sleep(time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("the check's own answer did not replace the left read")
+				}
+			}
+		})
 	}
 }

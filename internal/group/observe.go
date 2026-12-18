@@ -281,6 +281,9 @@ type cacheEntry struct {
 	// inflight is closed when the running read ends (nil: no read runs).
 	gen, readGen uint64
 	inflight     chan struct{}
+	// left: a failover's caller stopped waiting for the running check (leave, errNotWaitedFor);
+	// until that check ends, background callers get its CheckTimeout at once (SQLOP-6).
+	left bool
 }
 
 // DefaultMaxStale is the oldest snapshot a pass takes without waiting in background mode: the
@@ -391,7 +394,7 @@ func (c *SnapshotCache) leave(ctx context.Context, e *cacheEntry, ch chan struct
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.inflight == ch && e.err == nil && errors.Is(context.Cause(ctx), errNotWaitedFor) {
-		e.snap, e.err, e.at = nil, err, time.Time{}
+		e.snap, e.err, e.at, e.left = nil, err, time.Time{}, true
 	}
 	return err
 }
@@ -711,6 +714,12 @@ func (c *SnapshotCache) snapshotBackground(ctx context.Context, t instanceset.Ta
 		if e.inflight == nil {
 			e.inflight = make(chan struct{})
 			go c.readBackground(e, t, member, e.gen, e.inflight)
+		} else if e.left {
+			// The member in question of a failover: its check hangs and was left; nobody waits
+			// for it in turn (SQLOP-6, no per-host convoy). Nothing is recorded: no check ended.
+			err := e.err
+			e.mu.Unlock()
+			return nil, err
 		}
 		if valid && allowStale && age < c.maxStale() {
 			snap, err, at := e.snap, e.err, e.at
@@ -723,7 +732,7 @@ func (c *SnapshotCache) snapshotBackground(ctx context.Context, t instanceset.Ta
 		select {
 		case <-done:
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, c.leave(ctx, e, done) // the member in question of a failover counts as failing (SQLOP-6)
 		}
 		e.mu.Lock()
 		if e.readGen == e.gen && !e.at.IsZero() {
@@ -752,7 +761,7 @@ func (c *SnapshotCache) readBackground(e *cacheEntry, t instanceset.Target, memb
 	c.mu.Unlock()
 	e.mu.Lock()
 	e.snap, e.err, e.at, e.readGen = snap, err, end, gen
-	e.inflight = nil
+	e.inflight, e.left = nil, false
 	e.mu.Unlock()
 }
 
