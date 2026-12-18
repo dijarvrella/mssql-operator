@@ -331,7 +331,8 @@ func (r *Runner) read(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet, st *
 		ms.prev = iv
 	}
 	hit := map[string]bool{}
-	for _, m := range append(stalled(cur), stalled(late)...) {
+	fast := configOf(set.Spec.SlowMember).TierLogWriteMs
+	for _, m := range append(stalled(cur, fast), stalled(late, fast)...) {
 		hit[m] = true
 	}
 	for m := range hit {
@@ -479,7 +480,7 @@ func (r *Runner) closeWindow(ctx context.Context, set *sqlv1alpha1.SQLInstanceSe
 			ms.stallsReported, st.dirty = repeated, true
 			if repeated {
 				r.event(set, corev1.EventTypeWarning, "MemberStalls", fmt.Sprintf(
-					"member %s: its log disk stalled for seconds %d times in the last hour while the other members' did not, and commits elsewhere waited. Its one-minute averages may look healthy. Nothing was changed", m, n))
+					"member %s: its log disk stalled for seconds %d times in the last hour while the other members' log writes stayed fast, and commits elsewhere waited. Its one-minute averages may look healthy. Nothing was changed", m, n))
 			}
 		}
 	}

@@ -25,6 +25,10 @@ import "time"
 // interval in which the member's log writes were very slow, its peers' were not, and commits elsewhere
 // waited. Two separate ones within an hour are reported. They do not change the verdict.
 //
+// The other members must be fast in that interval too, below the tier limit: when the whole set is
+// slow, its members stall in turn, each one 4 x the others in some interval, and none of them is the
+// cause (dev T47, 2026-12-18: a uniform throttle made a and c "stall" twice while TierSlow was set).
+//
 // The log write threshold is low on purpose: an average over 10 s hides most of a stop of one or two
 // seconds behind the thousands of fast writes around it. In the 8 s sample of 19:22:14Z b's own
 // WRITELOG wait averaged 12 ms (1.6 ms before and after) while commits on a and c waited 109 and
@@ -55,8 +59,9 @@ type Interval struct {
 	SyncOn       []string
 }
 
-// stalled returns the members that stalled in an interval.
-func stalled(iv map[string]Interval) []string {
+// stalled returns the members that stalled in an interval. fastMs is the tier limit: the others'
+// median must stay below it.
+func stalled(iv map[string]Interval, fastMs float64) []string {
 	var out []string
 	for m, i := range iv {
 		if !i.Valid || i.LogWrites < stallMinWrites || i.LogWriteMs < stallLogWriteMs {
@@ -77,7 +82,7 @@ func stalled(iv map[string]Interval) []string {
 				}
 			}
 		}
-		if waited && len(peers) >= 2 && i.LogWriteMs >= stallPeerRatio*median(peers) {
+		if waited && len(peers) >= 2 && median(peers) < fastMs && i.LogWriteMs >= stallPeerRatio*median(peers) {
 			out = append(out, m)
 		}
 	}

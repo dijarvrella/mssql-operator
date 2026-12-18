@@ -477,6 +477,33 @@ func TestRunnerRepeatedStalls(t *testing.T) {
 	}
 }
 
+// The whole set slow, and each member in turn 4 x the others for one interval while commits wait
+// (dev T47, 2026-12-18): no member stalls, no MemberStalls event.
+func TestRunnerTierSlowIsNoStall(t *testing.T) {
+	h := newHarness(t, nil)
+	h.windows(2)
+	for _, m := range []string{"a", "b", "c"} {
+		h.sql.ms[m], h.sql.wait[m] = 8, 400
+	}
+	for range 2 {
+		for _, m := range []string{"a", "b", "c"} {
+			h.sql.ms[m] = 40
+			h.pass(1)
+			h.sql.ms[m] = 8
+			h.pass(11)
+		}
+	}
+	h.windows(2)
+	for _, m := range []string{"a", "b", "c"} {
+		if x := h.health(m); x.Stalls != 0 {
+			t.Errorf("%s: %+v", m, x)
+		}
+	}
+	if e := h.events("MemberStalls"); len(e) != 0 {
+		t.Errorf("events: %q", e)
+	}
+}
+
 // Every member slow: the tier, not a member.
 func TestRunnerTierSlow(t *testing.T) {
 	h := newHarness(t, nil)

@@ -264,9 +264,11 @@ func TestStalled(t *testing.T) {
 		{"b asynchronous", map[string]Interval{"a": iv(1.5, 109, "c"), "b": stall["b"], "c": iv(1.5, 155, "a")}, ""},
 		{"nobody waits", map[string]Interval{"a": iv(1.5, 20, "b", "c"), "b": stall["b"], "c": iv(1.5, 20, "a", "b")}, ""},
 		{"all slow at once", map[string]Interval{"a": iv(14, 109, "b", "c"), "b": iv(16, 120, "a", "c"), "c": iv(15, 155, "a", "b")}, ""},
+		// Dev T47: the whole set throttled; in this interval b is 4 x the others, who are slow too.
+		{"the others are slow too", map[string]Interval{"a": iv(8, 109, "b", "c"), "b": iv(40, 120, "a", "c"), "c": iv(9, 155, "a", "b")}, ""},
 		{"frozen node: no reading", map[string]Interval{"a": stall["a"], "b": lost, "c": stall["c"]}, ""},
 	} {
-		if got := strings.Join(stalled(c.in), ""); got != c.want {
+		if got := strings.Join(stalled(c.in, DefaultConfig().TierLogWriteMs), ""); got != c.want {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
 		}
 	}
