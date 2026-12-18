@@ -68,6 +68,39 @@ PRIMARY. A process stop between the two writes finds the move still recorded and
 (Prod 2026-12-18: the address was withdrawn, the source's checks then timed out, the move aborted
 with no address recorded, and the group stayed without an address until a person patched it.)
 
+Gates on the start of a move (SQLOP-50, issue #90). None of them sends SQL; a refused or waiting
+request keeps its annotation unless said otherwise, and the `PlannedMove` condition and an Event say why.
+
+- The start reads the source and the target again, bypassing the member-check cache, and checks the
+  move on that reading. A move does not start while the source's or the target's member check failed
+  less than 30 s ago (a flapping member).
+- A target in `ASYNCHRONOUS_COMMIT` (as the primary reports it) is refused, whatever its
+  synchronization state reads, and so is a target the slow-member detector judges `Slow`. A
+  move-off (restart coordinator) picks neither an asynchronous copy nor a `Slow` or `Suspect` member.
+- At most `spec.failover.maxParallelRoleChanges` (default 8) planned moves are open in a set at once,
+  whoever asked for them; the rest wait (reason `Waiting`).
+- After an aborted move the group's condition `MoveAborted` is True from the abort's time. The abort
+  and the fact that its request is consumed are one locked write: if removing the request annotations
+  then fails, the next pass removes them and starts nothing. A new request of that group waits 5
+  minutes after the abort; the rebalance planner requests nothing for that group, and no primary move
+  in the whole set, for 30 minutes. A move that completes later sets `MoveAborted` False.
+- A request while the recorded primary is not observed is reported (`Waiting`, "not observed") and the
+  address is left as it is. A request to move the primary to the member that already is the primary
+  is refused and removed with a Warning. A `move-primary-to` naming another member than the move in
+  progress is removed when that move ends, with a Warning (`MoveRequestDropped`) naming it.
+- A step recorded by another operator process (before this one started) is timed from when this
+  process first saw it when that is shorter, so a takeover by a process whose clock runs ahead does
+  not abort or block at once.
+
+`--slow-member-async` (off by default; `report`, `on`): with the slow-member detector on, a `Slow`
+member's synchronous copy of a group led elsewhere is set to `ASYNCHRONOUS_COMMIT` on that group's
+primary, only where other synchronous copies SYNCHRONIZED still meet REQUIRED; once the member is
+`Healthy` it is set back. The member is recorded on the group (annotation
+`sqlop.digitaldisruptors.tech/async-by-operator`) before the statement, and only recorded copies are
+ever set back: a copy a person switched is left as it is. `report` only writes the group's
+`SlowCopyAsync` condition and an Event saying what it would do. It runs in steady state only (no
+transition, no copy change, no move request). It has not run on real SQL Server.
+
 ## 13.4 Until SQLOP-6: what a person sees and does
 
 The group controller does no unplanned failover. The client address is withdrawn only on positive
