@@ -25,7 +25,9 @@ import (
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
@@ -254,6 +256,9 @@ func (r *Reconciler) maybeStartMove(ctx context.Context, st *state) (time.Durati
 	if msg := st.targetReady(old, to); msg != "" {
 		return refuse(msg + "; not moving")
 	}
+	if msg := r.checksFailing(st, old, to); msg != "" {
+		return refuse(msg + "; not moving")
+	}
 	if err := r.bump(ctx, st, sqlv1alpha1.GroupTransition{Kind: KindPlannedMove, From: old, To: to, Step: StepEmptyEndpoint, Reason: why}); err != nil {
 		return 0, err
 	}
@@ -261,6 +266,51 @@ func (r *Reconciler) maybeStartMove(ctx context.Context, st *state) (time.Durati
 	setCond(g, CondEpochChanged, metav1.ConditionFalse, "OperatorMove", "")
 	r.event(g, corev1.EventTypeNormal, "PlannedMoveStarted", fmt.Sprintf("%s -> %s: %s", old, to, why))
 	return time.Second, nil
+}
+
+// checksFailing names the members among ms whose member checks are failing: in this pass (held
+// or past the grace) or in the shared cache's latest check of that member (another group's pass,
+// or the background check, may have seen it fail after the snapshot this pass used). A planned
+// move neither starts nor withdraws the address then (SQLOP-49). "" means none.
+func (r *Reconciler) checksFailing(st *state, ms ...string) string {
+	var out []string
+	for _, m := range ms {
+		if slices.Contains(st.held, m) || slices.Contains(st.failingPast, m) {
+			out = append(out, fmt.Sprintf("the member check of %s failed in this pass", m))
+			continue
+		}
+		if r.Snapshots == nil {
+			continue
+		}
+		if failing, d, _, known := r.Snapshots.CheckState(st.memberID(m), st.podIP[m]); known && failing {
+			out = append(out, fmt.Sprintf("the member checks of %s are failing (for %s)", m, d.Round(time.Second)))
+		}
+	}
+	return strings.Join(out, "; ")
+}
+
+// restoreAddress puts the client address back on the source of an aborted planned move, in the
+// pass of the abort and before the abort is recorded (SQLOP-49): to the source's current pod IP
+// when the source is observed PRIMARY now, or when it still has the IP the address was withdrawn
+// from (or the one recorded), whether or not it answered in this pass. A source with no pod IP or
+// with a new IP that does not answer gets no address here: syncEndpoint applies the usual rule
+// (published once it answers as PRIMARY).
+func (r *Reconciler) restoreAddress(ctx context.Context, st *state, from string) error {
+	ip := st.podIP[from]
+	if ip == "" || !st.serviceOurs {
+		return nil
+	}
+	if st.localRoles()[from] != rolePRIMARY && ip != st.g.Status.EndpointTarget {
+		es := &discoveryv1.EndpointSlice{}
+		if err := r.Get(ctx, types.NamespacedName{Name: EndpointSliceName(st.g), Namespace: st.g.Namespace}, es); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if m, wip, _ := strings.Cut(es.Annotations[AnnotationWithdrawnForMove], "="); m != from || wip != ip {
+			return nil
+		}
+	}
+	st.endpointPod = instanceset.PodName(st.set, from)
+	return r.setEndpoint(ctx, st, ip)
 }
 
 func contains(list []string, s string) bool { return slices.Contains(list, s) }
@@ -364,14 +414,23 @@ func (r *Reconciler) moveStep(ctx context.Context, st *state) (time.Duration, er
 
 	switch t.Step {
 	case StepEmptyEndpoint:
+		// Every check that can abort the move runs before the address is withdrawn (SQLOP-49: prod
+		// 2026-12-18 withdrew it, then found the source unobserved and aborted with no address).
 		if !mv.allowed {
 			return mv.abort(mv.gateMsg)
 		}
-		if err := r.setEndpoint(ctx, st, ""); err != nil {
+		if msg := st.targetReady(from, to); msg != "" {
+			return mv.abort("check before OFFLINE failed: " + msg + "; nothing was sent, the address stays on " + from)
+		}
+		if msg := r.checksFailing(st, from, to); msg != "" {
+			return mv.abort("check before OFFLINE failed: " + msg + "; nothing was sent, the address stays on " + from)
+		}
+		if err := r.withdrawForMove(ctx, st, from); err != nil {
 			return 0, err
 		}
-		if msg := st.targetReady(from, to); msg != "" {
-			return mv.abort("check before OFFLINE failed: " + msg + "; nothing was sent, the address returns to " + from)
+		if r.crashAt != nil && r.crashAt("move:withdrawn") {
+			st.crashed = true
+			return 0, nil
 		}
 		return offlineBegin(ctx, mv)
 	case StepResync, StepResume:
