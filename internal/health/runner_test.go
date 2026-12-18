@@ -327,12 +327,15 @@ func TestRunnerDoesNotJudgeASeededMember(t *testing.T) {
 		Spec: sqlv1alpha1.SQLDatabaseGroupSpec{InstanceSet: "tier1"},
 		Status: sqlv1alpha1.SQLDatabaseGroupStatus{Placement: &sqlv1alpha1.GroupPlacementStatus{
 			Change: &sqlv1alpha1.GroupCopyChange{Kind: "AddCopy", To: "b", RequestedBy: "Planner", Step: "Seeding"}}}}
+	settling := group.DeepCopy()
+	settling.Status.Placement.Change.Step = sqlv1alpha1.CopyStepSettle
 	for name, c := range map[string]struct {
 		obj  client.Object
 		want string
 	}{
 		"seeding slot":         {seedSlot("slot", t0), string(Unknown)},
 		"copy change":          {group, string(Unknown)},
+		"copy change settling": {settling, string(Unknown)},
 		"an expired slot only": {seedSlot("slot", t0.Add(-2*time.Hour)), string(Slow)},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -390,6 +393,58 @@ func TestRunnerAsynchronousCopies(t *testing.T) {
 	if c := h.cond(sqlv1alpha1.ConditionCommitPathReduced); c.Status != metav1.ConditionFalse {
 		t.Errorf("after the copies are synchronous again: %+v", c)
 	}
+}
+
+// a cannot be read for good (its groups would fail over elsewhere): after copiesMaxAge its old copies
+// no longer count. c's asynchronous copies from a's group must not be reported for ever.
+func TestRunnerForgetsTheCopiesOfAMemberThatIsGone(t *testing.T) {
+	h := newHarness(t, nil)
+	h.sql.asyncOn["c"] = true
+	h.windows(2)
+	if c := h.health("c"); c.AsyncCopies != 2 {
+		t.Fatalf("%+v, want 2 asynchronous copies on c", c)
+	}
+	h.sql.down["a"] = true
+	h.windows(3)
+	if c := h.health("c"); c.AsyncCopies != 2 {
+		t.Fatalf("within copiesMaxAge: %+v, want the last known 2", c)
+	}
+	h.windows(7) // past copiesMaxAge, and a status refresh after it
+	if c := h.health("c"); c.AsyncCopies != 1 {
+		t.Errorf("after copiesMaxAge: %+v, want only b's group", c)
+	}
+	if c := h.cond(sqlv1alpha1.ConditionCommitPathReduced); !strings.Contains(c.Message, "1 on c") {
+		t.Errorf("%+v", c)
+	}
+}
+
+// panicky reads like tier, and panics on one member.
+type panicky struct {
+	*tier
+	on string
+}
+
+func (p panicky) Counters(ctx context.Context, t instanceset.Target) (*Counters, error) {
+	if memberOf[t.Host] == p.on {
+		panic("a bug in the detector")
+	}
+	return p.tier.Counters(ctx, t)
+}
+
+// A panic in the detector is caught: the operator's other controllers share the process.
+func TestRunnerSurvivesAPanic(t *testing.T) {
+	h := newHarness(t, nil)
+	h.r.SQL = panicky{tier: h.sql, on: "b"}
+	h.windows(2) // panics without the recover
+	if a := h.health("a"); a.Verdict != string(Healthy) {
+		t.Errorf("a: %+v", a)
+	}
+	defer func() {
+		if p := recover(); p != nil {
+			t.Errorf("safely let a panic through: %v", p)
+		}
+	}()
+	safely("test", func() { panic("x") })
 }
 
 // Two stalls of one interval, half an hour apart (2026-12-17 19:22Z and 19:56Z): no verdict, one

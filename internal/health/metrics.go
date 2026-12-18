@@ -56,9 +56,13 @@ var (
 		Name: "sqlop_member_health_read_failures_total",
 		Help: "Reads of a member by the slow-member detector that failed.",
 	}, memberLabels)
+	panics = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "sqlop_member_health_panics_total",
+		Help: "Panics in the slow-member detector, caught and logged; the operator carried on.",
+	})
 )
 
-func init() { metrics.Registry.MustRegister(DefaultCollector, readFailures) }
+func init() { metrics.Registry.MustRegister(DefaultCollector, readFailures, panics) }
 
 func (c *Collector) set(namespace, set string, m []prometheus.Metric) {
 	c.mu.Lock()

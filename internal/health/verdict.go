@@ -287,6 +287,10 @@ type Track struct {
 	// WasSlow: the member was Slow or Recovering when it became Unknown. It must still prove
 	// HealthyFor; a gap in the readings does not make a slow disk healthy.
 	WasSlow bool
+	// known counts the windows since the member left Unknown, until there are verdictWindows of
+	// them (0 = more than that). Only those windows can send it back to Unknown: the unknown
+	// windows from before must not count twice.
+	known int
 }
 
 // NewTrack starts a member as Healthy.
@@ -328,10 +332,22 @@ func (t *Track) Add(cfg Config, k Kind, at time.Time) {
 	if n := len(t.Windows); n > keptWindows {
 		t.Windows = slices.Clone(t.Windows[n-keptWindows:])
 	}
-	unknown := t.count(func(k Kind) bool { return k == WindowUnknown })
 	if t.Verdict == Unknown {
 		t.leaveUnknown(at)
 		return
+	}
+	unknown := t.count(func(k Kind) bool { return k == WindowUnknown })
+	if t.known > 0 {
+		if t.known++; t.known >= verdictWindows {
+			t.known = 0
+		} else {
+			unknown = 0
+			for _, w := range t.Windows[len(t.Windows)-t.known:] {
+				if w == WindowUnknown {
+					unknown++
+				}
+			}
+		}
 	}
 	if unknown >= 3 {
 		t.WasSlow = t.Verdict == Slow || t.Verdict == Recovering
@@ -360,7 +376,8 @@ func (t *Track) Add(cfg Config, k Kind, at time.Time) {
 		}
 	case Recovering:
 		switch {
-		case k.suspicious():
+		// Busy is explained by the member's own work: it does not make a recovering disk slow again.
+		case k == WindowSlow || k == WindowSuspect:
 			t.set(Slow, at)
 		case at.Sub(t.Since) >= cfg.HealthyFor:
 			t.set(Healthy, at)
@@ -385,7 +402,7 @@ func (t *Track) leaveUnknown(at time.Time) {
 	default:
 		t.set(Healthy, at)
 	}
-	t.WasSlow = false
+	t.WasSlow, t.known = false, 2
 }
 
 // TierTrack is the set's own state: TierSlow while the whole tier is slow, or while two members are

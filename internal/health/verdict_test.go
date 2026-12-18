@@ -117,6 +117,10 @@ func TestTrack(t *testing.T) {
 		{"three unknown of five", "HHUUUHH", "He He He He Un Un He"},
 		{"unknown while slow comes back Recovering at best", "SSSSUUUHH", "He Su Su Sl Sl Sl Un Un Re"},
 		{"unknown while slow, still slow", "SSSSUUUsS", "He Su Su Sl Sl Sl Un Un Sl"},
+		{"busy while recovering stays recovering", "SSSSHHHHHB", "He Su Su Sl Sl Sl Sl Sl Re Re"},
+		{"slow while recovering is slow again", "SSSSHHHHHs", "He Su Su Sl Sl Sl Sl Sl Re Sl"},
+		{"one unknown after leaving unknown", "HHUUUHHU", "He He He He Un Un He He"},
+		{"three new unknown after leaving unknown", "HHUUUHHUUU", "He He He He Un Un He He He Un"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			at := t0

@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"runtime/debug"
 	"slices"
 	"strconv"
 	"strings"
@@ -111,7 +112,7 @@ func (r *Runner) Start(ctx context.Context) error {
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
-		r.Pass(ctx)
+		safely("pass", func() { r.Pass(ctx) })
 		select {
 		case <-ctx.Done():
 			return nil
@@ -159,7 +160,7 @@ func (r *Runner) Pass(ctx context.Context) {
 			st = restore(set, r.now())
 			r.sets[key] = st
 		}
-		wg.Go(func() { r.passSet(ctx, set, st) })
+		wg.Go(func() { safely("set "+set.Namespace+"/"+set.Name, func() { r.passSet(ctx, set, st) }) })
 	}
 	wg.Wait()
 	maps.DeleteFunc(r.sets, func(k [2]string, _ *setState) bool { return !keep[k] })
@@ -286,6 +287,12 @@ func (r *Runner) read(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet, st *
 			continue
 		}
 		wg.Go(func() {
+			defer func() {
+				if p := recover(); p != nil {
+					panics.Inc()
+					log.Error(nil, "Reading a member panicked", "member", m, "panic", fmt.Sprint(p), "stack", string(debug.Stack()))
+				}
+			}()
 			t := instanceset.Target{Host: ip, Port: instanceset.SQLPort, User: "sa", Password: st.password}
 			var res result
 			var err error
@@ -307,6 +314,10 @@ func (r *Runner) read(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet, st *
 		res := got[m]
 		if res.copies != nil {
 			ms.copies, ms.copiesAt = res.copies, now
+		} else if now.Sub(ms.copiesAt) > copiesMaxAge {
+			// A member that cannot be read for long: its groups may have failed over elsewhere.
+			// Its old copies must not count any more (asynchronous copies, synchronized standbys).
+			ms.copies = nil
 		}
 		d, ok := ms.reading(hosts[m], res.c, now, maxGap)
 		on, known := st.syncOn(set, m, now)
@@ -328,6 +339,19 @@ func (r *Runner) read(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet, st *
 			log.Info("A member's log disk stalled", "set", set.Namespace+"/"+set.Name, "member", m)
 		}
 	}
+}
+
+// safely runs f and logs a panic instead of passing it on: the detector only reports, and a fault in
+// it must not stop the operator's other controllers, which share the process.
+func safely(what string, f func()) {
+	defer func() {
+		if p := recover(); p != nil {
+			panics.Inc()
+			log.Error(nil, "Slow-member detection panicked; it carries on with the next pass", "in", what,
+				"panic", fmt.Sprint(p), "stack", string(debug.Stack()))
+		}
+	}()
+	f()
 }
 
 // syncOn lists the members holding a connected synchronous copy of one of m's primaries.
@@ -406,7 +430,7 @@ func (r *Runner) excluded(ctx context.Context, set *sqlv1alpha1.SQLInstanceSet) 
 			continue
 		}
 		switch c := g.Status.Placement.Change; c.Step {
-		case "AddReplica", "Join", "Seeding":
+		case sqlv1alpha1.CopyStepAddReplica, sqlv1alpha1.CopyStepJoin, sqlv1alpha1.CopyStepSeeding, sqlv1alpha1.CopyStepSettle:
 			out[c.To] = excludedCopy
 		}
 	}
