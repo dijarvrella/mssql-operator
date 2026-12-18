@@ -18,14 +18,19 @@ package group
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
+	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 )
 
@@ -90,7 +95,7 @@ func TestEnvSQLOP33HeldPassReportsWithoutDeciding(t *testing.T) {
 		t.Fatalf("lastObserved moved %v -> %v although a was not observed", before.Status.LastObserved, g.Status.LastObserved)
 	}
 	c := apimeta.FindStatusCondition(g.Status.Conditions, CondMemberCheckFailing)
-	if c == nil || c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, "a") {
+	if c == nil || c.Status != metav1.ConditionTrue || c.Reason != "HeldWithinGrace" || !strings.Contains(c.Message, "the member checks of a failed") {
 		t.Fatalf("held pass: condition %s = %+v, want True naming a (the status is otherwise as last observed)", CondMemberCheckFailing, c)
 	}
 }
@@ -113,6 +118,7 @@ func TestEnvSQLOP33HeldConditionClearsWhenTheMemberAnswers(t *testing.T) {
 	h.fake.byHost[ipA].contended = false
 	h.fake.mu.Unlock()
 	clk.add(40 * time.Second)
+	h.advance(failingClearAfter) // the reconciler's clock: no check has failed for failingClearAfter
 	h.reconcile("g")
 	g := h.group("g")
 	if c := apimeta.FindStatusCondition(g.Status.Conditions, CondMemberCheckFailing); c == nil || c.Status != metav1.ConditionFalse {
@@ -157,7 +163,83 @@ func TestEnvSQLOP33UnchangedPassIsCountedAndLogged(t *testing.T) {
 	if !logged {
 		t.Fatal("a pass that wrote nothing was not logged")
 	}
-	if c := apimeta.FindStatusCondition(g.Status.Conditions, CondMemberCheckFailing); c == nil || c.Status != metav1.ConditionFalse {
-		t.Fatalf("a past the grace is reported as not observed, not held: MemberCheckFailing %+v, want False", c)
+	if c := apimeta.FindStatusCondition(g.Status.Conditions, CondMemberCheckFailing); c == nil || c.Status != metav1.ConditionTrue ||
+		c.Reason != "PastGrace" || !strings.Contains(c.Message, "the member checks of a have failed") {
+		t.Fatalf("a past the grace is reported as failing and not observed (not held): MemberCheckFailing %+v, want True PastGrace naming a", c)
+	}
+}
+
+// advance moves the reconciler's clock (no background job runs in these tests).
+func (h *harness) advance(d time.Duration) {
+	h.nowMu.Lock()
+	h.now = h.now.Add(d)
+	h.nowMu.Unlock()
+}
+
+// Review of #85: a member whose checks fail and answer by turns (prod 2026-12-18: half of a's checks
+// timed out) must not flip MemberCheckFailing on every pass: each flip was a status write and a
+// requeue of the group and of its moves. The condition stays True with its first transition time
+// while checks keep failing within failingClearAfter, and is cleared once none has for that long.
+func TestEnvSQLOP33FailingConditionDoesNotFlap(t *testing.T) {
+	h, clk := heldSetup(t)
+	h.reconcile("g") // held on a
+	first := apimeta.FindStatusCondition(h.group("g").Status.Conditions, CondMemberCheckFailing)
+	if first == nil || first.Status != metav1.ConditionTrue {
+		t.Fatalf("held: %+v", first)
+	}
+	setContended := func(on bool) {
+		h.fake.mu.Lock()
+		h.fake.byHost[ipA].contended = on
+		h.fake.mu.Unlock()
+	}
+	for i := range 6 {
+		setContended(i%2 == 1) // answers, fails, answers, ...
+		clk.add(6 * time.Second)
+		h.advance(6 * time.Second)
+		h.reconcile("g")
+		c := apimeta.FindStatusCondition(h.group("g").Status.Conditions, CondMemberCheckFailing)
+		if c == nil || c.Status != metav1.ConditionTrue || !c.LastTransitionTime.Equal(&first.LastTransitionTime) {
+			t.Fatalf("pass %d (a %s): MemberCheckFailing %+v, want True since %v", i, map[bool]string{true: "fails", false: "answers"}[i%2 == 1], c, first.LastTransitionTime)
+		}
+	}
+	setContended(false)
+	clk.add(40 * time.Second)
+	h.advance(failingClearAfter)
+	h.reconcile("g")
+	if c := apimeta.FindStatusCondition(h.group("g").Status.Conditions, CondMemberCheckFailing); c == nil || c.Status != metav1.ConditionFalse {
+		t.Fatalf("no failing check for failingClearAfter: %+v, want False", c)
+	}
+}
+
+// Review of #85: a pass whose final status patch is refused (conflict) is counted conflict_status
+// only, not also written; a pass whose patch is accepted is counted written once.
+func TestEnvSQLOP33WrittenCountedAfterThePatch(t *testing.T) {
+	h := newHarness(t, "")
+	h.fake.addDB(ipB, stateONLINE)
+	h.newGroup("g", "b", nil)
+	h.reconcileN("g", 6)
+	refuse := true
+	h.r.Client = interceptor.NewClient(k8sWatchClient, interceptor.Funcs{
+		SubResourcePatch: func(ctx context.Context, c client.Client, sub string, obj client.Object, patch client.Patch, opts ...client.SubResourcePatchOption) error {
+			if _, ok := obj.(*sqlv1alpha1.SQLDatabaseGroup); ok && refuse {
+				return apierrors.NewConflict(sqlv1alpha1.GroupVersion.WithResource("sqldatabasegroups").GroupResource(), "g", errors.New("injected"))
+			}
+			return c.SubResource(sub).Patch(ctx, obj, patch, opts...)
+		},
+	})
+	written, conflict := testutil.ToFloat64(passOutcomes.WithLabelValues("written")), testutil.ToFloat64(passOutcomes.WithLabelValues("conflict_status"))
+	h.advance(5 * time.Second) // lastObserved moves: the pass has a change to write
+	h.reconcile("g")
+	if got := testutil.ToFloat64(passOutcomes.WithLabelValues("written")) - written; got != 0 {
+		t.Fatalf("refused patch counted written %v times, want 0", got)
+	}
+	if got := testutil.ToFloat64(passOutcomes.WithLabelValues("conflict_status")) - conflict; got != 1 {
+		t.Fatalf("conflict_status %v, want 1", got)
+	}
+	refuse = false
+	h.advance(5 * time.Second)
+	h.reconcile("g")
+	if got := testutil.ToFloat64(passOutcomes.WithLabelValues("written")) - written; got != 1 {
+		t.Fatalf("accepted patch counted written %v times, want 1", got)
 	}
 }

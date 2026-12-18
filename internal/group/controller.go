@@ -106,10 +106,12 @@ const (
 	// 1222) for the member-check grace or longer; the member is treated as not observed (#49, review
 	// of #57). Set False once no member of the group is past its grace while contended.
 	CondMemberCheckContended = "MemberCheckContended"
-	// CondMemberCheckFailing: the last pass was held (SQLOP-21): the check of a member named in the
-	// message failed or lost a lock within the member-check grace, so the pass decided nothing and
-	// the rest of the status (phase, REQUIRED, lastObserved, ...) is as last observed. Set False by
-	// the next pass that is not held (SQLOP-33, prod 2026-12-18: held passes wrote nothing, and 55
+	// CondMemberCheckFailing: a member's check is failing. Reason HeldWithinGrace: the last pass was
+	// held (SQLOP-21): the check of a member named in the message failed or lost a lock within the
+	// member-check grace, so the pass decided nothing and the rest of the status (phase, REQUIRED,
+	// lastObserved, ...) is as last observed. Reason PastGrace: the named members' checks have failed
+	// for the grace or longer and they are not observed. Set False once no check of the group has
+	// failed for failingClearAfter (SQLOP-33, prod 2026-12-18: held passes wrote nothing, and 55
 	// groups showed a status up to 3 h old with nothing saying so).
 	CondMemberCheckFailing = "MemberCheckFailing"
 )
@@ -169,6 +171,10 @@ type Reconciler struct {
 	// notWrittenAt: when "Group status not written" was last logged per group (statusNotWritten)
 	notWrittenMu sync.Mutex
 	notWrittenAt map[string]time.Time
+	// failingAt: when a pass of the group last found a member check failing (held, or past the
+	// grace), on the reconciler's clock; MemberCheckFailing is cleared only failingClearAfter
+	// later, so a member that answers every other check does not flip it (guarded by notWrittenMu)
+	failingAt map[string]time.Time
 	// beforeDrive, when set (tests only), is called with the pass state right before drive.
 	beforeDrive func(*state)
 	// APIReader reads the group, its set, Secrets and Leases from the API server (no cache).
@@ -254,6 +260,12 @@ type state struct {
 	// notObserved: members of the group whose check failed past the grace or that have no pod IP,
 	// with the reason (the "Group status not written" log; SQLOP-33)
 	notObserved []string
+	// failingPast: members of the group whose check failed past the grace (not held, not observed);
+	// MemberCheckFailing names them (reason PastGrace)
+	failingPast []string
+	// startStatus is the status this pass started from: bump and persistPlacement write status
+	// during the pass and move st.orig forward, so the pass outcome is counted against this
+	startStatus *sqlv1alpha1.SQLDatabaseGroupStatus
 	// startTransition is status.transition when this reconcile started (a move that ends Done in
 	// this pass still explains its own promotion).
 	startTransition *sqlv1alpha1.GroupTransition
@@ -385,7 +397,7 @@ func (r *Reconciler) reconcileOnce(ctx context.Context, req ctrl.Request) (out c
 			return ctrl.Result{}, err
 		}
 	}
-	st = &state{orig: g.DeepCopy(), g: g, ag: AGName(g), startTransition: g.Status.Transition.DeepCopy(), cutover: r.cutoverWaiting(ctx, g), view: passViewOf(ctx)}
+	st = &state{orig: g.DeepCopy(), startStatus: g.Status.DeepCopy(), g: g, ag: AGName(g), startTransition: g.Status.Transition.DeepCopy(), cutover: r.cutoverWaiting(ctx, g), view: passViewOf(ctx)}
 
 	set := &sqlv1alpha1.SQLInstanceSet{}
 	if err := r.reader().Get(ctx, types.NamespacedName{Name: g.Spec.InstanceSet, Namespace: g.Namespace}, set); err != nil {
@@ -475,13 +487,16 @@ func (r *Reconciler) reconcileOnce(ctx context.Context, req ctrl.Request) (out c
 	if decisionFieldsChanged(st.orig, g) {
 		decide(ctx) // primary, address, phase, transition or REQUIRED from a stale view: read again first
 	}
-	r.countStatusOutcome(st)
+	changed := r.countUnchanged(st)
 	if err := r.Status().Patch(ctx, g, client.MergeFromWithOptions(st.orig, client.MergeFromWithOptimisticLock{})); err != nil {
 		if apierrors.IsConflict(err) {
 			r.statusNotWritten(st, "conflict_status")
 			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 		}
 		return ctrl.Result{}, err
+	}
+	if changed {
+		passOutcomes.WithLabelValues("written").Inc() // counted once the patch is accepted
 	}
 	if requeue == 0 {
 		requeue = 30 * time.Second
@@ -648,6 +663,7 @@ func (r *Reconciler) observe(ctx context.Context, st *state) error {
 			}
 			if !extra && !slices.Contains(st.held, m) {
 				st.notObserved = append(st.notObserved, m+": "+err.Error())
+				st.failingPast = append(st.failingPast, m)
 			}
 			all = all && (extra || st.unrecorded)
 			continue
@@ -679,7 +695,7 @@ func (r *Reconciler) holdPass(ctx context.Context, st *state) (res ctrl.Result, 
 		// it at once. Nor is a pass whose only held member is the target of the group's seed and
 		// has not answered for seedTargetSilent (SQLOP-24): the way back cancels the seed now.
 		// The pass reports that it was held (MemberCheckFailing) and writes nothing else (SQLOP-33).
-		heldPasses.Inc()
+		r.markFailing(st)
 		r.statusNotWritten(st, "held")
 		if err := r.reportHeld(ctx, st); err != nil {
 			if apierrors.IsConflict(err) {
@@ -689,20 +705,79 @@ func (r *Reconciler) holdPass(ctx context.Context, st *state) (res ctrl.Result, 
 		}
 		return ctrl.Result{RequeueAfter: heldRecheck}, nil, true
 	}
-	if apimeta.FindStatusCondition(st.g.Status.Conditions, CondMemberCheckFailing) != nil {
-		setCond(st.g, CondMemberCheckFailing, metav1.ConditionFalse, "None", "")
-	}
+	r.failingCondition(st)
 	return ctrl.Result{}, nil, false
 }
 
-// countStatusOutcome counts the final status patch: written, or unchanged (nothing new, not even
-// lastObserved: a member was not observed).
-func (r *Reconciler) countStatusOutcome(st *state) {
-	if equality.Semantic.DeepEqual(st.orig.Status, st.g.Status) {
-		r.statusNotWritten(st, "unchanged")
+// failingClearAfter is how long after the last failing check MemberCheckFailing stays True: a member
+// whose checks fail and answer by turns (prod 2026-12-18: half of a's checks timed out) keeps one
+// True condition with its first lastTransitionTime instead of a status write, a requeue of the
+// group and of its moves on every flip (review of #85).
+const failingClearAfter = time.Minute
+
+func (r *Reconciler) markFailing(st *state) {
+	key := st.g.Namespace + "/" + st.g.Name
+	r.notWrittenMu.Lock()
+	if r.failingAt == nil {
+		r.failingAt = map[string]time.Time{}
+	}
+	r.failingAt[key] = r.now()
+	r.notWrittenMu.Unlock()
+}
+
+// failingCondition sets MemberCheckFailing for a pass that is not held: True (PastGrace) while a
+// member's checks have failed past the grace (the member is not observed: PrimaryUnobserved,
+// ReplicaDisconnected or MemberCheckContended say what that means for the group); False once no
+// check has failed for failingClearAfter; otherwise unchanged.
+func (r *Reconciler) failingCondition(st *state) {
+	if len(st.failingPast) > 0 {
+		r.markFailing(st)
+		past := slices.Clone(st.failingPast)
+		slices.Sort(past)
+		setCond(st.g, CondMemberCheckFailing, metav1.ConditionTrue, "PastGrace", fmt.Sprintf(
+			"the member checks of %s have failed for the member-check grace (%s) or longer; the member is not observed (lastObserved stays as it was)",
+			strings.Join(past, ", "), r.Snapshots.Grace))
 		return
 	}
-	passOutcomes.WithLabelValues("written").Inc()
+	c := apimeta.FindStatusCondition(st.g.Status.Conditions, CondMemberCheckFailing)
+	if c == nil || c.Status == metav1.ConditionFalse {
+		return
+	}
+	key := st.g.Namespace + "/" + st.g.Name
+	r.notWrittenMu.Lock()
+	last, seen := r.failingAt[key]
+	if seen && r.now().Sub(last) < failingClearAfter {
+		r.notWrittenMu.Unlock()
+		return
+	}
+	delete(r.failingAt, key)
+	r.notWrittenMu.Unlock()
+	setCond(st.g, CondMemberCheckFailing, metav1.ConditionFalse, "None", "")
+}
+
+// forgetPassState drops the per-group log and failing times of a deleted group.
+func (r *Reconciler) forgetPassState(key types.NamespacedName) {
+	k := key.Namespace + "/" + key.Name
+	r.notWrittenMu.Lock()
+	delete(r.notWrittenAt, k)
+	delete(r.failingAt, k)
+	r.notWrittenMu.Unlock()
+}
+
+// countUnchanged counts a pass that ends with no new status against the status the pass started
+// from (nothing new, not even lastObserved: a member was not observed) and reports whether the
+// pass has a change to write. A status written during the pass (bump, persistPlacement) counts as
+// a change. "written" is counted by the caller once the final patch is accepted.
+func (r *Reconciler) countUnchanged(st *state) bool {
+	start := st.startStatus
+	if start == nil {
+		start = &st.orig.Status
+	}
+	if equality.Semantic.DeepEqual(*start, st.g.Status) {
+		r.statusNotWritten(st, "unchanged")
+		return false
+	}
+	return true
 }
 
 // notWrittenLogEvery bounds the "Group status not written" log to one line per group and interval.
