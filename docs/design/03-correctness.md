@@ -611,6 +611,11 @@ group in question show condition `AutomaticFailover`: `NotOptedIn` (informationa
 `spec.failover.automaticGroups`, when not empty, narrows the opt-in to the listed groups; the others show
 `NotInAutomaticGroups` and a lost primary waits for a person (staged rollout; failure tests on a set that also holds
 other groups, as on dev). Monitors must not alert on `AutomaticFailover=False`; they alert on `Blocked` (below).
+While a copy change is open (a replica outside the recorded three, which the trigger does not read, may
+still be a synchronous partner of the primary) the gate refuses: `CopyChangeInProgress`. A FORCE that did not
+take effect is sent again only after the same fresh evidence as the first one (nobody PRIMARY, both other
+members read and disconnected); otherwise nothing is sent and the step's timeout blocks the group (review of
+a895bdf, findings 1 and 2).
 
 **Triggers** (no open transition, no member reports PRIMARY), review B3: BOTH other members must be read and
 each must report, in its own row, role RESOLVING or connected state DISCONNECTED. A member that cannot be
