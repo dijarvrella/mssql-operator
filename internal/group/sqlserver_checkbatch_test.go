@@ -91,13 +91,33 @@ func compareCheckBatches(k *sqltest.Case, in *sqltest.Instance, what string) {
 		}
 		return s
 	}
-	now, before := read(SnapshotSQL), read(preSQLOP33SnapshotSQL) // times and session counts move between reads: not compared
+	// times, session counts and, under the T03 writer, the log positions move between the two reads:
+	// a log position is compared as present or not
+	now, before := lsnShape(read(SnapshotSQL)), lsnShape(read(preSQLOP33SnapshotSQL))
 	if !reflect.DeepEqual(now.Groups, before.Groups) || !reflect.DeepEqual(now.Databases, before.Databases) ||
 		!reflect.DeepEqual(now.RG, before.RG) {
 		k.Failf("%s: the member check reads %s, the direct joins %s", what, describeGroups(now), describeGroups(before))
 		return
 	}
 	k.Number("member check = direct joins "+what, "%d groups, %d databases", len(now.Groups), len(now.Databases))
+}
+
+// lsnShape replaces each replica's log positions with whether it has one.
+func lsnShape(s *MemberSnapshot) *MemberSnapshot {
+	for _, g := range s.Groups {
+		for n, r := range g.Replicas {
+			r.LastHardened, r.EndOfLog = present(r.LastHardened), present(r.EndOfLog)
+			g.Replicas[n] = r
+		}
+	}
+	return s
+}
+
+func present(v string) string {
+	if v == "" {
+		return ""
+	}
+	return "set"
 }
 
 func describeGroups(s *MemberSnapshot) string {
