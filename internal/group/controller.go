@@ -241,6 +241,13 @@ type Reconciler struct {
 	MaxConcurrentReconciles int
 	// sets serialises the cross-group sections of a pass per instance set (churn.go).
 	sets setLocks
+	// Fence, when set, is asked right before every SQL statement the group controller sends; an
+	// error means this process must not act (it no longer holds the leader lease) and the statement
+	// is not sent (SQLOP-50 SC-34: a leader frozen after its decision sent it on thaw, after the
+	// new leader had moved on). cmd/main.go sets LeaseFence when leader election is on.
+	Fence func(context.Context) error
+	// roles: per-process memory of the failover and move paths (failoverroles.go)
+	roles roleMemory
 }
 
 // +kubebuilder:rbac:groups=sqlop.digitaldisruptors.tech,resources=sqldatabasegroups,verbs=get;list;watch;update;patch
@@ -456,6 +463,9 @@ func (r *Reconciler) reconcileOnce(ctx context.Context, req ctrl.Request) (out c
 	if r.beforeDrive != nil {
 		r.beforeDrive(st)
 	}
+	if r.fenced(ctx, st) {
+		return ctrl.Result{RequeueAfter: blockedRecheck}, nil
+	}
 	requeue, err := r.drive(ctx, st)
 	if st.crashed {
 		return ctrl.Result{}, nil // a simulated process stop: nothing more is written
@@ -504,13 +514,7 @@ func (r *Reconciler) reconcileOnce(ctx context.Context, req ctrl.Request) (out c
 	} else {
 		r.statusNotWritten(st, "unchanged")
 	}
-	if requeue == 0 {
-		requeue = 30 * time.Second
-		if g.Status.Phase != PhaseHealthy {
-			requeue = 10 * time.Second
-		}
-	}
-	return ctrl.Result{RequeueAfter: requeue}, nil
+	return ctrl.Result{RequeueAfter: r.passRequeue(st, requeue)}, nil
 }
 
 func (r *Reconciler) invalid(ctx context.Context, st *state, msg string) (ctrl.Result, error) {
@@ -1002,7 +1006,14 @@ func (r *Reconciler) exec(ctx context.Context, st *state, member, batch string) 
 	decide(ctx)
 	t, ok := st.targets[member]
 	if !ok {
-		return fmt.Errorf("member %s has no address", member)
+		return fmt.Errorf("member %s has no address: %w", member, errNotSent)
+	}
+	if r.Fence != nil {
+		if err := r.Fence(ctx); err != nil {
+			fencedStatements.Inc()
+			checkLog.Info("Statement not sent: this process may not act", "group", st.g.Namespace+"/"+st.g.Name, "member", member, "reason", err.Error())
+			return fmt.Errorf("statement not sent to %s: %w (%w)", member, errNotSent, err)
+		}
 	}
 	err := r.Exec.Exec(ctx, t, batch)
 	r.Snapshots.Invalidate(t.Host)
@@ -1018,6 +1029,11 @@ func (r *Reconciler) block(st *state, reason, msg string) (time.Duration, error)
 		r.event(st.g, corev1.EventTypeWarning, reason, msg)
 	}
 	setCond(st.g, CondBlocked, metav1.ConditionTrue, reason, msg)
+	if fastRecheckReasons[reason] {
+		// a primary question with the address withdrawn or nobody primary: looked at again soon,
+		// so that it resolves within seconds of the member answering (SQLOP-50)
+		return blockedRecheck, nil
+	}
 	return time.Minute, nil
 }
 

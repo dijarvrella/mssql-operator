@@ -135,6 +135,11 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		}
 		return nil
 	})
+	// SQLOP-50 SC-26: a member's role or epoch change seen in any snapshot enqueues its groups
+	rw := &roleWatch{cache: r.Snapshots, reader: apiReader, every: 2 * time.Second, out: make(chan event.GenericEvent, 1024)}
+	if err := mgr.Add(rw); err != nil {
+		return err
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		// SQLOP-33: the pass's own status patch (lastObserved, lastHardenedLSN) does not queue the
 		// group again; the periodic requeue (30 s healthy, 10 s otherwise) reads them.
@@ -143,5 +148,6 @@ func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 		WithOptions(controller.Options{MaxConcurrentReconciles: Workers(r.MaxConcurrentReconciles)}).
 		Watches(&sqlv1alpha1.SQLInstanceSet{}, setToGroups, builder.WithPredicates(setChangeConcernsGroups())).
 		WatchesRawSource(source.Kind(c, client.Object(&discoveryv1.EndpointSlice{}), byLabel)).
+		WatchesRawSource(source.Channel(rw.out, &handler.EnqueueRequestForObject{})).
 		Complete(r)
 }

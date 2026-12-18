@@ -35,11 +35,14 @@ import (
 
 // moveRun is one step of a recorded planned move.
 type moveRun struct {
-	ctx     context.Context
-	r       *Reconciler
-	st      *state
-	t       *sqlv1alpha1.GroupTransition
-	age     time.Duration
+	ctx context.Context
+	r   *Reconciler
+	st  *state
+	t   *sqlv1alpha1.GroupTransition
+	age time.Duration
+	// wait is the age the step's waits are judged by (waitAge): at most the time since this
+	// process first worked on the step (SQLOP-50 SC-31/SC-32)
+	wait    time.Duration
 	roles   map[string]string
 	allowed bool
 	gateMsg string
@@ -50,7 +53,11 @@ func (mv *moveRun) next(ctx context.Context, step string) error {
 	mv.t.Step = step
 	mv.t.StepStartedAt = nil
 	mv.st.observe(mv.t, "step recorded", mv.r.now())
-	return mv.r.persistTransition(ctx, mv.st, mv.t)
+	if err := mv.r.persistTransition(ctx, mv.st, mv.t); err != nil {
+		return err
+	}
+	mv.r.stepRecorded(mv.st)
+	return nil
 }
 
 // abort ends the move with the old primary; only used while nothing changed roles (before any
@@ -59,6 +66,12 @@ func (mv *moveRun) next(ctx context.Context, step string) error {
 // the slice empty stranded the group, prod 2026-12-18). A process stop between the two finds the
 // move still recorded and aborts again.
 func (mv *moveRun) abort(msg string) (time.Duration, error) {
+	if mv.t.Step == StepOffline {
+		// OFFLINE was recorded and may still run on the server (a slow log, a blocking session):
+		// the group is re-read every few seconds for a while, so a late OFFLINE is seen at once
+		// (SQLOP-50 SC-35)
+		mv.r.recheckFor(mv.st, abortRecheck)
+	}
 	if err := mv.r.restoreAddress(mv.ctx, mv.st, mv.t.From); err != nil {
 		return 0, err
 	}
@@ -66,7 +79,7 @@ func (mv *moveRun) abort(msg string) (time.Duration, error) {
 		mv.st.crashed = true
 		return 0, nil
 	}
-	if _, err := mv.r.endMove(mv.ctx, mv.st, mv.t.From, ReasonMoveAborted, msg, true); err != nil {
+	if _, err := mv.r.endMove(mv.ctx, mv.st, mv.t.From, ReasonMoveAborted, msg, true); err != nil || mv.st.crashed {
 		return 0, err
 	}
 	if mv.r.crashAt != nil && mv.r.crashAt("move:abortRecorded") {
@@ -86,6 +99,7 @@ func offlineBegin(ctx context.Context, mv *moveRun) (time.Duration, error) {
 	}
 	mv.r.event(st.g, corev1.EventTypeNormal, "PlannedMoveOffline", t.Evidence)
 	_ = mv.r.exec(ctx, st, t.From, OfflineSQL(st.ag))
+	mv.r.noteSent(st, t, "OFFLINE", t.From)
 	return time.Second, nil
 }
 
@@ -113,17 +127,28 @@ func offlineForceStep(ctx context.Context, mv *moveRun) (time.Duration, bool, er
 				d, err := mv.abort("check before OFFLINE failed: " + msg + "; " + from + " is still PRIMARY, nothing was promoted")
 				return d, true, err
 			}
+			if r.sentRecently(st, t, "OFFLINE", from) {
+				return 2 * time.Second, true, nil
+			}
 			t.Candidates = st.candidates(from, to)
+			// a locked write before the statement: a second instance or a resumed former leader
+			// conflicts here instead of sending it too (SQLOP-50 SC-34, SC-78)
+			if err := r.resendWrite(ctx, st, t, "OFFLINE resent to "+from+" (still PRIMARY)"); err != nil {
+				return 0, true, err
+			}
 			_ = r.exec(ctx, st, from, OfflineSQL(st.ag))
+			r.noteSent(st, t, "OFFLINE", from)
 			return 2 * time.Second, true, nil
 		case roleRESOLVING, roleSECONDARY:
-			d, err := r.promote(ctx, st, t, mv.age, next)
+			d, err := r.promote(ctx, st, t, mv.wait, next)
 			return d, true, err
 		default:
-			if mv.age > offlineTimeout {
+			if mv.wait > offlineTimeout {
+				// no age in the text: a message that changes every pass rewrote the status and
+				// emitted an Event on every pass (SQLOP-50 SC-69)
 				d, err := r.block(st, "OldPrimaryUnobserved", fmt.Sprintf(
-					"OFFLINE was sent to %s for %s %s ago and %s can no longer be read, so it is not known whether OFFLINE took effect; nothing is promoted. %s",
-					from, st.ag, mv.age.Round(time.Second), from, manualRecovery(st, "")))
+					"OFFLINE was recorded for %s on %s at %s and %s can no longer be read, so it is not known whether OFFLINE took effect; nothing is promoted until %s answers. %s",
+					st.ag, from, timeText(t.StepStartedAt), from, from, manualRecovery(st, "")))
 				return d, true, err
 			}
 			return 5 * time.Second, true, nil
@@ -136,14 +161,16 @@ func offlineForceStep(ctx context.Context, mv *moveRun) (time.Duration, bool, er
 			d, err := r.enterResync(ctx, st, to)
 			return d, true, err
 		}
-		if mv.age > offlineTimeout {
+		if mv.wait > offlineTimeout {
 			d, err := r.block(st, "PlannedMoveStalled", fmt.Sprintf(
-				"FORCE_FAILOVER_ALLOW_DATA_LOSS was sent to %s %s ago and %s is not PRIMARY (observed %q); OFFLINE was sent to %s; nothing more is sent. %s",
-				to, mv.age.Round(time.Second), to, mv.roles[to], from, manualRecovery(st, to)))
+				"FORCE_FAILOVER_ALLOW_DATA_LOSS was recorded for %s at %s and %s is not PRIMARY (observed %q); OFFLINE was sent to %s; nothing more is sent, and the move goes on once %s reports PRIMARY. %s",
+				to, timeText(t.StepStartedAt), to, nz(mv.roles[to], "unobserved"), from, to, manualRecovery(st, to)))
 			return d, true, err
 		}
-		// Not PRIMARY yet: check the LSNs again and resend (FORCE on a non-primary replica).
-		d, err := r.promote(ctx, st, t, mv.age, nil)
+		// Not PRIMARY yet: check the LSNs again and resend (FORCE on a non-primary replica). A new
+		// leader that finds the step recorded (the FORCE sent or not) gets its own wait before it
+		// blocks (SQLOP-50 SC-31).
+		d, err := r.promote(ctx, st, t, mv.wait, nil)
 		return d, true, err
 	case StepOldSecondary:
 		d, err := r.enterResync(ctx, st, to)

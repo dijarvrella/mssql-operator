@@ -17,6 +17,7 @@ limitations under the License.
 package main
 
 import (
+	"context"
 	"crypto/tls"
 	"flag"
 	"os"
@@ -37,6 +38,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
+	"github.com/dijarvrella/mssql-operator/internal/group"
 	"github.com/dijarvrella/mssql-operator/internal/setup"
 	// +kubebuilder:scaffold:imports
 )
@@ -73,6 +75,7 @@ func main() {
 	var slowMemberDetection bool
 	var memberCheckGrace, memberCheckSlow time.Duration
 	var memberCheckBackground bool
+	var fenceStatements bool
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -81,6 +84,9 @@ func main() {
 		"Enable leader election for controller manager. "+
 			"Enabling this will ensure there is only one active controller manager. "+
 			"Pass --leader-elect=false to disable, e.g. for local development.")
+	flag.BoolVar(&fenceStatements, "fence-statements", true,
+		"With leader election on, check right before every SQL statement of the group controller that this process "+
+			"still holds the leader lease, and send nothing otherwise (SQLOP-50). It sends no SQL itself.")
 	flag.BoolVar(&secureMetrics, "metrics-secure", true,
 		"If set, the metrics endpoint is served securely via HTTPS. Use --metrics-secure=false to use HTTP instead.")
 	flag.StringVar(&webhookCertPath, "webhook-cert-path", "", "The directory that contains the webhook certificate.")
@@ -247,6 +253,7 @@ func main() {
 	if operatorNamespace == "" {
 		operatorNamespace = "sqlop-system"
 	}
+	statementFence := statementFence(mgr, enableLeaderElection, fenceStatements)
 	if err := setup.Controllers(mgr, setup.Options{
 		OperatorNamespace:         operatorNamespace,
 		EnableLegacyControllers:   enableLegacy,
@@ -264,6 +271,7 @@ func main() {
 		GroupConcurrency:          groupConcurrency,
 		MoveConcurrency:           moveConcurrency,
 		EnableSlowMemberDetection: slowMemberDetection,
+		StatementFence:            statementFence,
 	}); err != nil {
 		setupLog.Error(err, "Failed to set up controllers")
 		os.Exit(1)
@@ -284,6 +292,27 @@ func main() {
 		setupLog.Error(err, "Failed to run manager")
 		os.Exit(1)
 	}
+}
+
+// statementFence is the group controller's statement fence: the leader lease must be held by this
+// process (SQLOP-50). nil without leader election (with a warning: two instances would both act),
+// with --fence-statements=false, or outside a pod (the lease namespace is unknown).
+func statementFence(mgr ctrl.Manager, leaderElection, enabled bool) func(context.Context) error {
+	if !leaderElection {
+		setupLog.Info("WARNING: leader election is off; a second operator instance would send statements too")
+		return nil
+	}
+	if !enabled {
+		setupLog.Info("statement fence off (--fence-statements=false)")
+		return nil
+	}
+	ns := group.LeaseNamespace()
+	host, err := os.Hostname()
+	if ns == "" || err != nil {
+		setupLog.Info("statement fence off: not running in a pod (lease namespace or hostname unknown)")
+		return nil
+	}
+	return group.LeaseFence(mgr.GetAPIReader(), ns, sqlv1alpha1.LeaderElectionID, host, nil)
 }
 
 // faultAt is SQLOP_FAULT_AT, honoured only with --test-fault-injection (inert otherwise).
