@@ -360,6 +360,9 @@ func (h *harness) groupHealthy() {
 	}
 	h.fake.mu.Unlock()
 	g.Status.Phase, g.Status.Primary, g.Status.EndpointTarget = group.PhaseHealthy, "b", ipB
+	// observed after any step this test waits in (the group controller writes the time of its oldest
+	// member check; groupReady wants it after the step began)
+	g.Status.LastObserved = &metav1.Time{Time: time.Date(2100, 1, 1, 0, 0, 0, 0, time.UTC)}
 	g.Status.Replicas = []sqlv1alpha1.GroupReplicaStatus{
 		{Member: "a", Joined: true, SynchronizationState: synchronized},
 		{Member: "b", Joined: true, Role: rolePRIMARY},

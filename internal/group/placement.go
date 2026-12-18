@@ -75,6 +75,7 @@ func MemberActive(set *sqlv1alpha1.SQLInstanceSet, name string) bool {
 // patch. st.orig and st.g carry the result, so the reconcile's final status patch neither repeats
 // nor undoes it.
 func (r *Reconciler) persistPlacement(ctx context.Context, st *state, p *sqlv1alpha1.GroupPlacementStatus, bump bool, conds ...metav1.Condition) error {
+	decide(ctx)
 	base := st.orig.DeepCopy()
 	next := st.orig.DeepCopy()
 	p = p.DeepCopy()

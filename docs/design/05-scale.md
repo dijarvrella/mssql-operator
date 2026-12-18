@@ -181,6 +181,25 @@ in flight (`TestSnapshotCacheOneBatchPerMemberPerTTL`). On a real SQL Server 202
 group the batch ran in single-digit milliseconds; its cost at 85 groups x 3 replicas on a member is part
 of T27 (pass: DMV sweep < 1 s).
 
+Production measured otherwise (2026-12-18, SQLOP-33): with about 85 availability groups per member
+the check took 1-2.5 s (e8ad3a4) and, on the rollout of d20e4cf, 3-10 s and more (a timed out at its
+10 s bound every pass). The reads were made inside the pass that needed them: once a member's check
+took longer than the cache TTL (5 s), every pass of the one group worker waited for all three
+members' checks in turn, about 20 s a pass, and the group controller fell from 70-110 passes a minute
+to 2. The load test `TestGroupThroughputUnderSlowMembers` (build tag `load`) shows the same on both
+builds with check times like those: 3 passes a minute at ~19 s each. Since then
+(`--member-check-background`, default on) a pass takes a member's last check when it is older than
+the TTL but younger than 30 s and does not wait: the next check of that member runs in the
+background, one at a time per member. A pass that sent a statement to the member (Invalidate) still
+waits for a check that began after it, and a check older than 30 s is waited for.
+A check older than the TTL is only for reporting and requeueing: before any decision (any statement
+through exec or a job, any Lease, Secret, EndpointSlice or annotation write, and a status patch that
+changes primary, address, phase, transition, REQUIRED or generation) the pass calls `decide`, and a
+pass that used such a check is abandoned there and run again at once on checks younger than the TTL
+(the old rule), counted by `sqlop_group_stale_view_reruns_total`. Callers outside a group pass wait
+as before, a cutover still invalidates and reads fresh, and the move controller's group-ready check
+wants the group observed after the cutover step began.
+
 Seeding concurrency: `SQLInstanceSet.spec.seeding.maxConcurrentPerInstance` (default 2, 1-5) bounds
 automatic seeds onto one member. The bound is authoritative: before a JOIN a group must take one of the
 member's slot Leases `sqlop-seedslot-<set>-<member>-<0..n-1>` (create, or take over an expired one with

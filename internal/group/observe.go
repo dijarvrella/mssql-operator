@@ -214,6 +214,19 @@ type SnapshotCache struct {
 	// Log receives one line per failed or slow check, and when a member answers again (nil = the
 	// controller-runtime logger "member-check").
 	Log func(msg string, keysAndValues ...any)
+	// Background (--member-check-background, SQLOP-33 production regression of 2026-12-18): a pass
+	// takes the member's last snapshot when it is older than TTL but younger than MaxStale, and the
+	// next read starts in the background; the pass does not wait for it. A member whose read takes
+	// seconds (production: about 85 availability groups per member) then costs no pass any time; on
+	// d20e4cf, without it, each pass waited for the reads of all three members in turn (about 20 s
+	// per pass, 2 passes a minute instead of 70-110). A read the pass asked for after a statement
+	// (Invalidate) is still waited for: that pass decides on what its statement did. Only a group
+	// pass (a passView that allows it) gets a snapshot older than the TTL, and such a pass may only
+	// report: its first decision abandons it (decide) and it runs again on fresh snapshots. Every
+	// other caller (background jobs, other controllers) waits for one younger than the TTL.
+	Background bool
+	// MaxStale bounds the age of a snapshot a pass takes without waiting (0 = DefaultMaxStale).
+	MaxStale time.Duration
 
 	mu      sync.Mutex
 	entries map[string]*cacheEntry
@@ -256,7 +269,17 @@ type cacheEntry struct {
 	snap *MemberSnapshot
 	err  error
 	at   time.Time
+	// Background mode only (the synchronous mode holds mu across the read): gen counts Invalidate
+	// calls, readGen is the gen the snapshot was read at (it is fresh only when they match), and
+	// inflight is closed when the running read ends (nil: no read runs).
+	gen, readGen uint64
+	inflight     chan struct{}
 }
+
+// DefaultMaxStale is the oldest snapshot a pass takes without waiting in background mode: the
+// check's 10 s bound plus margin, so a member whose read fails or times out is still read once
+// more before the passes wait on it.
+const DefaultMaxStale = 30 * time.Second
 
 func (c *SnapshotCache) now() time.Time {
 	if c.Now != nil {
@@ -292,6 +315,9 @@ func (c *SnapshotCache) Snapshot(ctx context.Context, t instanceset.Target) (*Me
 // SnapshotMember returns a snapshot no older than TTL; member names the member in the log and the
 // metrics ("<namespace>/<set>/<member>").
 func (c *SnapshotCache) SnapshotMember(ctx context.Context, t instanceset.Target, member string) (*MemberSnapshot, error) {
+	if c.Background {
+		return c.snapshotBackground(ctx, t, member)
+	}
 	e := c.entry(t.Host)
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -491,6 +517,142 @@ func (c *SnapshotCache) Invalidate(host string) {
 	e := c.entry(host)
 	e.mu.Lock()
 	e.at = time.Time{}
+	e.gen++
+	e.mu.Unlock()
+}
+
+func (c *SnapshotCache) ttl() time.Duration {
+	if c.TTL <= 0 {
+		return 5 * time.Second
+	}
+	return c.TTL
+}
+
+func (c *SnapshotCache) maxStale() time.Duration {
+	if c.MaxStale <= 0 {
+		return DefaultMaxStale
+	}
+	return c.MaxStale
+}
+
+// passView records, for one group pass, whether it may use snapshots older than the TTL and
+// whether it did (SQLOP-33 review of #84). A pass that used one may only report: before its first
+// statement, transition, endpoint, Lease, Secret or decision-bearing status write it is abandoned
+// (decide) and run again on snapshots younger than the TTL, as every pass was before #84.
+type passView struct {
+	allowStale bool
+	mu         sync.Mutex
+	stale      bool
+	oldest     time.Time // the oldest snapshot the pass used (zero: none)
+}
+
+func (v *passView) note(at time.Time, stale bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.stale = v.stale || stale
+	if v.oldest.IsZero() || at.Before(v.oldest) {
+		v.oldest = at
+	}
+}
+
+func (v *passView) usedStale() bool {
+	if v == nil {
+		return false
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.stale
+}
+
+type passViewKey struct{}
+
+func withPassView(ctx context.Context, v *passView) context.Context {
+	return context.WithValue(ctx, passViewKey{}, v)
+}
+
+func passViewOf(ctx context.Context) *passView {
+	v, _ := ctx.Value(passViewKey{}).(*passView)
+	return v
+}
+
+// staleViewAbort is the panic value that abandons a pass at its first decision when it used a
+// snapshot older than the TTL; Reconcile recovers it and runs the pass again on fresh snapshots.
+type staleViewAbort struct{}
+
+// decide is called before every write a pass decides from its snapshots. It abandons the pass
+// (staleViewAbort) when the pass used a snapshot older than the TTL; nothing is sent.
+func decide(ctx context.Context) {
+	if passViewOf(ctx).usedStale() {
+		panic(staleViewAbort{})
+	}
+}
+
+// snapshotBackground is SnapshotMember in background mode. Fresh (younger than TTL, read after the
+// last Invalidate): returned. Older than TTL but younger than MaxStale and not invalidated:
+// returned, and a read starts in the background if none runs. Otherwise (none yet, too old, or
+// invalidated): the caller waits for a read that started after the invalidation, bounded by ctx.
+// At most one read per member runs at a time, whoever asked for it.
+func (c *SnapshotCache) snapshotBackground(ctx context.Context, t instanceset.Target, member string) (*MemberSnapshot, error) {
+	view := passViewOf(ctx)
+	allowStale := view != nil && view.allowStale
+	e := c.entry(t.Host)
+	e.mu.Lock()
+	for {
+		valid := !e.at.IsZero() && e.readGen == e.gen
+		age := c.now().Sub(e.at)
+		if valid && age < c.ttl() {
+			snap, err, at := e.snap, e.err, e.at
+			e.mu.Unlock()
+			if view != nil {
+				view.note(at, false)
+			}
+			return snap, err
+		}
+		if e.inflight == nil {
+			e.inflight = make(chan struct{})
+			go c.readBackground(e, t, member, e.gen, e.inflight)
+		}
+		if valid && allowStale && age < c.maxStale() {
+			snap, err, at := e.snap, e.err, e.at
+			e.mu.Unlock()
+			view.note(at, true)
+			return snap, err
+		}
+		done := e.inflight
+		e.mu.Unlock()
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		e.mu.Lock()
+		if e.readGen == e.gen && !e.at.IsZero() {
+			snap, err, at := e.snap, e.err, e.at
+			e.mu.Unlock()
+			if view != nil {
+				view.note(at, false)
+			}
+			return snap, err // the read the caller waited for, even if it took longer than TTL
+		}
+	}
+}
+
+// readBackground runs one member check outside any pass (its own context; the check bounds itself,
+// snapshotTimeout) and stores it as read at gen.
+func (c *SnapshotCache) readBackground(e *cacheEntry, t instanceset.Target, member string, gen uint64, done chan struct{}) {
+	defer close(done)
+	c.sem <- struct{}{}
+	start := c.now()
+	snap, err := c.Observer.Snapshot(withMember(context.Background(), member), t)
+	<-c.sem
+	end := c.now()
+	c.mu.Lock()
+	c.reads++
+	c.record(c.history(member, t.Host, end), member, snap, err, start, end)
+	c.mu.Unlock()
+	e.mu.Lock()
+	e.snap, e.err, e.at, e.readGen = snap, err, end, gen
+	e.inflight = nil
 	e.mu.Unlock()
 }
 

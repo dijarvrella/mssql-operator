@@ -78,7 +78,7 @@ func Workers(n int) int {
 func (r *Reconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if r.Snapshots == nil {
 		pool := &Pool{MaxConns: Workers(r.MaxConcurrentReconciles)}
-		r.Snapshots = &SnapshotCache{Observer: pool, TTL: 5 * time.Second, MaxConcurrent: 3, Grace: r.CheckGrace, Slow: r.CheckSlow}
+		r.Snapshots = &SnapshotCache{Observer: pool, TTL: 5 * time.Second, MaxConcurrent: 3, Grace: r.CheckGrace, Slow: r.CheckSlow, Background: r.CheckBackground}
 		if r.Exec == nil {
 			r.Exec = pool
 		}

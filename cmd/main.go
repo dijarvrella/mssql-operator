@@ -71,6 +71,7 @@ func main() {
 	var capacitySampler bool
 	var groupConcurrency, moveConcurrency int
 	var memberCheckGrace, memberCheckSlow time.Duration
+	var memberCheckBackground bool
 	var tlsOpts []func(*tls.Config)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -116,6 +117,11 @@ func main() {
 			"condition. 0 reports a failed check at once. Every failed check is logged and counted either way.")
 	flag.DurationVar(&memberCheckSlow, "member-check-slow", 2*time.Second,
 		"A member check that answered after more than this is logged and counted as slow (not as a failure).")
+	flag.BoolVar(&memberCheckBackground, "member-check-background", true,
+		"A group pass takes a member's last check (up to 30 s old) without waiting while the next check runs in the "+
+			"background; a pass that sent a statement still waits for a fresh one. false: every pass waits for a check "+
+			"older than 5 s (the behaviour before SQLOP-33; on production a pass then waited for all three members' "+
+			"multi-second checks in turn).")
 	flag.StringVar(&moveSourcesFile, "move-sources-file", "",
 		"Allowlist of old-tier source endpoints for SQLDatabaseMove (address, credential Secret, "+
 			"certificate pin). Empty (the default) disables every source access of the move controller. "+
@@ -247,6 +253,7 @@ func main() {
 		AllowAutomaticRejoin:    allowAutomaticRejoin,
 		MemberCheckGrace:        memberCheckGrace,
 		MemberCheckSlow:         memberCheckSlow,
+		MemberCheckBackground:   memberCheckBackground,
 		MoveSourcesFile:         moveSourcesFile,
 		EnableCapacitySampler:   capacitySampler,
 		GroupConcurrency:        groupConcurrency,

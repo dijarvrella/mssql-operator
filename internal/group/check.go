@@ -138,6 +138,12 @@ var (
 		Name: "sqlop_member_check_slow_total",
 		Help: "Member checks that answered, after more than the slow threshold (--member-check-slow).",
 	}, []string{"member"})
+	// staleReruns counts group passes abandoned at a decision because they had used a member snapshot
+	// older than the TTL, and run again on fresh snapshots (--member-check-background, SQLOP-33).
+	staleReruns = prometheus.NewCounter(prometheus.CounterOpts{
+		Name: "sqlop_group_stale_view_reruns_total",
+		Help: "Group passes run again on fresh member checks because they reached a decision on a check older than the cache TTL.",
+	})
 	checkLogins = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Name: "sqlop_member_check_logins_total",
 		Help: "New logins of the member check's connection (one at start, then one after each failure that closed it).",
@@ -154,7 +160,7 @@ var (
 )
 
 func init() {
-	metrics.Registry.MustRegister(checkFailures, checkSlow, checkLogins, checkContended, checkDuration)
+	metrics.Registry.MustRegister(checkFailures, checkSlow, checkLogins, checkContended, checkDuration, staleReruns)
 }
 
 var checkLog = ctrl.Log.WithName("member-check")
