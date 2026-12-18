@@ -298,6 +298,64 @@ type ScaleOutSpec struct {
 	MaxMembers int32 `json:"maxMembers,omitempty"`
 }
 
+// SlowMemberSpec configures the detection of a member whose disk is slow while the others' are not
+// (SQLOP-48). Detection only: the operator reports and changes nothing in SQL Server.
+type SlowMemberSpec struct {
+	// Detection: Report = judge every member once a minute and write status.memberHealth, the
+	// conditions MemberSlow and CommitPathReduced, events and metrics. Needs the operator flag
+	// --slow-member-detection.
+	// +kubebuilder:validation:Enum=Off;Report
+	// +kubebuilder:default=Off
+	// +optional
+	Detection string `json:"detection,omitempty"`
+	// LogWriteFloorMs: a log write faster than this is never slow, whatever the other members do.
+	// +kubebuilder:default=4
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	LogWriteFloorMs int32 `json:"logWriteFloorMs,omitempty"`
+	// PeerRatio: slow is at least this many times the median of the other members.
+	// +kubebuilder:default=3
+	// +kubebuilder:validation:Minimum=2
+	// +optional
+	PeerRatio int32 `json:"peerRatio,omitempty"`
+	// CommitWaitMs: commits on a member wait for other members from this average HADR_SYNC_COMMIT wait.
+	// +kubebuilder:default=50
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	CommitWaitMs int32 `json:"commitWaitMs,omitempty"`
+	// SlowWindows of the last five one-minute windows must be slow before the member is Slow.
+	// +kubebuilder:default=4
+	// +kubebuilder:validation:Minimum=3
+	// +kubebuilder:validation:Maximum=5
+	// +optional
+	SlowWindows int32 `json:"slowWindows,omitempty"`
+	// HealthyFor is how long a member that was Slow stays Recovering.
+	// +kubebuilder:default="30m"
+	// +optional
+	HealthyFor *metav1.Duration `json:"healthyFor,omitempty"`
+	// BusyRatio: a member that writes more than this many times the median of the others is Busy, not
+	// slow, unless its latency is further from theirs than its work is.
+	// +kubebuilder:default=2
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	BusyRatio int32 `json:"busyRatio,omitempty"`
+	// TierLogWriteMs: when every member needs at least this much per log write, the whole tier is slow
+	// and no member is singled out. SQL Server's own log write latency, not the node's disk latency.
+	// The stall rule uses it too: a member's short stall is not recorded while every other member is
+	// at or above it. A value at or below ordinary latency (about 1.5 ms) therefore turns stall
+	// reports off.
+	// +kubebuilder:default=5
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	TierLogWriteMs int32 `json:"tierLogWriteMs,omitempty"`
+}
+
+// SlowMemberSpec detection modes.
+const (
+	SlowMemberDetectionOff    = "Off"
+	SlowMemberDetectionReport = "Report"
+)
+
 // NetworkClient is one allowed source of client connections on 1433.
 type NetworkClient struct {
 	Name string `json:"name"`
@@ -434,6 +492,10 @@ type SQLInstanceSetSpec struct {
 	// ScaleOut bounds the number of members (SQLOP-20).
 	// +optional
 	ScaleOut *ScaleOutSpec `json:"scaleOut,omitempty"`
+
+	// SlowMember configures the detection of a member with a slow disk (SQLOP-48). Unset: off.
+	// +optional
+	SlowMember *SlowMemberSpec `json:"slowMember,omitempty"`
 
 	// +optional
 	Network InstanceNetworkSpec `json:"network,omitempty"`
@@ -821,6 +883,49 @@ type ResolvedAddress struct {
 	LastSeen metav1.Time `json:"lastSeen"`
 }
 
+// MemberHealthStatus is the detector's view of one member's log disk (SQLOP-48). Latencies are
+// averages over the last one-minute window, in milliseconds.
+type MemberHealthStatus struct {
+	Name string `json:"name"`
+	// Verdict: Healthy, Suspect, Slow, Recovering or Unknown.
+	Verdict string `json:"verdict"`
+	// Since is when the verdict was reached.
+	Since metav1.Time `json:"since"`
+	// Before is Slow when the member became Unknown while it was Slow or Recovering.
+	// +optional
+	Before string `json:"before,omitempty"`
+	// Windows are the last five windows, newest last: S slow, s suspect, B busy, e elevated,
+	// H healthy, U unknown.
+	// +optional
+	Windows string `json:"windows,omitempty"`
+	// WindowAt is the end of the last window.
+	// +optional
+	WindowAt *metav1.Time `json:"windowAt,omitempty"`
+	// Reason of the last window, when it was not healthy.
+	// +optional
+	Reason string `json:"reason,omitempty"`
+	// LogWriteMs per write on the log files of the member's secondary copies.
+	// +optional
+	LogWriteMs string `json:"logWriteMs,omitempty"`
+	// PeerMedianMs is the median of the other members' LogWriteMs, Ratio the member's over it.
+	// +optional
+	PeerMedianMs string `json:"peerMedianMs,omitempty"`
+	// +optional
+	Ratio string `json:"ratio,omitempty"`
+	// CommitWaitMs per member whose commits wait for this one (HADR_SYNC_COMMIT on that member).
+	// +optional
+	CommitWaitMs map[string]int64 `json:"commitWaitMs,omitempty"`
+	// WriteLogMs is the member's own average WRITELOG wait (informative).
+	// +optional
+	WriteLogMs string `json:"writeLogMs,omitempty"`
+	// Stalls of the member's log disk, seconds long, in the last hour.
+	// +optional
+	Stalls int32 `json:"stalls,omitempty"`
+	// AsyncCopies on this member: copies of other members' primaries in asynchronous commit.
+	// +optional
+	AsyncCopies int32 `json:"asyncCopies,omitempty"`
+}
+
 // SQLInstanceSetStatus defines the observed state of SQLInstanceSet.
 type SQLInstanceSetStatus struct {
 	// +optional
@@ -844,6 +949,11 @@ type SQLInstanceSetStatus struct {
 	// RemovedMembers are names that may never come back (their PVC is kept).
 	// +optional
 	RemovedMembers []RemovedMember `json:"removedMembers,omitempty"`
+	// MemberHealth is written by the slow-member detector only (SQLOP-48).
+	// +listType=map
+	// +listMapKey=name
+	// +optional
+	MemberHealth []MemberHealthStatus `json:"memberHealth,omitempty"`
 	// ResourceGovernor is written by the Resource Governor controller only.
 	// +optional
 	ResourceGovernor *ResourceGovernorStatus `json:"resourceGovernor,omitempty"`

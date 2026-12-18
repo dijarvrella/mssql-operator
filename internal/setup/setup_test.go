@@ -35,6 +35,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -50,6 +51,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
+	"github.com/dijarvrella/mssql-operator/internal/health"
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 )
 
@@ -556,5 +558,39 @@ func TestConcurrencyOptionsReachTheControllers(t *testing.T) {
 			t.Fatalf("max_concurrent_reconciles %v, want %v", got, want)
 		}
 		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// SQLOP-48: the slow-member detector runs only with --slow-member-detection, and then only on a set
+// whose spec asks for it.
+func TestSlowMemberDetectionNeedsTheFlag(t *testing.T) {
+	for _, on := range []bool{false, true} {
+		t.Run(map[bool]string{false: "flag off", true: "flag on"}[on], func(t *testing.T) {
+			_, c := startManagerWith(t, Options{EnableSlowMemberDetection: on, Health: &health.Runner{Interval: 20 * time.Millisecond}})
+			createSetAndWait(t, c)
+			set := &sqlv1alpha1.SQLInstanceSet{}
+			key := types.NamespacedName{Name: "tier1", Namespace: "sqlop"}
+			if err := c.Get(t.Context(), key, set); err != nil {
+				t.Fatal(err)
+			}
+			orig := set.DeepCopy()
+			set.Spec.SlowMember = &sqlv1alpha1.SlowMemberSpec{Detection: sqlv1alpha1.SlowMemberDetectionReport}
+			if err := c.Patch(t.Context(), set, client.MergeFrom(orig)); err != nil {
+				t.Fatal(err)
+			}
+			judged := func() bool {
+				if err := c.Get(t.Context(), key, set); err != nil {
+					t.Fatal(err)
+				}
+				return apimeta.FindStatusCondition(set.Status.Conditions, sqlv1alpha1.ConditionMemberSlow) != nil
+			}
+			deadline := time.Now().Add(5 * time.Second)
+			for !judged() && time.Now().Before(deadline) {
+				time.Sleep(100 * time.Millisecond)
+			}
+			if judged() != on {
+				t.Errorf("condition MemberSlow written: %v, want %v", !on, on)
+			}
+		})
 	}
 }

@@ -70,6 +70,7 @@ func main() {
 	var moveSourcesFile string
 	var capacitySampler bool
 	var groupConcurrency, moveConcurrency int
+	var slowMemberDetection bool
 	var memberCheckGrace, memberCheckSlow time.Duration
 	var memberCheckBackground bool
 	var tlsOpts []func(*tls.Config)
@@ -136,6 +137,10 @@ func main() {
 	flag.IntVar(&moveConcurrency, "move-concurrency", 1,
 		"Reconcile workers of the SQLDatabaseMove controller (different moves in parallel; "+
 			"cutovers and rollbacks are queued first).")
+	flag.BoolVar(&slowMemberDetection, "slow-member-detection", false,
+		"If set, members of every SQLInstanceSet with spec.slowMember.detection=Report are read every 10 s "+
+			"(log write latency, commit waits) and judged: status.memberHealth, conditions, events and "+
+			"metrics. It only reports.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
 	// Zap logger defaults to production (structured JSON). Pass --zap-devel=true on
@@ -243,21 +248,22 @@ func main() {
 		operatorNamespace = "sqlop-system"
 	}
 	if err := setup.Controllers(mgr, setup.Options{
-		OperatorNamespace:       operatorNamespace,
-		EnableLegacyControllers: enableLegacy,
-		EnableLegacyWebhooks:    enableLegacy && os.Getenv("ENABLE_WEBHOOKS") != "false",
-		AllowPlannedMoves:       allowPlannedMoves,
-		AllowCopyMoves:          allowCopyMoves,
-		CopyMoveFaultAt:         faultAt(testFaultInjection),
-		AllowAutomaticResync:    allowAutomaticResync,
-		AllowAutomaticRejoin:    allowAutomaticRejoin,
-		MemberCheckGrace:        memberCheckGrace,
-		MemberCheckSlow:         memberCheckSlow,
-		MemberCheckBackground:   memberCheckBackground,
-		MoveSourcesFile:         moveSourcesFile,
-		EnableCapacitySampler:   capacitySampler,
-		GroupConcurrency:        groupConcurrency,
-		MoveConcurrency:         moveConcurrency,
+		OperatorNamespace:         operatorNamespace,
+		EnableLegacyControllers:   enableLegacy,
+		EnableLegacyWebhooks:      enableLegacy && os.Getenv("ENABLE_WEBHOOKS") != "false",
+		AllowPlannedMoves:         allowPlannedMoves,
+		AllowCopyMoves:            allowCopyMoves,
+		CopyMoveFaultAt:           faultAt(testFaultInjection),
+		AllowAutomaticResync:      allowAutomaticResync,
+		AllowAutomaticRejoin:      allowAutomaticRejoin,
+		MemberCheckGrace:          memberCheckGrace,
+		MemberCheckSlow:           memberCheckSlow,
+		MemberCheckBackground:     memberCheckBackground,
+		MoveSourcesFile:           moveSourcesFile,
+		EnableCapacitySampler:     capacitySampler,
+		GroupConcurrency:          groupConcurrency,
+		MoveConcurrency:           moveConcurrency,
+		EnableSlowMemberDetection: slowMemberDetection,
 	}); err != nil {
 		setupLog.Error(err, "Failed to set up controllers")
 		os.Exit(1)

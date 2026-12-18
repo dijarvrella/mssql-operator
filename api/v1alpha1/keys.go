@@ -93,6 +93,16 @@ const (
 	ConditionMemberRemovalRefused = "MemberRemovalRefused"
 )
 
+// Condition types of slow-member detection on SQLInstanceSet (SQLOP-48).
+const (
+	// ConditionMemberSlow: a member's log disk is slow and commits elsewhere wait for it (reason
+	// Slow), or the disks of all members are (reason TierSlow).
+	ConditionMemberSlow = "MemberSlow"
+	// ConditionCommitPathReduced: copies on some member are in asynchronous commit. SQLDatabaseGroup
+	// has a condition of the same name for its own copies.
+	ConditionCommitPathReduced = "CommitPathReduced"
+)
+
 // ConditionCopyMove on SQLDatabaseGroup reports the group's copy change (SQLOP-19).
 const ConditionCopyMove = "CopyMove"
 
