@@ -105,14 +105,18 @@ SELECT CONVERT(nvarchar(30), SYSUTCDATETIME(), 126);`
 
 // snapshotHADRSQL reads each availability group view once, on its own, into a table variable
 // (no result set: NOCOUNT ON); SnapshotSQL joins the copies (SQLOP-33). Column names are the
-// views' own, so the result sets read as before.
-const snapshotHADRSQL = `DECLARE @ag TABLE (group_id uniqueidentifier NOT NULL PRIMARY KEY, name sysname NOT NULL,
-       sequence_number bigint NULL, required_synchronized_secondaries_to_commit int NULL);
-DECLARE @ar TABLE (replica_id uniqueidentifier NOT NULL PRIMARY KEY, group_id uniqueidentifier NOT NULL,
-       replica_server_name nvarchar(256) NULL, session_timeout int NULL, availability_mode_desc nvarchar(60) NULL);
-DECLARE @ars TABLE (replica_id uniqueidentifier NOT NULL PRIMARY KEY, group_id uniqueidentifier NOT NULL,
-       is_local bit NULL, role_desc nvarchar(60) NULL, connected_state_desc nvarchar(60) NULL);
-DECLARE @drs TABLE (replica_id uniqueidentifier NOT NULL, synchronization_state_desc nvarchar(60) NULL,
+// views' own, so the result sets read as before. No key or NOT NULL constraint (review of #86):
+// a NULL or a repeated id in a view must not fail the whole check (msg 515 / 2627 under
+// XACT_ABORT); every row is copied as the view shows it and the joins treat it as the old joins of
+// the views did. The clustered indexes are not unique.
+const snapshotHADRSQL = `DECLARE @ag TABLE (group_id uniqueidentifier NULL, name sysname NULL,
+       sequence_number bigint NULL, required_synchronized_secondaries_to_commit int NULL, INDEX ix CLUSTERED (group_id));
+DECLARE @ar TABLE (replica_id uniqueidentifier NULL, group_id uniqueidentifier NULL,
+       replica_server_name nvarchar(256) NULL, session_timeout int NULL, availability_mode_desc nvarchar(60) NULL,
+       INDEX ix CLUSTERED (replica_id));
+DECLARE @ars TABLE (replica_id uniqueidentifier NULL, group_id uniqueidentifier NULL,
+       is_local bit NULL, role_desc nvarchar(60) NULL, connected_state_desc nvarchar(60) NULL, INDEX ix CLUSTERED (replica_id));
+DECLARE @drs TABLE (replica_id uniqueidentifier NULL, synchronization_state_desc nvarchar(60) NULL,
        is_suspended bit NULL, last_hardened_lsn numeric(25,0) NULL, end_of_log_lsn numeric(25,0) NULL,
        suspend_reason_desc nvarchar(60) NULL, database_state_desc nvarchar(60) NULL);
 INSERT @ag SELECT ag.group_id, ag.name, ag.sequence_number, ag.required_synchronized_secondaries_to_commit
