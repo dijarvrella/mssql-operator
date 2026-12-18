@@ -487,7 +487,7 @@ func (r *Reconciler) reconcileOnce(ctx context.Context, req ctrl.Request) (out c
 	if decisionFieldsChanged(st.orig, g) {
 		decide(ctx) // primary, address, phase, transition or REQUIRED from a stale view: read again first
 	}
-	changed := r.countUnchanged(st)
+	changed := st.statusChanged()
 	if err := r.Status().Patch(ctx, g, client.MergeFromWithOptions(st.orig, client.MergeFromWithOptimisticLock{})); err != nil {
 		if apierrors.IsConflict(err) {
 			r.statusNotWritten(st, "conflict_status")
@@ -495,8 +495,11 @@ func (r *Reconciler) reconcileOnce(ctx context.Context, req ctrl.Request) (out c
 		}
 		return ctrl.Result{}, err
 	}
+	// counted once the patch is accepted: a refused patch is counted conflict_status only
 	if changed {
-		passOutcomes.WithLabelValues("written").Inc() // counted once the patch is accepted
+		passOutcomes.WithLabelValues("written").Inc()
+	} else {
+		r.statusNotWritten(st, "unchanged")
 	}
 	if requeue == 0 {
 		requeue = 30 * time.Second
@@ -657,13 +660,17 @@ func (r *Reconciler) observe(ctx context.Context, st *state) error {
 			if !extra && !st.unrecorded && !instanceset.IsJoining(st.set, m) {
 				if r.Snapshots.Held(st.memberID(m), t.Host) {
 					st.held = append(st.held, m)
-				} else if IsContended(err) {
-					st.contendedPast = append(st.contendedPast, m)
+				} else {
+					// past the grace (only a member that could be held can be past it; a Joining
+					// member or an unrecorded group's list never holds: review of #85)
+					st.failingPast = append(st.failingPast, m)
+					if IsContended(err) {
+						st.contendedPast = append(st.contendedPast, m)
+					}
 				}
 			}
 			if !extra && !slices.Contains(st.held, m) {
 				st.notObserved = append(st.notObserved, m+": "+err.Error())
-				st.failingPast = append(st.failingPast, m)
 			}
 			all = all && (extra || st.unrecorded)
 			continue
@@ -730,8 +737,12 @@ func (r *Reconciler) markFailing(st *state) {
 // ReplicaDisconnected or MemberCheckContended say what that means for the group); False once no
 // check has failed for failingClearAfter; otherwise unchanged.
 func (r *Reconciler) failingCondition(st *state) {
-	if len(st.failingPast) > 0 {
+	if len(st.held) > 0 || len(st.failingPast) > 0 {
+		// held members in a pass that goes on (a transition, holdSafe, the seed target) have
+		// checks failing within the grace: the condition is not cleared meanwhile
 		r.markFailing(st)
+	}
+	if len(st.failingPast) > 0 {
 		past := slices.Clone(st.failingPast)
 		slices.Sort(past)
 		setCond(st.g, CondMemberCheckFailing, metav1.ConditionTrue, "PastGrace", fmt.Sprintf(
@@ -746,7 +757,12 @@ func (r *Reconciler) failingCondition(st *state) {
 	key := st.g.Namespace + "/" + st.g.Name
 	r.notWrittenMu.Lock()
 	last, seen := r.failingAt[key]
-	if seen && r.now().Sub(last) < failingClearAfter {
+	if !seen {
+		// none recorded by this process (a restart, a new leader): count from the condition's
+		// own transition, so a True condition is not cleared by the first pass after a restart
+		last = c.LastTransitionTime.Time
+	}
+	if r.now().Sub(last) < failingClearAfter {
 		r.notWrittenMu.Unlock()
 		return
 	}
@@ -764,20 +780,16 @@ func (r *Reconciler) forgetPassState(key types.NamespacedName) {
 	r.notWrittenMu.Unlock()
 }
 
-// countUnchanged counts a pass that ends with no new status against the status the pass started
-// from (nothing new, not even lastObserved: a member was not observed) and reports whether the
-// pass has a change to write. A status written during the pass (bump, persistPlacement) counts as
-// a change. "written" is counted by the caller once the final patch is accepted.
-func (r *Reconciler) countUnchanged(st *state) bool {
+// statusChanged reports whether the pass changed the status against the status it started from
+// (unchanged: nothing new, not even lastObserved: a member was not observed). A status written
+// during the pass (bump, persistPlacement) counts as a change. The caller counts written or
+// unchanged once the final patch is accepted.
+func (st *state) statusChanged() bool {
 	start := st.startStatus
 	if start == nil {
 		start = &st.orig.Status
 	}
-	if equality.Semantic.DeepEqual(*start, st.g.Status) {
-		r.statusNotWritten(st, "unchanged")
-		return false
-	}
-	return true
+	return !equality.Semantic.DeepEqual(*start, st.g.Status)
 }
 
 // notWrittenLogEvery bounds the "Group status not written" log to one line per group and interval.

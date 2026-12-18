@@ -243,3 +243,36 @@ func TestEnvSQLOP33WrittenCountedAfterThePatch(t *testing.T) {
 		t.Fatalf("accepted patch counted written %v times, want 1", got)
 	}
 }
+
+// Review of #85 (round 2): the failing times are kept in memory only. After a restart (or a new
+// leader) the first pass that finds every member answering must not clear a True condition at
+// once: it counts failingClearAfter from the condition's own transition time.
+func TestEnvSQLOP33FailingConditionSurvivesARestart(t *testing.T) {
+	h, clk := heldSetup(t)
+	h.reconcile("g") // held on a
+	if c := apimeta.FindStatusCondition(h.group("g").Status.Conditions, CondMemberCheckFailing); c == nil || c.Status != metav1.ConditionTrue {
+		t.Fatalf("held: %+v", c)
+	}
+	h.r.notWrittenMu.Lock()
+	h.r.failingAt = nil // a new process: nothing recorded
+	h.r.notWrittenMu.Unlock()
+	// the condition's transition time is the wall clock (apimeta), as r.now() is in production:
+	// the harness clock is set to it for this comparison
+	h.nowMu.Lock()
+	h.now = time.Now()
+	h.nowMu.Unlock()
+	h.fake.mu.Lock()
+	h.fake.byHost[ipA].contended = false
+	h.fake.mu.Unlock()
+	clk.add(40 * time.Second)
+	h.advance(10 * time.Second)
+	h.reconcile("g")
+	if c := apimeta.FindStatusCondition(h.group("g").Status.Conditions, CondMemberCheckFailing); c == nil || c.Status != metav1.ConditionTrue {
+		t.Fatalf("first pass after a restart, a answers: %+v, want still True (failingClearAfter not reached)", c)
+	}
+	h.advance(failingClearAfter)
+	h.reconcile("g")
+	if c := apimeta.FindStatusCondition(h.group("g").Status.Conditions, CondMemberCheckFailing); c == nil || c.Status != metav1.ConditionFalse {
+		t.Fatalf("failingClearAfter since the condition's transition: %+v, want False", c)
+	}
+}
