@@ -635,6 +635,12 @@ spec:
                 type: string
               primaryPod:
                 type: string
+              promotableObservedAt:
+                description: |-
+                  PromotableObservedAt is when the recorded primary last confirmed replicas[].promotable: the
+                  last pass that read it as PRIMARY. Automatic failover refuses flags older than its bound.
+                format: date-time
+                type: string
               replicas:
                 items:
                   description: GroupReplicaStatus is the observed state of one replica.
@@ -879,6 +885,15 @@ spec:
                     description: Generation this transition runs under.
                     format: int64
                     type: integer
+                  joined:
+                    description: |-
+                      Joined (KindFailover) are the members observed SECONDARY and CONNECTED on To after To was
+                      observed PRIMARY in this failover. Log beyond the fork on such a member came from To, so the
+                      fork check no longer holds SET (ROLE = SECONDARY) back from it.
+                    items:
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: set
                   kind:
                     description: 'Kind: Bootstrap, Join, RequiredChange, PlannedMove.'
                     type: string

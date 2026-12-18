@@ -391,7 +391,9 @@ runs 44219312407, 44223843697, 44225792820, 44231864816, 44233465469, 4423507716
   `ResyncNeedsRejoin`. Time during which a member cannot be read does not count against its attempts
   (item 4). More than `FlapLimit` remedy cycles of one replica within `FlapWindow` (default 3 in an
   hour; the cycles are kept after a remedy is cleared) stop automatic action for it: `ResyncFlapping`
-  and an event (item 5).
+  and an event (item 5). The resynchronization of a move (planned or automatic failover) is not counted
+  and not limited by it: the primary moved, the replica did not fail (SQLOP-6, real-SQL run 47420360340,
+  where the fourth failover within the hour left the new primary without a SYNCHRONIZED secondary).
 - **Suspend reasons (D2).** Only SUSPEND_FROM_PARTNER is resumed automatically. SUSPEND_FROM_USER and
   SUSPEND_FROM_RESTART are never resumed: a suspension on a secondary is the durable fence part 2 will
   use, and after a restart it reads SUSPEND_FROM_RESTART; resuming it would undo a fence or a person's
@@ -592,6 +594,168 @@ three-replica default is expected to be writable at once once the remaining seco
   the third member with automatic seeding.
 If the three-replica case also waits for the old primary, U2 applies there too (remove the dead replica, keep
 REQUIRED 1 with the remaining secondary).
+
+### 3.6a As built (SQLOP-6): automatic failover, the minimum that is safe for the pilot
+
+Scope: Enterprise, three replicas, REQUIRED 1, `CLUSTER_TYPE = EXTERNAL`. Code: `internal/group/failover.go`;
+tests: `failover_env_test.go`, `failover_review_env_test.go` (fake cluster + envtest),
+`sqlserver_failover_auto_test.go` (real SQL, workflow part `automatic-failover`). The design note is on issue
+#20; the review of PR #72 (findings B1-B3, M1-M6) is folded in below.
+
+**Switches.** Acts only with the operator flag `--allow-automatic-failover` (default off; no manifest sets it)
+AND the explicit per-set opt-in `SQLInstanceSet.spec.failover.automaticOptIn: true` (default false; review
+M6: `spec.failover.automatic` defaulted to true and is stored true on every existing set, so the flag alone
+would have armed every set). `automatic: false` still switches it off (`DisabledBySpec`). The set and every
+group in question show condition `AutomaticFailover`: `NotOptedIn` (informational), `RefusedWithoutFlag`
+(opted in, flag missing: "NOT active"), `NotSupported` (Standard, C13; two replicas, C12), or `Active`.
+`spec.failover.automaticGroups`, when not empty, narrows the opt-in to the listed groups; the others show
+`NotInAutomaticGroups` and a lost primary waits for a person (staged rollout; failure tests on a set that also holds
+other groups, as on dev). Monitors must not alert on `AutomaticFailover=False`; they alert on `Blocked` (below).
+While a copy change is open (a replica outside the recorded three, which the trigger does not read, may
+still be a synchronous partner of the primary) the gate refuses: `CopyChangeInProgress`. A FORCE that did not
+take effect is sent again only after the same fresh evidence as the first one (nobody PRIMARY, both other
+members read and disconnected); otherwise nothing is sent and the step's timeout blocks the group (review of
+a895bdf, findings 1 and 2).
+
+**Triggers** (no open transition, no member reports PRIMARY), review B3: BOTH other members must be read and
+each must report, in its own row, role RESOLVING or connected state DISCONNECTED. A member that cannot be
+read, reports CONNECTED, or reports no connected state is no evidence: nothing triggers (the primary may still
+commit with it).
+1. `PrimaryLost`: the recorded primary does not answer the operator (no snapshot, no pod IP, or its node is not
+   Ready). This evidence also lifts the member-check hold (SQLOP-21) for the recorded primary.
+2. `RestartedInPlace`: the recorded primary answers with role RESOLVING or SECONDARY.
+
+**Detection** does not depend on how often a group is reconciled (a Healthy group: every 30 s since SQLOP-33). The
+failover watch (`internal/group/failoverwatch.go`, on the leader, only with `--allow-automatic-failover`) asks every
+member that holds an armed group, every 2 s on a separate connection, for its own role and connected state. When the
+recorded primary does not answer (or answers RESOLVING/SECONDARY) and every other member answered and reports itself
+RESOLVING or DISCONNECTED, it drops the members' cached snapshots, queues the group ahead of routine passes
+(priority 100) and releases a pass that is waiting for the primary's read. It decides nothing: the pass reads the
+members itself and applies the trigger, the confirmation, the target rule and both fresh reads as below. It reads
+nothing from the API server: each pass tells it the group's members and recorded primary. A read a pass stopped
+waiting for is not a failed check: the pass holds (as for a first failed check) and the check is recorded when it ends.
+Measured before it (run 50148123513): the peers reported DISCONNECTED 10 s after the failure, the operator looked at
+the group at +29 s (case C) and +40 s (case F).
+
+**Confirmation** (review B2). A trigger must hold for `FailoverConfirm` (5 s) on consecutive passes. The run is
+kept in the operator's memory and restarts on any pass that sees a primary or a transition, on a new trigger,
+after a gap of 30 s between passes that see it, and on an operator restart (all of which only lengthen the
+wait). Condition `FailoverSuspect` mirrors it and is set False on every pass with a primary.
+
+**Target (review B1).** Every member other than the recorded primary must answer with its own
+`last_hardened_lsn` (else `Waiting`) on an epoch not above the recorded `status.sequenceNumber` (else
+`NeedsPerson`). The candidates are the copies the old primary itself last showed CONNECTED, SYNCHRONIZED, not
+suspended, with REQUIRED >= 1 as the primary's own snapshot reports it (`status.replicas[].promotable`). That
+confirmation must be at most 2 min old (`status.promotableObservedAt`, written on every pass that reads the
+primary as PRIMARY), so flags carried while the primary may still commit unseen expire. A copy that reads
+itself CONNECTED but not SYNCHRONIZED (or suspended) loses its flag at once. CONNECTED alone does not clear
+the flags: peers report CONNECTED for some seconds after their primary died (session timeout; real-SQL run
+47411694703 cleared them that way and blocked a valid failover). The target is the promotable copy with the
+highest own LSN (tie: the preferred primary, then the name; among equal copies the first that is Placeable and
+has its Resource Governor configuration). If a copy that was NOT confirmed is ahead of it, the flags are stale:
+`NeedsPerson`, nothing is promoted. **An asynchronous copy is never the target** (design 19 3.3, N2): a primary does not wait for it. `promotable` needs
+SYNCHRONOUS_COMMIT, and since a person can switch a copy after the last pass, the mode is read again at the decision's
+fresh reads and before every FORCE_FAILOVER: the copy itself must report SYNCHRONOUS_COMMIT
+(`sys.availability_replicas`) and no other member that answered may show it asynchronous. An asynchronous copy that is
+ahead of the synchronous one is a copy "not confirmed and ahead": `NeedsPerson`. Nor is anything promoted unless
+another member that answers has a synchronous copy besides the target (checked at the same reads; see "Not built").
+The restarted member of `RestartedInPlace` is not re-promoted (its own LSN
+as a RESOLVING replica is undocumented, 3.5.1); it rejoins the promoted copy.
+
+**Sequence** (transition kind `Failover`):
+1. Review M1: the snapshot cache is bypassed; the trigger and the target are evaluated again on a fresh read
+   of every member. Any change: nothing is recorded, the next pass decides.
+2. Review M2: a slot of the target member's failover budget (`--failover-budget-per-member`, default 4
+   failovers between decision and target PRIMARY at once); none free: `Waiting`.
+3. Generation + 1 with the optimistic lock and the transition `{Failover, from, to, step FailoverDecided,
+   candidates = every other member}`; the fork LSN (the target's own position) is recorded in the same write.
+   A conflict sends nothing.
+4. Review M1: a second fresh read; if any member reports PRIMARY, or any member other than the recorded
+   primary reports itself CONNECTED, the transition ends (`FailoverAborted`) and nothing is sent. A pass that
+   finds step `FailoverDecided` (the previous one ended before FORCE) ends it the same way and re-plans.
+5. The address is withdrawn; step Promote is recorded; `FORCE_FAILOVER_ALLOW_DATA_LOSS` on the target (the
+   others' LSNs checked again first). In the same pass, once the target reads PRIMARY, it is recorded and
+   every other member that answers and has not joined it gets `SET (ROLE = SECONDARY)`, except (review B1) a
+   member whose own `last_hardened_lsn` is beyond the fork LSN or unreadable: SET ROLE would discard that log,
+   so condition `AutomaticFailover=MemberBeyondFork` names it and the statement for a person. The ladder's
+   SET ROLE (3.5.2) follows the same rule during a failover. A member once read SECONDARY and CONNECTED on
+   the new primary in this failover is recorded (`transition.joined`) and exempt from then on: its log beyond
+   the fork is the new primary's, and holding it back would leave the new primary refusing every commit
+   (review of 54340ff, finding 1).
+   If, after FORCE, another member (the old primary, only paused) is the single PRIMARY while the target
+   cannot be read or does not read PRIMARY, the failover is NOT ended with that member (a planned move is):
+   the open transition is what proves the target legitimate to the stale-primary recovery once the target
+   reads PRIMARY again. At Promote the step waits (no resend while the evidence does not hold) and blocks
+   after its timeout; later steps wait the same 60 s and block (review of 54340ff, finding 2). Cost: a
+   FORCE that really did not take effect, followed by the old primary returning, ends Blocked for a person
+   instead of back on the old primary.
+6. The move's resynchronization ladder; the address is published once one secondary is SYNCHRONIZED. Bound
+   5 min, then Done-degraded. Step timeouts of a failover count only after 10 passes of the group on the step
+   (review M2: a starved work queue is not the group's failure).
+
+**Throughput (review M2).** Several groups are reconciled at once with SQLOP-33's `--group-concurrency`
+(PR #78, default 4; this PR rebases onto it). The failover state is per group and guarded, and the
+per-member budget (`--failover-budget-per-member`) is taken atomically, so groups on one lost member decide
+their failovers concurrently without exceeding it. With automatic failover active a member whose node is not
+Ready is not dialled (a dead node's pod IP costs a dial timeout per check). The two fresh reads of the
+decision read every member at once, each bounded by 4 s (a member that does not answer counts as not read), and
+a held recorded primary is re-checked every 2 s instead of 10 s: in real-SQL run 47415174159 sequential 10 s
+reads of a paused primary and the 10 s re-check used up the promotable bound (case F) and pushed a kill with
+the pod IP kept past the 60 s outage target (case C). For the same reason the member in question (the
+recorded primary whose last check failed, while automatic failover is active, and the old primary of a
+failover in progress) is read with the 4 s bound in every pass and step, not 10 s (run 47425454499). A
+move's resynchronization is not counted by the flap limit (Resynchronization above). Measured with 3 groups at once on real SQL; 30 groups is
+dev test T1.
+
+**Escalation (review M5).** A group without a primary that automatic failover cannot fix is Blocked
+(`FailoverWaitExpired`, with every readable copy and its LSN) after 3 min; a target choice that needs a person
+(no promotable copy, a higher epoch, stale flags) is Blocked (`FailoverNeedsPerson`) at once.
+
+**Split brain.** The operator is the only arbiter (leader election + the generation write, 3.1); EXTERNAL
+never promotes itself. Both peers reporting themselves disconnected plus REQUIRED 1 means the old primary has
+no synchronized partner and cannot acknowledge a commit. An old primary that returns still PRIMARY is the
+stale-primary recovery of 3.7: with automatic failover active for the group (its gate, the member count
+included) it runs without `--allow-automatic-resync`: OFFLINE first, then SET ROLE only when it holds nothing
+beyond the fork LSN, else `StaleHoldsBeyondFork` for a person; the two-primaries proof requires the same
+`group_id`.
+
+**Not built (residual risk, stated plainly).**
+- **With one copy asynchronous, a lost primary is not failed over while it stays away.** Promoting the synchronous copy
+  would not bring writes back: its database does not open until another synchronous copy connects (14 C25), and the
+  statement that makes the remaining copy synchronous hung for 90 s there. The group is Blocked
+  (`FailoverNeedsPerson`) at once and says so. When the old primary answers again (restarted in place or a new pod,
+  within the 2 min of the confirmation) it counts as the second synchronous copy and the failover runs. Ending the
+  outage without it needs re-protection (design 19 section 5: `REMOVE REPLICA` of the lost copy, which accepts
+  writes on one copy), not built. The manual sequence that ends such an outage without losing an acknowledged write
+  is recorded in 14 C26: the lost replica out of the synchronous set first, then REQUIRED = 0. While a member's copies are asynchronous, its groups have no automatic failover for
+  a server that is lost for good.
+- A primary cut off from its peers but still reachable by the operator is read as PRIMARY: nothing triggers,
+  its commits fail (REQUIRED 1) and the outage lasts until the network heals (real-SQL case E records it). A
+  follow-up can fence it (OFFLINE, which the operator can reach) and promote.
+- The fence agent (3.4): a cut-off old primary can serve stale reads on connections it already has.
+- SQL role statements are not re-checked against the leader lease before each statement (pre-existing, shared
+  with planned moves; a late FORCE after a lease loss ends in `TwoPrimaries`, no loss).
+- After a failover ends Done-degraded, the steady-state ladder (with `--allow-automatic-resync`) is not
+  fork-gated for a member beyond the fork.
+- Two-replica and Standard automatic failover; gray failures; T45; LSN rows not filtered by database (one
+  database per group is assumed); failover while a 4th copy seeds or during a planned move (ends Blocked).
+
+**Timing target.** Session timeout (10 s) + confirmation 5 s + fresh reads + FORCE and target recovery
+(2-3 s) + one secondary resynchronized: first acknowledged write under 60 s per group. The real-SQL part fails
+above 60 s for any group.
+
+**Operator down.** Nothing fails over while it is down. The new leader resumes an open `Failover` transition
+from its recorded step (a `FailoverDecided` one is ended and re-planned).
+
+**What a person still does.** Every Blocked state (`FailoverNeedsPerson`, `FailoverWaitExpired`,
+`StaleHoldsBeyondFork`, `PlannedMoveStalled`, `TwoPrimaries` without proof), `MemberBeyondFork`, node
+replacement.
+
+**Return to balance after recovery: the immediate follow-up, not in this change.** Design (issue #20):
+`spec.failover.returnAfterFailover: Immediately | InWindow | Never` (default `InWindow`); a group whose primary
+is not its preferred primary after an automatic failover is moved back with the planned move, one group at a
+time per set, only when every member is Ready with passing checks for 10 min and every replica of the group is
+SYNCHRONIZED for 10 min, no transition or Blocked condition; needs `--allow-planned-moves` (T01).
 
 ## 3.7 The epoch trap and the non-demoting FAILOVER, avoided by construction
 

@@ -195,6 +195,9 @@ type fakeCluster struct {
 	// the same sys.availability_replicas.session_timeout). A replica without an entry has SQL
 	// Server's default, 10.
 	timeouts map[string]map[string]int32
+	// hang: reads of these hosts answer only once the channel is closed (a paused server),
+	// whatever their context says.
+	hang map[string]chan struct{}
 	// seedPressureReads counts SeedPressureSQL reads per host (SQLOP-24).
 	seedPressureReads map[string]int
 	// copySeed answers CopySeedingSQL per replica server: the automatic seeding row
@@ -208,6 +211,11 @@ type fakeCluster struct {
 	async map[string]bool
 	// volume answers VolumeSQL per server: total and available bytes (unset: 1 TiB, half free).
 	volume map[string][2]int64
+	// opCut: the operator cannot reach these hosts (its checks fail) while the instances run and
+	// replicate normally (SQLOP-6: a path problem is not a lost primary).
+	opCut map[string]bool
+	// snapsByHost counts Snapshot calls per host (SQLOP-6: a member on a NotReady node is not dialled).
+	snapsByHost map[string]int
 }
 
 func newFakeCluster() *fakeCluster {
@@ -318,6 +326,9 @@ func (c *fakeCluster) Exec(_ context.Context, t instanceset.Target, batch string
 	m := c.byHost[t.Host]
 	if m == nil || m.down {
 		return errors.New("connection refused")
+	}
+	if c.opCut[t.Host] {
+		return errors.New("dial tcp: i/o timeout")
 	}
 	c.settle()
 	k := kind(batch)
@@ -858,14 +869,45 @@ func (c *fakeCluster) primaryOf(ag string) *fakeMember {
 	return nil
 }
 
+// waitHang blocks while the host hangs.
+func (c *fakeCluster) waitHang(host string) {
+	c.mu.Lock()
+	ch := c.hang[host]
+	c.mu.Unlock()
+	if ch != nil {
+		<-ch
+	}
+}
+
+// Roles is the failover watch's probe.
+func (c *fakeCluster) Roles(ctx context.Context, t instanceset.Target) (map[string]LocalRole, error) {
+	snap, err := c.Snapshot(ctx, t)
+	if err != nil {
+		return nil, err
+	}
+	out := map[string]LocalRole{}
+	for ag, gi := range snap.Groups {
+		out[ag] = LocalRole{Role: gi.LocalRole, Connected: gi.Local().Connected}
+	}
+	return out, nil
+}
+
 func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*MemberSnapshot, error) {
+	c.waitHang(t.Host)
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.snapshots++
+	if c.snapsByHost == nil {
+		c.snapsByHost = map[string]int{}
+	}
+	c.snapsByHost[t.Host]++
 	c.settle()
 	m := c.byHost[t.Host]
 	if m == nil || m.down {
 		return nil, errors.New("connection refused")
+	}
+	if c.opCut[t.Host] {
+		return nil, errors.New("dial tcp: i/o timeout")
 	}
 	if m.contended {
 		return nil, contendedErr
@@ -889,6 +931,7 @@ func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*Member
 		if a.recovering(c.clock()) {
 			local.DBState = stateRECOVERING
 		}
+		local.Connected = c.ownConnected(m, name, a)
 		if c.nullLocalLSN[m.server] {
 			local.LastHardened, local.EndOfLog = "", ""
 		}
@@ -954,6 +997,18 @@ func (c *fakeCluster) Snapshot(_ context.Context, t instanceset.Target) (*Member
 	return snap, nil
 }
 
+// ownConnected is a member's own connected_state_desc: a secondary is connected to a primary only
+// while one is up and reachable (SQLOP-6).
+func (c *fakeCluster) ownConnected(m *fakeMember, ag string, a *fakeAG) string {
+	if a.role == rolePRIMARY {
+		return connCONNECTED
+	}
+	if p := c.primaryOf(ag); p == nil || c.disconnect[m.server] || c.disconnect[p.server] {
+		return "DISCONNECTED"
+	}
+	return connCONNECTED
+}
+
 func (c *fakeCluster) kinds(host string) []string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -1008,7 +1063,7 @@ func (c *fakeCluster) tryWrite(ag string) error {
 		if o == nil || o == p || o.down || c.disconnect[s] || o.ags[ag] == nil {
 			continue
 		}
-		if a := o.ags[ag]; a.role == roleSECONDARY && !a.suspended && c.seedDone {
+		if a := o.ags[ag]; a.role == roleSECONDARY && !a.suspended && c.seedDone && !c.async[s] {
 			synced++
 		}
 	}

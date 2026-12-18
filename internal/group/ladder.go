@@ -429,11 +429,9 @@ func (r *Reconciler) ladder(ctx context.Context, st *state, primary, oldPrimary 
 				m, primary, ri.view(), nz(ri.SuspendReason, "-"), m, primary, suspendFromPartner, quoteName(st.g.Spec.DatabaseName)))
 			continue
 		}
-		if idx < 0 {
-			if n := st.recentCycles(m, r.now(), r.flapWindow()); n >= r.flapLimit() {
-				lr.flapping = append(lr.flapping, fmt.Sprintf("%s: %d remedy cycles within %s (limit %d); automatic action for it stopped", m, n, r.flapWindow(), r.flapLimit()))
-				continue
-			}
+		if why := r.flapStopped(st, m, idx); why != "" {
+			lr.flapping = append(lr.flapping, why)
+			continue
 		}
 		// Every eligible replica starts in the same pass as the promotion (old primary first), so
 		// their waits run in parallel. This is resynchronization only: SET ROLE on a secondary
@@ -654,6 +652,20 @@ func (st *state) pauseClock(idx int, now metav1.Time) bool {
 	return false
 }
 
+// flapStopped is why automatic action for m is stopped by the flap limit ("" = it is not): a new
+// remedy (idx < 0) after more than flapLimit cycles within flapWindow. A move's own
+// resynchronization (planned or automatic failover) is not a flap: the primary moved, the replica
+// did not fail (real-SQL run 47420360340); the move's timeouts bound it.
+func (r *Reconciler) flapStopped(st *state, m string, idx int) string {
+	if idx >= 0 || isMove(st.g.Status.Transition) {
+		return ""
+	}
+	if n := st.recentCycles(m, r.now(), r.flapWindow()); n >= r.flapLimit() {
+		return fmt.Sprintf("%s: %d remedy cycles within %s (limit %d); automatic action for it stopped", m, n, r.flapWindow(), r.flapLimit())
+	}
+	return ""
+}
+
 func (r *Reconciler) flapLimit() int {
 	if r.FlapLimit > 0 {
 		return r.FlapLimit
@@ -732,7 +744,9 @@ func (r *Reconciler) rounds(ctx context.Context, st *state, primary, m string, l
 	if idx < 0 {
 		st.g.Status.Resync = append(st.g.Status.Resync, sqlv1alpha1.ReplicaRemedy{Member: m, Rung: RungSetRole})
 		idx = len(st.g.Status.Resync) - 1
-		st.startCycle(m, r.now(), r.flapWindow())
+		if !isMove(st.g.Status.Transition) {
+			st.startCycle(m, r.now(), r.flapWindow()) // a move's resynchronization is not counted
+		}
 	}
 	rem := &st.g.Status.Resync[idx]
 	lr.progress = true
@@ -752,6 +766,12 @@ func (r *Reconciler) rounds(ctx context.Context, st *state, primary, m string, l
 	}
 	switch rem.Rung {
 	case RungSetRole:
+		if why := st.failoverForkHold(m); why != "" {
+			// automatic failover: never SET ROLE a member holding log beyond the fork (failover.go)
+			lr.notes = append(lr.notes, "SET ROLE not sent to "+why+": a person decides")
+			lr.after(5 * time.Second)
+			return nil
+		}
 		rem.RungStartedAt = &now
 		rem.Rung = RungAwait
 		if err := r.saveRung(ctx, st, false); err != nil {
@@ -1505,7 +1525,7 @@ func (r *Reconciler) resync(ctx context.Context, st *state, t *sqlv1alpha1.Group
 			return 0, err
 		}
 	}
-	if age > resyncTimeout {
+	if age > resyncBound(t) {
 		st.observe(t, "resync bound reached: "+missing, r.now())
 		if !st.acceptsWrites(to) {
 			// Not Done-degraded: no secondary is synchronized and the primary refuses writes (msg
@@ -1521,7 +1541,7 @@ func (r *Reconciler) resync(ctx context.Context, st *state, t *sqlv1alpha1.Group
 		msg := fmt.Sprintf("%s -> %s: %s is the primary and accepts writes; after %s not every replica is SYNCHRONIZED on %s: %s. The move ended degraded: "+
 			"Protected=False, planned moves of this group are refused until every replica is SYNCHRONIZED; restarts of members that hold "+
 			"no primary of it stay allowed; the operator keeps working on the replica(s) (bounded rounds, then the rejoin) and reports "+
-			"the rest (ReplicaDisconnected, ResyncNeedsRejoin). %s", from, to, to, resyncTimeout, to, missing, strings.Join(lr.notes, "; "))
+			"the rest (ReplicaDisconnected, ResyncNeedsRejoin). %s", from, to, to, resyncBound(t), to, missing, strings.Join(lr.notes, "; "))
 		setCond(g, CondResyncIncomplete, metav1.ConditionTrue, "MoveEndedDegraded", msg)
 		return r.endMove(ctx, st, to, "DoneDegraded", msg, false)
 	}

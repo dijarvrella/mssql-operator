@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -211,7 +212,7 @@ func (r *Reconciler) refresh(ctx context.Context, st *state) {
 			continue
 		}
 		r.Snapshots.Invalidate(t.Host)
-		snap, err := r.Snapshots.SnapshotMember(ctx, t, st.memberID(m))
+		snap, err := r.readMember(ctx, st, m, t)
 		if err != nil {
 			delete(st.snaps, m)
 			continue
@@ -326,7 +327,7 @@ func (r *Reconciler) continueMove(ctx context.Context, st *state) (time.Duration
 	}
 	for range limit {
 		before := st.g.Status.Transition
-		if before == nil || before.Kind != KindPlannedMove {
+		if !isMove(before) {
 			return d, err
 		}
 		step := before.Step
@@ -349,6 +350,17 @@ func (r *Reconciler) moveStep(ctx context.Context, st *state) (time.Duration, er
 	r.refresh(ctx, st)
 	mv := &moveRun{ctx: ctx, r: r, st: st, t: &t, age: r.stepAge(&t), roles: st.localRoles()}
 	mv.allowed, mv.gateMsg = r.plannedMovesAllowed(st.set)
+	if t.Kind == KindFailover {
+		if t.Step == StepFailoverDecided {
+			// the decision was recorded and the pass ended before FORCE_FAILOVER: nothing was sent
+			return r.endFailoverUnsent(ctx, st, fmt.Sprintf("automatic failover %s -> %s was decided but no FORCE_FAILOVER was sent (the pass ended before it, or the last check before it refused); it is re-planned from what the members report", from, to))
+		}
+		// review M2: a failover step's timeouts count only once the group itself has had
+		// failoverMinStepPasses passes on the step (a starved queue is not the group's failure)
+		if n := r.stepPasses(st, &t); n < failoverMinStepPasses && mv.age > offlineTimeout {
+			mv.age = offlineTimeout
+		}
+	}
 
 	// Two members report PRIMARY: nothing is sent here; the next pass of drive withdraws the
 	// address and either demotes the one the generation proves stale or blocks.
@@ -358,6 +370,25 @@ func (r *Reconciler) moveStep(ctx context.Context, st *state) (time.Duration, er
 	// Someone (a person) made another member primary while the move was past its promoting
 	// statement: the move ends with that primary; RESOLVING members are handled by the join path.
 	if prims := st.primaries(); (t.Step == StepPromote || t.Step == StepOldSecondary || t.Step == StepResync || t.Step == StepResume) && len(prims) == 1 && prims[0] != to {
+		if t.Kind == KindFailover {
+			// Review of 54340ff, finding 2: FORCE may have taken effect on the target (it cannot be
+			// read, or is read before FORCE completes) while the old primary, only paused, comes back
+			// still PRIMARY. Ending the failover with that member would throw away the record that
+			// proves the target legitimate; the stale-primary recovery needs it once the target is
+			// read PRIMARY again. So the transition stays: at Promote the step itself waits (no
+			// resend while the evidence does not hold) and blocks after offlineTimeout; later steps
+			// wait the same time and then block. A person decides.
+			if t.Step == StepPromote {
+				d, _, err := offlineForceStep(ctx, mv)
+				return d, err
+			}
+			msg := fmt.Sprintf("member %s is PRIMARY instead of the target %s of the automatic failover %s -> %s (FORCE_FAILOVER_ALLOW_DATA_LOSS was sent to %s); the failover is kept, nothing is sent", prims[0], to, from, to, to)
+			if mv.age <= offlineTimeout {
+				r.setFailoverCond(st.g, CondAutomaticFailover, metav1.ConditionTrue, "FailingOver", msg, time.Time{})
+				return 2 * time.Second, nil
+			}
+			return r.block(st, "PlannedMoveStalled", msg+"; "+manualRecovery(st, to))
+		}
 		return r.endMove(ctx, st, prims[0], ReasonMoveAborted,
 			fmt.Sprintf("member %s is PRIMARY instead of the target %s; the move %s -> %s ended without completing", prims[0], to, from, to), true)
 	}
@@ -375,6 +406,19 @@ func (r *Reconciler) moveStep(ctx context.Context, st *state) (time.Duration, er
 		}
 		return offlineBegin(ctx, mv)
 	case StepResync, StepResume:
+		if t.Kind == KindFailover {
+			// review of 54340ff, finding 1: a member that joined the new primary keeps the fork
+			// check from holding it back later (its log beyond the fork came from the new primary)
+			if j := st.failoverJoined(&t, to); len(j) > 0 {
+				t.Joined = append(slices.Clone(t.Joined), j...)
+				sort.Strings(t.Joined)
+				if err := r.persistTransition(ctx, st, &t); err != nil {
+					return 0, err
+				}
+			}
+			// the remaining replicas join the new primary at once (failover.go)
+			r.failoverSetRoles(ctx, st, &t, to)
+		}
 		return r.resync(ctx, st, &t, mv.age)
 	}
 	if d, ok, err := offlineForceStep(ctx, mv); ok {
@@ -417,6 +461,15 @@ func (r *Reconciler) promote(ctx context.Context, st *state, t *sqlv1alpha1.Grou
 	var problems []string
 	if !toOK || toRow.LastHardened == "" {
 		problems = append(problems, "the target's own last_hardened_lsn cannot be read")
+	}
+	if t.Kind == KindFailover {
+		// SQLOP-6: read again right before the statement; FORCE_FAILOVER is never sent to an
+		// asynchronous copy
+		if why := st.notSynchronousCommit(to); why != "" {
+			problems = append(problems, why)
+		} else if why := st.noSynchronousPartner(to); why != "" {
+			problems = append(problems, why)
+		}
 	}
 	for _, c := range t.Candidates {
 		if c == to || c == from {
@@ -467,6 +520,9 @@ func (r *Reconciler) enterResync(ctx context.Context, st *state, to string) (tim
 	st.observe(&t, to+" observed PRIMARY", r.now())
 	st.g.Status.Resync = nil // the ladder starts afresh for the new primary
 	st.g.Status.Primary, st.g.Status.PrimaryPod = to, instanceset.PodName(st.set, to)
+	if t.Kind == KindFailover {
+		r.releaseBudget(st, to) // the target is PRIMARY: its failover slot is free again
+	}
 	st.historyStart(to)
 	if err := r.persistTransition(ctx, st, &t); err != nil {
 		return 0, err

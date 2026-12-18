@@ -143,6 +143,146 @@ func TestSnapshotCacheOneBatchPerMemberPerTTL(t *testing.T) {
 	}
 }
 
+// hangObserver answers at once with err, or, while gate is set, only once gate is closed (a hung
+// member: the driver's read runs to its own timeout whatever the context says).
+type hangObserver struct {
+	mu    sync.Mutex
+	reads int
+	gate  chan struct{}
+	err   error
+}
+
+func (o *hangObserver) Snapshot(context.Context, instanceset.Target) (*MemberSnapshot, error) {
+	o.mu.Lock()
+	o.reads++
+	gate, err := o.gate, o.err
+	o.mu.Unlock()
+	if gate != nil {
+		<-gate
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &MemberSnapshot{}, nil
+}
+
+func (o *hangObserver) count() int {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.reads
+}
+
+// Case F of real-SQL run 47500628220: a paused primary held each read to the driver's 15 s
+// timeout, and every group's read and Invalidate of that host waited for the one before, so
+// three groups' SET ROLE and RESUME went out 15 s apart. Once the host's last check failed, a
+// caller while its next check runs gets that failure at once, and Invalidate never waits.
+func TestSnapshotCacheHungFailingHostIsNotWaitedFor(t *testing.T) {
+	obs := &hangObserver{err: &CheckError{Reason: CheckTimeout, Phase: "query", Err: context.DeadlineExceeded}}
+	c := &SnapshotCache{Observer: obs, TTL: 5 * time.Second}
+	tgt := instanceset.Target{Host: "10.0.0.2"}
+	if _, err := c.Snapshot(context.Background(), tgt); err == nil {
+		t.Fatal("first check: want its failure")
+	}
+	gate := make(chan struct{})
+	obs.mu.Lock()
+	obs.gate = gate
+	obs.mu.Unlock()
+	c.Invalidate(tgt.Host)
+	hung := make(chan error, 1)
+	go func() {
+		_, err := c.Snapshot(context.Background(), tgt)
+		hung <- err
+	}()
+	for obs.count() < 2 {
+		time.Sleep(time.Millisecond)
+	}
+	start := time.Now()
+	for range 30 {
+		c.Invalidate(tgt.Host)
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		_, err := c.Snapshot(ctx, tgt)
+		cancel()
+		if r, _ := checkReason(err); r != CheckTimeout {
+			t.Fatalf("while the next check runs: want the last failure, got %v", err)
+		}
+	}
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("30 groups' Invalidate+read of the hung host took %s: they waited for its check", d)
+	}
+	if n := obs.count(); n != 2 {
+		t.Fatalf("one check at a time per host: %d checks", n)
+	}
+	close(gate)
+	if err := <-hung; err == nil {
+		t.Fatal("the hung check: want its failure")
+	}
+}
+
+// A healthy host's read in progress is shared by callers that arrive during it, unless a
+// statement invalidated the host meanwhile: then they read again (fresh evidence after the
+// statement), and a caller's context ends its wait.
+func TestSnapshotCacheInflightSharedOnlyWithoutInvalidate(t *testing.T) {
+	gate := make(chan struct{})
+	obs := &hangObserver{gate: gate}
+	c := &SnapshotCache{Observer: obs, TTL: 5 * time.Second}
+	tgt := instanceset.Target{Host: "10.0.0.1"}
+	first := make(chan error, 1)
+	go func() {
+		_, err := c.Snapshot(context.Background(), tgt)
+		first <- err
+	}()
+	for obs.count() < 1 {
+		time.Sleep(time.Millisecond)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	if _, err := c.Snapshot(ctx, tgt); err == nil {
+		t.Fatal("a waiter's context ends its wait")
+	}
+	cancel()
+	shared := make(chan error, 1)
+	go func() {
+		_, err := c.Snapshot(context.Background(), tgt)
+		shared <- err
+	}()
+	time.Sleep(10 * time.Millisecond)
+	close(gate)
+	if err := <-first; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-shared; err != nil {
+		t.Fatal(err)
+	}
+	if n := obs.count(); n != 1 {
+		t.Fatalf("a caller during the read shares it: %d checks", n)
+	}
+	gate2 := make(chan struct{})
+	obs.mu.Lock()
+	obs.gate = gate2
+	obs.mu.Unlock()
+	c.Invalidate(tgt.Host)
+	go func() { _, _ = c.Snapshot(context.Background(), tgt) }()
+	for obs.count() < 2 {
+		time.Sleep(time.Millisecond)
+	}
+	c.Invalidate(tgt.Host) // a statement during the read
+	after := make(chan error, 1)
+	go func() {
+		_, err := c.Snapshot(context.Background(), tgt)
+		after <- err
+	}()
+	time.Sleep(10 * time.Millisecond)
+	obs.mu.Lock()
+	obs.gate = nil
+	obs.mu.Unlock()
+	close(gate2)
+	if err := <-after; err != nil {
+		t.Fatal(err)
+	}
+	if n := obs.count(); n != 3 {
+		t.Fatalf("a read running when Invalidate came is not reused: want 3 checks, got %d", n)
+	}
+}
+
 func TestSnapshotSQLIsOneBatchWithThreeResultSets(t *testing.T) {
 	if n := strings.Count(SnapshotSQL, "SELECT"); n < 3 {
 		t.Fatalf("snapshot batch: %d SELECTs", n)

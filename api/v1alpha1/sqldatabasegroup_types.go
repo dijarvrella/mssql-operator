@@ -476,6 +476,12 @@ type GroupTransition struct {
 	// is the operator's own step; every other epoch change loses the primary history.
 	// +optional
 	PromoteSentEpoch *int64 `json:"promoteSentEpoch,omitempty"`
+	// Joined (KindFailover) are the members observed SECONDARY and CONNECTED on To after To was
+	// observed PRIMARY in this failover. Log beyond the fork on such a member came from To, so the
+	// fork check no longer holds SET (ROLE = SECONDARY) back from it.
+	// +optional
+	// +listType=set
+	Joined []string `json:"joined,omitempty"`
 	// Observations are the last steps of the move with both views of every replica and every
 	// member's sequence number (bounded).
 	// +optional
@@ -683,6 +689,10 @@ type SQLDatabaseGroupStatus struct {
 	// LastObserved is when every placement member's state was last read successfully.
 	// +optional
 	LastObserved *metav1.Time `json:"lastObserved,omitempty"`
+	// PromotableObservedAt is when the recorded primary last confirmed replicas[].promotable: the
+	// last pass that read it as PRIMARY. Automatic failover refuses flags older than its bound.
+	// +optional
+	PromotableObservedAt *metav1.Time `json:"promotableObservedAt,omitempty"`
 	// +listType=map
 	// +listMapKey=type
 	// +optional

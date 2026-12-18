@@ -289,7 +289,7 @@ func TestReviewUnobservedPrimaryKeepsAddress(t *testing.T) {
 		t.Fatalf("failure to observe is not evidence: address kept, got %v", a)
 	}
 	c := cond(g, CondPrimaryUnobserved)
-	if c == nil || c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, "since") || !strings.Contains(c.Message, "SQLOP-6") {
+	if c == nil || c.Status != metav1.ConditionTrue || !strings.Contains(c.Message, "since") || !strings.Contains(c.Message, "AutomaticFailover") {
 		t.Fatalf("PrimaryUnobserved expected: %+v", c)
 	}
 	n := len(h.fake.all())

@@ -18,6 +18,7 @@ package group
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -264,6 +265,12 @@ type checkHistory struct {
 // histForget: a member/address pair not checked for this long is forgotten (pod gone, IP changed).
 const histForget = 30 * time.Minute
 
+// cacheEntry is one host's cached snapshot. mu guards the fields only and is never held during a
+// read: a read of a hung member runs to the driver's 15 s connection timeout whatever its context
+// says, and holding the lock through it made every group's pass (and every Invalidate) wait for it
+// in turn (real-SQL run 47500628220, case F: SET ROLE then RESUME went out 15 s apart per group,
+// 2 min after the failover, while the same statements on a SQL Server with a paused primary
+// resynchronised the remaining secondary in 0.2 s, run 47502504265).
 type cacheEntry struct {
 	mu   sync.Mutex
 	snap *MemberSnapshot
@@ -274,6 +281,9 @@ type cacheEntry struct {
 	// inflight is closed when the running read ends (nil: no read runs).
 	gen, readGen uint64
 	inflight     chan struct{}
+	// left: a failover's caller stopped waiting for the running check (leave, errNotWaitedFor);
+	// until that check ends, background callers get its CheckTimeout at once (SQLOP-6).
+	left bool
 }
 
 // DefaultMaxStale is the oldest snapshot a pass takes without waiting in background mode: the
@@ -319,29 +329,121 @@ func (c *SnapshotCache) SnapshotMember(ctx context.Context, t instanceset.Target
 		return c.snapshotBackground(ctx, t, member)
 	}
 	e := c.entry(t.Host)
-	e.mu.Lock()
-	defer e.mu.Unlock()
 	ttl := c.TTL
 	if ttl <= 0 {
 		ttl = 5 * time.Second
 	}
-	if !e.at.IsZero() && c.now().Sub(e.at) < ttl {
-		return e.snap, e.err
+	for {
+		e.mu.Lock()
+		if !e.at.IsZero() && c.now().Sub(e.at) < ttl {
+			snap, err := e.snap, e.err
+			e.mu.Unlock()
+			return snap, err
+		}
+		if ch := e.inflight; ch != nil {
+			if e.err != nil && !IsContended(e.err) {
+				// The host's last check failed and the next is still running (a hung member
+				// holds it to the driver's timeout): the member is not read again, and its last
+				// failure stands. Nothing is recorded: no check ran.
+				err := e.err
+				e.mu.Unlock()
+				return nil, err
+			}
+			e.mu.Unlock()
+			select {
+			case <-ch:
+				continue // its result, when no Invalidate came during it; else a read of our own
+			case <-ctx.Done():
+				return nil, c.leave(ctx, e, ch)
+			}
+		}
+		ch := make(chan struct{})
+		gen := e.gen
+		e.inflight = ch
+		e.mu.Unlock()
+		// The check runs to its own bound (Pool.Snapshot) and records its result; a caller whose
+		// context ends first leaves it: the driver does not end the read of a hung member with the
+		// context.
+		type result struct {
+			snap *MemberSnapshot
+			err  error
+		}
+		done := make(chan result, 1)
+		go func() {
+			snap, err := c.read(context.WithoutCancel(ctx), e, ch, gen, t, member)
+			done <- result{snap, err}
+		}()
+		select {
+		case x := <-done:
+			return x.snap, x.err
+		case <-ctx.Done():
+			return nil, c.leave(ctx, e, ch)
+		}
 	}
+}
+
+// errNotWaitedFor is the cause of a context that ends because its member is the one in question of an
+// automatic failover (readMember), not because the caller gave up for reasons of its own.
+var errNotWaitedFor = errors.New("the member in question of an automatic failover is not waited for")
+
+// leave is what a caller gets whose context ended before the host's check did. With the cause
+// errNotWaitedFor the host counts as failing while that check runs, so the next callers do not
+// wait for it in turn; the check's own result replaces this.
+func (c *SnapshotCache) leave(ctx context.Context, e *cacheEntry, ch chan struct{}) error {
+	err := &CheckError{Reason: CheckTimeout, Phase: "query", Err: ctx.Err()}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.inflight == ch && e.err == nil && errors.Is(context.Cause(ctx), errNotWaitedFor) {
+		e.snap, e.err, e.at, e.left = nil, err, time.Time{}, true
+	}
+	return err
+}
+
+// LastFailed: the host's last check failed, or is still running after a caller stopped waiting.
+func (c *SnapshotCache) LastFailed(host string) bool {
+	e := c.entry(host)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.err != nil && !IsContended(e.err)
+}
+
+// Unfinished: err is not a failed check of the member but a check that has not ended (the caller
+// stopped waiting): its last finished check answered. The pass holds as for a first failed check;
+// the check ends within its bound and is recorded then.
+func (c *SnapshotCache) Unfinished(member, host string, err error) bool {
+	if err == nil || IsContended(err) {
+		return false
+	}
+	failing, _, _, known := c.CheckState(member, host)
+	return known && !failing
+}
+
+// read runs one check of t for SnapshotMember (e.inflight is ch) and stores its result.
+func (c *SnapshotCache) read(ctx context.Context, e *cacheEntry, ch chan struct{}, gen uint64, t instanceset.Target, member string) (*MemberSnapshot, error) {
 	select {
 	case c.sem <- struct{}{}:
 	case <-ctx.Done():
+		e.mu.Lock()
+		e.inflight = nil
+		e.mu.Unlock()
+		close(ch)
 		return nil, ctx.Err()
 	}
 	start := c.now()
 	snap, err := c.Observer.Snapshot(withMember(ctx, member), t)
 	<-c.sem
+	end := c.now()
+	e.mu.Lock()
+	e.snap, e.err, e.at = snap, err, end
+	if e.gen != gen {
+		e.at = time.Time{}
+	}
+	e.inflight = nil
+	e.mu.Unlock()
+	close(ch)
 	c.mu.Lock()
 	c.reads++
-	c.mu.Unlock()
-	e.snap, e.err, e.at = snap, err, c.now()
-	c.mu.Lock()
-	c.record(c.history(member, t.Host, e.at), member, snap, err, start, e.at)
+	c.record(c.history(member, t.Host, end), member, snap, err, start, end)
 	c.mu.Unlock()
 	return snap, err
 }
@@ -512,7 +614,8 @@ func (c *SnapshotCache) LoginsHeld(s *MemberSnapshot) bool {
 	return c.now().Sub(s.LoginsUnknownSince) < c.Grace
 }
 
-// Invalidate drops a member's snapshot after a statement changed its state.
+// Invalidate drops a member's snapshot after a statement changed its state. It does not wait for a
+// read in progress; that read's result is not cached.
 func (c *SnapshotCache) Invalidate(host string) {
 	e := c.entry(host)
 	e.mu.Lock()
@@ -611,6 +714,12 @@ func (c *SnapshotCache) snapshotBackground(ctx context.Context, t instanceset.Ta
 		if e.inflight == nil {
 			e.inflight = make(chan struct{})
 			go c.readBackground(e, t, member, e.gen, e.inflight)
+		} else if e.left {
+			// The member in question of a failover: its check hangs and was left; nobody waits
+			// for it in turn (SQLOP-6, no per-host convoy). Nothing is recorded: no check ended.
+			err := e.err
+			e.mu.Unlock()
+			return nil, err
 		}
 		if valid && allowStale && age < c.maxStale() {
 			snap, err, at := e.snap, e.err, e.at
@@ -623,7 +732,7 @@ func (c *SnapshotCache) snapshotBackground(ctx context.Context, t instanceset.Ta
 		select {
 		case <-done:
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, c.leave(ctx, e, done) // the member in question of a failover counts as failing (SQLOP-6)
 		}
 		e.mu.Lock()
 		if e.readGen == e.gen && !e.at.IsZero() {
@@ -652,7 +761,7 @@ func (c *SnapshotCache) readBackground(e *cacheEntry, t instanceset.Target, memb
 	c.mu.Unlock()
 	e.mu.Lock()
 	e.snap, e.err, e.at, e.readGen = snap, err, end, gen
-	e.inflight = nil
+	e.inflight, e.left = nil, false
 	e.mu.Unlock()
 }
 
