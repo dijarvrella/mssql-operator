@@ -942,6 +942,15 @@ spec:
                     description: Generation this transition runs under.
                     format: int64
                     type: integer
+                  joined:
+                    description: |-
+                      Joined (KindFailover) are the members observed SECONDARY and CONNECTED on To after To was
+                      observed PRIMARY in this failover. Log beyond the fork on such a member came from To, so the
+                      fork check no longer holds SET (ROLE = SECONDARY) back from it.
+                    items:
+                      type: string
+                    type: array
+                    x-kubernetes-list-type: set
                   kind:
                     description: 'Kind: Bootstrap, Join, RequiredChange, PlannedMove.'
                     type: string

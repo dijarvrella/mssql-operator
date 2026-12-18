@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -387,6 +388,15 @@ func (r *Reconciler) moveStep(ctx context.Context, st *state) (time.Duration, er
 		return offlineBegin(ctx, mv)
 	case StepResync, StepResume:
 		if t.Kind == KindFailover {
+			// review of 54340ff, finding 1: a member that joined the new primary keeps the fork
+			// check from holding it back later (its log beyond the fork came from the new primary)
+			if j := st.failoverJoined(&t, to); len(j) > 0 {
+				t.Joined = append(slices.Clone(t.Joined), j...)
+				sort.Strings(t.Joined)
+				if err := r.persistTransition(ctx, st, &t); err != nil {
+					return 0, err
+				}
+			}
 			// the remaining replicas join the new primary at once (failover.go)
 			r.failoverSetRoles(ctx, st, &t, to)
 		}

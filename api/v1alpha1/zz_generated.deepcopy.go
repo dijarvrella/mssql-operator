@@ -408,6 +408,11 @@ func (in *GroupTransition) DeepCopyInto(out *GroupTransition) {
 		*out = new(int64)
 		**out = **in
 	}
+	if in.Joined != nil {
+		in, out := &in.Joined, &out.Joined
+		*out = make([]string, len(*in))
+		copy(*out, *in)
+	}
 	if in.Observations != nil {
 		in, out := &in.Observations, &out.Observations
 		*out = make([]string, len(*in))

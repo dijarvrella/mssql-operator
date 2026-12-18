@@ -853,11 +853,36 @@ func (st *state) failoverForkHold(m string) string {
 	if s := st.snaps[m]; s != nil && s.Groups[st.ag] != nil {
 		own = s.Groups[st.ag].LocalHardenedLSN()
 	}
+	if slices.Contains(t.Joined, m) {
+		return "" // it joined the new primary in this failover: its log beyond the fork is the new primary's
+	}
 	fork := st.g.Status.ForkLSN
 	if fork != "" && own != "" && CompareLSN(own, fork) <= 0 {
 		return ""
 	}
 	return fmt.Sprintf("%s (own last_hardened_lsn %s, fork %s)", m, nz(own, sqlNULL), nz(fork, "unknown"))
+}
+
+// failoverJoined are the members not yet in t.Joined that the new primary to (read PRIMARY) shows
+// CONNECTED while they read themselves SECONDARY: they joined the new primary in this failover.
+func (st *state) failoverJoined(t *sqlv1alpha1.GroupTransition, to string) []string {
+	if t.Kind != KindFailover || st.localRoles()[to] != rolePRIMARY {
+		return nil
+	}
+	var out []string
+	for _, m := range st.members {
+		if m == to || slices.Contains(t.Joined, m) {
+			continue
+		}
+		snap := st.snaps[m]
+		if snap == nil || snap.Groups[st.ag] == nil || snap.Groups[st.ag].LocalRole != roleSECONDARY {
+			continue
+		}
+		if ri, seen := st.followerState(to, m); seen && ri.Connected == connCONNECTED {
+			out = append(out, m)
+		}
+	}
+	return out
 }
 
 // failoverSetRoles sends, during an automatic failover once the target is PRIMARY, SET (ROLE =
