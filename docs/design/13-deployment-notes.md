@@ -56,6 +56,18 @@ young, because aborting there would leave nobody primary and the database withou
 the direction that restores service. The move still blocks (and sends nothing) when any of its checks
 fails.
 
+The address is withdrawn by the move's first step itself, and only after every check that can abort
+the move passed in that same pass: source observed PRIMARY, target ready, the gates, and neither the
+source's nor the target's member checks failing (SQLOP-49). Until then the usual address rule applies.
+A move is not started while the source's or the target's latest member check failed. An abort before
+any role changed puts the address back on the old primary's current pod IP in the same pass, before
+the abort is recorded, and the address is recorded with the cleared transition: when the old primary
+does not answer it is put back only if it still has the IP the move withdrew (noted on the
+EndpointSlice as `sqlop.digitaldisruptors.tech/withdrawn-for-move`); a new IP waits until it answers as
+PRIMARY. A process stop between the two writes finds the move still recorded and aborts again.
+(Prod 2026-12-18: the address was withdrawn, the source's checks then timed out, the move aborted
+with no address recorded, and the group stayed without an address until a person patched it.)
+
 ## 13.4 Until SQLOP-6: what a person sees and does
 
 The group controller does no unplanned failover. The client address is withdrawn only on positive

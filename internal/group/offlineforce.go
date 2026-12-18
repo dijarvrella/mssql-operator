@@ -53,10 +53,25 @@ func (mv *moveRun) next(ctx context.Context, step string) error {
 	return mv.r.persistTransition(ctx, mv.st, mv.t)
 }
 
-// abort ends the move with the old primary; only used while nothing changed roles.
+// abort ends the move with the old primary; only used while nothing changed roles (before any
+// statement, or with the old primary observed PRIMARY). The address is put back on the old primary
+// first, in the same pass, and recorded with the cleared transition (SQLOP-49: an abort that left
+// the slice empty stranded the group, prod 2026-12-18). A process stop between the two finds the
+// move still recorded and aborts again.
 func (mv *moveRun) abort(msg string) (time.Duration, error) {
+	if err := mv.r.restoreAddress(mv.ctx, mv.st, mv.t.From); err != nil {
+		return 0, err
+	}
+	if mv.r.crashAt != nil && mv.r.crashAt("move:addressRestored") {
+		mv.st.crashed = true
+		return 0, nil
+	}
 	if _, err := mv.r.endMove(mv.ctx, mv.st, mv.t.From, ReasonMoveAborted, msg, true); err != nil {
 		return 0, err
+	}
+	if mv.r.crashAt != nil && mv.r.crashAt("move:abortRecorded") {
+		mv.st.crashed = true
+		return 0, nil
 	}
 	return mv.r.block(mv.st, "PlannedMoveAborted", msg)
 }

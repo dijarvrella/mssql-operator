@@ -40,6 +40,12 @@ const (
 	AnnotationDiscardStaleWrites = sqlv1alpha1.AnnotationDiscardStaleWrites
 	// AnnotationResumeRejoin resumes a member's stopped rejoin (rebuilding its restore set).
 	AnnotationResumeRejoin = sqlv1alpha1.AnnotationResumeRejoin
+	// AnnotationWithdrawnForMove is written by the operator on the group's own EndpointSlice when a
+	// planned move withdraws the address: "<member>=<ip>", the source and the IP it was withdrawn
+	// from. It is removed with the next address the operator writes. While it is there, the move
+	// was aborted and the source still has that IP, the address is put back even if the source does
+	// not answer (SQLOP-49): an abort must never leave the group without an address.
+	AnnotationWithdrawnForMove = sqlv1alpha1.KeyPrefix + "withdrawn-for-move"
 	// EndpointSliceManager is the managed-by value of the operator's EndpointSlices.
 	EndpointSliceManager = sqlv1alpha1.EndpointSliceManager
 	// SQLPort is the client port.

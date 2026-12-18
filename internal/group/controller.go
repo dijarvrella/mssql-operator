@@ -304,6 +304,9 @@ type state struct {
 	pw string
 	// endpointPod overrides the EndpointSlice's pod reference (the new primary during a move).
 	endpointPod string
+	// withdrawnMember, withdrawnIP: the slice's AnnotationWithdrawnForMove, read by syncEndpoint
+	// when no address is recorded after an aborted move (SQLOP-49).
+	withdrawnMember, withdrawnIP string
 	// held are the members whose check failed in this pass but which are within the member check
 	// grace (SnapshotCache.Held): the pass decides nothing and changes no condition (SQLOP-21).
 	held []string
@@ -921,6 +924,9 @@ func (r *Reconciler) bump(ctx context.Context, st *state, t sqlv1alpha1.GroupTra
 	next.Status.Generation = t.Generation
 	next.Status.Transition = t.DeepCopy()
 	next.Status.Primary, next.Status.PrimaryPod = st.g.Status.Primary, st.g.Status.PrimaryPod
+	// The address written to the slice in this pass goes with the step (SQLOP-49): a step or an
+	// abort stored without it left a withdrawn address recorded after the abort had put it back.
+	next.Status.EndpointTarget = st.g.Status.EndpointTarget
 	next.Status.Resync = cloneRemedies(st.g.Status.Resync)
 	next.Status.ForkLSN = st.g.Status.ForkLSN
 	if t.Kind == KindBootstrap {
@@ -934,6 +940,7 @@ func (r *Reconciler) bump(ctx context.Context, st *state, t sqlv1alpha1.GroupTra
 		o.Status.Generation = t.Generation
 		o.Status.Transition = t.DeepCopy()
 		o.Status.Primary, o.Status.PrimaryPod = next.Status.Primary, next.Status.PrimaryPod
+		o.Status.EndpointTarget = next.Status.EndpointTarget
 		o.Status.Resync = cloneRemedies(next.Status.Resync)
 		o.Status.ForkLSN = next.Status.ForkLSN
 		o.Status.BootstrapAvailabilityGroupName = next.Status.BootstrapAvailabilityGroupName
@@ -1852,7 +1859,7 @@ func (r *Reconciler) conflict(ctx context.Context, g *sqlv1alpha1.SQLDatabaseGro
 }
 
 // desiredEndpoint decides the client address. The address is withdrawn ("", keep=false) only on
-// positive evidence: this group's planned move is in progress (its first step withdraws it), two
+// positive evidence: this group's planned move is past its first step (that step withdraws it), two
 // members report PRIMARY, a member other than the recorded primary reports PRIMARY, the recorded
 // primary's pod no longer has the published IP (rescheduled, no pod, no IP), or the recorded
 // primary itself answers and is not PRIMARY or its database is not ONLINE and READ_WRITE. Failing
@@ -1861,7 +1868,10 @@ func (r *Reconciler) conflict(ctx context.Context, g *sqlv1alpha1.SQLDatabaseGro
 // against it and a person acts). unobserved explains a recorded primary that did not answer.
 func (st *state) desiredEndpoint() (ip string, keep bool, reason, unobserved string) {
 	g := st.g
-	if t := g.Status.Transition; t != nil && t.Kind == KindPlannedMove {
+	// A planned move recorded at its first step has not withdrawn the address yet: the step does
+	// that itself, after every check that can abort the move (SQLOP-49), so until then the usual
+	// rule below decides (prod 2026-12-18: the pass that started the move emptied the slice).
+	if t := g.Status.Transition; t != nil && t.Kind == KindPlannedMove && t.Step != StepEmptyEndpoint {
 		// After promotion the new primary's address is published as soon as it accepts writes
 		// (with REQUIRED >= 1 it refuses them, msg 988, until a secondary is SYNCHRONIZED again),
 		// while the move still resynchronizes the remaining replicas.
@@ -1887,6 +1897,12 @@ func (st *state) desiredEndpoint() (ip string, keep bool, reason, unobserved str
 			return "", false, "NoPodIP", fmt.Sprintf("recorded primary %s has no pod IP (no pod); no address is published", rec)
 		case pub != "" && cur != pub:
 			return "", false, "PodIPChanged", fmt.Sprintf("recorded primary %s now has pod IP %s, not the published %s, and does not answer yet; the address is withdrawn until %s answers as PRIMARY", rec, cur, pub, rec)
+		case pub == "" && st.withdrawnMember == rec && st.withdrawnIP == cur && moveAborted(g):
+			// SQLOP-49: the operator withdrew this address for a planned move that was then aborted
+			// before any statement, and the source still has the IP it had then: that is the
+			// published address, kept as when it does not answer (prod 2026-12-18: the address
+			// stayed empty because the abort recorded no address).
+			return cur, false, reasonNotObserved, fmt.Sprintf("recorded primary %s does not answer; its address %s was withdrawn for a planned move that was aborted and it still has that IP, so the address is put back (no evidence that it changed)", rec, cur)
 		case pub == "":
 			reason := reasonNotObserved
 			if c := findCond(g, CondPrimaryUnobserved); c != nil && c.Status == metav1.ConditionTrue && c.Reason != reasonNotObserved {
@@ -1936,6 +1952,9 @@ func (st *state) acceptsWrites(m string) bool {
 // the recorded primary cannot be observed and still has the published IP.
 func (r *Reconciler) syncEndpoint(ctx context.Context, st *state) error {
 	g := st.g
+	if err := r.readWithdrawn(ctx, st); err != nil {
+		return err
+	}
 	ip, keep, reason, why := st.desiredEndpoint()
 	if why != "" {
 		since := r.now()
@@ -1954,7 +1973,56 @@ func (r *Reconciler) syncEndpoint(ctx context.Context, st *state) error {
 	return r.setEndpoint(ctx, st, ip)
 }
 
+// moveAborted: no transition is open and the last planned move was aborted (it ended with its
+// source as the primary, before any role changed).
+func moveAborted(g *sqlv1alpha1.SQLDatabaseGroup) bool {
+	if g.Status.Transition != nil {
+		return false
+	}
+	c := findCond(g, CondMove)
+	return c != nil && c.Reason == ReasonMoveAborted
+}
+
+// readWithdrawn reads the slice's AnnotationWithdrawnForMove into st, only when it can matter: no
+// address is recorded and the last planned move was aborted.
+func (r *Reconciler) readWithdrawn(ctx context.Context, st *state) error {
+	st.withdrawnMember, st.withdrawnIP = "", ""
+	g := st.g
+	if !st.serviceOurs || g.Status.EndpointTarget != "" || !moveAborted(g) {
+		return nil
+	}
+	es := &discoveryv1.EndpointSlice{}
+	if err := r.Get(ctx, types.NamespacedName{Name: EndpointSliceName(g), Namespace: g.Namespace}, es); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if es.Labels[LabelGroup] != g.Name || es.Labels[discoveryv1.LabelManagedBy] != EndpointSliceManager {
+		return nil
+	}
+	st.withdrawnMember, st.withdrawnIP, _ = strings.Cut(es.Annotations[AnnotationWithdrawnForMove], "=")
+	return nil
+}
+
+// withdrawForMove empties the slice for a planned move from member from and notes on it the
+// address withdrawn (the one recorded, else from's pod IP), so that an abort that cannot finish in
+// this process still finds what to put back (SQLOP-49).
+func (r *Reconciler) withdrawForMove(ctx context.Context, st *state, from string) error {
+	ip := st.g.Status.EndpointTarget
+	if ip == "" {
+		ip = st.podIP[from]
+	}
+	note := ""
+	if ip != "" {
+		note = from + "=" + ip
+	}
+	return r.writeEndpoint(ctx, st, "", note)
+}
+
+// setEndpoint writes the slice with one address (or none) and removes a withdrawal note.
 func (r *Reconciler) setEndpoint(ctx context.Context, st *state, ip string) error {
+	return r.writeEndpoint(ctx, st, ip, "")
+}
+
+func (r *Reconciler) writeEndpoint(ctx context.Context, st *state, ip, note string) error {
 	g := st.g
 	if !st.serviceOurs {
 		return nil // never publish an address for a Service that is not ours
@@ -1986,11 +2054,20 @@ func (r *Reconciler) setEndpoint(ctx context.Context, st *state, ip string) erro
 			TargetRef:  &corev1.ObjectReference{Kind: "Pod", Namespace: g.Namespace, Name: podName},
 		})
 	}
-	if !create && len(es.Endpoints) == len(desired) && (len(desired) == 0 || es.Endpoints[0].Addresses[0] == ip) {
+	if !create && len(es.Endpoints) == len(desired) && (len(desired) == 0 || es.Endpoints[0].Addresses[0] == ip) &&
+		es.Annotations[AnnotationWithdrawnForMove] == note {
 		g.Status.EndpointTarget = ip
 		return nil
 	}
 	es.Name, es.Namespace = key.Name, key.Namespace
+	if note != "" {
+		if es.Annotations == nil {
+			es.Annotations = map[string]string{}
+		}
+		es.Annotations[AnnotationWithdrawnForMove] = note
+	} else {
+		delete(es.Annotations, AnnotationWithdrawnForMove)
+	}
 	es.Labels = map[string]string{
 		discoveryv1.LabelServiceName: ServiceName(g),
 		discoveryv1.LabelManagedBy:   EndpointSliceManager,
