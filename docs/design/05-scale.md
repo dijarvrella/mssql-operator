@@ -192,6 +192,13 @@ builds with check times like those: 3 passes a minute at ~19 s each. Since then
 the TTL but younger than 30 s and does not wait: the next check of that member runs in the
 background, one at a time per member. A pass that sent a statement to the member (Invalidate) still
 waits for a check that began after it, and a check older than 30 s is waited for.
+A check older than the TTL is only for reporting and requeueing: before any decision (any statement
+through exec or a job, any Lease, Secret, EndpointSlice or annotation write, and a status patch that
+changes primary, address, phase, transition, REQUIRED or generation) the pass calls `decide`, and a
+pass that used such a check is abandoned there and run again at once on checks younger than the TTL
+(the old rule), counted by `sqlop_group_stale_view_reruns_total`. Callers outside a group pass wait
+as before, a cutover still invalidates and reads fresh, and the move controller's group-ready check
+wants the group observed after the cutover step began.
 
 Seeding concurrency: `SQLInstanceSet.spec.seeding.maxConcurrentPerInstance` (default 2, 1-5) bounds
 automatic seeds onto one member. The bound is authoritative: before a JOIN a group must take one of the

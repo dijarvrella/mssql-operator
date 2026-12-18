@@ -106,6 +106,7 @@ func (r *Reconciler) seedingSlot(ctx context.Context, st *state, member string) 
 					Labels: map[string]string{LabelGroup: holder, labelMember: member, labelSeedSlot: "true"}},
 				Spec: coordinationv1.LeaseSpec{HolderIdentity: &holder, LeaseDurationSeconds: &dur, AcquireTime: &now, RenewTime: &now},
 			}
+			decide(ctx) // a write decided from the snapshots: never from a stale view (SQLOP-33)
 			if err := r.Create(ctx, l); err == nil {
 				return false, "", nil
 			} else if !apierrors.IsAlreadyExists(err) {
@@ -119,6 +120,7 @@ func (r *Reconciler) seedingSlot(ctx context.Context, st *state, member string) 
 		case !r.leaseValid(l):
 			l.Labels = map[string]string{LabelGroup: holder, labelMember: member, labelSeedSlot: "true"}
 			l.Spec = coordinationv1.LeaseSpec{HolderIdentity: &holder, LeaseDurationSeconds: &dur, AcquireTime: &now, RenewTime: &now}
+			decide(ctx) // a write decided from the snapshots: never from a stale view (SQLOP-33)
 			if err := r.Update(ctx, l); err == nil {
 				return false, "", nil
 			} else if !apierrors.IsConflict(err) {
@@ -154,6 +156,7 @@ func (r *Reconciler) ensureSlot(ctx context.Context, st *state, m string) (*coor
 					Labels: map[string]string{LabelGroup: holder, labelMember: m, labelSeedSlot: "true"}},
 				Spec: coordinationv1.LeaseSpec{HolderIdentity: &holder, LeaseDurationSeconds: &dur, AcquireTime: &now, RenewTime: &now},
 			}
+			decide(ctx) // a write decided from the snapshots: never from a stale view (SQLOP-33)
 			if err := r.Create(ctx, l); err == nil {
 				return l, nil
 			} else if !apierrors.IsAlreadyExists(err) {
@@ -331,11 +334,13 @@ func (r *Reconciler) syncSeeding(ctx context.Context, st *state) error {
 	for m, l := range slots {
 		if seeding[m] {
 			l.Spec.RenewTime = &now
+			decide(ctx) // a write decided from the snapshots: never from a stale view (SQLOP-33)
 			if err := r.Update(ctx, l); err != nil && !apierrors.IsConflict(err) {
 				return err
 			}
 			continue
 		}
+		decide(ctx) // a write decided from the snapshots: never from a stale view (SQLOP-33)
 		if err := r.Delete(ctx, l, client.Preconditions{ResourceVersion: &l.ResourceVersion}); err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
 			return err
 		}
@@ -366,6 +371,7 @@ func (r *Reconciler) syncSeedLease(ctx context.Context, st *state, seeding bool)
 	}
 	if !seeding {
 		if exists && l.Labels[LabelGroup] == st.g.Name {
+			decide(ctx) // a write decided from the snapshots: never from a stale view (SQLOP-33)
 			return client.IgnoreNotFound(r.Delete(ctx, l))
 		}
 		return nil
@@ -378,10 +384,12 @@ func (r *Reconciler) syncSeedLease(ctx context.Context, st *state, seeding bool)
 			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: st.g.Namespace, Labels: map[string]string{LabelGroup: st.g.Name}},
 			Spec:       coordinationv1.LeaseSpec{HolderIdentity: &holder, LeaseDurationSeconds: &dur, AcquireTime: &now, RenewTime: &now},
 		}
+		decide(ctx) // a write decided from the snapshots: never from a stale view (SQLOP-33)
 		return r.Create(ctx, l)
 	}
 	l.Spec.RenewTime = &now
 	l.Spec.LeaseDurationSeconds = &dur
+	decide(ctx) // a write decided from the snapshots: never from a stale view (SQLOP-33)
 	return r.Update(ctx, l)
 }
 

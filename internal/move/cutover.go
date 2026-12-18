@@ -1151,9 +1151,17 @@ func condTrue(g *sqlv1alpha1.SQLDatabaseGroup, typ string) bool {
 	return c != nil && c.Status == metav1.ConditionTrue
 }
 
-// groupReady: Healthy, Ready, Protected, every placement member joined and SYNCHRONIZED, address set.
-func groupReady(g *sqlv1alpha1.SQLDatabaseGroup, members []string) string {
+// groupReady: Healthy, Ready, Protected, every placement member joined and SYNCHRONIZED, address set,
+// and the status built from member checks read after since (the start of the waiting step; nil: no
+// bound). The group's status may be reported from member checks up to 30 s old
+// (--member-check-background, SQLOP-33); lastObserved is the time of the oldest of them, so a status
+// read before the step began never lets the cutover go on. A group a cutover waits on is read fresh
+// in every pass (cutoverWaiting).
+func groupReady(g *sqlv1alpha1.SQLDatabaseGroup, members []string, since *metav1.Time) string {
 	var p []string
+	if since != nil && (g.Status.LastObserved == nil || g.Status.LastObserved.Before(since)) {
+		p = append(p, "not observed since "+since.UTC().Format(time.RFC3339))
+	}
 	if g.Status.Phase != group.PhaseHealthy {
 		p = append(p, "phase "+g.Status.Phase)
 	}
@@ -1212,7 +1220,7 @@ func (r *Reconciler) stepGroup(ctx context.Context, st *state) error {
 			return nil
 		}
 	}
-	if why := groupReady(g, st.members); why != "" {
+	if why := groupReady(g, st.members, c.StepStartedAt); why != "" {
 		timeout := time.Duration(mv.Spec.Cutover.GroupReadyTimeoutSeconds) * time.Second
 		if timeout == 0 {
 			timeout = 15 * time.Minute
@@ -1408,7 +1416,7 @@ func (r *Reconciler) stepVerify(ctx context.Context, st *state) error {
 			r.event(mv, corev1.EventTypeWarning, "VerificationMismatchAccepted", fmt.Sprintf("accepted by %s: %s (differences: %s)", acc.By, acc.Reason, strings.Join(bad, "; ")))
 		}
 	}
-	if why := groupReady(g, st.members); why != "" {
+	if why := groupReady(g, st.members, mv.Status.Cutover.StepStartedAt); why != "" {
 		setCond(mv, CondCutover, metav1.ConditionTrue, "WaitingForGroup", "the group is no longer healthy and protected: "+why)
 		st.want(5 * time.Second)
 		return nil

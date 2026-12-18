@@ -87,6 +87,9 @@ func (r *Reconciler) jobRunner() *jobRunner {
 // startJob runs batch on member m in the background under bound (login bounded separately by
 // LoginCap when the executor supports it). The caller has saved the job's ID in status first.
 func (r *Reconciler) startJob(st *state, id, member, batch string, bound time.Duration) {
+	if st.view.usedStale() {
+		panic(staleViewAbort{}) // decided on a stale view: the pass runs again on fresh snapshots (decide)
+	}
 	t, ok := st.targets[member]
 	exec := r.Exec
 	cache := r.Snapshots

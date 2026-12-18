@@ -112,6 +112,7 @@ func (r *Reconciler) dropAnnotations(ctx context.Context, st *state, keys ...str
 	for _, k := range keys {
 		delete(cp.Annotations, k)
 	}
+	decide(ctx) // a write decided from the snapshots: never from a stale view (SQLOP-33)
 	if err := r.Patch(ctx, cp, client.MergeFrom(g)); err != nil {
 		return err
 	}

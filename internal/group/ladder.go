@@ -235,6 +235,7 @@ func errNote(err error) string {
 // saveRung writes status.resync with the optimistic lock BEFORE the statement it announces; a
 // membership statement also takes a new generation in the same write. A conflict sends nothing.
 func (r *Reconciler) saveRung(ctx context.Context, st *state, membership bool) error {
+	decide(ctx)
 	base := st.orig.DeepCopy()
 	next := st.orig.DeepCopy()
 	next.Status.Resync = cloneRemedies(st.g.Status.Resync)

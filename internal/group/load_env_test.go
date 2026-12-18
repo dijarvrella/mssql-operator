@@ -28,6 +28,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/config"
@@ -178,6 +179,7 @@ func TestGroupThroughputUnderSlowMembers(t *testing.T) {
 	go func() { _ = mgr.Start(ctx) }()
 
 	time.Sleep(30 * time.Second) // start-up: the initial list is worked off
+	reruns0 := testutil.ToFloat64(staleReruns)
 	c0, s0 := reconcileMetric(t, "controller_runtime_reconcile_total")
 	_, ts0 := reconcileMetric(t, "controller_runtime_reconcile_time_seconds")
 	_ = s0
@@ -197,8 +199,8 @@ func TestGroupThroughputUnderSlowMembers(t *testing.T) {
 	if n > 0 {
 		mean = (ts1 - ts0) / n
 	}
-	t.Logf("profile %s background %v: %.0f group reconciles in %s = %.1f per minute, mean reconcile %.2f s, %d of %d groups observed in the window",
-		profile, background, n, window, perMin, mean, observed, len(names))
+	t.Logf("profile %s background %v: %.0f group reconciles in %s = %.1f per minute, mean reconcile %.2f s, %d of %d groups observed in the window, %.0f passes run again on fresh checks",
+		profile, background, n, window, perMin, mean, observed, len(names), testutil.ToFloat64(staleReruns)-reruns0)
 	var minRate float64
 	if v := os.Getenv("LOAD_MIN_PER_MINUTE"); v != "" {
 		_, _ = fmt.Sscan(v, &minRate)

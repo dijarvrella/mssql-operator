@@ -518,6 +518,7 @@ func (r *Reconciler) countPressureAbort(ctx context.Context, st *state, c *sqlv1
 			Labels: map[string]string{LabelSeedPressure: "true", labelMember: c.To},
 			Annotations: map[string]string{AnnotationSeedPressureAborts: "1", AnnotationSeedPressureLast: now,
 				AnnotationSeedPressureLastChange: key, AnnotationSeedPressureLastReason: why}}}
+		decide(ctx) // a write decided from the snapshots: never from a stale view (SQLOP-33)
 		return r.Create(ctx, l)
 	case err != nil:
 		return err
@@ -533,6 +534,7 @@ func (r *Reconciler) countPressureAbort(ctx context.Context, st *state, c *sqlv1
 	l.Annotations[AnnotationSeedPressureLast] = now
 	l.Annotations[AnnotationSeedPressureLastChange] = key
 	l.Annotations[AnnotationSeedPressureLastReason] = why
+	decide(ctx) // a write decided from the snapshots: never from a stale view (SQLOP-33)
 	return r.Update(ctx, l)
 }
 

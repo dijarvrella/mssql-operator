@@ -181,6 +181,7 @@ func (r *Reconciler) loadCreds(ctx context.Context, g *sqlv1alpha1.SQLDatabaseGr
 			Labels: map[string]string{LabelGroup: g.Name, "app.kubernetes.io/managed-by": instanceset.ManagedBy}}, Type: corev1.SecretTypeOpaque},
 			slots: map[string]*slotCred{logins.SlotA: a}, active: logins.SlotA}
 		c.store()
+		decide(ctx) // a write decided from the snapshots: never from a stale view (SQLOP-33)
 		if err := r.Create(ctx, c.secret); err != nil {
 			return nil, err
 		}
@@ -214,6 +215,7 @@ func (r *Reconciler) loadCreds(ctx context.Context, g *sqlv1alpha1.SQLDatabaseGr
 
 func (r *Reconciler) saveCreds(ctx context.Context, c *creds) error {
 	c.store()
+	decide(ctx)                    // a write decided from the snapshots: never from a stale view (SQLOP-33)
 	return r.Update(ctx, c.secret) // resourceVersion from the read: a concurrent writer conflicts
 }
 
@@ -905,6 +907,7 @@ func (r *Reconciler) ensureTenantSecret(ctx context.Context, st *state, base str
 		s = &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, Annotations: ann,
 			Labels: map[string]string{LabelGroup: g.Name, LabelGroupNamespace: g.Namespace, "app.kubernetes.io/managed-by": instanceset.ManagedBy}},
 			Type: corev1.SecretTypeOpaque, Data: data}
+		decide(ctx) // a write decided from the snapshots: never from a stale view (SQLOP-33)
 		if err := r.Create(ctx, s); err != nil {
 			if apierrors.IsForbidden(err) {
 				return fmt.Sprintf("creating Secret %s/%s is forbidden: apply the tenant Role and RoleBinding (config/tenant-rbac) in namespace %s", ns, name, ns), nil
@@ -936,6 +939,7 @@ func (r *Reconciler) ensureTenantSecret(ctx context.Context, st *state, base str
 	for _, k := range keys {
 		s.Annotations[k] = ann[k]
 	}
+	decide(ctx) // a write decided from the snapshots: never from a stale view (SQLOP-33)
 	if err := r.Update(ctx, s); err != nil {
 		if apierrors.IsForbidden(err) {
 			return fmt.Sprintf("updating Secret %s/%s is forbidden: apply the tenant Role and RoleBinding (config/tenant-rbac) in namespace %s", ns, name, ns), nil

@@ -28,6 +28,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	discoveryv1 "k8s.io/api/discovery/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -250,6 +251,8 @@ type state struct {
 	unclearWhy map[string]string
 	set        *sqlv1alpha1.SQLInstanceSet
 	members    []string
+	// view: what this pass read (passView); startJob, which has no context, decides through it.
+	view *passView
 	// setLocked: this pass holds its instance set's lock (lockSet).
 	setLocked bool
 	// cutover: a move's cutover or rollback waits on this group (cutoverWaiting).
@@ -318,8 +321,39 @@ func setCond(g *sqlv1alpha1.SQLDatabaseGroup, typ string, s metav1.ConditionStat
 	apimeta.SetStatusCondition(&g.Status.Conditions, metav1.Condition{Type: typ, Status: s, Reason: reason, Message: msg, ObservedGeneration: g.Generation})
 }
 
-// Reconcile drives one group.
-func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (out ctrl.Result, retErr error) {
+// Reconcile drives one group. With --member-check-background the pass first runs on the members'
+// last snapshots without waiting for slow checks; if it reaches a decision (a statement, a
+// transition or another write that acts on what it read) having used a snapshot older than the
+// TTL, it is abandoned before that write and run again on snapshots younger than the TTL, as every
+// pass ran before (SQLOP-33 review of #84). A pass that only reports never waits.
+func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
+	if r.Snapshots == nil || !r.Snapshots.Background {
+		return r.reconcileOnce(ctx, req)
+	}
+	if res, err, done := r.reconcileAllowingStale(ctx, req); done {
+		return res, err
+	}
+	staleReruns.Inc()
+	return r.reconcileOnce(withPassView(ctx, &passView{}), req)
+}
+
+// reconcileAllowingStale runs one pass that may use snapshots older than the TTL; done=false when
+// it was abandoned at a decision (staleViewAbort), nothing having been written from that point on.
+func (r *Reconciler) reconcileAllowingStale(ctx context.Context, req ctrl.Request) (res ctrl.Result, err error, done bool) {
+	defer func() {
+		if v := recover(); v != nil {
+			if _, ok := v.(staleViewAbort); !ok {
+				panic(v)
+			}
+			res, err, done = ctrl.Result{}, nil, false
+		}
+	}()
+	res, err = r.reconcileOnce(withPassView(ctx, &passView{allowStale: true}), req)
+	return res, err, true
+}
+
+// reconcileOnce is one pass of the group.
+func (r *Reconciler) reconcileOnce(ctx context.Context, req ctrl.Request) (out ctrl.Result, retErr error) {
 	g := &sqlv1alpha1.SQLDatabaseGroup{}
 	var st *state
 	defer func() { out = cutoverRequeue(st, out, retErr) }()
@@ -339,7 +373,7 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (out ctrl.
 			return ctrl.Result{}, err
 		}
 	}
-	st = &state{orig: g.DeepCopy(), g: g, ag: AGName(g), startTransition: g.Status.Transition.DeepCopy(), cutover: r.cutoverWaiting(ctx, g)}
+	st = &state{orig: g.DeepCopy(), g: g, ag: AGName(g), startTransition: g.Status.Transition.DeepCopy(), cutover: r.cutoverWaiting(ctx, g), view: passViewOf(ctx)}
 
 	set := &sqlv1alpha1.SQLInstanceSet{}
 	if err := r.reader().Get(ctx, types.NamespacedName{Name: g.Spec.InstanceSet, Namespace: g.Namespace}, set); err != nil {
@@ -432,6 +466,9 @@ func (r *Reconciler) Reconcile(ctx context.Context, req ctrl.Request) (out ctrl.
 	st.specDiffers()
 	r.summarize(st)
 	g.Status.ObservedGeneration = g.Generation
+	if decisionFieldsChanged(st.orig, g) {
+		decide(ctx) // primary, address, phase, transition or REQUIRED from a stale view: read again first
+	}
 	if err := r.Status().Patch(ctx, g, client.MergeFromWithOptions(st.orig, client.MergeFromWithOptimisticLock{})); err != nil {
 		if apierrors.IsConflict(err) {
 			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
@@ -605,6 +642,10 @@ func (r *Reconciler) observe(ctx context.Context, st *state) error {
 	}
 	if all {
 		now := metav1.NewTime(r.now())
+		if v := passViewOf(ctx); v.usedStale() {
+			// the age of the oldest snapshot this pass reported from, not the time of the pass
+			now = metav1.NewTime(v.oldest)
+		}
 		st.g.Status.LastObserved = &now
 	}
 	return nil
@@ -677,6 +718,7 @@ func (st *state) primaries() []string {
 // bump writes generation+1 and the transition with an optimistic lock BEFORE any role- or
 // membership-changing statement (design 3.1). A conflict means someone else wrote: act on nothing.
 func (r *Reconciler) bump(ctx context.Context, st *state, t sqlv1alpha1.GroupTransition) error {
+	decide(ctx)
 	base := st.orig.DeepCopy()
 	next := st.orig.DeepCopy()
 	now := metav1.NewTime(r.now())
@@ -711,6 +753,7 @@ func (r *Reconciler) bump(ctx context.Context, st *state, t sqlv1alpha1.GroupTra
 // gets a new StepStartedAt. conds are written in the same patch (an abort marker must not be lost
 // to a later conflict).
 func (r *Reconciler) persistTransition(ctx context.Context, st *state, t *sqlv1alpha1.GroupTransition, conds ...metav1.Condition) error {
+	decide(ctx)
 	base := st.orig.DeepCopy()
 	next := st.orig.DeepCopy()
 	if t != nil {
@@ -756,6 +799,7 @@ func (r *Reconciler) persistTransition(ctx context.Context, st *state, t *sqlv1a
 // exec runs a statement on a member and invalidates its cached snapshot. Its error never decides
 // a role question: the next observation does.
 func (r *Reconciler) exec(ctx context.Context, st *state, member, batch string) error {
+	decide(ctx)
 	t, ok := st.targets[member]
 	if !ok {
 		return fmt.Errorf("member %s has no address", member)
@@ -1762,6 +1806,7 @@ func (r *Reconciler) setEndpoint(ctx context.Context, st *state, ip string) erro
 	es.AddressType = discoveryv1.AddressTypeIPv4
 	es.Ports = []discoveryv1.EndpointPort{{Name: &name, Port: &port, Protocol: &proto}}
 	es.Endpoints = desired
+	decide(ctx) // the client address changes: never on a stale view (SQLOP-33)
 	if create {
 		err = r.Create(ctx, es)
 	} else {
@@ -2044,4 +2089,13 @@ func resourceGovernorReady(st *state, member string) string {
 		return fmt.Sprintf("%sworkload group %s in pool %s is not there yet", pre, g.Status.Login.Name, want)
 	}
 	return ""
+}
+
+// decisionFieldsChanged: the pass changes a status field another controller, the log backup job or
+// a later pass acts on (who is primary, the client address, the phase, the transition, REQUIRED).
+func decisionFieldsChanged(before, after *sqlv1alpha1.SQLDatabaseGroup) bool {
+	b, a := before.Status, after.Status
+	return b.Primary != a.Primary || b.PrimaryPod != a.PrimaryPod || b.EndpointTarget != a.EndpointTarget ||
+		b.Phase != a.Phase || b.RequiredSynchronizedSecondaries != a.RequiredSynchronizedSecondaries ||
+		b.Generation != a.Generation || !equality.Semantic.DeepEqual(b.Transition, a.Transition)
 }

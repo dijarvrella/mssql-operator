@@ -22,6 +22,12 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
+	"github.com/dijarvrella/mssql-operator/internal/group"
 )
 
 const pfx = "s3://s3.example/bucket/_sqlbackup/OMS_X/"
@@ -245,5 +251,42 @@ func TestPickSpace(t *testing.T) {
 	sp, err = pickSpace("/data/", "/log/", []volumeFile{{Path: "/data/a.mdf", Free: 5 << 30}, {Path: "/log/a.ldf", Free: 6 << 30}})
 	if err != nil || !sp.SameVolume {
 		t.Fatalf("unknown volumes: %+v %v", sp, err)
+	}
+}
+
+// SQLOP-33 review of #84: the cutover never goes on on a group status built from member checks
+// read before the step began (the group controller may report from checks up to 30 s old;
+// lastObserved is the time of the oldest).
+func TestSQLOP33GroupReadyWantsAnObservationAfterTheStep(t *testing.T) {
+	step := metav1.NewTime(time.Date(2026, 12, 18, 2, 0, 0, 0, time.UTC))
+	g := &sqlv1alpha1.SQLDatabaseGroup{}
+	g.Status.Phase, g.Status.Primary, g.Status.EndpointTarget = group.PhaseHealthy, "b", "10.0.0.2"
+	g.Status.Replicas = []sqlv1alpha1.GroupReplicaStatus{
+		{Member: "a", Joined: true, SynchronizationState: synchronized},
+		{Member: "b", Joined: true, Role: rolePRIMARY},
+	}
+	for _, c := range []string{group.CondReady, group.CondProtected} {
+		apimeta.SetStatusCondition(&g.Status.Conditions, metav1.Condition{Type: c, Status: metav1.ConditionTrue, Reason: "Test"})
+	}
+	members := []string{"a", "b"}
+	for _, c := range []struct {
+		name     string
+		observed *metav1.Time
+		ready    bool
+	}{
+		{"never observed", nil, false},
+		{"observed before the step", &metav1.Time{Time: step.Add(-time.Second)}, false},
+		{"observed at the step", &step, true},
+		{"observed after the step", &metav1.Time{Time: step.Add(time.Second)}, true},
+	} {
+		g.Status.LastObserved = c.observed
+		why := groupReady(g, members, &step)
+		if (why == "") != c.ready {
+			t.Errorf("%s: groupReady %q, want ready=%v", c.name, why, c.ready)
+		}
+	}
+	g.Status.LastObserved = nil
+	if why := groupReady(g, members, nil); why != "" {
+		t.Errorf("no bound: %q", why)
 	}
 }

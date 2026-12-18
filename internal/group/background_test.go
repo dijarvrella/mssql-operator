@@ -18,10 +18,13 @@ package group
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/dijarvrella/mssql-operator/internal/instanceset"
 )
@@ -72,7 +75,10 @@ func TestSQLOP33BackgroundCheck(t *testing.T) {
 		Now: clk.now, Log: func(string, ...any) {}}
 	tg := instanceset.Target{Host: "10.0.0.1"}
 	ctx := context.Background()
-	get := func() (*MemberSnapshot, error) { return c.SnapshotMember(ctx, tg, "ns/set/a") }
+	// get is a group pass (it may report from a stale check); the other callers wait (below).
+	get := func() (*MemberSnapshot, error) {
+		return c.SnapshotMember(withPassView(ctx, &passView{allowStale: true}), tg, "ns/set/a")
+	}
 
 	// No snapshot yet: the first caller waits for the first read.
 	got := make(chan *MemberSnapshot, 1)
@@ -101,11 +107,23 @@ func TestSQLOP33BackgroundCheck(t *testing.T) {
 		}
 	}
 	waitFor(t, "background read started", func() bool { return obs.started.Load() == 2 })
+	// A caller that is not a group pass (a background job, another controller) waits for a check
+	// younger than the TTL.
+	other := make(chan *MemberSnapshot, 1)
+	go func() { s, _ := c.SnapshotMember(ctx, tg, "ns/set/a"); other <- s }()
+	select {
+	case s := <-other:
+		t.Fatalf("a caller outside a pass got %+v older than the TTL without waiting", s)
+	case <-time.After(100 * time.Millisecond):
+	}
 	time.Sleep(50 * time.Millisecond)
 	if n := obs.started.Load(); n != 2 {
 		t.Fatalf("%d reads started, want 2 (one at a time per member)", n)
 	}
 	obs.release <- struct{}{}
+	if s := <-other; s == nil || s.Sessions["read"] != 2 {
+		t.Fatalf("the caller outside a pass: want read 2, got %+v", s)
+	}
 	waitFor(t, "background read stored", func() bool { s, _ := get(); return s != nil && s.Sessions["read"] == 2 })
 
 	// Invalidate (a statement was sent): the caller waits for a read started after it.
@@ -173,4 +191,75 @@ func TestSQLOP33BackgroundOffWaits(t *testing.T) {
 	}
 	obs.release <- struct{}{}
 	<-got
+}
+
+// SQLOP-33 review of #84: a pass may report from a member check older than the TTL, never decide
+// from one. The cache holds a check of the primary that shows REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT
+// = 0 (10 s old: past the TTL, within MaxStale); the primary now has 1. A pass that decided on the
+// stale check would send ALTER ... SET (REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT = 1); the pass
+// is abandoned at that decision, runs again on fresh checks, and sends nothing.
+func TestEnvSQLOP33StaleViewNeverDecides(t *testing.T) {
+	h := newHarness(t, "")
+	ag := h.healthyThree()
+	clk := &testClock{t: time.Now()}
+	h.cache.TTL, h.cache.MaxStale, h.cache.Background, h.cache.Now = 5*time.Second, 30*time.Second, true, clk.now
+	setRequired := func(n int32) {
+		h.fake.mu.Lock()
+		h.fake.byHost[ipB].ags[ag].required = n
+		h.fake.mu.Unlock()
+	}
+	setRequired(0)
+	for _, ip := range []string{ipA, ipB, ipC} { // the checks the next pass will find in the cache
+		if _, err := h.cache.Snapshot(context.Background(), instanceset.Target{Host: ip}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setRequired(1)
+	clk.add(10 * time.Second)
+
+	before, reruns, gen := len(h.fake.all()), testutil.ToFloat64(staleReruns), h.group("g").Status.Generation
+	h.reconcile("g")
+	for _, s := range h.fake.all()[before:] { // the fake logs "<host>: <statement kind>"
+		if strings.HasSuffix(s, ": REQUIRED") {
+			t.Fatalf("the pass sent %q on a check older than the TTL; the fresh check shows REQUIRED = 1 already", s)
+		}
+	}
+	if g := h.group("g"); g.Status.Generation != gen {
+		t.Fatalf("the pass wrote a transition (generation %d -> %d, %+v) on a stale check", gen, g.Status.Generation, g.Status.Transition)
+	}
+	if got := testutil.ToFloat64(staleReruns) - reruns; got != 1 {
+		t.Fatalf("stale-view reruns %v, want 1: the stale pass was expected to reach the REQUIRED decision", got)
+	}
+	if g := h.group("g"); g.Status.RequiredSynchronizedSecondaries != 1 {
+		t.Fatalf("status REQUIRED %d, want 1 (the fresh read)", g.Status.RequiredSynchronizedSecondaries)
+	}
+}
+
+// A pass that only reports from checks older than the TTL writes lastObserved as the time of the
+// oldest of them, not the time of the pass: the cutover's group step, the rebalance planner and the
+// restart coordinator read lastObserved as the age of what the status says.
+func TestEnvSQLOP33StaleViewLastObservedIsTheReadTime(t *testing.T) {
+	h := newHarness(t, "")
+	h.healthyThree()
+	read := time.Now().Add(-time.Hour).Truncate(time.Second)
+	clk := &testClock{t: read}
+	h.cache.TTL, h.cache.MaxStale, h.cache.Background, h.cache.Now = 5*time.Second, 30*time.Second, true, clk.now
+	for _, ip := range []string{ipA, ipB, ipC} {
+		if _, err := h.cache.Snapshot(context.Background(), instanceset.Target{Host: ip}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	clk.add(10 * time.Second)
+	before, reruns := len(h.fake.all()), testutil.ToFloat64(staleReruns)
+	h.reconcile("g")
+	if n := len(h.fake.all()) - before; n != 0 {
+		t.Fatalf("a Healthy group with nothing to do sent %d statements: %v", n, h.fake.all()[before:])
+	}
+	if got := testutil.ToFloat64(staleReruns) - reruns; got != 0 {
+		t.Fatalf("a pass with nothing to decide was run again (%v): it must report from the stale checks without waiting", got)
+	}
+	g := h.group("g")
+	if g.Status.LastObserved == nil || !g.Status.LastObserved.Time.Equal(read) {
+		t.Fatalf("lastObserved %v, want the time of the oldest check the pass used (%v)", g.Status.LastObserved, read)
+	}
 }
