@@ -241,6 +241,10 @@ type Reconciler struct {
 	MaxConcurrentReconciles int
 	// sets serialises the cross-group sections of a pass per instance set (churn.go).
 	sets setLocks
+	// steps measures the age of a step another operator process recorded (SQLOP-50, movegates.go).
+	steps stepClock
+	// SlowMemberAsync is --slow-member-async: off (default), report or on (SQLOP-50, slowasync.go).
+	SlowMemberAsync string
 }
 
 // +kubebuilder:rbac:groups=sqlop.digitaldisruptors.tech,resources=sqldatabasegroups,verbs=get;list;watch;update;patch
@@ -381,6 +385,7 @@ func (r *Reconciler) reconcileAllowingStale(ctx context.Context, req ctrl.Reques
 
 // reconcileOnce is one pass of the group.
 func (r *Reconciler) reconcileOnce(ctx context.Context, req ctrl.Request) (out ctrl.Result, retErr error) {
+	r.steps.touch(r.now())
 	g := &sqlv1alpha1.SQLDatabaseGroup{}
 	var st *state
 	defer func() { out = cutoverRequeue(st, out, retErr) }()
@@ -1153,8 +1158,8 @@ func (r *Reconciler) drive(ctx context.Context, st *state) (time.Duration, error
 	if d, done, err := r.adjustRequired(ctx, st); done || err != nil {
 		return d, err
 	}
-	if d, done := r.syncSessionTimeout(ctx, st); done {
-		return d, nil
+	if d, done, err := r.replicaOptions(ctx, st); done { // an error always comes with done
+		return d, err
 	}
 	if err := r.syncSeeding(ctx, st); err != nil {
 		return 0, err
@@ -1191,6 +1196,7 @@ func (r *Reconciler) primaryUnobserved(st *state) (time.Duration, error) {
 		setCond(st.g, sqlv1alpha1.ConditionCopyMove, metav1.ConditionTrue, "Paused", fmt.Sprintf("%s paused at step %s: the primary %s is not observed", copyLabel(c), c.Step, st.g.Status.Primary))
 	}
 	st.g.Status.Phase = PhasePending
+	r.moveRequestUnobserved(st)
 	setCond(st.g, CondReady, metav1.ConditionUnknown, "PrimaryUnobserved",
 		"the recorded primary "+st.g.Status.Primary+" cannot be read; nothing is changed and the address is kept; automatic failover is SQLOP-6")
 	return 15 * time.Second, nil

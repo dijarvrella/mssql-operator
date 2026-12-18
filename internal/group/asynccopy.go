@@ -117,8 +117,13 @@ func (st *state) commitPathCondition(cp commitPath) {
 		}
 		return
 	}
-	msg := fmt.Sprintf("the copy on %s is in asynchronous commit: commits on %s do not wait for it and it is never promoted. The operator did not switch it and does not switch it back. ",
-		strings.Join(cp.async, ", "), g.Status.Primary)
+	who := "The operator did not switch it and does not switch it back. "
+	if ours := asyncByOperator(g); len(ours) > 0 {
+		// SQLOP-50: the slow-member mitigation switched these; it switches them back once Healthy
+		who = "The operator switched " + strings.Join(ours, ", ") + " (slow member, condition SlowCopyAsync) and switches it back once Healthy; it does not switch back any other. "
+	}
+	msg := fmt.Sprintf("the copy on %s is in asynchronous commit: commits on %s do not wait for it and it is never promoted. %s",
+		strings.Join(cp.async, ", "), g.Status.Primary, who)
 	if len(cp.lagging) > 0 {
 		msg += "Not receiving the log: " + strings.Join(cp.lagging, ", ") + ". "
 	}

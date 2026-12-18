@@ -78,11 +78,11 @@ func moveRequest(st *state) (string, string) {
 	if off := g.Annotations[AnnotationMovePrimaryOff]; off != "" && off == g.Status.Primary {
 		// Prefer the preferred primary, then any synchronized secondary.
 		sec := st.secondaryStates()
-		if p := g.Spec.Placement.PreferredPrimary; p != off && synchronized(sec[p]) && instanceset.Placeable(st.set, p) {
+		if p := g.Spec.Placement.PreferredPrimary; p != off && synchronized(sec[p]) && moveOffTarget(st, sec[p], p) {
 			return p, "member " + off + " is being restarted"
 		}
 		for _, m := range st.members {
-			if m != off && synchronized(sec[m]) && instanceset.Placeable(st.set, m) {
+			if m != off && synchronized(sec[m]) && moveOffTarget(st, sec[m], m) {
 				return m, "member " + off + " is being restarted"
 			}
 		}
@@ -100,7 +100,7 @@ func (r *Reconciler) clearMoveAnnotations(ctx context.Context, st *state) error 
 	if off, ok := g.Annotations[AnnotationMovePrimaryOff]; ok && off != g.Status.Primary {
 		keys = append(keys, AnnotationMovePrimaryOff)
 	}
-	return r.dropAnnotations(ctx, st, keys...)
+	return r.dropMoveAnnotations(ctx, st, keys...)
 }
 
 // dropAnnotations removes annotations and carries the new resourceVersion into st.orig and st.g,
@@ -159,9 +159,17 @@ func (st *state) targetReady(from, to string) string {
 		return fmt.Sprintf("member %s is %s; a primary moves only to an Active member (design 18)", to, phaseText(st.set, to))
 	}
 	ri := st.secondaryStates()[to]
+	if ri.async() {
+		// SC-16: an asynchronous copy (set by a person, or by the slow-member mitigation) may lack
+		// acknowledged commits; it is never promoted, whatever its synchronization state reads.
+		return fmt.Sprintf("member %s is an ASYNCHRONOUS_COMMIT copy (availability mode on the primary): it may lack acknowledged commits and is never a move target", to)
+	}
 	if !synchronized(ri) {
 		return fmt.Sprintf("member %s is not a connected, SYNCHRONIZED, not suspended secondary (role %q, %q, %q, suspended %v)",
 			to, ri.Role, ri.Connected, ri.SyncState, ri.Suspended)
+	}
+	if msg := slowTarget(st.set, to); msg != "" {
+		return msg
 	}
 	if fs.Groups[st.ag].Required < 1 {
 		return "REQUIRED_SYNCHRONIZED_SECONDARIES_TO_COMMIT is 0 on the primary: a planned move needs at least 1"
@@ -225,6 +233,12 @@ func (r *Reconciler) refresh(ctx context.Context, st *state) {
 // maybeStartMove starts a planned move when one is requested and allowed.
 func (r *Reconciler) maybeStartMove(ctx context.Context, st *state) (time.Duration, error) {
 	g := st.g
+	if d, done := r.moveBackoff(ctx, st); done {
+		return d, nil
+	}
+	if d, done, err := r.selfMove(ctx, st); done {
+		return d, err
+	}
 	to, why := moveRequest(st)
 	if to == "" {
 		// An aborted or degraded move stays visible until the next request.
@@ -233,31 +247,43 @@ func (r *Reconciler) maybeStartMove(ctx context.Context, st *state) (time.Durati
 		}
 		return 0, r.clearMoveAnnotations(ctx, st)
 	}
-	refuse := func(msg string) (time.Duration, error) {
+	refuse := func(msg string) time.Duration {
 		if c := findCond(st.orig, CondMove); c == nil || c.Message != msg {
 			r.event(g, corev1.EventTypeWarning, "MoveRefused", msg)
 		}
 		setCond(g, CondMove, metav1.ConditionFalse, reasonRefused, msg)
-		return 30 * time.Second, nil
+		return 30 * time.Second
 	}
 	if ok, msg := r.plannedMovesAllowed(st.set); !ok {
-		return refuse(msg + ": " + why)
+		return refuse(msg + ": " + why), nil
 	}
 	if c := st.copyChange(); c != nil {
-		return refuse(fmt.Sprintf("a copy change (%s, step %s) is open; a planned move waits until it ends: %s", copyLabel(c), c.Step, why))
+		return refuse(fmt.Sprintf("a copy change (%s, step %s) is open; a planned move waits until it ends: %s", copyLabel(c), c.Step, why)), nil
 	}
 	if to == "-" {
-		return refuse(why)
+		return refuse(why), nil
 	}
 	if c := findCond(g, CondResyncIncomplete); c != nil && c.Status == metav1.ConditionTrue {
-		return refuse("the last planned move ended degraded (ResyncIncomplete: " + c.Message + "); planned moves of this group are refused until every replica is SYNCHRONIZED")
+		return refuse("the last planned move ended degraded (ResyncIncomplete: " + c.Message + "); planned moves of this group are refused until every replica is SYNCHRONIZED"), nil
 	}
 	old := g.Status.Primary
 	if msg := st.targetReady(old, to); msg != "" {
-		return refuse(msg + "; not moving")
+		return refuse(msg + "; not moving"), nil
 	}
 	if msg := r.checksFailing(st, old, to); msg != "" {
-		return refuse(msg + "; not moving")
+		return refuse(msg + "; not moving"), nil
+	}
+	if msg := r.recentlyFailed(st, old, to); msg != "" {
+		return refuse(msg + "; not moving"), nil
+	}
+	if msg := r.freshStart(ctx, st, old, to); msg != "" {
+		return refuse(msg + "; not moving"), nil
+	}
+	unlock := r.lockSet(st)
+	defer unlock()
+	if msg := r.moveSlots(ctx, st); msg != "" {
+		r.moveWaits(st, msg)
+		return 10 * time.Second, nil
 	}
 	if err := r.bump(ctx, st, sqlv1alpha1.GroupTransition{Kind: KindPlannedMove, From: old, To: to, Step: StepEmptyEndpoint, Reason: why}); err != nil {
 		return 0, err
@@ -324,35 +350,58 @@ func findCond(g *sqlv1alpha1.SQLDatabaseGroup, typ string) *metav1.Condition {
 	return nil
 }
 
-// stepAge is the time since the current step was recorded.
-func (r *Reconciler) stepAge(t *sqlv1alpha1.GroupTransition) time.Duration {
+// stepAge is the time since the current step was recorded. A step recorded by another operator
+// process (before this one started) is measured from when this process first saw it when that is
+// shorter: its StepStartedAt is that process's clock (SC-96).
+func (r *Reconciler) stepAge(g *sqlv1alpha1.SQLDatabaseGroup, t *sqlv1alpha1.GroupTransition) time.Duration {
+	var started time.Time
 	switch {
 	case t.StepStartedAt != nil:
-		return r.now().Sub(t.StepStartedAt.Time)
+		started = t.StepStartedAt.Time
 	case t.StartedAt != nil:
-		return r.now().Sub(t.StartedAt.Time)
+		started = t.StartedAt.Time
+	default:
+		return 0
 	}
-	return 0
+	return r.steps.age(stepKey(g, t, started), started, r.now())
 }
 
 // endMove clears the transition and records the outcome in the same locked write, then drops the
 // request annotations. aborted marks a move that a person must re-request (not retried by itself).
 func (r *Reconciler) endMove(ctx context.Context, st *state, primary, reason, msg string, aborted bool) (time.Duration, error) {
 	g := st.g
-	g.Status.Primary, g.Status.PrimaryPod = primary, instanceset.PodName(st.set, primary)
 	c := metav1.Condition{Type: CondMove, Status: metav1.ConditionFalse, Reason: reason, Message: msg}
-	if err := r.persistTransition(ctx, st, nil, c); err != nil {
+	conds := []metav1.Condition{c}
+	keys := moveAnnotationKeys(g)
+	switch {
+	case aborted:
+		// The abort and the fact that its request is consumed are one locked write (SC-11): if the
+		// annotations cannot be removed below, the next pass removes them and starts nothing.
+		conds = append(conds, abortConds(r.now(), msg, len(keys) > 0)...)
+	case findCond(g, CondMoveAborted) != nil:
+		conds = append(conds, metav1.Condition{Type: CondMoveAborted, Status: metav1.ConditionFalse, Reason: "MoveCompleted",
+			Message: "a later planned move completed"})
+	}
+	if !aborted {
+		r.droppedRequest(st, primary)
+	}
+	g.Status.Primary, g.Status.PrimaryPod = primary, instanceset.PodName(st.set, primary)
+	if err := r.persistTransition(ctx, st, nil, conds...); err != nil {
 		return 0, err
 	}
 	if aborted {
 		r.event(g, corev1.EventTypeWarning, "PlannedMove"+reason, msg)
-		var keys []string
-		for _, k := range []string{AnnotationMovePrimaryTo, AnnotationMovePrimaryOff} {
-			if _, ok := g.Annotations[k]; ok {
-				keys = append(keys, k)
-			}
+		if err := r.dropMoveAnnotations(ctx, st, keys...); err != nil {
+			// Not a pass error: the address was put back before the abort was recorded, and the
+			// rest of the pass (the endpoint) must still run. The next pass removes them.
+			r.event(g, corev1.EventTypeWarning, "MoveRequestNotRemoved", fmt.Sprintf(
+				"the request (%s) of the aborted move could not be removed (%v); it is not taken again and is removed on the next pass", annotationText(g, keys), err))
+			return time.Second, nil
 		}
-		return time.Second, r.dropAnnotations(ctx, st, keys...)
+		if len(keys) > 0 {
+			setCond(g, CondMoveAborted, metav1.ConditionTrue, ReasonMoveAborted, msg)
+		}
+		return time.Second, nil
 	}
 	r.event(g, corev1.EventTypeNormal, "PlannedMove"+reason, msg)
 	return time.Second, r.clearMoveAnnotations(ctx, st)
@@ -397,7 +446,7 @@ func (r *Reconciler) moveStep(ctx context.Context, st *state) (time.Duration, er
 	t := *g.Status.Transition
 	from, to := t.From, t.To
 	r.refresh(ctx, st)
-	mv := &moveRun{ctx: ctx, r: r, st: st, t: &t, age: r.stepAge(&t), roles: st.localRoles()}
+	mv := &moveRun{ctx: ctx, r: r, st: st, t: &t, age: r.stepAge(g, &t), roles: st.localRoles()}
 	mv.allowed, mv.gateMsg = r.plannedMovesAllowed(st.set)
 
 	// Two members report PRIMARY: nothing is sent here; the next pass of drive withdraws the

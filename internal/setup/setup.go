@@ -91,6 +91,10 @@ type Options struct {
 	// EnableSlowMemberDetection is --slow-member-detection (default off): the sets with
 	// spec.slowMember.detection=Report are judged (SQLOP-48; reads and status only).
 	EnableSlowMemberDetection bool
+	// SlowMemberAsync is --slow-member-async: off (default), report or on (SQLOP-50): a Slow
+	// member's synchronous copies of groups led elsewhere go to asynchronous commit where another
+	// synchronous copy is SYNCHRONIZED, and back once the member is Healthy.
+	SlowMemberAsync string
 	// Health lets tests replace the detector; nil uses the real one.
 	Health *health.Runner
 }
@@ -125,6 +129,7 @@ func Controllers(mgr ctrl.Manager, opts Options) error {
 	gr.CheckGrace, gr.CheckSlow, gr.CheckBackground = opts.MemberCheckGrace, opts.MemberCheckSlow, opts.MemberCheckBackground
 	gr.AllowCopyMoves = opts.AllowCopyMoves
 	gr.FaultAt = opts.CopyMoveFaultAt
+	gr.SlowMemberAsync = opts.SlowMemberAsync
 	if opts.GroupConcurrency > 0 {
 		gr.MaxConcurrentReconciles = opts.GroupConcurrency
 	}

@@ -171,7 +171,7 @@ func (r *Reconciler) continueDemoteStale(ctx context.Context, st *state) (time.D
 	t := *g.Status.Transition
 	stale, prim := t.From, t.To
 	roles := st.localRoles()
-	age := r.stepAge(&t)
+	age := r.stepAge(g, &t)
 	next := func(step string) error {
 		t.Step = step
 		t.StepStartedAt = nil

@@ -259,6 +259,9 @@ type checkHistory struct {
 	// lastElapsed is how long the last check that answered took (SQLOP-24: seeding back-pressure
 	// reads it for the target of a copy change).
 	lastElapsed time.Duration
+	// lastFailed is the end of the last failed check, kept across successes: a planned move does
+	// not start on a member whose checks failed a moment ago (SQLOP-50, a flapping source).
+	lastFailed time.Time
 }
 
 // histForget: a member/address pair not checked for this long is forgotten (pod gone, IP changed).
@@ -393,6 +396,7 @@ func (c *SnapshotCache) record(e *checkHistory, member string, snap *MemberSnaps
 			e.failingSince = start
 		}
 		e.failures++
+		e.lastFailed = end
 		checkFailures.WithLabelValues(member, reason).Inc()
 		checkDuration.WithLabelValues(member, "failed").Observe(elapsed.Seconds())
 		c.log("Member check failed", "member", member, "reason", reason, "error", err.Error(),
@@ -491,6 +495,18 @@ func (c *SnapshotCache) CheckState(member, host string) (failing bool, failingFo
 		failing, failingFor = true, c.now().Sub(h.failingSince)
 	}
 	return failing, failingFor, h.lastElapsed, true
+}
+
+// LastFailed is how long ago the member's last failed check at host ended, on the cache's clock;
+// ok=false when no check of it failed since its history began (SQLOP-50).
+func (c *SnapshotCache) LastFailed(member, host string) (ago time.Duration, ok bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	h, found := c.hist[member+"|"+host]
+	if !found || h.lastFailed.IsZero() {
+		return 0, false
+	}
+	return c.now().Sub(h.lastFailed), true
 }
 
 // SlowThreshold is the time over which a check that answered counts as slow.

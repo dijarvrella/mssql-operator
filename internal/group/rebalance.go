@@ -110,6 +110,9 @@ func groupEligible(g *sqlv1alpha1.SQLDatabaseGroup, now time.Time) bool {
 	if c := findCond(g, CondResyncIncomplete); c != nil && c.Status == metav1.ConditionTrue {
 		return false
 	}
+	if at, _ := lastAbort(g); !at.IsZero() && now.Sub(at) < rebalanceAbortPause {
+		return false // its last planned move was aborted: not asked again for a while (SQLOP-50, SC-09)
+	}
 	for _, rs := range g.Status.Replicas {
 		if rs.Member != g.Status.Primary && (!rs.Joined || !rs.Connected || rs.SynchronizationState != stateSYNCED) {
 			return false
@@ -471,6 +474,10 @@ func (b *Rebalancer) plan(set *sqlv1alpha1.SQLInstanceSet, groups []sqlv1alpha1.
 		primOK, primWhy = false, "spec.failover.plannedMoves is false"
 	case !b.AllowPlannedMoves:
 		primOK, primWhy = false, instanceset.PlannedMovesRefusedMessage
+	default:
+		if why := abortPause(groups, now); why != "" {
+			primOK, primWhy = false, why
+		}
 	}
 	in := placement.Input{Members: members, Groups: pgroups, Now: now, Standard: standard,
 		MaxCopiesPerMember: int(rb.MaxCopiesPerMember), MaxDataVolumePercent: rb.MaxDataVolumePercent,
@@ -579,4 +586,22 @@ func (b *Rebalancer) request(ctx context.Context, set *sqlv1alpha1.SQLInstanceSe
 		b.Recorder.Eventf(set, nil, corev1.EventTypeNormal, "RebalanceRequested", "Rebalance", "%s", a.String())
 	}
 	return true, nil
+}
+
+// abortPause: a planned move of the set was aborted less than rebalanceAbortPause ago; the planner
+// then requests no primary move in the set (SQLOP-50, SC-09/SC-10: aborts come from a member that
+// cannot be relied on, and the next request would hit it again). "" means none.
+func abortPause(groups []sqlv1alpha1.SQLDatabaseGroup, now time.Time) string {
+	var last time.Time
+	name := ""
+	for i := range groups {
+		if at, _ := lastAbort(&groups[i]); !at.IsZero() && now.Sub(at) < rebalanceAbortPause && at.After(last) {
+			last, name = at, groups[i].Name
+		}
+	}
+	if name == "" {
+		return ""
+	}
+	return fmt.Sprintf("the planned move of %s was aborted at %s; automatic primary moves wait until %s",
+		name, last.UTC().Format(time.RFC3339), last.Add(rebalanceAbortPause).UTC().Format(time.RFC3339))
 }

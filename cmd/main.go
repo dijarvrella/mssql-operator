@@ -37,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	sqlv1alpha1 "github.com/dijarvrella/mssql-operator/api/v1alpha1"
+	"github.com/dijarvrella/mssql-operator/internal/group"
 	"github.com/dijarvrella/mssql-operator/internal/setup"
 	// +kubebuilder:scaffold:imports
 )
@@ -71,6 +72,7 @@ func main() {
 	var capacitySampler bool
 	var groupConcurrency, moveConcurrency int
 	var slowMemberDetection bool
+	var slowMemberAsync string
 	var memberCheckGrace, memberCheckSlow time.Duration
 	var memberCheckBackground bool
 	var tlsOpts []func(*tls.Config)
@@ -141,6 +143,12 @@ func main() {
 		"If set, members of every SQLInstanceSet with spec.slowMember.detection=Report are read every 10 s "+
 			"(log write latency, commit waits) and judged: status.memberHealth, conditions, events and "+
 			"metrics. It only reports.")
+	flag.StringVar(&slowMemberAsync, "slow-member-async", group.SlowAsyncOff,
+		"What the operator does with the synchronous copies on a member the slow-member detector judges Slow, "+
+			"in groups whose primary is elsewhere: off (default) nothing; report: say in the group's condition "+
+			"SlowCopyAsync what it would do; on: set such a copy to ASYNCHRONOUS_COMMIT where other synchronous "+
+			"copies SYNCHRONIZED keep REQUIRED, and back to SYNCHRONOUS_COMMIT once the member is Healthy. "+
+			"Copies a person switched are never touched. Needs --slow-member-detection.")
 	flag.BoolVar(&enableHTTP2, "enable-http2", false,
 		"If set, HTTP/2 will be enabled for the metrics and webhook servers")
 	// Zap logger defaults to production (structured JSON). Pass --zap-devel=true on
@@ -151,6 +159,10 @@ func main() {
 	flag.Parse()
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+	if !group.ValidSlowAsyncMode(slowMemberAsync) {
+		setupLog.Error(nil, "--slow-member-async must be off, report or on", "value", slowMemberAsync)
+		os.Exit(1)
+	}
 
 	// if the enable-http2 flag is false (the default), http/2 should be disabled
 	// due to its vulnerabilities. More specifically, disabling http/2 will
@@ -264,6 +276,7 @@ func main() {
 		GroupConcurrency:          groupConcurrency,
 		MoveConcurrency:           moveConcurrency,
 		EnableSlowMemberDetection: slowMemberDetection,
+		SlowMemberAsync:           slowMemberAsync,
 	}); err != nil {
 		setupLog.Error(err, "Failed to set up controllers")
 		os.Exit(1)
