@@ -678,7 +678,17 @@ as a RESOLVING replica is undocumented, 3.5.1); it rejoins the promoted copy.
    every other member that answers and has not joined it gets `SET (ROLE = SECONDARY)`, except (review B1) a
    member whose own `last_hardened_lsn` is beyond the fork LSN or unreadable: SET ROLE would discard that log,
    so condition `AutomaticFailover=MemberBeyondFork` names it and the statement for a person. The ladder's
-   SET ROLE (3.5.2) follows the same rule during a failover.
+   SET ROLE (3.5.2) follows the same rule during a failover. A member once read SECONDARY and CONNECTED on
+   the new primary in this failover is recorded (`transition.joined`) and exempt from then on: its log beyond
+   the fork is the new primary's, and holding it back would leave the new primary refusing every commit
+   (review of 54340ff, finding 1).
+   If, after FORCE, another member (the old primary, only paused) is the single PRIMARY while the target
+   cannot be read or does not read PRIMARY, the failover is NOT ended with that member (a planned move is):
+   the open transition is what proves the target legitimate to the stale-primary recovery once the target
+   reads PRIMARY again. At Promote the step waits (no resend while the evidence does not hold) and blocks
+   after its timeout; later steps wait the same 60 s and block (review of 54340ff, finding 2). Cost: a
+   FORCE that really did not take effect, followed by the old primary returning, ends Blocked for a person
+   instead of back on the old primary.
 6. The move's resynchronization ladder; the address is published once one secondary is SYNCHRONIZED. Bound
    5 min, then Done-degraded. Step timeouts of a failover count only after 10 passes of the group on the step
    (review M2: a starved work queue is not the group's failure).
