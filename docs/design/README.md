@@ -117,6 +117,7 @@ tenant moves.
 | [16-dev-cluster-findings.md](16-dev-cluster-findings.md) | Findings from the first runs on Kubernetes (SQLOP-15) |
 | [17-dev-rehearsal.md](17-dev-rehearsal.md) | Rehearsing the production migration on the dev cluster, new tier beside the old pair (SQLOP-18) |
 | [18-scale-out.md](18-scale-out.md) | Scale-out: 2..16 members, pool placement, copy moves and the even-layout planner, drain and removal (SQLOP-19, design for review) |
+| [19-slow-member.md](19-slow-member.md) | Slow member: detection against peers, asynchronous commit path, primary evacuation, re-protection (SQLOP-48, draft) |
 
 ## Conventions
 
